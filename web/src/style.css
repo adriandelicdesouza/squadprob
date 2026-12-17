@@ -133,3 +133,8 @@ table.roster td { border-bottom: 1px solid #2a2f37; padding: 6px 4px; vertical-a
 .radial .rcenter:hover { border-color: #fff; }
 .radial .rtitle { position: absolute; transform: translate(-50%, 0); top: 24px; font-size: 10px; color: #cfd6df; text-shadow: 0 0 3px #000; white-space: nowrap; pointer-events: none; }
 .flag.step.implied { border-style: dashed; }
+
+.dot.friendly { background: #2f81f7; border-radius: 50%; box-shadow: 0 0 0 2px #fff inset; }
+.mk.friendly { background: #1d4f9c; border-color: #8cc0ff; border-radius: 6px; }
+body.linking #map { cursor: alias; }
+body.linking .mk { cursor: alias; }

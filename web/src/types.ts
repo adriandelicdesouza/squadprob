@@ -1,4 +1,4 @@
-export type MarkType = "seen" | "sound" | "death" | "rally" | "hab" | "cleared" | "vehicle" | "emplacement" | "radio";
+export type MarkType = "seen" | "sound" | "death" | "rally" | "hab" | "cleared" | "vehicle" | "emplacement" | "radio" | "friendly";
 
 export interface Mark {
   id: string;

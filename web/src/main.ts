@@ -36,9 +36,11 @@ let paintRadius = 40;
 let units: Record<string, Unit> = {};
 let showVehicles = true;
 let showHeat = true;
-let suppressClick = 0; // time of the last mark drag, so its trailing click doesn't open the menu
+let suppressClick = 0;
+let linkFrom: string | null = null; // mark waiting to be linked to the next mark you click // time of the last mark drag, so its trailing click doesn't open the menu
 /** Mark types that sit still: no heading, no stacking. */
 const STATIC_TYPES = new Set<string>(["cleared", "rally", "hab", "emplacement", "radio"]);
+const NO_HEADING = new Set<string>([...STATIC_TYPES, "friendly"]);
 let pendingVeh: string | null = null; // rawType preselected from the roster
 let laneInfo: LaneInfo | null = null;
 let history: History = EMPTY_HISTORY;
@@ -663,6 +665,38 @@ function updateSummary() {
   };
 }
 
+/** Put two marks in one group: the model then treats them as one squad's known track. */
+function linkMarks(aId: string, bId: string) {
+  linkFrom = null;
+  document.body.classList.remove("linking");
+  if (!session) return;
+  const a = session.marks.find((x) => x.id === aId);
+  const b = session.marks.find((x) => x.id === bId);
+  if (!a || !b) return;
+  const movers = new Set(["seen", "sound", "death", "vehicle"]);
+  if (!movers.has(a.type) || !movers.has(b.type) || (a.type === "vehicle") !== (b.type === "vehicle")) {
+    toast("Only enemy infantry marks (or vehicle with vehicle) can be linked");
+    return;
+  }
+  if (a.t === b.t) {
+    toast("Linked marks need different times: the later one shows where they moved to");
+    return;
+  }
+  const g = a.group ?? b.group ?? "g" + uid().slice(0, 5);
+  const old = b.group && b.group !== g ? b.group : a.group && a.group !== g ? a.group : null;
+  for (const m of session.marks) if (old && m.group === old) m.group = g;
+  a.group = g;
+  b.group = g;
+  commit();
+  select(b.id);
+  toast("Linked: the group now moves along this track");
+}
+function startLink(id: string) {
+  linkFrom = id;
+  document.body.classList.add("linking");
+  toast("Click the other mark of this group (Esc cancels)");
+}
+
 const markMarkers = new Map<string, L.Marker | L.Circle>();
 function drawMarks() {
   if (!session) return;
@@ -733,6 +767,10 @@ function drawMarks() {
     });
     mk.on("click", (e) => {
       L.DomEvent.stopPropagation(e);
+      if (linkFrom && linkFrom !== m.id) {
+        linkMarks(linkFrom, m.id);
+        return;
+      }
       if (tool === m.type && !(e as L.LeafletMouseEvent).originalEvent.altKey && (m.end == null || m.end > currentT())) {
         // clicking an existing mark with the same tool stacks onto it
         m.count = Math.min(20, m.count + 1);
@@ -745,7 +783,7 @@ function drawMarks() {
     mk.on("mousedown", (e: L.LeafletMouseEvent) => {
       // never start placing a new mark when pressing on an existing one: drag moves it
       L.DomEvent.stopPropagation(e);
-      if (!e.originalEvent.shiftKey || STATIC_TYPES.has(m.type)) return;
+      if (!e.originalEvent.shiftKey || NO_HEADING.has(m.type)) return;
       mk.dragging?.disable();
       startHeadingDrag(m, e);
     });
@@ -792,7 +830,7 @@ function drawMarks() {
   const chains = computeChains(vis, cfg());
   for (const m of vis) {
     const ch = chains.get(m.id);
-    if (!ch || ch.manual) continue;
+    if (!ch || (ch.manual && !m.group)) continue;
     const sp = Math.hypot(ch.vx, ch.vy);
     if (sp > 0.05 && (ch.superseded == null || ch.superseded > t)) {
       const len = Math.min(400, sp * 60);
@@ -801,8 +839,17 @@ function drawMarks() {
       chainLayer.addLayer(L.polyline([ll(m.x, m.y), ll(ex, ey)], { color: "#ffffff", weight: 2, opacity: 0.7, dashArray: "2 6", interactive: false }));
     }
   }
+  // linked groups: solid gold track
+  const byGroup = new Map<string, Mark[]>();
+  for (const m of vis) if (m.group) (byGroup.get(m.group) ?? byGroup.set(m.group, []).get(m.group)!).push(m);
+  for (const list of byGroup.values()) {
+    if (list.length < 2) continue;
+    list.sort((a, b) => a.t - b.t);
+    chainLayer.addLayer(L.polyline(list.map((m) => ll(m.x, m.y)), { color: "#ffd84d", weight: 3, opacity: 0.85, interactive: false }));
+  }
   for (const a of vis)
     for (const b of vis) {
+      if (a.group && a.group === b.group) continue;
       const ch = chains.get(a.id);
       if (ch && ch.superseded === b.t && b.t > a.t && Math.hypot(b.x - a.x, b.y - a.y) <= 60 + cfg().chainSpeed * (b.t - a.t))
         chainLayer.addLayer(L.polyline([ll(a.x, a.y), ll(b.x, b.y)], { color: "#ffffff", weight: 1.5, opacity: 0.5, interactive: false }));
@@ -855,7 +902,7 @@ function select(id: string | null) {
   const isSpawn = m.type === "rally" || m.type === "hab";
   const isFobBit = m.type === "emplacement" || m.type === "radio";
   const isVeh = m.type === "vehicle";
-  const mover = !isSpawn && !isFobBit && m.type !== "cleared";
+  const mover = !isSpawn && !isFobBit && m.type !== "cleared" && m.type !== "friendly";
   const roster = enemyUnit()?.vehicles ?? [];
   const vinfo = vehLookup(m.veh);
   const defSpeed = isVeh ? VEH_SPEED[m.vclass ?? vinfo?.vehType ?? ""] ?? 10 : cfg().movingSpeed;
@@ -863,7 +910,7 @@ function select(id: string | null) {
   openPanel(`
     <h3>${isVeh ? "VEHICLE" : m.type.toUpperCase()} mark</h3>
     <div class="muted">${gridRef(m.x, m.y)} · ${fmt(m.t)}</div>
-    <label>Type <select id="mType">${(["seen", "sound", "death", "vehicle", "rally", "hab", "emplacement", "radio", "cleared"] as MarkType[]).map((t) => `<option ${t === m.type ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+    <label>Type <select id="mType">${(["seen", "sound", "death", "vehicle", "rally", "hab", "emplacement", "radio", "cleared", "friendly"] as MarkType[]).map((t) => `<option ${t === m.type ? "selected" : ""}>${t}</option>`).join("")}</select></label>
     ${isVeh ? `<label>Vehicle <select id="mVeh"><option value="">unknown</option>${roster.map((v) => `<option value="${v.rawType}" ${v.rawType === m.veh ? "selected" : ""}>${v.type} (${v.vehType})</option>`).join("")}
       ${m.veh && !roster.some((v) => v.rawType === m.veh) ? `<option value="${m.veh}" selected>${vinfo?.type ?? m.veh}</option>` : ""}</select></label>
       ${!m.veh ? `<label>Class <select id="mVcls"><option value="">?</option>${Object.keys(VEH_SPEED).map((c) => `<option ${c === m.vclass ? "selected" : ""}>${c}</option>`).join("")}</select></label>` : ""}
@@ -880,7 +927,8 @@ function select(id: string | null) {
       <p class="muted">Tip: drag while placing a mark to set its direction. Shift+drag an existing mark sets it too.</p>` : ""}
     ${isSpawn || isVeh || isFobBit ? `<label>Destroyed at <input id="mEnd" value="${m.end != null ? fmt(m.end) : ""}" placeholder="still up" size="6"></label><div class="row"><button id="mKill">Destroyed now</button></div>` : ""}
     ${isVeh && m.end != null && vinfo ? `<div class="muted">Back at enemy main ≈ ${fmt(m.end + vinfo.respawn * 60)}</div>` : ""}
-    ${mover && !isVeh ? `<label>Group <input id="mGroup" value="${m.group ?? ""}" placeholder="auto" size="8" title="Marks with the same group name are chained as one squad"></label>` : ""}
+    ${mover ? `<div class="row"><button id="mLink" title="Then click another mark of the same squad (K)">🔗 Link to…</button>${m.group ? `<button id="mUnlink">Unlink</button>` : ""}</div>
+      <p class="muted">${m.group ? `Linked: ${session.marks.filter((x) => x.group === m.group).length} marks move as one known track.` : "Link marks of one squad and the heat follows the direction they actually moved, then bends toward the fight or objective."}</p>` : ""}
     <label>Note <input id="mNote" value="${(m.note ?? "").replace(/"/g, "&quot;")}"></label>
     <div class="row"><button id="mDel">Delete (Del)</button><button id="mClose">Close</button></div>
     <p class="muted">Drag the mark to move it. 1–9 set the count; +/− stack.</p>`);
@@ -961,9 +1009,15 @@ function select(id: string | null) {
     commit();
     select(m.id);
   });
-  on("mGroup", "change", (e) => {
-    m.group = val(e).trim() || undefined;
+  $("mLink")?.addEventListener("click", () => startLink(m.id));
+  $("mUnlink")?.addEventListener("click", () => {
+    const g = m.group;
+    m.group = undefined;
+    // a group of one is no group
+    const rest = session!.marks.filter((x) => x.group === g);
+    if (rest.length === 1) rest[0].group = undefined;
     commit();
+    select(m.id);
   });
   on("mNote", "change", (e) => {
     m.note = val(e);
@@ -1290,7 +1344,7 @@ function placeMark(x: number, y: number, heading?: number, forceNew = false) {
   }
   const m: Mark = { id: uid(), type: tool, x, y, t, count: 1 };
   if (tool === "cleared") m.r = 75;
-  if (heading != null && !STATIC_TYPES.has(tool)) m.heading = heading;
+  if (heading != null && !NO_HEADING.has(tool)) m.heading = heading;
   if ((tool === "emplacement" || tool === "radio") && !showFob) $("btnFob").click();
   if (tool === "vehicle" && pendingVeh) {
     m.veh = pendingVeh;
@@ -1376,6 +1430,12 @@ function markMenu(x: number, y: number): RLevel {
         }),
       },
       { label: "Cleared", color: MENU_COLORS.cleared, title: "We checked here: nobody", action: () => createMark("cleared", x, y) },
+      {
+        label: "Friendly",
+        color: "#2f81f7",
+        title: "Our squad is here: enemies aren't standing on us, and nearby ones get drawn to the contact",
+        children: () => ({ title: "How many of us", items: [1, 2, 3, 4, 5, 6, 8, 9].map((n) => ({ label: String(n), color: "#2f81f7", action: () => createMark("friendly", x, y, { count: n }) })) }),
+      },
     ],
   };
 }
@@ -1652,7 +1712,7 @@ document.addEventListener("keydown", (e) => {
   if (tgt.tagName === "INPUT" || tgt.tagName === "SELECT" || tgt.tagName === "TEXTAREA") return;
   if (!$("dialog").classList.contains("hidden")) return;
   const k = e.key.toLowerCase();
-  const map2: Record<string, Tool> = { s: "seen", h: "sound", d: "death", r: "rally", b: "hab", e: "emplacement", o: "radio", c: "cleared", p: "paint", v: "vehicle" };
+  const map2: Record<string, Tool> = { s: "seen", h: "sound", d: "death", r: "rally", b: "hab", e: "emplacement", o: "radio", q: "friendly", c: "cleared", p: "paint", v: "vehicle" };
   if (k === "a") return $("panel").querySelector("#laneList") ? closePanel() : lanePanel();
   if (k === "f") return $("btnFob").click();
   if (k === "u") return $("panel").querySelector("#rUnit") ? closePanel() : rosterPanel();
@@ -1668,7 +1728,13 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (map2[k]) return setTool(map2[k]);
+  if (k === "k" && selected) return startLink(selected);
   if (k === "escape") {
+    if (linkFrom) {
+      linkFrom = null;
+      document.body.classList.remove("linking");
+      return;
+    }
     setTool("select");
     select(null);
     return;

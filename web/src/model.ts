@@ -257,7 +257,8 @@ export function computeChains(marks: Mark[], cfg: ModelConfig): Map<string, Chai
       }
     }
     const n = next.get(m.id);
-    let manual = false;
+    // marks you linked into one group are a known track: follow it as firmly as a set heading
+    let manual = !!(m.group && p && m.t > p.t && Math.hypot(vx, vy) > 0.05);
     if (m.heading != null) {
       const sp = m.speed ?? cfg.movingSpeed;
       vx = Math.cos(m.heading) * sp;
@@ -563,7 +564,9 @@ function addKernel(
   const reach = ringC + 3 * s0 + Math.min(vmax * age, 3 * R + spread);
   const D = geodesic(grid, x, y, reach, mode);
   // heading term
-  const kH = sp > 0.05 ? (manual ? 2.5 * cfg.headingK * Math.min(1, travel / Math.max(R, 1) + 0.3) : cfg.headingK * Math.min(1, sp / 1.5) * Math.min(3, (sp * age) / Math.max(R, 1))) : 0;
+  // a known heading fades over a few minutes: groups end up wherever the fight or objective is
+  const fade = Math.max(0.35, Math.exp(-age / 240));
+  const kH = sp > 0.05 ? fade * (manual ? 2.5 * cfg.headingK * Math.min(1, travel / Math.max(R, 1) + 0.3) : cfg.headingK * Math.min(1, sp / 1.5) * Math.min(3, (sp * age) / Math.max(R, 1))) : 0;
   const ux = sp > 0.05 ? vx / sp : 0;
   const uy = sp > 0.05 ? vy / sp : 0;
   // objective drift toward nearest target
@@ -574,7 +577,12 @@ function addKernel(
     let bd = Infinity;
     let bt = targets[0];
     for (const t of targets) {
-      const d = Math.hypot(t.x - x, t.y - y) / t.w;
+      let d = Math.hypot(t.x - x, t.y - y) / t.w;
+      // a moving group heads for objectives or contacts ahead of it, not behind it
+      if (sp > 0.05) {
+        const dd = Math.hypot(t.x - x, t.y - y) || 1;
+        d *= 1.6 - 0.6 * (((t.x - x) * vx + (t.y - y) * vy) / (dd * sp));
+      }
       if (d < bd) {
         bd = d;
         bt = t;
@@ -637,12 +645,17 @@ export function evaluate(ctx: Context, t: number): Field {
   const vacc = new Float32Array(w * h);
   const marks = session.marks.filter((m) => m.t <= t);
   const chains = computeChains(marks, cfg);
-  const targets = ctx.targets ?? attractors(layer, session.slotStates, session.myTeam);
+  // friendly positions are contacts: nearby enemies get pulled toward the fight
+  const contacts = marks
+    .filter((m) => m.type === "friendly")
+    .map((m) => ({ x: m.x, y: m.y, w: 0.7 * Math.min(1, (m.count + 1) / 5) * Math.exp(-(t - m.t) / 300) }))
+    .filter((c) => c.w > 0.05);
+  const targets = [...(ctx.targets ?? attractors(layer, session.slotStates, session.myTeam)), ...contacts];
   let markMass = 0;
 
   for (const m of marks) {
     const age = t - m.t;
-    if (m.type === "cleared" || m.type === "emplacement" || m.type === "radio") continue;
+    if (m.type === "cleared" || m.type === "emplacement" || m.type === "radio" || m.type === "friendly") continue;
     if (m.type === "rally" || m.type === "hab") {
       const weight = m.type === "hab" ? cfg.habWeight : cfg.rallyWeight;
       const tEnd = m.end != null && m.end <= t ? m.end : t;
@@ -767,11 +780,11 @@ export function evaluate(ctx: Context, t: number): Field {
 
   // cleared areas drain what was there before they were checked, then refill
   for (const m of marks) {
-    if (m.type !== "cleared") continue;
+    if (m.type !== "cleared" && m.type !== "friendly") continue;
     const age = t - m.t;
-    const strength = Math.exp(-age / cfg.clearedRefill);
+    const strength = m.type === "friendly" ? 0.9 * Math.exp(-age / 90) : Math.exp(-age / cfg.clearedRefill);
     if (strength < 0.02) continue;
-    const r = m.r ?? 75;
+    const r = m.type === "friendly" ? 40 + 8 * Math.min(10, m.count) : m.r ?? 75;
     const i0 = Math.max(0, Math.floor((m.x - r * 1.5) / cell));
     const i1 = Math.min(w - 1, Math.ceil((m.x + r * 1.5) / cell));
     const j0 = Math.max(0, Math.floor((m.y - r * 1.5) / cell));
