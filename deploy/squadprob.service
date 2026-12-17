@@ -1,0 +1,12 @@
+[Unit]
+Description=squadprob (squad.delicsouza.com) enemy infantry probability map
+After=network.target
+
+[Service]
+WorkingDirectory=%h/squadprob
+ExecStart=/usr/bin/python3 %h/squadprob/server/server.py --host 127.0.0.1 --port 5001 --data %h/squadprob-data/build --store %h/squadprob-data/store
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

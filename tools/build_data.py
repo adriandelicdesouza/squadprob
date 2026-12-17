@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Build normalized map data for squadprob.
+
+Merges:
+  * Squad Wiki map pipeline (layers, objectives, lanes, minimap images)
+    github.com/Squad-Wiki-Editorial/squad-wiki-pipeline-map-data
+  * SquadCalc heightmaps (optional, PNG per map, R/B encoded) + its maps.js corners
+  * squadmc-maps heightmaps (fallback, 2020, JPG R/B encoded)
+
+Output layout (under --out):
+  index.json                         list of maps -> variants -> layers
+  variants/<variantId>/meta.json     corners (m), image, heightmap info
+  variants/<variantId>/minimap.webp
+  variants/<variantId>/height.bin    float32 little-endian heights (m), HxW from meta
+  layers/<rawName>.json              normalized layer
+
+Coordinates: metres, local to the variant's minimap: x east from minX, y south from minY.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import struct
+import subprocess
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from PIL import Image
+
+Image.MAX_IMAGE_PIXELS = None
+HEIGHT_RES = 512
+IMG_MAX = 2048
+
+
+def slug(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", s.lower())
+
+
+def corners_m(layer) -> tuple[float, float, float, float] | None:
+    c = layer.get("mapTextureCorners") or []
+    if len(c) < 2:
+        return None
+    xs = (c[0]["location_x"] / 100, c[1]["location_x"] / 100)
+    ys = (c[0]["location_y"] / 100, c[1]["location_y"] / 100)
+    return (round(min(xs), 1), round(min(ys), 1), round(max(xs), 1), round(max(ys), 1))
+
+
+def approx_same(a, b, tol=3.0) -> bool:
+    return all(abs(p - q) <= tol for p, q in zip(a, b))
+
+
+def load_js_array(path: Path, export_name: str):
+    """Evaluate a JS module exporting an array via node and return it as JSON."""
+    src = path.read_text()
+    m = re.search(rf"\b{export_name}\s*=\s*\[", src)
+    if not m:
+        raise SystemExit(f"{export_name} not found in {path}")
+    i = m.end() - 1
+    depth, j, quote = 0, i, None
+    while j < len(src):
+        ch = src[j]
+        if quote:
+            if ch == "\\":
+                j += 1
+            elif ch == quote:
+                quote = None
+        elif ch in "\"'`":
+            quote = ch
+        elif ch == "/" and src[j + 1] == "/":
+            j = src.index("\n", j)
+            continue
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    prelude = "const FOBEXCLUSIONS={small:300,medium:400,large:500};"
+    js = prelude + "const __A=" + src[i : j + 1] + ";process.stdout.write(JSON.stringify(__A));"
+    out = subprocess.check_output(["node", "-e", js])
+    return json.loads(out)
+
+
+def decode_rb_height(img: Image.Image, zscale: float):
+    img = img.convert("RGB")
+    w, h = img.size
+    px = img.tobytes()
+    out = [0.0] * (w * h)
+    for i in range(w * h):
+        r = px[3 * i]
+        b = px[3 * i + 2]
+        out[i] = (255 + r - b) * zscale
+    return out, w, h
+
+
+def resample_height(src_img: Image.Image, zscale: float, src_corners, dst_corners, res=HEIGHT_RES):
+    """Crop/resample a heightmap covering src_corners to a res x res grid over dst_corners."""
+    sx0, sy0, sx1, sy1 = src_corners
+    dx0, dy0, dx1, dy1 = dst_corners
+    w, h = src_img.size
+    # pixel box in source image matching destination corners
+    box = (
+        (dx0 - sx0) / (sx1 - sx0) * w,
+        (dy0 - sy0) / (sy1 - sy0) * h,
+        (dx1 - sx0) / (sx1 - sx0) * w,
+        (dy1 - sy0) / (sy1 - sy0) * h,
+    )
+    box = (max(0.0, box[0]), max(0.0, box[1]), min(float(w), box[2]), min(float(h), box[3]))
+    # resample R and B channels separately to avoid mixing the encoding
+    rgb = src_img.convert("RGB")
+    r, _, b = rgb.split()
+    r = r.resize((res, res), Image.BILINEAR, box=box)
+    b = b.resize((res, res), Image.BILINEAR, box=box)
+    rb, bb = r.tobytes(), b.tobytes()
+    return [(255 + rb[i] - bb[i]) * zscale for i in range(res * res)]
+
+
+def parse_objectives(layer, c0):
+    """Return slots: [{id, order, team, name, x, y, points:[{name,x,y,r}]}]."""
+    x0, y0 = c0
+    slots = []
+    for key, obj in (layer.get("objectives") or {}).items():
+        m = re.match(r"^(\d+)", key)
+        order = int(m.group(1)) if m else 999
+        team = None
+        if "main" in key.lower():
+            team = 1 if "team1" in key.lower().replace(" ", "") else 2 if "team2" in key.lower().replace(" ", "") else None
+        pts = []
+        if "points" in obj and isinstance(obj["points"], list):
+            for p in obj["points"]:
+                pts.append(point_of(p, x0, y0))
+            loc = obj.get("avgLocation") or {}
+            ax = loc.get("location_x")
+            ay = loc.get("location_y")
+            cx = ax / 100 - x0 if ax is not None else sum(p["x"] for p in pts) / max(1, len(pts))
+            cy = ay / 100 - y0 if ay is not None else sum(p["y"] for p in pts) / max(1, len(pts))
+            name = " / ".join(p["name"] for p in pts) if pts else key
+        else:
+            p = point_of(obj, x0, y0)
+            pts.append(p)
+            cx, cy, name = p["x"], p["y"], ("Main" if team else p["name"])
+        slots.append({"id": key, "order": order, "team": team, "name": name, "x": round(cx, 1), "y": round(cy, 1), "points": pts})
+    slots.sort(key=lambda s: (s["order"], s["id"]))
+    return slots
+
+
+def point_of(p, x0, y0):
+    r = 50.0
+    objs = p.get("objects") or []
+    if objs:
+        try:
+            r = float(objs[0].get("sphereRadius", 5000)) / 100
+        except (TypeError, ValueError):
+            pass
+    return {
+        "name": p.get("name") or p.get("objectName", "?"),
+        "x": round(p["location_x"] / 100 - x0, 1),
+        "y": round(p["location_y"] / 100 - y0, 1),
+        "r": round(max(10.0, min(r, 400.0)), 1),
+    }
+
+
+def norm_id(s: str) -> str:
+    """Match '03-Lavender Farm' with '03-LavenderFarm'."""
+    return re.sub(r"\s+", "", s).lower()
+
+
+def parse_graph(layer, slots):
+    cp = layer.get("capturePoints") or {}
+    ids = {norm_id(s["id"]): s["id"] for s in slots}
+    edges, lanes = set(), []
+
+    def resolve(n):
+        return ids.get(norm_id(n))
+
+    def add_links(links):
+        for l in links or []:
+            a, b = resolve(l.get("nodeA", "")), resolve(l.get("nodeB", ""))
+            if a and b:
+                edges.add((a, b))
+
+    lanes_obj = cp.get("lanes") or {}
+    add_links(lanes_obj.get("links"))
+    add_links((cp.get("clusters") or {}).get("links"))
+    for name, lo in (lanes_obj.get("laneObjects") or {}).items():
+        seq = [resolve(n) for n in lo.get("pointsOrder") or []]
+        seq = [s for s in seq if s]
+        if not seq:
+            # derive from links
+            seq = []
+            for l in lo.get("laneLinks") or []:
+                for n in (l.get("nodeA"), l.get("nodeB")):
+                    r = resolve(n or "")
+                    if r and r not in seq:
+                        seq.append(r)
+        add_links(lo.get("laneLinks"))
+        lanes.append({"name": name, "slots": seq})
+    order = (cp.get("points") or {}).get("pointsOrder")
+    if order:
+        seq = [resolve(n) for n in order]
+        seq = [s for s in seq if s]
+        for a, b in zip(seq, seq[1:]):
+            edges.add((a, b))
+        if not lanes and len(seq) > 2:
+            lanes.append({"name": "Line", "slots": seq})
+    return [list(e) for e in sorted(edges)], lanes
+
+
+def team_info(t):
+    t = t or {}
+    return {
+        "faction": t.get("faction"),
+        "short": t.get("shortName"),
+        "tickets": t.get("tickets"),
+        "playerPercent": t.get("playerPercent", 50),
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--wiki", required=True, help="path to squad-wiki-pipeline-map-data/completed_output/_Current Version")
+    ap.add_argument("--squadcalc-maps", help="SquadCalc src/data/maps.js")
+    ap.add_argument("--squadcalc-dir", help="SquadCalc cache: heightmaps/<map>/heightmap.png, images/<map>_basemap.webp, layers/<raw>.json")
+    ap.add_argument("--squadmc", help="squadmc-maps/public dir (mapdata.js, heightmaps/)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--only", help="comma-separated mapIds to build (dev)")
+    args = ap.parse_args()
+
+    wiki = Path(args.wiki)
+    out = Path(args.out)
+    (out / "layers").mkdir(parents=True, exist_ok=True)
+    (out / "variants").mkdir(parents=True, exist_ok=True)
+
+    by_raw = {L["rawName"]: L for L in json.loads((wiki / "finished.json").read_text())["Maps"]}
+    n_wiki = len(by_raw)
+    scdir = Path(args.squadcalc_dir) if args.squadcalc_dir else None
+    n_sc = 0
+    if scdir and (scdir / "layers").exists():
+        for p in sorted((scdir / "layers").glob("*.json")):
+            try:
+                L = json.loads(p.read_text())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(L, dict) and L.get("rawName") and L.get("mapId"):
+                by_raw[L["rawName"]] = L  # SquadCalc data is newer: it wins
+                n_sc += 1
+    layers = list(by_raw.values())
+    print(f"layers: wiki={n_wiki} squadcalc={n_sc} merged={len(layers)}")
+    images = {p.name.lower(): p for p in (wiki / "images").iterdir()}
+    only = set(args.only.split(",")) if args.only else None
+
+    # heightmap sources
+    hsources = []  # (priority, name_slug, corners, zscale, path, label)
+    isources = []  # (name_slug, corners, path)
+    if args.squadcalc_maps and scdir:
+        for m in load_js_array(Path(args.squadcalc_maps), "MAPS"):
+            if "MODS" in m["mapURL"]:
+                continue
+            base = m["mapURL"].strip("/").split("/")[-1]
+            c0, c1 = m["SDK_data"]["minimap"]["corner0"], m["SDK_data"]["minimap"]["corner1"]
+            cc = (min(c0[0], c1[0]), min(c0[1], c1[1]), max(c0[0], c1[0]), max(c0[1], c1[1]))
+            p = scdir / "heightmaps" / base / "heightmap.png"
+            if p.exists() and p.stat().st_size > 1000:
+                hsources.append((0, slug(m["name"]), cc, m["SDK_data"]["landscapeScale"][2], p, "squadcalc"))
+            ip = scdir / "images" / f"{base}_basemap.webp"
+            if ip.exists() and ip.stat().st_size > 1000:
+                isources.append((slug(m["name"]), cc, ip))
+    if args.squadmc:
+        sm = Path(args.squadmc)
+        for m in load_js_array(sm / "mapdata.js", "MAPDATA"):
+            hm = m.get("heightmap")
+            ex = m.get("extra") or {}
+            mm = ex.get("minimap")
+            if not hm or not mm:
+                continue
+            p = sm / hm["url"].lstrip("/")
+            if p.exists():
+                (ax, ay), (bx, by) = mm
+                hsources.append((1, slug(m["name"]), (min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)),
+                                 ex.get("scale", [1, 1, 0.1])[2], p, "squadmc"))
+
+    # group layers into variants by (mapId, minimap, corners)
+    variants: dict[str, dict] = {}
+    by_map = defaultdict(list)
+    for L in layers:
+        if L["mapId"].lower().startswith("tutorial"):
+            continue
+        if only and L["mapId"] not in only:
+            continue
+        c = corners_m(L)
+        if c is None:
+            continue
+        vid = None
+        for k, v in variants.items():
+            if v["mapId"] == L["mapId"] and v["minimapTexture"] == L["minimapTexture"] and approx_same(v["corners"], c):
+                vid = k
+                break
+        if vid is None:
+            vid = slug(L["mapId"] + "_" + L["minimapTexture"])
+            n = 2
+            while vid in variants:
+                vid = slug(L["mapId"] + "_" + L["minimapTexture"]) + str(n)
+                n += 1
+            variants[vid] = {"id": vid, "mapId": L["mapId"], "mapName": L["mapName"], "minimapTexture": L["minimapTexture"],
+                             "corners": c, "layers": []}
+        variants[vid]["layers"].append(L)
+
+    index = defaultdict(lambda: {"variants": []})
+    for vid, v in variants.items():
+        x0, y0, x1, y1 = v["corners"]
+        vdir = out / "variants" / vid
+        vdir.mkdir(parents=True, exist_ok=True)
+        # minimap image: prefer RAAS, AAS, then anything
+        pref = sorted(v["layers"], key=lambda L: {"RAAS": 0, "AAS": 1, "Invasion": 2}.get(L["gamemode"], 3))
+        img_src = None
+        for L in pref:
+            p = images.get(L["rawName"].lower() + ".jpg")
+            if p:
+                img_src = p
+                break
+        image = None
+        ms = slug(v["mapName"]), slug(v["mapId"])
+        for nslug, ic, ip in isources:
+            if any(nslug[:5] == s[:5] for s in ms) and ic[0] - 5 <= x0 and ic[1] - 5 <= y0 and ic[2] + 5 >= x1 and ic[3] + 5 >= y1:
+                im = Image.open(ip).convert("RGB")
+                w, h = im.size
+                box = ((x0 - ic[0]) / (ic[2] - ic[0]) * w, (y0 - ic[1]) / (ic[3] - ic[1]) * h,
+                       (x1 - ic[0]) / (ic[2] - ic[0]) * w, (y1 - ic[1]) / (ic[3] - ic[1]) * h)
+                box = (max(0.0, box[0]), max(0.0, box[1]), min(float(w), box[2]), min(float(h), box[3]))
+                im = im.resize((min(IMG_MAX, int(box[2] - box[0])), min(IMG_MAX, int(box[3] - box[1]))), Image.LANCZOS, box=box)
+                im.save(vdir / "minimap.webp", "WEBP", quality=82, method=4)
+                image = {"file": "minimap.webp", "source": "squadcalc", "from": ip.name}
+                img_src = None
+                break
+        if img_src and not image:
+            im = Image.open(img_src).convert("RGB")
+            if max(im.size) > IMG_MAX:
+                im = im.resize((IMG_MAX, IMG_MAX), Image.LANCZOS)
+            im.save(vdir / "minimap.webp", "WEBP", quality=82, method=4)
+            image = {"file": "minimap.webp", "source": "squad-wiki", "from": img_src.name}
+
+        # heightmap: name match + area overlap; prefer squadcalc
+        height = None
+        cands = []
+        for pri, nslug, hc, z, p, label in hsources:
+            if not any(nslug[:5] == s[:5] for s in ms):
+                continue
+            # destination must lie within source
+            if hc[0] - 5 <= x0 and hc[1] - 5 <= y0 and hc[2] + 5 >= x1 and hc[3] + 5 >= y1:
+                cands.append((pri, hc, z, p, label))
+        if cands:
+            pri, hc, z, p, label = sorted(cands, key=lambda c: c[0])[0]
+            hs = resample_height(Image.open(p), z, hc, v["corners"])
+            with open(vdir / "height.bin", "wb") as f:
+                f.write(struct.pack(f"<{len(hs)}f", *hs))
+            height = {"file": "height.bin", "w": HEIGHT_RES, "h": HEIGHT_RES, "source": label}
+
+        meta = {"id": vid, "mapId": v["mapId"], "mapName": v["mapName"], "minimapTexture": v["minimapTexture"],
+                "width": round(x1 - x0, 1), "height": round(y1 - y0, 1), "worldCorners": v["corners"],
+                "image": image, "heightmap": height}
+        (vdir / "meta.json").write_text(json.dumps(meta, indent=1))
+
+        lay_index = []
+        for L in v["layers"]:
+            slots = parse_objectives(L, (x0, y0))
+            edges, lanes = parse_graph(L, slots)
+            pzs = []
+            for z in (L.get("mapAssets") or {}).get("protectionZones") or []:
+                for o in z.get("objects") or []:
+                    pzs.append({"team": int(z.get("teamid", 0) or 0), "x": round(o["location_x"] / 100 - x0, 1),
+                                "y": round(o["location_y"] / 100 - y0, 1), "r": round(float(o.get("sphereRadius", 15000)) / 100, 1)})
+            lay = {"rawName": L["rawName"], "name": L["Name"], "gamemode": L["gamemode"], "version": L.get("layerVersion"),
+                   "variant": vid, "team1": team_info(L.get("team1")), "team2": team_info(L.get("team2")),
+                   "slots": slots, "edges": edges, "lanes": lanes, "protectionZones": pzs,
+                   "border": [[round(b["location_x"] / 100 - x0, 1), round(b["location_y"] / 100 - y0, 1)]
+                              for b in (L.get("border") or []) if "location_x" in b]}
+            (out / "layers" / f"{L['rawName']}.json").write_text(json.dumps(lay))
+            lay_index.append({"rawName": L["rawName"], "name": L["Name"], "gamemode": L["gamemode"]})
+        lay_index.sort(key=lambda l: l["name"])
+        index[v["mapId"]]["mapName"] = v["mapName"]
+        index[v["mapId"]]["variants"].append({"id": vid, "minimap": v["minimapTexture"], "hasImage": bool(image),
+                                              "hasHeightmap": bool(height), "layers": lay_index})
+        print(f"{vid:45s} img={'Y' if image else '-'} hm={height['source'] if height else '-':9s} layers={len(lay_index)}")
+
+    idx = [{"mapId": k, "mapName": v["mapName"], "variants": sorted(v["variants"], key=lambda x: -len(x["layers"]))}
+           for k, v in sorted(index.items(), key=lambda kv: kv[1]["mapName"])]
+    (out / "index.json").write_text(json.dumps(idx, indent=1))
+    print(f"maps={len(idx)} variants={len(variants)}")
+
+
+if __name__ == "__main__":
+    main()
