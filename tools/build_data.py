@@ -381,12 +381,13 @@ def main():
             (out / "layers" / f"{L['rawName']}.json").write_text(json.dumps(lay))
             lay_index.append({"rawName": L["rawName"], "name": L["Name"], "gamemode": L["gamemode"]})
         lay_index.sort(key=lambda l: l["name"])
-        index[v["mapId"]]["mapName"] = v["mapName"]
-        index[v["mapId"]]["variants"].append({"id": vid, "minimap": v["minimapTexture"], "hasImage": bool(image),
+        index[v["mapName"]]["mapName"] = v["mapName"]
+        index[v["mapName"]]["mapId"] = v["mapId"]
+        index[v["mapName"]]["variants"].append({"id": vid, "minimap": v["minimapTexture"], "hasImage": bool(image),
                                               "hasHeightmap": bool(height), "layers": lay_index})
         print(f"{vid:45s} img={'Y' if image else '-'} hm={height['source'] if height else '-':9s} layers={len(lay_index)}")
 
-    idx = [{"mapId": k, "mapName": v["mapName"], "variants": sorted(v["variants"], key=lambda x: -len(x["layers"]))}
+    idx = [{"mapId": v["mapId"], "mapName": v["mapName"], "variants": sorted(v["variants"], key=lambda x: -len(x["layers"]))}
            for k, v in sorted(index.items(), key=lambda kv: kv[1]["mapName"])]
     (out / "index.json").write_text(json.dumps(idx, indent=1))
     print(f"maps={len(idx)} variants={len(variants)}")
