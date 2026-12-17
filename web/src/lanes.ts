@@ -18,9 +18,9 @@ export const EMPTY_HISTORY: History = { matches: 0, laneCounts: {}, pointCounts:
 
 export interface LaneInfo {
   lanes: { name: string; slots: string[]; p: number; consistent: boolean }[];
-  pointP: Map<string, number>; // `${slotId}|${pointName}` -> probability it is a live flag this match
+  pointP: Map<string, number>; // `${slotId}|${pointKey}` -> probability it is a live flag this match
   slotP: Map<string, number>; // slotId -> probability the slot is on the live lane
-  attractors: { x: number; y: number; w: number; role: "attack" | "defend"; slot: string; point: string }[];
+  attractors: { x: number; y: number; w: number; role: "attack" | "defend"; slot: string; point: string; key: string }[];
   front: Map<string, number>; // slotId -> probability the slot is at the front line
   steps: Map<string, Set<number>>; // pointKey -> step numbers (1 = first flag out of our main) on possible lanes
   next: Set<string>; // pointKeys you can pick as the next step
@@ -149,7 +149,7 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
   const steps = new Map<string, Set<number>>();
   const next = new Set<string>();
   const stepSlots = new Map<number, Set<string>>();
-  const chosenPt = new Map<string, string>(); // slotId -> point name implied by the chain
+  const chosenPt = new Map<string, string>(); // slotId -> pointKey implied by the chain
   for (const l of outLanes) {
     if (l.p < 1e-3 || !l.consistent) continue;
     const ours = midFrom(layer, l.slots, session.myTeam);
@@ -160,7 +160,7 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
         steps.get(key)!.add(k + 1);
         if (k === chain.length) next.add(key);
         if (k < chain.length && key === chain[k]) {
-          chosenPt.set(id, p.name);
+          chosenPt.set(id, key);
           if (!stepSlots.has(k + 1)) stepSlots.set(k + 1, new Set());
           stepSlots.get(k + 1)!.add(id);
         }
@@ -178,8 +178,10 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
     const ex = new Set(session.pointExcluded?.[s.id] ?? []);
     const tot2 = s.points.reduce((a, p) => a + (ex.has(p.name) ? 0 : 1 + (counts[p.name] ?? 0)), 0) || tot;
     for (const p of s.points) {
-      const within = chosen ? (p.name === chosen ? 1 : 0) : ex.has(p.name) ? 0 : (1 + (counts[p.name] ?? 0)) / tot2;
-      pointP.set(`${s.id}|${p.name}`, ps * within);
+      // names can repeat inside a cluster (two "Foot Hills"), so match by position key; old saves used names
+      const isChosen = chosen === pointKey(p) || (chosen === p.name && !s.points.some((q) => q !== p && q.name === p.name));
+      const within = chosen ? (isChosen ? 1 : 0) : ex.has(p.name) ? 0 : (1 + (counts[p.name] ?? 0)) / tot2;
+      pointP.set(`${s.id}|${pointKey(p)}`, ps * within);
     }
   }
 
@@ -252,11 +254,11 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
   for (const [id, a] of att) {
     const s = byId.get(id)!;
     for (const p of s.points) {
-      const pp = pointP.get(`${id}|${p.name}`) ?? 0;
+      const pp = pointP.get(`${id}|${pointKey(p)}`) ?? 0;
       const sp = slotP.get(id) || 1;
       const within = pp / sp;
-      if (a.attack * within > 0.02) attractors.push({ x: p.x, y: p.y, w: a.attack * within, role: "attack", slot: id, point: p.name });
-      if (a.defend * within > 0.02) attractors.push({ x: p.x, y: p.y, w: a.defend * within, role: "defend", slot: id, point: p.name });
+      if (a.attack * within > 0.02) attractors.push({ x: p.x, y: p.y, w: a.attack * within, role: "attack", slot: id, point: p.name, key: pointKey(p) });
+      if (a.defend * within > 0.02) attractors.push({ x: p.x, y: p.y, w: a.defend * within, role: "defend", slot: id, point: p.name, key: pointKey(p) });
     }
   }
   return { lanes: outLanes.sort((a, b) => b.p - a.p), pointP, slotP, attractors, front, steps, next, stepSlots, implied };

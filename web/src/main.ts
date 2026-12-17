@@ -439,7 +439,7 @@ function drawFlags() {
         let best = s.points[0] ?? { x: s.x, y: s.y, name: "" };
         let bp = -1;
         for (const p of s.points) {
-          const v = li.pointP.get(`${id}|${p.name}`) ?? 0;
+          const v = li.pointP.get(`${id}|${pointKey(p)}`) ?? 0;
           if (v > bp) {
             bp = v;
             best = p;
@@ -457,7 +457,7 @@ function drawFlags() {
     }
   }
   const attackP = new Map<string, number>();
-  for (const a of li?.attractors ?? []) attackP.set(`${a.slot}|${a.point}`, (attackP.get(`${a.slot}|${a.point}`) ?? 0) + (a.role === "attack" ? a.w : 0));
+  for (const a of li?.attractors ?? []) attackP.set(`${a.slot}|${a.key}`, (attackP.get(`${a.slot}|${a.key}`) ?? 0) + (a.role === "attack" ? a.w : 0));
   for (const s of layer.slots) {
     if (!s.team) continue;
     const mine = s.team === session.myTeam;
@@ -487,7 +487,7 @@ function drawFlags() {
     const mySlots = picked ? slots.filter((s) => li?.stepSlots.get(stepIdx + 1)?.has(s.id)) : slots;
     const useSlots = mySlots.length ? mySlots : slots;
     const sp0 = session.slotPoint ?? {};
-    const stList = useSlots.map((s) => (sp0[s.id] && sp0[s.id] !== p.name ? "neutral" : states[s.id] ?? "neutral"));
+    const stList = useSlots.map((s) => (sp0[s.id] && sp0[s.id] !== p.name && sp0[s.id] !== key ? "neutral" : states[s.id] ?? "neutral"));
     const explicitSt = stList.find((v) => v !== "neutral") ?? "neutral";
     // snap: flags behind one you hold count as yours (and the mirror for the enemy)
     let impliedSt: SlotState = "neutral";
@@ -508,8 +508,8 @@ function drawFlags() {
     let att = 0;
     let excluded = true;
     for (const s of slots) {
-      pp += li?.pointP.get(`${s.id}|${p.name}`) ?? 0;
-      att += attackP.get(`${s.id}|${p.name}`) ?? 0;
+      pp += li?.pointP.get(`${s.id}|${key}`) ?? 0;
+      att += attackP.get(`${s.id}|${key}`) ?? 0;
       if (!(session.pointExcluded?.[s.id] ?? []).includes(p.name)) excluded = false;
     }
     pp = Math.min(1, li ? pp : 1);
@@ -553,7 +553,7 @@ function drawFlags() {
           // a picked step already pins the point; otherwise clicking confirms this point for its cluster
           if (picked) continue;
           if (next === "neutral") delete session.slotPoint[s.id];
-          else if (useSlots.length === 1) session.slotPoint[s.id] = p.name;
+          else if (useSlots.length === 1) session.slotPoint[s.id] = key;
         }
       }
       flagsDirty = true;
@@ -634,7 +634,7 @@ function likelyRoutes(): { pts: [number, number][]; w: number }[] {
         let best = s.points[0] ?? { x: s.x, y: s.y, name: "" };
         let bp = -1;
         for (const p of s.points) {
-          const v = li.pointP.get(`${id}|${p.name}`) ?? 0;
+          const v = li.pointP.get(`${id}|${pointKey(p)}`) ?? 0;
           if (v > bp) {
             bp = v;
             best = p;
@@ -661,7 +661,7 @@ function updateSummary() {
   });
   session.summary = {
     lane: top && top.consistent && top.p > 0.98 && knownCount > 0 ? laneSignature(top.slots) : undefined,
-    points: { ...points, ...(session.slotPoint ?? {}) },
+    points: { ...points, ...Object.fromEntries(Object.entries(session.slotPoint ?? {}).map(([k, v]) => [k, v.split("@")[0]])) },
   };
 }
 
