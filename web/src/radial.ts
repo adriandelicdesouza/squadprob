@@ -70,6 +70,11 @@ export function openRadial(host: HTMLElement, x: number, y: number, root: RLevel
       e.preventDefault();
       e.stopPropagation();
       back();
+    } else if ((e.key === "0" || e.key === "Enter") && stack[stack.length - 1].center) {
+      // the centre button (e.g. "direction unknown") from the keyboard
+      e.preventDefault();
+      e.stopPropagation();
+      pick(stack[stack.length - 1].center!);
     } else if (/^[1-9]$/.test(e.key)) {
       const it = stack[stack.length - 1].items[+e.key - 1];
       if (it) {
@@ -126,7 +131,7 @@ export function openRadial(host: HTMLElement, x: number, y: number, root: RLevel
     const c = document.createElement("button");
     c.className = "rcenter";
     const ci = lvl.center;
-    c.innerHTML = ci ? ci.label : stack.length > 1 ? "←" : "✕";
+    c.innerHTML = ci ? `${ci.label}<small>0</small>` : stack.length > 1 ? "←" : "✕";
     c.title = ci?.title ?? (stack.length > 1 ? "Back (right-click, Backspace)" : "Close (Esc)");
     c.addEventListener("click", () => (ci ? pick(ci) : back()));
     el.appendChild(c);

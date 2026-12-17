@@ -203,6 +203,8 @@ export interface ChainInfo {
   vx: number; // m/s
   vy: number;
   superseded: number | null; // match time when a later mark in the chain appears
+  prevId?: string; // the earlier mark this one continues
+  carry?: number; // share of this mark left once superseded (the rest is the later mark)
   manual?: boolean; // heading set by hand
 }
 
@@ -222,11 +224,11 @@ export function computeChains(marks: Mark[], cfg: ModelConfig): Map<string, Chai
   }
   // auto-chain the rest: link to the best unclaimed predecessor
   for (const m of movers) {
-    if (m.group || prev.has(m.id)) continue;
+    if (m.group || m.solo || prev.has(m.id)) continue;
     let best: Mark | null = null;
     let bestScore = Infinity;
     for (const p of movers) {
-      if (p === m || p.group || next.has(p.id)) continue;
+      if (p === m || p.group || p.solo || next.has(p.id)) continue;
       if ((p.type === "vehicle") !== (m.type === "vehicle")) continue;
       const dt = m.t - p.t;
       if (dt <= 0 || dt > cfg.chainTime) continue;
@@ -265,7 +267,9 @@ export function computeChains(marks: Mark[], cfg: ModelConfig): Map<string, Chai
       vy = Math.sin(m.heading) * sp;
       manual = true;
     }
-    info.set(m.id, { vx, vy, superseded: n ? n.t : null, manual });
+    // when the later mark saw fewer than this one, the rest are still unaccounted for around here
+    const carry = n ? (m.type === "vehicle" ? 0.25 : Math.max(0.35, Math.min(1, 1 - n.count / Math.max(1, m.count)) )) : undefined;
+    info.set(m.id, { vx, vy, superseded: n ? n.t : null, manual, carry, prevId: p?.id });
   }
   return info;
 }
@@ -579,7 +583,8 @@ function addKernel(
   const manual = !!opts.manual && sp > 0.05;
   const vmax = opts.maxSpeed ?? cfg.maxSpeed;
   // a group moving on a known heading spreads less around its expected track
-  const spread = (opts.spreadSpeed ?? cfg.speed) * age * (manual ? 0.55 : 1);
+  // spread grows with time but saturates: after ~10 min a squad has settled somewhere, it hasn't kept wandering outward
+  const spread = ((opts.spreadSpeed ?? cfg.speed) * age * (manual ? 0.55 : 1)) / (1 + age / Math.max(60, cfg.spreadSat));
   const ring = opts.ring ?? (manual ? ([0, 0] as [number, number]) : undefined);
   let travel = manual ? Math.min(sp * age, vmax * age) : 0;
   if (travel > 0) {
@@ -733,7 +738,7 @@ export function evaluate(ctx: Context, t: number): Field {
       const alive = m.end == null || m.end > t;
       if (alive) {
         let vm = m.count * Math.exp(-age / cfg.vehInfo);
-        if (ch?.superseded != null && ch.superseded <= t) vm *= 0.25;
+        if (ch?.superseded != null && ch.superseded <= t) vm *= ch.carry ?? 0.25;
         addKernel(ctx, vacc, m.x, m.y, age, 30, vm, ch?.vx ?? 0, ch?.vy ?? 0, targets, {
           manual: ch?.manual, mode, spreadSpeed: vsp * 0.45, maxSpeed: vsp * 1.6,
         });
@@ -745,15 +750,18 @@ export function evaluate(ctx: Context, t: number): Field {
       }
       if (m.dismounts) {
         // infantry that got out here (or is riding it): treat like a sighting of that many
-        const im = m.dismounts * Math.exp(-age / cfg.infoSeen);
+        const im = m.dismounts * (cfg.infoFloor + (1 - cfg.infoFloor) * Math.exp(-age / cfg.infoSeen));
         markMass += im;
         addKernel(ctx, acc, m.x, m.y, age, cfg.sigmaSeen * 2, im, 0, 0, targets);
       }
       continue;
     }
     const info = m.type === "seen" ? cfg.infoSeen : m.type === "sound" ? cfg.infoSound : cfg.infoDeath;
-    let mass = m.count * Math.exp(-age / info);
-    if (ch?.superseded != null && ch.superseded <= t) mass *= 0.25;
+    // detail fades, but the enemies don't vanish: a floor of the contact stays as diffuse presence
+    const fl = Math.min(1, Math.max(0, cfg.infoFloor));
+    let mass = m.count * (fl + (1 - fl) * Math.exp(-age / info));
+    // a later mark auto-linked as the same group takes over only the share it accounts for
+    if (ch?.superseded != null && ch.superseded <= t) mass *= ch.carry ?? 0.5;
     markMass += mass;
     if (m.type === "death") {
       addKernel(ctx, acc, m.x, m.y, age, 0, mass, ch?.vx ?? 0, ch?.vy ?? 0, targets, { ring: [cfg.ringMin, cfg.ringMax], manual: ch?.manual });

@@ -363,7 +363,8 @@ function drawHeat() {
       vals = sm.map((v) => v * scale);
     }
     for (let c = 0; c < w * h; c++) {
-      const v = Math.pow(Math.min(1, vals[c]), displayMode === "relative" ? 0.8 : 0.5);
+      // relative view: a strong compression so a fresh, tight contact doesn't wash out older, spread-out ones
+      const v = Math.pow(Math.min(1, vals[c]), displayMode === "relative" ? 0.65 : 0.5);
       if (v < 0.12) continue;
       const [r, g, b, a] = colormap(v);
       img.data[c * 4] = r;
@@ -1018,6 +1019,16 @@ function select(id: string | null) {
   const m = session.marks.find((x) => x.id === id);
   if (!m) return closePanel();
   const isSpawn = m.type === "rally" || m.type === "hab";
+  // auto-link: is this mark treated as the same group as an earlier or later one?
+  let autoTxt = "";
+  if (!m.group && (m.type === "seen" || m.type === "sound" || m.type === "death" || m.type === "vehicle")) {
+    const ch = computeChains(session.marks, cfg());
+    const before = ch.get(m.id)?.prevId ? session.marks.find((x) => x.id === ch.get(m.id)!.prevId) : undefined;
+    const after = session.marks.find((x) => ch.get(x.id)?.prevId === m.id);
+    if (m.solo) autoTxt = `<p class="muted">Kept separate: never auto-linked with nearby marks.</p><div class="row"><button id="mSolo">Allow auto-link</button></div>`;
+    else if (before || after)
+      autoTxt = `<p class="muted">Auto-linked as the same group as the ${before ? `earlier mark at ${fmt(before.t)}` : `later mark at ${fmt(after!.t)}`}${after ? `: that later mark takes over ${Math.round((1 - (ch.get(m.id)?.carry ?? 0.5)) * 100)}% of this one` : ", so it carries on their movement"}.</p><div class="row"><button id="mSolo">Separate group</button></div>`;
+  }
   const isFobBit = m.type === "emplacement" || m.type === "radio";
   const isVeh = m.type === "vehicle";
   const mover = !isSpawn && !isFobBit && m.type !== "cleared" && m.type !== "friendly";
@@ -1049,6 +1060,7 @@ function select(id: string | null) {
     ${isVeh && m.end != null && vinfo ? `<div class="muted">Back at enemy main ≈ ${fmt(m.end + vinfo.respawn * 60)}</div>` : ""}
     ${mover ? `<div class="row"><button id="mLink" title="Then click another mark of the same squad (K)">🔗 Link to…</button>${m.group ? `<button id="mUnlink">Unlink</button>` : ""}</div>
       <p class="muted">${m.group ? `Linked: ${session.marks.filter((x) => x.group === m.group).length} marks move as one known track.` : "Link marks of one squad and the heat follows the direction they actually moved, then bends toward the fight or objective."}</p>` : ""}
+    ${autoTxt}
     <label>Note <input id="mNote" value="${(m.note ?? "").replace(/"/g, "&quot;")}"></label>
     <div class="row"><button id="mDel">Delete (Del)</button><button id="mClose">Close</button></div>
     <p class="muted">Drag the mark to move it. 1–9 set the count; +/− stack.</p>`);
@@ -1141,6 +1153,11 @@ function select(id: string | null) {
     select(m.id);
   });
   $("mLink")?.addEventListener("click", () => startLink(m.id));
+  on("mSolo", "click", () => {
+    m.solo = m.solo ? undefined : true;
+    commit();
+    select(m.id);
+  });
   $("mUnlink")?.addEventListener("click", () => {
     const g = m.group;
     m.group = undefined;
@@ -1267,6 +1284,8 @@ function settingsPanel() {
     ["waterFactor", "Water speed factor", 0.05, 1, 0.05],
     ["slowFactor", "Slow-paint speed factor", 0.05, 1, 0.05],
     ["chainTime", "Auto-chain max gap s", 0, 600, 15],
+    ["infoFloor", "Old contact presence kept", 0, 1, 0.05],
+    ["spreadSat", "Spread slows after (s)", 60, 1800, 30],
     ["chainSpeed", "Auto-chain max speed m/s", 1, 8, 0.5],
     ["historyWeight", "Past matches weight", 0, 1, 0.05],
     ["routeK", "Keep to cap route", 0, 1, 0.05],

@@ -17,6 +17,7 @@ export interface Mark {
   vclass?: string; // vehicle class (MBT, IFV, APC, ...)
   dismounts?: number; // infantry that got out of / are carried by this vehicle
   kind?: "squad" | "fob" | "emplacement"; // friendly marks: what of ours is here
+  solo?: boolean; // never auto-link this mark with others: a separate group
   cover?: "hidden" | "blown"; // friendly marks: does the enemy know this position (unset = undiscovered)
   since?: number; // friendly marks: match time the position was last moved (staleness counts from here)
 }
@@ -135,6 +136,8 @@ export interface ModelConfig {
   infoSeen: number; // seconds until a mark's influence fades (e-fold)
   infoSound: number;
   infoDeath: number;
+  infoFloor: number; // share of a contact that stays on the map as presence once its detail has faded
+  spreadSat: number; // s: spread slows after this long (squads settle on objectives rather than random-walk)
   headingK: number;
   objectiveK: number;
   habWeight: number;
@@ -176,6 +179,8 @@ export const DEFAULT_CONFIG: ModelConfig = {
   infoSeen: 240,
   infoSound: 180,
   infoDeath: 200,
+  infoFloor: 0.35,
+  spreadSat: 240,
   headingK: 1.5,
   objectiveK: 1.0,
   habWeight: 4,
