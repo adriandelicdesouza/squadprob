@@ -4,6 +4,7 @@ import "./style.css";
 import { Context, evaluate, Field, geodesic, Grid, makeGrid, mergedConfig, updateTerrain, computeChains } from "./model";
 import type { Unit, Vehicle } from "./types";
 import { combinePaint, detectWater } from "./water";
+import { closeRadial, openRadial, radialJustClosed, radialOpen, RLevel } from "./radial";
 import { EMPTY_HISTORY, History, inferLanes, LaneInfo, laneSignature, midFrom, pointKey } from "./lanes";
 import { fobField } from "./model";
 import { VEH_SPEED } from "./types";
@@ -1250,9 +1251,99 @@ function placeMark(x: number, y: number, heading?: number, forceNew = false) {
   select(m.id);
 }
 
-map.on("click", () => {
-  if (tool === "select") select(null);
+// ---- radial mark menu: in select mode a click on the map opens it at the cursor ----
+const MENU_COLORS: Record<string, string> = { seen: "#e5484d", sound: "#f5a524", death: "#a855f7", vehicle: "#5cd0ff", fob: "#1f9d55", cleared: "#3b82f6" };
+let menuPin: L.CircleMarker | null = null;
+
+function createMark(type: MarkType, x: number, y: number, o: { count?: number; heading?: number; veh?: string } = {}) {
+  if (!session) return;
+  const m: Mark = { id: uid(), type, x, y, t: Math.floor(currentT()), count: o.count ?? 1 };
+  if (type === "cleared") m.r = 75;
+  if (o.heading != null) m.heading = o.heading;
+  if (o.veh) {
+    m.veh = o.veh;
+    m.vclass = vehLookup(o.veh)?.vehType;
+  }
+  if ((type === "emplacement" || type === "radio") && !showFob) $("btnFob").click();
+  session.marks.push(m);
+  commit();
+  select(m.id);
+}
+
+function headingLevel(done: (heading?: number) => void): RLevel {
+  return {
+    title: "Heading",
+    items: DIRS.map(([n, a]) => ({ label: n, angle: (a * 180) / Math.PI + 90, action: () => done(a) })),
+    center: { label: "?", title: "Direction unknown", action: () => done(undefined) },
+  };
+}
+
+function countLevel(type: MarkType, x: number, y: number): RLevel {
+  return {
+    title: type === "seen" ? "How many seen" : "How many heard",
+    items: [1, 2, 3, 4, 5, 6, 8, 10].map((n) => ({
+      label: String(n),
+      color: MENU_COLORS[type],
+      children: () => headingLevel((h) => createMark(type, x, y, { count: n, heading: h })),
+    })),
+  };
+}
+
+function markMenu(x: number, y: number): RLevel {
+  const vehs = [...enemyVehicles().values()].slice(0, 10);
+  return {
+    items: [
+      { label: "Seen", color: MENU_COLORS.seen, children: () => countLevel("seen", x, y) },
+      { label: "Heard", color: MENU_COLORS.sound, children: () => countLevel("sound", x, y) },
+      { label: "Death", color: MENU_COLORS.death, title: "Teammate killed here", action: () => createMark("death", x, y) },
+      {
+        label: "Vehicle",
+        color: MENU_COLORS.vehicle,
+        children: () => ({
+          title: enemyUnit()?.name ?? "Enemy vehicle",
+          items: [
+            ...vehs.map((v) => ({
+              label: v.type.length > 16 ? v.type.slice(0, 15) + "…" : v.type,
+              title: v.type,
+              color: MENU_COLORS.vehicle,
+              children: () => headingLevel((h) => createMark("vehicle", x, y, { veh: v.rawType, heading: h })),
+            })),
+            { label: "Other", color: "#7d8796", children: () => headingLevel((h) => createMark("vehicle", x, y, { heading: h })) },
+          ],
+        }),
+      },
+      {
+        label: "FOB",
+        color: MENU_COLORS.fob,
+        children: () => ({
+          title: "Enemy FOB",
+          items: [
+            { label: "Rally", color: "#d9a400", action: () => createMark("rally", x, y) },
+            { label: "HAB", color: MENU_COLORS.fob, action: () => createMark("hab", x, y) },
+            { label: "Emplacement", color: "#9c7a3c", action: () => createMark("emplacement", x, y) },
+            { label: "Radio", color: "#3ce66e", action: () => createMark("radio", x, y) },
+          ],
+        }),
+      },
+      { label: "Cleared", color: MENU_COLORS.cleared, title: "We checked here: nobody", action: () => createMark("cleared", x, y) },
+    ],
+  };
+}
+
+map.on("click", (e: L.LeafletMouseEvent) => {
+  if (tool !== "select" || !session) return;
+  if (radialOpen()) return closeRadial();
+  if (radialJustClosed()) return;
+  if (selected) select(null);
+  const p = xy(e.latlng);
+  menuPin?.remove();
+  menuPin = L.circleMarker(e.latlng, { radius: 5, color: "#fff", weight: 2, fillColor: "#000", fillOpacity: 0.6, interactive: false }).addTo(map);
+  openRadial(map.getContainer(), e.containerPoint.x, e.containerPoint.y, markMenu(p.x, p.y), () => {
+    menuPin?.remove();
+    menuPin = null;
+  });
 });
+map.on("movestart zoomstart", () => closeRadial());
 
 // ---- mark placement with drag-for-direction, right-drag pan, shift-drag heading on existing marks ----
 let placing: { x: number; y: number; px: L.Point; alt: boolean; mark?: Mark } | null = null;

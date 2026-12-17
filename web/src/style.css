@@ -121,3 +121,14 @@ table.roster td { border-bottom: 1px solid #2a2f37; padding: 6px 4px; vertical-a
 
 .dot.emplacement { background: var(--emp); border-radius: 2px; transform: rotate(45deg); } .dot.radio { background: var(--radio); border-radius: 50%; box-shadow: 0 0 0 2px #111 inset; }
 .mk.emplacement { background: var(--emp); border-radius: 3px; } .mk.radio { background: #145c2c; border: 2px solid var(--radio); border-radius: 4px; font-size: 8px; }
+/* radial menu */
+.radial { position: absolute; z-index: 1200; width: 0; height: 0; }
+.radial::before { content: ""; position: absolute; left: -118px; top: -118px; width: 236px; height: 236px; border-radius: 50%; background: radial-gradient(circle, rgba(10,12,16,0.55) 0 55%, rgba(10,12,16,0.25) 70%, transparent 72%); pointer-events: none; animation: rin 0.12s ease-out; }
+@keyframes rin { from { transform: scale(0.6); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+.radial .ritem { position: absolute; transform: translate(-50%, -50%); min-width: 46px; height: 46px; padding: 0 8px; border-radius: 23px; border: 2px solid var(--c, #9aa4b2); background: #181c23; color: #fff; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 2px 8px #000a; display: flex; align-items: center; justify-content: center; white-space: nowrap; animation: rin 0.12s ease-out; }
+.radial .ritem:hover { background: var(--c, #3a4250); color: #fff; transform: translate(-50%, -50%) scale(1.08); }
+.radial .ritem.more::after { content: "›"; margin-left: 4px; opacity: 0.7; }
+.radial .ritem small { position: absolute; top: -6px; right: -4px; font-size: 9px; background: #000; border-radius: 6px; padding: 0 3px; color: #aaa; }
+.radial .rcenter { position: absolute; transform: translate(-50%, -50%); width: 40px; height: 40px; border-radius: 50%; border: 2px solid #666; background: #0d1015; color: #ddd; font-size: 15px; cursor: pointer; }
+.radial .rcenter:hover { border-color: #fff; }
+.radial .rtitle { position: absolute; transform: translate(-50%, 0); top: 24px; font-size: 10px; color: #cfd6df; text-shadow: 0 0 3px #000; white-space: nowrap; pointer-events: none; }
