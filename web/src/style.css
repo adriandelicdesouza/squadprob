@@ -23,7 +23,7 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); o
 body {
   display: grid;
   grid-template-columns: 52px 1fr;
-  grid-template-rows: 44px 1fr 56px;
+  grid-template-rows: 44px minmax(0, 1fr) 56px;
   grid-template-areas: "top top" "tools map" "tl tl";
 }
 button, input, select {
@@ -39,8 +39,8 @@ button.toggle.on { background: #2b4b2f; border-color: #3fb950; }
 #top { grid-area: top; display: flex; align-items: center; gap: 10px; padding: 0 10px; background: var(--bg2); border-bottom: 1px solid #000; }
 #top .title { font-weight: 600; }
 #top .clock b { font-variant-numeric: tabular-nums; font-size: 18px; }
-#tools { grid-area: tools; display: flex; flex-direction: column; gap: 4px; padding: 6px 4px; background: var(--bg2); }
-#tools button { width: 44px; height: 40px; padding: 0; position: relative; font-size: 16px; }
+#tools { grid-area: tools; display: flex; flex-direction: column; gap: 3px; padding: 6px 4px; background: var(--bg2); overflow-y: auto; overflow-x: hidden; min-height: 0; scrollbar-width: none; }
+#tools button { width: 44px; height: 36px; flex: none; padding: 0; position: relative; font-size: 16px; }
 #tools button small { position: absolute; right: 2px; bottom: 0; font-size: 9px; color: var(--muted); }
 #tools button.active { outline: 2px solid var(--accent); }
 #tools hr { width: 100%; border: 0; border-top: 1px solid #353b44; }
@@ -152,3 +152,5 @@ body.linking .mk { cursor: alias; }
 body.editing #map { outline: 3px solid #ffb02e; outline-offset: -3px; }
 table.kv { border-collapse: collapse; margin: 6px 0; font-size: 12px; }
 table.kv td { padding: 2px 8px 2px 0; }
+ul.surf { margin: 4px 0 6px 16px; padding: 0; font-size: 12px; }
+ul.surf li { margin: 2px 0; }

@@ -276,6 +276,23 @@ export function computeChains(marks: Mark[], cfg: ModelConfig): Map<string, Chai
 
 // ---------- field evaluation ----------
 
+/** Enemies of a mark still alive at time t, after the kills you flagged on it. */
+export function aliveCount(m: Mark, t: number): number {
+  let n = m.count;
+  for (const k of m.kills ?? []) if (k.t <= t) n -= k.n;
+  return Math.max(0, n);
+}
+
+/** 0..1: how engaged a contact is with our squads (near an active friendly squad = fighting us). */
+function engagement(marks: Mark[], x: number, y: number, t: number): number {
+  let e = 0;
+  for (const f of marks) {
+    if (f.type !== "friendly" || (f.kind && f.kind !== "squad") || f.t > t || (f.end != null && f.end <= t)) continue;
+    e = Math.max(e, Math.exp(-Math.hypot(f.x - x, f.y - y) / 150));
+  }
+  return e;
+}
+
 /** Map-editor knowledge reduced to what the priors need: enemy bases and zones they favour or avoid. */
 export interface PriorIntel {
   bases: { x: number; y: number; w: number }[]; // past HABs/FOBs/rallies of the enemy team
@@ -757,9 +774,12 @@ export function evaluate(ctx: Context, t: number): Field {
       continue;
     }
     const info = m.type === "seen" ? cfg.infoSeen : m.type === "sound" ? cfg.infoSound : cfg.infoDeath;
-    // detail fades, but the enemies don't vanish: a floor of the contact stays as diffuse presence
-    const fl = Math.min(1, Math.max(0, cfg.infoFloor));
-    let mass = m.count * (fl + (1 - fl) * Math.exp(-age / info));
+    // Detail fades, but the enemies don't vanish: part of the contact stays as diffuse presence.
+    // A contact our squads are on top of resolves faster (they die, fall back or get pinned), so
+    // both its fade time and what stays behind shrink with how close our squads are.
+    const eng = engagement(marks, m.x, m.y, t);
+    const fl = Math.min(1, Math.max(0, cfg.infoFloor)) * (1 - eng);
+    let mass = aliveCount(m, t) * (fl + (1 - fl) * Math.exp(-age / (info * (1 - 0.6 * eng))));
     // a later mark auto-linked as the same group takes over only the share it accounts for
     if (ch?.superseded != null && ch.superseded <= t) mass *= ch.carry ?? 0.5;
     markMass += mass;

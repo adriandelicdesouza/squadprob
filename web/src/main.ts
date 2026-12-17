@@ -4,9 +4,10 @@ import "./style.css";
 import { Context, evaluate, Field, geodesic, Grid, makeGrid, mergedConfig, updateTerrain, computeChains, threatAround, exposure } from "./model";
 import type { Unit, Vehicle } from "./types";
 import { combinePaint, COVER, detectCover, detectWater } from "./water";
-import { closeRadial, openRadial, radialJustClosed, radialOpen, RLevel } from "./radial";
+import { closeRadial, openRadial, radialJustClosed, radialOpen, RItem, RLevel } from "./radial";
 import { EMPTY_HISTORY, History, inferLanes, LaneInfo, laneSignature, midFrom, pointKey } from "./lanes";
-import { fobField, PriorIntel } from "./model";
+import { aliveCount, fobField, PriorIntel } from "./model";
+import { attackSurfaces, Wedge, wedgeName } from "./attack";
 import type { IntelItem, IntelType, MapIntel } from "./types";
 import { VEH_SPEED } from "./types";
 import {
@@ -37,12 +38,16 @@ let cover: Uint8Array | null = null; // ground cover per paint cell (field / for
 let showCover = false;
 let safety = new Map<string, number | null>(); // friendly mark id -> seconds it stays safe (null = beyond horizon)
 /** How far a squad sees and clears around a spot, from the ground cover there. */
+function coverAt(x: number, y: number): number {
+  if (!cover || !meta) return COVER.field;
+  const u = Math.min(PAINT_RES - 1, Math.max(0, Math.floor((x / meta.width) * PAINT_RES)));
+  const v = Math.min(PAINT_RES - 1, Math.max(0, Math.floor((y / meta.height) * PAINT_RES)));
+  return cover[v * PAINT_RES + u];
+}
 function visAt(x: number, y: number): number {
   const c = cfg();
   if (!cover || !meta) return c.visField;
-  const u = Math.min(PAINT_RES - 1, Math.max(0, Math.floor((x / meta.width) * PAINT_RES)));
-  const v = Math.min(PAINT_RES - 1, Math.max(0, Math.floor((y / meta.height) * PAINT_RES)));
-  const k = cover[v * PAINT_RES + u];
+  const k = coverAt(x, y);
   return k === COVER.forest ? c.visForest : k === COVER.urban ? c.visUrban : c.visField;
 }
 let paintRadius = 40;
@@ -59,6 +64,8 @@ let laneInfo: LaneInfo | null = null;
 let history: History = EMPTY_HISTORY;
 let fob: Float32Array | null = null;
 let showFob = false;
+let showSurf = localStorage.getItem("squadprob:showSurf") !== "0";
+const surfaces = new Map<string, Wedge[]>(); // FOB/radio/HAB mark id -> approach wedges
 let intel: MapIntel = { items: [] }; // map-editor entries for the open layer
 let editor = false;
 let showIntel = localStorage.getItem("squadprob:showIntel") !== "0";
@@ -272,6 +279,7 @@ function computeAndDraw() {
   const t0 = performance.now();
   field = evaluate(ctx, currentT());
   const dt = performance.now() - t0;
+  computeSurfaces();
   drawHeat();
   drawMarks();
   $("tLabel").textContent = fmt(currentT());
@@ -567,38 +575,53 @@ function drawFlags() {
         iconSize: [26, 26],
         iconAnchor: [13, 13],
       }),
-      title: `${p.name}: ${picked ? `picked as flag ${stepIdx + 1} · ` : ""}${st}${stepsArr.length ? ` · could be flag ${stepsArr.join(" or ")}` : ""} · ${Math.round(pp * 100)}% live${att > 0 ? ` · enemy objective ${Math.round(att * 100)}%` : ""}\n${isNext ? `Click: pick as flag ${nextStep}.` : "Click: cycle active → enemy → ours → neutral."} Alt+click: not this point.`,
+      title: `${p.name}: ${picked ? `picked as flag ${stepIdx + 1} · ` : ""}${st}${stepsArr.length ? ` · could be flag ${stepsArr.join(" or ")}` : ""} · ${Math.round(pp * 100)}% live${att > 0 ? ` · enemy objective ${Math.round(att * 100)}%` : ""}\nClick: menu to pick or set its state. Alt+click: not this point.`,
       riseOnHover: true,
       zIndexOffset: isNext ? 500 : picked ? 300 : 0,
     });
-    m.on("click", (e: L.LeafletMouseEvent) => {
-      L.DomEvent.stopPropagation(e);
-      if (tool !== "select" || !session) return;
-      if (e.originalEvent.altKey) {
-        for (const s of slots) {
-          const list = new Set(session.pointExcluded?.[s.id] ?? []);
-          if (list.has(p.name)) list.delete(p.name);
-          else list.add(p.name);
-          session.pointExcluded = { ...(session.pointExcluded ?? {}), [s.id]: [...list] };
-        }
-      } else if (isNext) {
-        session.chain = [...chain, key];
-      } else {
-        const order: SlotState[] = ["neutral", "active", "enemy", "ours"];
-        const next = order[(order.indexOf(explicitSt) + 1) % order.length];
-        session.slotPoint = { ...(session.slotPoint ?? {}) };
-        for (const s of useSlots) {
-          session.slotStates[s.id] = next;
-          // a picked step already pins the point; otherwise clicking confirms this point for its cluster
-          if (picked) continue;
-          if (next === "neutral") delete session.slotPoint[s.id];
-          else if (useSlots.length === 1) session.slotPoint[s.id] = key;
-        }
-      }
+    const after = () => {
       flagsDirty = true;
       save();
       refresh();
       if ($("panel").querySelector("#laneList")) lanePanel();
+    };
+    const toggleExcluded = () => {
+      for (const s of slots) {
+        const list = new Set(session!.pointExcluded?.[s.id] ?? []);
+        if (list.has(p.name)) list.delete(p.name);
+        else list.add(p.name);
+        session!.pointExcluded = { ...(session!.pointExcluded ?? {}), [s.id]: [...list] };
+      }
+      after();
+    };
+    const setState = (next: SlotState) => {
+      session!.slotPoint = { ...(session!.slotPoint ?? {}) };
+      for (const s of useSlots) {
+        session!.slotStates[s.id] = next;
+        // a picked step already pins the point; otherwise setting a state confirms this point for its cluster
+        if (picked) continue;
+        if (next === "neutral") delete session!.slotPoint[s.id];
+        else if (useSlots.length === 1) session!.slotPoint[s.id] = key;
+      }
+      after();
+    };
+    m.on("click", (e: L.LeafletMouseEvent) => {
+      L.DomEvent.stopPropagation(e);
+      if (tool !== "select" || !session || editor) return;
+      if (e.originalEvent.altKey) return toggleExcluded();
+      if (radialOpen()) closeRadial();
+      const cp = map.latLngToContainerPoint(e.latlng);
+      const items: RItem[] = [];
+      if (isNext) items.push({ label: `Flag ${nextStep}`, title: `Pick as flag ${nextStep} of the lane`, color: stepColor(nextStep), action: () => ((session!.chain = [...chain, key]), after()) });
+      if (picked) items.push({ label: "Unpick", title: "Remove this pick and the ones after it", color: "#8b98a8", action: () => ((session!.chain = chain.slice(0, stepIdx)), after()) });
+      items.push(
+        { label: "Ours", color: "#2f81f7", action: () => setState("ours") },
+        { label: "Enemy", color: "#e5484d", action: () => setState("enemy") },
+        { label: "Active", title: "Contested / being capped now", color: "#ffb02e", action: () => setState("active") },
+        { label: "Neutral", color: "#8b98a8", action: () => setState("neutral") },
+        { label: excluded ? "Allow point" : "Not here", title: "This point is (not) in the layer this match (Alt+click)", color: "#555", action: toggleExcluded },
+      );
+      openRadial(map.getContainer(), cp.x, cp.y, { title: p.name, items }, () => undefined);
     });
     flagLayer.addLayer(m);
   }
@@ -798,8 +821,54 @@ function linkMarks(aId: string, bId: string) {
   b.group = g;
   commit();
   select(b.id);
-  toast("Linked: the group now moves along this track");
+  // keep linking from the mark just added, so a whole track can be clicked in one go
+  linkFrom = b.id;
+  document.body.classList.add("linking");
+  toast("Linked. Click the next mark to extend the track, Esc to finish");
 }
+/** Radial quick edits for an existing mark. */
+function markEditMenu(m: Mark): RLevel {
+  const items: RItem[] = [];
+  const done = () => (commit(), select(null));
+  const now = () => Math.floor(currentT());
+  const infantry = m.type === "seen" || m.type === "sound" || m.type === "death";
+  const alive = infantry ? aliveCount(m, currentT()) : m.count;
+  if (infantry || m.type === "vehicle") {
+    if (alive > 0)
+      items.push({
+        label: m.type === "vehicle" ? "Destroyed" : "Killed",
+        color: "#e5484d",
+        title: m.type === "vehicle" ? "Vehicle destroyed now" : "We killed some of them now",
+        ...(m.type === "vehicle"
+          ? { action: () => ((m.end = now()), done()) }
+          : {
+              children: () => ({
+                title: `Killed of ${alive}`,
+                items: [...Array.from({ length: Math.min(8, alive) }, (_, i) => i + 1).map((n) => ({ label: n === alive ? `All ${n}` : String(n), color: "#e5484d", action: () => ((m.kills = [...(m.kills ?? []), { t: now(), n }]), done()) }))],
+              }),
+            }),
+      });
+    if (m.kills?.length) items.push({ label: "Undo kill", color: "#8b98a8", action: () => ((m.kills = m.kills!.slice(0, -1)), m.kills!.length || (m.kills = undefined), done()) });
+    items.push({
+      label: "Count",
+      color: "#8b98a8",
+      children: () => ({ title: "How many", items: [1, 2, 3, 4, 5, 6, 8, 10].map((n) => ({ label: String(n), color: n === m.count ? "#ffb02e" : "#8b98a8", action: () => ((m.count = n), done()) })) }),
+    });
+    items.push({ label: "Heading", color: "#8b98a8", children: () => headingLevel((h) => ((m.heading = h), (m.speed = undefined), done())) });
+    items.push({ label: "Link", title: "Then click the next marks of this group (K)", color: "#5aa2ff", action: () => startLink(m.id) });
+    if (!m.group) items.push({ label: m.solo ? "Auto-link" : "Separate", title: m.solo ? "Allow auto-linking with nearby marks" : "Never auto-link: a separate group", color: "#8b98a8", action: () => ((m.solo = m.solo ? undefined : true), done()) });
+    else items.push({ label: "Unlink", color: "#8b98a8", action: () => ((m.group = undefined), done()) });
+  } else if (m.type === "friendly") {
+    if (m.end == null || m.end > currentT()) items.push({ label: "Left now", color: "#2f81f7", action: () => ((m.end = now()), done()) });
+    items.push({ label: m.cover === "blown" ? "Undiscovered" : "Blown", color: m.cover === "blown" ? "#2f81f7" : "#e5484d", action: () => (m.cover === "blown" ? ((m.cover = undefined), (m.since = now())) : (m.cover = "blown"), done()) });
+  } else if (m.type !== "cleared" && (m.end == null || m.end > currentT())) {
+    items.push({ label: "Destroyed", color: "#e5484d", action: () => ((m.end = now()), done()) });
+  }
+  items.push({ label: "Details", color: "#8b98a8", action: () => select(m.id) });
+  items.push({ label: "Delete", color: "#555", action: () => deleteMark(m.id) });
+  return { title: `${m.type}${m.count > 1 ? " ×" + m.count : ""} @ ${fmt(m.t)}`, items };
+}
+
 function startLink(id: string) {
   linkFrom = id;
   document.body.classList.add("linking");
@@ -808,6 +877,7 @@ function startLink(id: string) {
 
 const markMarkers = new Map<string, L.Marker | L.Circle>();
 function drawMarks() {
+  drawSurfaces();
   if (!session) return;
   markLayer.clearLayers();
   chainLayer.clearLayers();
@@ -864,11 +934,12 @@ function drawMarks() {
       markMarkers.set(m.id, c);
       continue;
     }
-    const dead = (STATIC_TYPES.has(m.type) || m.type === "vehicle" || m.type === "friendly") && m.end != null && m.end <= t;
+    const dead = ((STATIC_TYPES.has(m.type) || m.type === "vehicle" || m.type === "friendly") && m.end != null && m.end <= t) || (!!m.kills && aliveCount(m, t) <= 0);
     const vcls = m.type === "vehicle" ? (m.vclass ?? vehLookup(m.veh)?.vehType ?? "V") : "";
-    const label = m.type === "friendly" && m.kind === "fob" ? "F" : m.type === "friendly" && m.kind === "emplacement" ? "E" : m.type === "rally" ? "R" : m.type === "hab" ? "H" : m.type === "emplacement" ? "E" : m.type === "radio" ? "FOB" : m.type === "vehicle" ? vcls.slice(0, 4) : m.count > 1 ? String(m.count) : "";
-    const badge = (m.type === "vehicle" && m.count > 1) || (m.dismounts ?? 0) > 0
-      ? `<span class="badge">${m.type === "vehicle" && m.count > 1 ? "×" + m.count : ""}${m.dismounts ? " +" + m.dismounts : ""}</span>` : "";
+    const label = m.type === "friendly" && m.kind === "fob" ? "F" : m.type === "friendly" && m.kind === "emplacement" ? "E" : m.type === "rally" ? "R" : m.type === "hab" ? "H" : m.type === "emplacement" ? "E" : m.type === "radio" ? "FOB" : m.type === "vehicle" ? vcls.slice(0, 4) : m.kills ? String(aliveCount(m, t)) : m.count > 1 ? String(m.count) : "";
+    const killed = m.kills ? m.count - aliveCount(m, t) : 0;
+    const badge = (m.type === "vehicle" && m.count > 1) || (m.dismounts ?? 0) > 0 || killed > 0
+      ? `<span class="badge">${m.type === "vehicle" && m.count > 1 ? "×" + m.count : ""}${m.dismounts ? " +" + m.dismounts : ""}${killed > 0 ? " ✕" + killed : ""}</span>` : "";
     const safeBadge = m.type === "friendly" && !dead && safety.has(m.id) ? safetyBadge(safety.get(m.id)!) : "";
     const mk = L.marker(ll(m.x, m.y), {
       draggable: true,
@@ -887,6 +958,17 @@ function drawMarks() {
         m.t = Math.max(m.t, Math.floor(currentT()));
         commit();
         toast(`Stacked: ${m.count}`);
+        select(m.id);
+        return;
+      }
+      if (tool === "select" && !(e as L.LeafletMouseEvent).originalEvent.altKey) {
+        // quick edits at the cursor; Alt+click (or Details) opens the full panel
+        if (radialOpen()) closeRadial();
+        const cp = map.latLngToContainerPoint(ll(m.x, m.y));
+        selected = m.id;
+        drawMarks();
+        openRadial(map.getContainer(), cp.x, cp.y, markEditMenu(m), () => undefined);
+        return;
       }
       select(m.id);
     });
@@ -1055,6 +1137,7 @@ function select(id: string | null) {
       ${m.heading != null && m.speed !== 0 ? `<label>Speed m/s <input id="mSpd" type="range" min="0.5" max="${isVeh ? 25 : 6}" step="0.5" value="${m.speed ?? defSpeed}"><span>${(m.speed ?? defSpeed).toFixed(1)}</span></label>` : ""}
       <p class="muted">Tip: drag while placing a mark to set its direction. Shift+drag an existing mark sets it too.</p>` : ""}
     ${isSpawn || isVeh || isFobBit || m.type === "friendly" ? `<label>${m.type === "friendly" ? "Left at" : "Destroyed at"} <input id="mEnd" value="${m.end != null ? fmt(m.end) : ""}" placeholder="${m.type === "friendly" ? "still here" : "still up"}" size="6"></label><div class="row"><button id="mKill">${m.type === "friendly" ? "Left now" : "Destroyed now"}</button></div>` : ""}
+    ${surfaces.has(m.id) ? surfaceText(m.id, m.type === "friendly") : ""}
     ${m.type === "friendly" ? `<div class="muted" style="margin-top:8px">Cover</div><div class="row"><button id="mHidden" class="${m.cover !== "blown" ? "primary" : ""}">Undiscovered</button><button id="mBlown" class="${m.cover === "blown" ? "primary" : ""}">Blown</button></div><p class="muted">${staleText(m)}</p>` : ""}
     ${m.type === "friendly" ? `<p class="muted">${safety.has(m.id) ? safetyText(safety.get(m.id)!) : "Working out how long this stays safe…"}</p>` : ""}
     ${isVeh && m.end != null && vinfo ? `<div class="muted">Back at enemy main ≈ ${fmt(m.end + vinfo.respawn * 60)}</div>` : ""}
@@ -1609,6 +1692,76 @@ function markMenu(x: number, y: number): RLevel {
   };
 }
 
+// ---------------- attack surfaces: weak sides of our FOB, openings on theirs ----------------
+const surfLayer = L.layerGroup().addTo(map);
+function computeSurfaces() {
+  surfaces.clear();
+  if (!session || !field || !grid || !layer) return;
+  const t = currentT();
+  const live = session.marks.filter((m) => m.t <= t && (m.end == null || m.end > t));
+  const squads = live.filter((m) => m.type === "friendly" && (m.kind ?? "squad") === "squad");
+  const ourMain = layer.slots.find((s) => s.team === session!.myTeam);
+  for (const m of live) {
+    if (m.type === "friendly" && m.kind === "fob") {
+      const defenders = [
+        { x: m.x, y: m.y, r: 30 },
+        ...live.filter((d) => d.type === "friendly" && d.kind === "emplacement").map((d) => ({ x: d.x, y: d.y, r: 60 })),
+        ...squads.map((d) => ({ x: d.x, y: d.y, r: visAt(d.x, d.y) })),
+      ];
+      surfaces.set(m.id, attackSurfaces({ mode: "defend", x: m.x, y: m.y, field, grid, cover: coverAt, defenders }));
+    } else if (m.type === "radio" || m.type === "hab") {
+      const defenders = live.filter((d) => d.type === "emplacement" && Math.hypot(d.x - m.x, d.y - m.y) < 500).map((d) => ({ x: d.x, y: d.y, r: 60 }));
+      const friends = [...squads.map((d) => ({ x: d.x, y: d.y })), ...(ourMain ? [{ x: ourMain.x, y: ourMain.y }] : [])];
+      surfaces.set(m.id, attackSurfaces({ mode: "attack", x: m.x, y: m.y, field, grid, cover: coverAt, defenders, friends }));
+    }
+  }
+}
+function drawSurfaces() {
+  surfLayer.clearLayers();
+  if (!showSurf || !session) return;
+  for (const [id, ws] of surfaces) {
+    const m = session.marks.find((x) => x.id === id);
+    if (!m) continue;
+    const defend = m.type === "friendly";
+    const col = defend ? "#ff4d6d" : "#3ce66e";
+    const half = Math.PI / 16;
+    for (const wd of ws) {
+      if (wd.score < 0.45) continue;
+      const pts: L.LatLng[] = [];
+      for (let k = 0; k <= 6; k++) {
+        const a = wd.angle - half + (2 * half * k) / 6;
+        pts.push(ll(m.x + Math.cos(a) * 130, m.y + Math.sin(a) * 130));
+      }
+      for (let k = 6; k >= 0; k--) {
+        const a = wd.angle - half + (2 * half * k) / 6;
+        pts.push(ll(m.x + Math.cos(a) * 380, m.y + Math.sin(a) * 380));
+      }
+      surfLayer.addLayer(L.polygon(pts, { color: col, weight: 1, opacity: 0.4 + 0.5 * wd.score, fillColor: col, fillOpacity: 0.12 + 0.4 * (wd.score - 0.45), interactive: false }));
+    }
+    // arrows for the top two approaches
+    const top = [...ws].sort((a, b) => b.score - a.score).slice(0, 2);
+    for (const wd of top) {
+      const ax = m.x + Math.cos(wd.angle) * 520;
+      const ay = m.y + Math.sin(wd.angle) * 520;
+      const bx = m.x + Math.cos(wd.angle) * 170;
+      const by = m.y + Math.sin(wd.angle) * 170;
+      surfLayer.addLayer(L.polyline([ll(ax, ay), ll(bx, by)], { color: col, weight: 3, dashArray: "10 6", interactive: false }));
+      const hx = Math.cos(wd.angle + Math.PI);
+      const hy = Math.sin(wd.angle + Math.PI);
+      const side = (s: number) => ll(bx - hx * 40 + -hy * s * 22, by - hy * 40 + hx * s * 22);
+      surfLayer.addLayer(L.polyline([side(1), ll(bx, by), side(-1)], { color: col, weight: 3, interactive: false }));
+    }
+  }
+}
+function surfaceText(id: string, defend: boolean): string {
+  const ws = surfaces.get(id);
+  if (!ws) return "";
+  const top = [...ws].sort((a, b) => b.score - a.score).slice(0, 3).filter((w) => w.score > 0.45);
+  const why = (w: Wedge) =>
+    [w.conceal > 0.5 ? "covered approach" : w.conceal < 0.2 ? "open ground" : "some cover", defend ? `${w.pressure.toFixed(1)} enemies that side` : w.pressure > 0.6 ? "close to our squads" : "long walk for us", w.coverage < 0.25 ? (defend ? "nothing of ours watching" : "nothing of theirs watching") : w.coverage > 0.7 ? "well watched" : "partly watched"].join(", ");
+  return `<div class="muted" style="margin-top:8px">${defend ? "Likely attack surfaces" : "Attack openings for us"}</div><ul class="surf">${top.map((w) => `<li><b>${wedgeName(w.angle)}</b>: ${why(w)}</li>`).join("")}</ul>`;
+}
+
 // ---------------- map editor: past HABs/FOBs/rallies and favoured/avoided zones, per layer ----------------
 const intelLayer = L.layerGroup().addTo(map);
 const INTEL_LABEL: Record<IntelType, string> = { hab: "HAB", fob: "FOB", rally: "Rally", hot: "Hot zone", cold: "Avoided zone" };
@@ -2079,6 +2232,13 @@ $("btnHeat").onclick = () => {
   drawHeat();
 };
 $("btnEditor").onclick = () => setEditor(!editor);
+$("btnSurf").classList.toggle("active", showSurf);
+$("btnSurf").onclick = () => {
+  showSurf = !showSurf;
+  localStorage.setItem("squadprob:showSurf", showSurf ? "1" : "0");
+  $("btnSurf").classList.toggle("active", showSurf);
+  drawSurfaces();
+};
 $("btnIntel").classList.toggle("active", showIntel);
 $("btnIntel").onclick = () => {
   showIntel = !showIntel;
@@ -2108,6 +2268,7 @@ document.addEventListener("keydown", (e) => {
   if (k === "x") return $("btnVeh").click();
   if (k === "i") return $("btnHeat").click();
   if (k === "y") return setEditor(!editor);
+  if (k === "w") return $("btnSurf").click();
   if (k === "j") return $("btnIntel").click();
   if ((k === "+" || k === "=" || k === "-") && selected && session) {
     const m = session.marks.find((x) => x.id === selected);

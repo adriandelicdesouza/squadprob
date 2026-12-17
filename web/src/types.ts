@@ -17,6 +17,7 @@ export interface Mark {
   vclass?: string; // vehicle class (MBT, IFV, APC, ...)
   dismounts?: number; // infantry that got out of / are carried by this vehicle
   kind?: "squad" | "fob" | "emplacement"; // friendly marks: what of ours is here
+  kills?: { t: number; n: number }[]; // enemy marks: how many of this group we killed, and when
   solo?: boolean; // never auto-link this mark with others: a separate group
   cover?: "hidden" | "blown"; // friendly marks: does the enemy know this position (unset = undiscovered)
   since?: number; // friendly marks: match time the position was last moved (staleness counts from here)
