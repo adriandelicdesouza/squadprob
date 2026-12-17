@@ -305,8 +305,13 @@ function drawHeat() {
       const sp = smooth(field.prior);
       const mi = pct(si, 0.997);
       const mp = pct(sp, 0.997);
+      // the prior has a floor everywhere (unknown enemies could be anywhere): only show what rises
+      // above the typical (median) level, so an empty match doesn't paint the whole map
+      const base = pct(sp, 0.5);
+      const span = mp - base;
       vals = new Float32Array(w * h);
-      for (let c = 0; c < w * h; c++) vals[c] = Math.max(mi > 0 ? Math.min(1, si[c] / mi) : 0, mp > 0 ? 0.32 * Math.min(1, sp[c] / mp) : 0);
+      for (let c = 0; c < w * h; c++)
+        vals[c] = Math.max(mi > 0 ? Math.min(1, si[c] / mi) : 0, span > 0 ? 0.32 * Math.min(1, Math.max(0, sp[c] - base) / span) : 0);
     } else {
       // enemies per hectare: 0..3 maps to full colour scale
       const sm = smooth(expected);
