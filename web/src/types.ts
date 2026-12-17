@@ -59,6 +59,7 @@ export interface Session {
   config?: Partial<ModelConfig>;
   enemyUnit?: string;
   slotPoint?: Record<string, string>; // slotId -> confirmed live point name
+  chain?: string[]; // stepped picks: pointKey of flag 1, 2, ... counted from our main
   pointExcluded?: Record<string, string[]>; // slotId -> point names known NOT to be live
   slotExcluded?: Record<string, boolean>; // derived: every point of the slot excluded
   summary?: { lane?: string; points: Record<string, string> }; // fed to the history baseline

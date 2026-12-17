@@ -105,3 +105,14 @@ table.roster td { border-bottom: 1px solid #2a2f37; padding: 6px 4px; vertical-a
 .lane { display: grid; grid-template-columns: 90px 1fr 40px; gap: 6px; align-items: center; margin: 3px 0; }
 .lane .bar { height: 8px; background: #2a2f37; border-radius: 4px; overflow: hidden; }
 .lane .bar i { display: block; height: 100%; background: #ffd84d; }
+/* stepped flags: fill = step colour (green = first flag out of our main), border = state */
+.flag.step { color: white; text-shadow: 0 0 2px #000, 0 0 2px #000; border-color: rgba(255,255,255,0.7); font-size: 10px; letter-spacing: 1px; }
+.flag.step.st-ours { border: 3px solid #2f81f7; }
+.flag.step.st-enemy { border: 3px solid #e5484d; }
+.flag.step.st-active { border: 3px solid #f5a524; box-shadow: 0 0 8px #f5a524; }
+.flag.step.picked { outline: 2px solid white; outline-offset: 2px; }
+.flag.step.next { animation: nextpulse 1.2s ease-in-out infinite; cursor: pointer; }
+.flag.step.dim { opacity: 0.35; filter: grayscale(0.8); }
+@keyframes nextpulse { 0%,100% { box-shadow: 0 0 0 2px #fff, 0 0 6px #fff; } 50% { box-shadow: 0 0 0 5px rgba(255,255,255,0.5), 0 0 14px #fff; } }
+.stepkey { display: flex; gap: 3px; margin: 6px 0; }
+.stepkey span { flex: 1; text-align: center; font-size: 11px; font-weight: 700; border-radius: 4px; padding: 2px 0; color: white; text-shadow: 0 0 2px #000; }

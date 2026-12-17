@@ -22,6 +22,21 @@ export interface LaneInfo {
   slotP: Map<string, number>; // slotId -> probability the slot is on the live lane
   attractors: { x: number; y: number; w: number; role: "attack" | "defend"; slot: string; point: string }[];
   front: Map<string, number>; // slotId -> probability the slot is at the front line
+  steps: Map<string, Set<number>>; // pointKey -> step numbers (1 = first flag out of our main) on possible lanes
+  next: Set<string>; // pointKeys you can pick as the next step
+  stepSlots: Map<number, Set<string>>; // picked step -> slot ids it may belong to
+}
+
+/** One map location can sit in several clusters (and several steps); key it by name and position. */
+export function pointKey(p: { name: string; x: number; y: number }) {
+  return `${p.name}@${Math.round(p.x / 10)},${Math.round(p.y / 10)}`;
+}
+
+/** Slots of a lane between the mains, ordered from `team`'s side outward. */
+export function midFrom(layer: Layer, slots: string[], team: number) {
+  const byId = new Map(layer.slots.map((s) => [s.id, s]));
+  const mid = slots.filter((id) => byId.get(id) && !byId.get(id)!.team);
+  return team === 1 ? mid : [...mid].reverse();
 }
 
 const MAX_LANES = 300;
@@ -77,6 +92,7 @@ function stateOf(s: Session, id: string): SlotState {
 export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY_HISTORY): LaneInfo {
   const lanes = candidateLanes(layer);
   const byId = new Map(layer.slots.map((s) => [s.id, s]));
+  const chain = session.chain ?? [];
   const known = layer.slots.filter((s) => !s.team && stateOf(session, s.id) !== "neutral").map((s) => s.id);
   const excluded = new Set(
     layer.slots.filter((s) => !s.team && s.points.length && (session.pointExcluded?.[s.id]?.length ?? 0) >= s.points.length).map((s) => s.id),
@@ -86,7 +102,9 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
   const totalHist = Object.values(hist.laneCounts).reduce((a, b) => a + b, 0);
   const scored = lanes.map((l) => {
     const set = new Set(l.slots);
-    const consistent = known.every((k) => set.has(k)) && !l.slots.some((k) => excluded.has(k));
+    const ours = midFrom(layer, l.slots, session.myTeam);
+    const chainOk = chain.every((key, k) => !!ours[k] && byId.get(ours[k])!.points.some((p) => pointKey(p) === key));
+    const consistent = chainOk && known.every((k) => set.has(k)) && !l.slots.some((k) => excluded.has(k));
     const prior = (1 + (hist.laneCounts[laneSignature(l.slots)] ?? 0)) / (lanes.length + totalHist);
     return { ...l, consistent, w: consistent ? prior : 0 };
   });
@@ -104,11 +122,35 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
   const slotP = new Map<string, number>();
   for (const l of outLanes) for (const id of l.slots) slotP.set(id, (slotP.get(id) ?? 0) + l.p);
 
+  // stepped picking: which steps each location can be, which slots each picked step maps to,
+  // and which locations can be picked next
+  const steps = new Map<string, Set<number>>();
+  const next = new Set<string>();
+  const stepSlots = new Map<number, Set<string>>();
+  const chosenPt = new Map<string, string>(); // slotId -> point name implied by the chain
+  for (const l of outLanes) {
+    if (l.p < 1e-3 || !l.consistent) continue;
+    const ours = midFrom(layer, l.slots, session.myTeam);
+    ours.forEach((id, k) => {
+      for (const p of byId.get(id)!.points) {
+        const key = pointKey(p);
+        if (!steps.has(key)) steps.set(key, new Set());
+        steps.get(key)!.add(k + 1);
+        if (k === chain.length) next.add(key);
+        if (k < chain.length && key === chain[k]) {
+          chosenPt.set(id, p.name);
+          if (!stepSlots.has(k + 1)) stepSlots.set(k + 1, new Set());
+          stepSlots.get(k + 1)!.add(id);
+        }
+      }
+    });
+  }
+
   // which point inside a cluster is live: confirmed point, else history frequency, else uniform
   const pointP = new Map<string, number>();
   for (const s of layer.slots) {
     const ps = slotP.get(s.id) ?? 0;
-    const chosen = session.slotPoint?.[s.id];
+    const chosen = session.slotPoint?.[s.id] ?? chosenPt.get(s.id);
     const counts = hist.pointCounts[s.id] ?? {};
     const tot = s.points.reduce((a, p) => a + 1 + (counts[p.name] ?? 0), 0);
     const ex = new Set(session.pointExcluded?.[s.id] ?? []);
@@ -195,7 +237,7 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
       if (a.defend * within > 0.02) attractors.push({ x: p.x, y: p.y, w: a.defend * within, role: "defend", slot: id, point: p.name });
     }
   }
-  return { lanes: outLanes.sort((a, b) => b.p - a.p), pointP, slotP, attractors, front };
+  return { lanes: outLanes.sort((a, b) => b.p - a.p), pointP, slotP, attractors, front, steps, next, stepSlots };
 }
 
 /** Points sorted by how likely they are a live flag (for the UI). */

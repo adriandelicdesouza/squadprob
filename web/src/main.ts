@@ -4,11 +4,11 @@ import "./style.css";
 import { Context, evaluate, Field, geodesic, Grid, makeGrid, mergedConfig, updateTerrain, computeChains } from "./model";
 import type { Unit, Vehicle } from "./types";
 import { combinePaint, detectWater } from "./water";
-import { EMPTY_HISTORY, History, inferLanes, LaneInfo, laneSignature } from "./lanes";
+import { EMPTY_HISTORY, History, inferLanes, LaneInfo, laneSignature, midFrom, pointKey } from "./lanes";
 import { fobField } from "./model";
 import { VEH_SPEED } from "./types";
 import {
-  DEFAULT_CONFIG, IndexEntry, Layer, Mark, MarkType, ModelConfig, PAINT, PAINT_RES, Session, SlotState, VariantMeta,
+  DEFAULT_CONFIG, IndexEntry, Layer, Mark, MarkType, ModelConfig, PAINT, PAINT_RES, Session, Slot, SlotState, VariantMeta,
 } from "./types";
 import * as store from "./storage";
 
@@ -231,6 +231,7 @@ function computeAndDraw() {
   const vm = enemyVehicles();
   for (const m of session.marks) if (m.veh && !vm.has(m.veh)) { const v = vehLookup(m.veh); if (v) vm.set(m.veh, v); }
   laneInfo = inferLanes(layer, session, history);
+  if (flagsDirty && $("panel").querySelector("#laneList")) queueMicrotask(lanePanel);
   const targets = laneInfo.attractors.map((a) => ({ x: a.x, y: a.y, w: a.role === "attack" ? a.w : 0.6 * a.w }));
   fob = fobField(grid, layer, session, targets, history.habs, cfg().historyWeight, meta?.fobExclusion ?? 400, currentT());
   if (flagsDirty) drawFlags();
@@ -451,62 +452,114 @@ function drawFlags() {
   const attackP = new Map<string, number>();
   for (const a of li?.attractors ?? []) attackP.set(`${a.slot}|${a.point}`, (attackP.get(`${a.slot}|${a.point}`) ?? 0) + (a.role === "attack" ? a.w : 0));
   for (const s of layer.slots) {
-    if (s.team) {
-      const mine = s.team === session.myTeam;
-      flagLayer.addLayer(
-        L.marker(ll(s.x, s.y), {
-          icon: L.divIcon({ className: "", html: `<div class="flag main ${mine ? "ours" : "enemy"}">${mine ? "OUR" : "ENMY"}</div>`, iconSize: [34, 26], iconAnchor: [17, 13] }),
-          interactive: false,
-        }),
-      );
-      continue;
-    }
-    const st = states[s.id] ?? "neutral";
-    const chosen = session.slotPoint?.[s.id];
-    const excl = new Set(session.pointExcluded?.[s.id] ?? []);
+    if (!s.team) continue;
+    const mine = s.team === session.myTeam;
+    flagLayer.addLayer(
+      L.marker(ll(s.x, s.y), {
+        icon: L.divIcon({ className: "", html: `<div class="flag main ${mine ? "ours" : "enemy"}">${mine ? "OUR" : "ENMY"}</div>`, iconSize: [34, 26], iconAnchor: [17, 13] }),
+        interactive: false,
+      }),
+    );
+  }
+  // one marker per map location, even when it belongs to several clusters
+  const locs = new Map<string, { p: { name: string; x: number; y: number }; slots: Slot[] }>();
+  for (const s of layer.slots) {
+    if (s.team) continue;
     for (const p of s.points) {
-      const key = `${s.id}|${p.name}`;
-      const pp = li?.pointP.get(key) ?? 1;
-      const isChosen = chosen === p.name;
-      const pst = chosen && !isChosen ? "neutral" : st;
-      const dim = excl.has(p.name) || (chosen && !isChosen) ? " dim" : "";
-      const att = attackP.get(key) ?? 0;
-      const pct = s.points.length > 1 || (li && li.lanes.length > 1) ? `<span class="pct">${Math.round(pp * 100)}%</span>` : "";
-      const m = L.marker(ll(p.x, p.y), {
-        icon: L.divIcon({
-          className: "",
-          html: `<div class="flag ${pst}${dim}${att > 0.25 ? " target" : ""}" style="opacity:${excl.has(p.name) ? 0.35 : Math.max(0.45, Math.min(1, 0.35 + pp))}">${excl.has(p.name) ? "✕" : s.order}${pct}</div><div class="flag-label">${p.name}</div>`,
-          iconSize: [26, 26],
-          iconAnchor: [13, 13],
-        }),
-        title: `${p.name}: ${pst} · ${Math.round(pp * 100)}% live${att > 0 ? ` · enemy objective ${Math.round(att * 100)}%` : ""}\nClick: cycle active → enemy → ours → neutral (confirms this point). Alt+click: not this point.`,
-        riseOnHover: true,
-      });
-      m.on("click", (e: L.LeafletMouseEvent) => {
-        L.DomEvent.stopPropagation(e);
-        if (tool !== "select" || !session) return;
-        if (e.originalEvent.altKey) {
+      const k = pointKey(p);
+      if (!locs.has(k)) locs.set(k, { p, slots: [] });
+      locs.get(k)!.slots.push(s);
+    }
+  }
+  const chain = session.chain ?? [];
+  const nextStep = chain.length + 1;
+  for (const [key, { p, slots }] of locs) {
+    const stepIdx = chain.indexOf(key);
+    const picked = stepIdx >= 0;
+    // slots this location stands for: the picked step's slots, else every cluster it is in
+    const mySlots = picked ? slots.filter((s) => li?.stepSlots.get(stepIdx + 1)?.has(s.id)) : slots;
+    const useSlots = mySlots.length ? mySlots : slots;
+    const sp0 = session.slotPoint ?? {};
+    const stList = useSlots.map((s) => (sp0[s.id] && sp0[s.id] !== p.name ? "neutral" : states[s.id] ?? "neutral"));
+    const st = stList.find((v) => v !== "neutral") ?? "neutral";
+    let pp = 0;
+    let att = 0;
+    let excluded = true;
+    for (const s of slots) {
+      pp += li?.pointP.get(`${s.id}|${p.name}`) ?? 0;
+      att += attackP.get(`${s.id}|${p.name}`) ?? 0;
+      if (!(session.pointExcluded?.[s.id] ?? []).includes(p.name)) excluded = false;
+    }
+    pp = Math.min(1, li ? pp : 1);
+    const stepSet = picked ? new Set([stepIdx + 1]) : li?.steps.get(key) ?? new Set<number>();
+    const stepsArr = [...stepSet].sort((a, b) => a - b);
+    const isNext = !picked && !!li?.next.has(key);
+    const dead = !picked && li && stepsArr.length === 0;
+    const bg = stepBackground(stepsArr.length ? stepsArr : slots.map((s) => relOrder(s)));
+    const label = stepsArr.length ? stepsArr.join(" ") : excluded ? "✕" : String(relOrder(slots[0]));
+    const cls = ["flag", "step", `st-${st}`, picked ? "picked" : "", isNext ? "next" : "", dead || excluded || (chain.length && !picked && !isNext && stepsArr.every((k) => k < nextStep)) ? "dim" : "", att > 0.25 ? "target" : ""].join(" ");
+    const pct = li && (li.lanes.length > 1 || slots.some((s) => s.points.length > 1)) && !picked ? `<span class="pct">${Math.round(pp * 100)}%</span>` : "";
+    const m = L.marker(ll(p.x, p.y), {
+      icon: L.divIcon({
+        className: "",
+        html: `<div class="${cls}" style="background:${bg}">${label}${pct}</div><div class="flag-label">${p.name}</div>`,
+        iconSize: [26, 26],
+        iconAnchor: [13, 13],
+      }),
+      title: `${p.name}: ${picked ? `picked as flag ${stepIdx + 1} · ` : ""}${st}${stepsArr.length ? ` · could be flag ${stepsArr.join(" or ")}` : ""} · ${Math.round(pp * 100)}% live${att > 0 ? ` · enemy objective ${Math.round(att * 100)}%` : ""}\n${isNext ? `Click: pick as flag ${nextStep}.` : "Click: cycle active → enemy → ours → neutral."} Alt+click: not this point.`,
+      riseOnHover: true,
+      zIndexOffset: isNext ? 500 : picked ? 300 : 0,
+    });
+    m.on("click", (e: L.LeafletMouseEvent) => {
+      L.DomEvent.stopPropagation(e);
+      if (tool !== "select" || !session) return;
+      if (e.originalEvent.altKey) {
+        for (const s of slots) {
           const list = new Set(session.pointExcluded?.[s.id] ?? []);
           if (list.has(p.name)) list.delete(p.name);
           else list.add(p.name);
           session.pointExcluded = { ...(session.pointExcluded ?? {}), [s.id]: [...list] };
-        } else {
-          const order: SlotState[] = ["neutral", "active", "enemy", "ours"];
-          const cur = chosen && chosen !== p.name ? "neutral" : st;
-          const next = order[(order.indexOf(cur) + 1) % order.length];
-          session.slotStates[s.id] = next;
-          session.slotPoint = { ...(session.slotPoint ?? {}) };
-          if (next === "neutral") delete session.slotPoint[s.id];
-          else session.slotPoint[s.id] = p.name;
         }
-        flagsDirty = true;
-        save();
-        refresh();
-        if ($("panel").querySelector("#laneList")) lanePanel();
-      });
-      flagLayer.addLayer(m);
-    }
+      } else if (isNext) {
+        session.chain = [...chain, key];
+      } else {
+        const order: SlotState[] = ["neutral", "active", "enemy", "ours"];
+        const next = order[(order.indexOf(st) + 1) % order.length];
+        session.slotPoint = { ...(session.slotPoint ?? {}) };
+        for (const s of useSlots) {
+          session.slotStates[s.id] = next;
+          // a picked step already pins the point; otherwise clicking confirms this point for its cluster
+          if (picked) continue;
+          if (next === "neutral") delete session.slotPoint[s.id];
+          else if (useSlots.length === 1) session.slotPoint[s.id] = p.name;
+        }
+      }
+      flagsDirty = true;
+      save();
+      refresh();
+      if ($("panel").querySelector("#laneList")) lanePanel();
+    });
+    flagLayer.addLayer(m);
   }
+}
+
+const STEP_COLORS = ["#43a047", "#26a69a", "#3b6fd6", "#e53935", "#ef8b2c", "#8e3fb0", "#d63aa8", "#8d6e63", "#607d8b", "#c0ca33"];
+function stepColor(k: number) {
+  return STEP_COLORS[(Math.max(1, k) - 1) % STEP_COLORS.length];
+}
+/** Solid colour for one step, split pie for a location that can be several steps. */
+function stepBackground(ks: number[]) {
+  const u = [...new Set(ks)].sort((a, b) => a - b);
+  if (u.length <= 1) return stepColor(u[0] ?? 1);
+  const seg = 360 / u.length;
+  return `conic-gradient(${u.map((k, i) => `${stepColor(k)} ${i * seg}deg ${(i + 1) * seg}deg`).join(", ")})`;
+}
+/** Cluster order counted from our main. */
+function relOrder(s: Slot) {
+  if (!layer || !session) return s.order;
+  if (session.myTeam === 1) return s.order;
+  const max = Math.max(...layer.slots.filter((x) => !x.team).map((x) => x.order));
+  return max + 1 - s.order;
 }
 
 function lanePanel() {
@@ -514,25 +567,53 @@ function lanePanel() {
   const li = laneInfo;
   const byId = new Map(layer.slots.map((s) => [s.id, s]));
   const tops = li.attractors.filter((a) => a.role === "attack").sort((a, b) => b.w - a.w).slice(0, 5);
+  const chain = session.chain ?? [];
+  const nameOf = (key: string) => key.split("@")[0];
+  const maxStep = Math.max(1, ...li.lanes.filter((l) => l.p > 0.001).map((l) => midFrom(layer!, l.slots, session!.myTeam).length));
+  const done = li.next.size === 0;
   openPanel(`
-    <h3>Lanes and objectives</h3>
+    <h3>Pick flags in order</h3>
+    <div class="stepkey">${Array.from({ length: maxStep }, (_, i) => `<span style="background:${stepColor(i + 1)}">${i + 1}</span>`).join("")}</div>
+    <p class="muted">Colours count out from your main: green is your first flag, then on toward the enemy.</p>
+    ${chain.length ? `<div>${chain.map((k, i) => `<span style="color:${stepColor(i + 1)};font-weight:700">${i + 1}</span> ${nameOf(k)}`).join(" → ")}</div>` : ""}
+    <p>${done ? (chain.length ? "Every flag on the lane is picked." : "No lane fits what you've marked.") : `Next: click flag <b style="color:${stepColor(chain.length + 1)}">${chain.length + 1}</b> (the pulsing flags are the only ones that fit).`}</p>
+    <div class="row"><button id="lUndo" ${chain.length ? "" : "disabled"}>Undo last pick</button><button id="lReset" ${chain.length ? "" : "disabled"}>Reset picks</button></div>
+    <h3 style="margin-top:12px">Lanes and objectives</h3>
     <p class="muted">${history.matches ? `Using ${history.matches} past match${history.matches > 1 ? "es" : ""} on this map as the prior.` : "No past matches on this layer yet: uniform prior."}</p>
     <div id="laneList">${li.lanes.filter((l) => l.p > 0.001).slice(0, 12).map((l) => `<div class="lane"><span>${l.name}</span><span class="bar"><i style="width:${(l.p * 100).toFixed(0)}%"></i></span><b>${(l.p * 100).toFixed(0)}%</b></div>`).join("") || "<p class='muted'>No consistent lane.</p>"}</div>
     <h3 style="margin-top:12px">Enemy is probably attacking</h3>
-    ${tops.map((a) => `<div>${a.point} <span class="muted">(${byId.get(a.slot)?.order ?? ""})</span> · ${(a.w * 100).toFixed(0)}%</div>`).join("") || "<p class='muted'>—</p>"}
-    <p class="muted">Click a flag to confirm it (cycles active, enemy, ours, neutral). Alt+click a flag to rule it out. Lanes and flags not consistent with what you confirmed drop to 0%.</p>
+    ${tops.map((a) => `<div>${a.point} <span class="muted">(${byId.get(a.slot) ? relOrder(byId.get(a.slot)!) : ""})</span> · ${(a.w * 100).toFixed(0)}%</div>`).join("") || "<p class='muted'>—</p>"}
+    <p class="muted">Click a pulsing flag to pick it as the next step. Click any other flag to set its state (active, enemy, ours, neutral); the border shows it. Alt+click a flag to rule it out. Lanes and flags not consistent with what you confirmed drop to 0%.</p>
     <div class="row"><button id="lClose">Close</button></div>`);
   $("lClose").onclick = closePanel;
+  const setChain = (c: string[]) => {
+    session!.chain = c;
+    flagsDirty = true;
+    save();
+    refresh();
+    lanePanel();
+  };
+  $("lUndo").onclick = () => setChain(chain.slice(0, -1));
+  $("lReset").onclick = () => setChain([]);
 }
 
 function updateSummary() {
   if (!session || !layer) return;
   // Judge the lane from this match's own flags only, so history can't confirm itself.
-  const top = inferLanes(layer, session, EMPTY_HISTORY).lanes[0];
-  const knownCount = Object.values(session.slotStates).filter((v) => v !== "neutral").length;
+  const own = inferLanes(layer, session, EMPTY_HISTORY);
+  const top = own.lanes[0];
+  const knownCount = Object.values(session.slotStates).filter((v) => v !== "neutral").length + (session.chain?.length ?? 0);
+  // points implied by stepped picks count too, but only where the step maps to a single cluster
+  const points: Record<string, string> = {};
+  (session.chain ?? []).forEach((key, k) => {
+    const ids = [...(own.stepSlots.get(k + 1) ?? [])];
+    if (ids.length !== 1) return;
+    const pt = layer!.slots.find((s) => s.id === ids[0])?.points.find((q) => pointKey(q) === key);
+    if (pt) points[ids[0]] = pt.name;
+  });
   session.summary = {
     lane: top && top.consistent && top.p > 0.98 && knownCount > 0 ? laneSignature(top.slots) : undefined,
-    points: { ...(session.slotPoint ?? {}) },
+    points: { ...points, ...(session.slotPoint ?? {}) },
   };
 }
 
