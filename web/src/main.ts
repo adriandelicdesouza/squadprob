@@ -36,6 +36,7 @@ let paintRadius = 40;
 let units: Record<string, Unit> = {};
 let showVehicles = true;
 let showHeat = true;
+let suppressClick = 0; // time of the last mark drag, so its trailing click doesn't open the menu
 /** Mark types that sit still: no heading, no stacking. */
 const STATIC_TYPES = new Set<string>(["cleared", "rally", "hab", "emplacement", "radio"]);
 let pendingVeh: string | null = null; // rawType preselected from the roster
@@ -485,7 +486,22 @@ function drawFlags() {
     const useSlots = mySlots.length ? mySlots : slots;
     const sp0 = session.slotPoint ?? {};
     const stList = useSlots.map((s) => (sp0[s.id] && sp0[s.id] !== p.name ? "neutral" : states[s.id] ?? "neutral"));
-    const st = stList.find((v) => v !== "neutral") ?? "neutral";
+    const explicitSt = stList.find((v) => v !== "neutral") ?? "neutral";
+    // snap: flags behind one you hold count as yours (and the mirror for the enemy)
+    let impliedSt: SlotState = "neutral";
+    if (explicitSt === "neutral" && li) {
+      let o = 0;
+      let en = 0;
+      for (const sl of useSlots) {
+        const im = li.implied.get(sl.id);
+        if (!im) continue;
+        o = Math.max(o, im.ours / (li.slotP.get(sl.id) || 1));
+        en = Math.max(en, im.enemy / (li.slotP.get(sl.id) || 1));
+      }
+      if (o >= 0.5 && o >= en) impliedSt = "ours";
+      else if (en >= 0.5) impliedSt = "enemy";
+    }
+    const st = explicitSt !== "neutral" ? explicitSt : impliedSt;
     let pp = 0;
     let att = 0;
     let excluded = true;
@@ -501,7 +517,7 @@ function drawFlags() {
     const dead = !picked && li && stepsArr.length === 0;
     const bg = stepBackground(stepsArr.length ? stepsArr : slots.map((s) => relOrder(s)));
     const label = stepsArr.length ? stepsArr.join(" ") : excluded ? "✕" : String(relOrder(slots[0]));
-    const cls = ["flag", "step", `st-${st}`, picked ? "picked" : "", isNext ? "next" : "", dead || excluded || (chain.length && !picked && !isNext && stepsArr.every((k) => k < nextStep)) ? "dim" : "", att > 0.25 ? "target" : ""].join(" ");
+    const cls = ["flag", "step", `st-${st}`, impliedSt !== "neutral" && explicitSt === "neutral" ? "implied" : "", picked ? "picked" : "", isNext ? "next" : "", dead || excluded || (chain.length && !picked && !isNext && stepsArr.every((k) => k < nextStep)) ? "dim" : "", att > 0.25 ? "target" : ""].join(" ");
     const pct = li && (li.lanes.length > 1 || slots.some((s) => s.points.length > 1)) && !picked ? `<span class="pct">${Math.round(pp * 100)}%</span>` : "";
     const m = L.marker(ll(p.x, p.y), {
       icon: L.divIcon({
@@ -528,7 +544,7 @@ function drawFlags() {
         session.chain = [...chain, key];
       } else {
         const order: SlotState[] = ["neutral", "active", "enemy", "ours"];
-        const next = order[(order.indexOf(st) + 1) % order.length];
+        const next = order[(order.indexOf(explicitSt) + 1) % order.length];
         session.slotPoint = { ...(session.slotPoint ?? {}) };
         for (const s of useSlots) {
           session.slotStates[s.id] = next;
@@ -670,6 +686,37 @@ function drawMarks() {
         L.DomEvent.stopPropagation(e);
         select(m.id);
       });
+      // drag the circle to move the cleared area
+      c.on("mousedown", (e: L.LeafletMouseEvent) => {
+        if (e.originalEvent.button !== 0) return;
+        L.DomEvent.stopPropagation(e);
+        L.DomEvent.preventDefault(e.originalEvent);
+        const start = xy(e.latlng);
+        const ox = m.x;
+        const oy = m.y;
+        let moved = false;
+        const wasDrag = map.dragging.enabled();
+        map.dragging.disable();
+        const onMove = (ev: L.LeafletMouseEvent) => {
+          const q = xy(ev.latlng);
+          moved = true;
+          m.x = ox + q.x - start.x;
+          m.y = oy + q.y - start.y;
+          c.setLatLng(ll(m.x, m.y));
+        };
+        const onUp = () => {
+          map.off("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+          if (wasDrag) map.dragging.enable();
+          if (moved) {
+            suppressClick = performance.now();
+            save();
+            refresh();
+          }
+        };
+        map.on("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      });
       markLayer.addLayer(c);
       markMarkers.set(m.id, c);
       continue;
@@ -696,12 +743,15 @@ function drawMarks() {
       select(m.id);
     });
     mk.on("mousedown", (e: L.LeafletMouseEvent) => {
-      if (!e.originalEvent.shiftKey || STATIC_TYPES.has(m.type)) return;
+      // never start placing a new mark when pressing on an existing one: drag moves it
       L.DomEvent.stopPropagation(e);
+      if (!e.originalEvent.shiftKey || STATIC_TYPES.has(m.type)) return;
       mk.dragging?.disable();
       startHeadingDrag(m, e);
     });
+    mk.on("dragstart", () => closeRadial());
     mk.on("dragend", () => {
+      suppressClick = performance.now();
       const p = xy(mk.getLatLng());
       m.x = p.x;
       m.y = p.y;
@@ -1332,6 +1382,7 @@ function markMenu(x: number, y: number): RLevel {
 
 map.on("click", (e: L.LeafletMouseEvent) => {
   if (tool !== "select" || !session) return;
+  if (performance.now() - suppressClick < 300) return; // the tail of a mark drag
   if (radialOpen()) return closeRadial();
   if (radialJustClosed()) return;
   if (selected) select(null);

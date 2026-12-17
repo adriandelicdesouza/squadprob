@@ -25,6 +25,7 @@ export interface LaneInfo {
   steps: Map<string, Set<number>>; // pointKey -> step numbers (1 = first flag out of our main) on possible lanes
   next: Set<string>; // pointKeys you can pick as the next step
   stepSlots: Map<number, Set<string>>; // picked step -> slot ids it may belong to
+  implied: Map<string, { ours: number; enemy: number }>; // slotId -> P(owned) implied by flags you set further along the lane
 }
 
 /** One map location can sit in several clusters (and several steps); key it by name and position. */
@@ -124,6 +125,27 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
 
   // stepped picking: which steps each location can be, which slots each picked step maps to,
   // and which locations can be picked next
+  // ownership is monotone along a lane: a flag you hold means every flag behind it (toward your
+  // main) is yours too; an enemy flag means everything behind it on their side is theirs; the
+  // active flag splits the two
+  const implied = new Map<string, { ours: number; enemy: number }>();
+  for (const l of outLanes) {
+    if (l.p < 1e-3 || !l.consistent) continue;
+    const ours = midFrom(layer, l.slots, session.myTeam);
+    let lastOurs = -1;
+    let firstEnemy = ours.length;
+    ours.forEach((id, k) => {
+      const st = stateOf(session, id);
+      if (st === "ours" || st === "active") lastOurs = Math.max(lastOurs, st === "active" ? k - 1 : k);
+      if (st === "enemy" || st === "active") firstEnemy = Math.min(firstEnemy, st === "active" ? k + 1 : k);
+    });
+    ours.forEach((id, k) => {
+      const e = implied.get(id) ?? { ours: 0, enemy: 0 };
+      if (k <= lastOurs) e.ours += l.p;
+      if (k >= firstEnemy) e.enemy += l.p;
+      implied.set(id, e);
+    });
+  }
   const steps = new Map<string, Set<number>>();
   const next = new Set<string>();
   const stepSlots = new Map<number, Set<string>>();
@@ -237,7 +259,7 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
       if (a.defend * within > 0.02) attractors.push({ x: p.x, y: p.y, w: a.defend * within, role: "defend", slot: id, point: p.name });
     }
   }
-  return { lanes: outLanes.sort((a, b) => b.p - a.p), pointP, slotP, attractors, front, steps, next, stepSlots };
+  return { lanes: outLanes.sort((a, b) => b.p - a.p), pointP, slotP, attractors, front, steps, next, stepSlots, implied };
 }
 
 /** Points sorted by how likely they are a live flag (for the UI). */

@@ -132,3 +132,4 @@ table.roster td { border-bottom: 1px solid #2a2f37; padding: 6px 4px; vertical-a
 .radial .rcenter { position: absolute; transform: translate(-50%, -50%); width: 40px; height: 40px; border-radius: 50%; border: 2px solid #666; background: #0d1015; color: #ddd; font-size: 15px; cursor: pointer; }
 .radial .rcenter:hover { border-color: #fff; }
 .radial .rtitle { position: absolute; transform: translate(-50%, 0); top: 24px; font-size: 10px; color: #cfd6df; text-shadow: 0 0 3px #000; white-space: nowrap; pointer-events: none; }
+.flag.step.implied { border-style: dashed; }
