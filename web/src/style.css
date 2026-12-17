@@ -143,3 +143,12 @@ body.linking .mk { cursor: alias; }
 .mk .safe.ok { background: #1f9d55; color: #fff; }
 .mk .safe.warn { background: #f5a524; color: #111; }
 .mk .safe.bad { background: #e5484d; color: #fff; animation: nextpulse 1s infinite; }
+
+/* map editor entries */
+.intel { width: 18px; height: 18px; box-sizing: border-box; border: 2px dashed var(--c); background: rgba(13,17,23,.75); color: var(--c); font: 700 10px/14px system-ui, sans-serif; text-align: center; border-radius: 3px; }
+.intel.hot, .intel.cold { border-radius: 50%; font-size: 13px; }
+.intel.dim { opacity: .4; }
+.intel.sel { outline: 2px solid #fff; }
+body.editing #map { outline: 3px solid #ffb02e; outline-offset: -3px; }
+table.kv { border-collapse: collapse; margin: 6px 0; font-size: 12px; }
+table.kv td { padding: 2px 8px 2px 0; }

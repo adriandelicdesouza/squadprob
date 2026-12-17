@@ -160,7 +160,8 @@ export interface ModelConfig {
   visForest: number; // ... in forest
   visUrban: number; // ... in built-up areas
   threatLimit: number;
-  staleTau: number; // seconds until an undiscovered friendly position is probably found // expected enemies near a friendly position that make it unsafe
+  staleTau: number;
+  intelWeight: number; // how strongly map-editor entries shape the priors // seconds until an undiscovered friendly position is probably found // expected enemies near a friendly position that make it unsafe
   routeK: number; // how strongly infantry keeps to the likely cap route (0 = ignore, 1 = only along it)
   routeSigma: number; // half-width of the route corridor (m)
 }
@@ -201,6 +202,7 @@ export const DEFAULT_CONFIG: ModelConfig = {
   visUrban: 40,
   threatLimit: 1,
   staleTau: 300,
+  intelWeight: 1,
   routeK: 0.6,
   routeSigma: 140,
 };
@@ -215,3 +217,19 @@ export const VEH_AIR = new Set(["UH", "AH"]);
 
 export const PAINT_RES = 512;
 export const PAINT = { none: 0, water: 1, nogo: 2, slow: 3, land: 4 } as const;
+
+// ---- map editor: what you know about a layer from past matches, kept per layer ----
+export type IntelType = "hab" | "fob" | "rally" | "hot" | "cold";
+export interface IntelItem {
+  id: string;
+  type: IntelType;
+  team: 1 | 2; // whose HAB/FOB/rally, or whose troops favour (hot) or avoid (cold) the zone
+  x: number;
+  y: number;
+  r?: number; // zones: radius in metres
+  s?: number; // zones: strength (hot multiplies presence by 1+s, cold by 1-s)
+  note?: string;
+}
+export interface MapIntel {
+  items: IntelItem[];
+}

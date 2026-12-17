@@ -272,6 +272,27 @@ export function computeChains(marks: Mark[], cfg: ModelConfig): Map<string, Chai
 
 // ---------- field evaluation ----------
 
+/** Map-editor knowledge reduced to what the priors need: enemy bases and zones they favour or avoid. */
+export interface PriorIntel {
+  bases: { x: number; y: number; w: number }[]; // past HABs/FOBs/rallies of the enemy team
+  zones: { x: number; y: number; r: number; s: number }[]; // s > 0 favoured, s < 0 avoided
+}
+
+/** 1 inside the zone, falling smoothly to 0 just past its edge. */
+function zoneEdge(d: number, r: number) {
+  const q = d / Math.max(1, r);
+  return q >= 1.4 ? 0 : Math.exp(-(q ** 6));
+}
+
+export function zoneFactor(z: PriorIntel["zones"], x: number, y: number) {
+  let f = 1;
+  for (const k of z) {
+    const e = zoneEdge(Math.hypot(k.x - x, k.y - y), k.r);
+    if (e > 0) f *= k.s >= 0 ? 1 + k.s * e : Math.max(0, 1 + k.s * e);
+  }
+  return f;
+}
+
 export interface Field {
   w: number;
   h: number;
@@ -292,6 +313,7 @@ export interface Context {
   vehicles?: Map<string, import("./types").Vehicle>; // rawType -> roster entry of the enemy unit
   targets?: { x: number; y: number; w: number }[]; // enemy objectives from lane inference
   history?: import("./lanes").History;
+  mapIntel?: PriorIntel; // map-editor entries for the enemy side, already weighted
   fob?: Float32Array; // FOB likelihood 0..1 per cell
   route?: { pts: [number, number][]; w: number }[]; // likely cap routes (polylines through the flags), weight = P(lane)
   corridor?: Float32Array; // filled by evaluate: 1 on the route, (1 - routeK) far from it
@@ -342,6 +364,7 @@ export function fobField(
   exclusion = 400,
   t = Infinity,
   cfg: { fobBuildRadius: number } = { fobBuildRadius: 150 },
+  intel?: PriorIntel,
 ): Float32Array {
   const { w, h, cell, speedF } = grid;
   const out = new Float32Array(w * h);
@@ -379,6 +402,27 @@ export function fobField(
           out[j * w + i] += k * Math.exp(-(d * d) / (2 * 70 * 70));
         }
     }
+  }
+  // map editor: past HABs/FOBs you entered for this layer count in full, not diluted like match history
+  if (intel?.bases.length) {
+    const k = Math.max(...targets.map((t) => t.w), 0.5);
+    for (const b of intel.bases) {
+      const R = 220;
+      for (let j = Math.max(0, Math.floor((b.y - R) / cell)); j <= Math.min(h - 1, Math.ceil((b.y + R) / cell)); j++)
+        for (let i = Math.max(0, Math.floor((b.x - R) / cell)); i <= Math.min(w - 1, Math.ceil((b.x + R) / cell)); i++) {
+          const d = Math.hypot((i + 0.5) * cell - b.x, (j + 0.5) * cell - b.y);
+          out[j * w + i] += k * b.w * Math.exp(-(d * d) / (2 * 70 * 70));
+        }
+    }
+  }
+  // zones they avoid get no FOBs; favoured zones don't add any by themselves
+  if (intel?.zones.some((z) => z.s < 0)) {
+    const avoid = intel.zones.filter((z) => z.s < 0);
+    for (let j = 0; j < h; j++)
+      for (let i = 0; i < w; i++) {
+        const c = j * w + i;
+        if (out[c] > 0) out[c] *= zoneFactor(avoid, (i + 0.5) * cell, (j + 0.5) * cell);
+      }
   }
   // Emplacements and HABs must sit within the build radius of their FOB radio, so each cluster of
   // them (one FOB) narrows the radio to where those build circles overlap. A radio you've marked
@@ -741,6 +785,7 @@ export function evaluate(ctx: Context, t: number): Field {
   const remaining = Math.max(0, cfg.enemyCount - markMass);
   if (remaining > 0) {
     const bg = new Float32Array(w * h);
+    const mi = ctx.mapIntel;
     let sum = 0;
     for (let j = 0; j < h; j++) {
       for (let i = 0; i < w; i++) {
@@ -754,6 +799,14 @@ export function evaluate(ctx: Context, t: number): Field {
           v += tg.w * Math.exp(-(d * d) / (2 * 250 * 250));
         }
         if (ctx.fob) v += 0.3 * ctx.fob[c];
+        if (mi) {
+          // troops gather around bases they've used on this layer before
+          for (const b of mi.bases) {
+            const d2 = (b.x - x) ** 2 + (b.y - y) ** 2;
+            if (d2 < 600 * 600) v += 0.5 * b.w * Math.exp(-d2 / (2 * 180 * 180));
+          }
+          if (mi.zones.length) v *= zoneFactor(mi.zones, x, y);
+        }
         if (ctx.corridor) v *= ctx.corridor[c];
         bg[c] = v;
         sum += v;

@@ -1,4 +1,4 @@
-import { PAINT_RES, Session } from "./types";
+import { MapIntel, PAINT_RES, Session } from "./types";
 
 async function j<T>(res: Response): Promise<T> {
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
@@ -117,4 +117,29 @@ export async function deleteSession(id: string) {
 export function localCurrent(): Session | null {
   const s = localStorage.getItem(LS + "current");
   return s ? (JSON.parse(s) as Session) : null;
+}
+
+// ---- map editor entries, one file per layer ----
+export async function loadIntel(layer: string): Promise<MapIntel> {
+  try {
+    const r = await j<MapIntel>(await fetch(`api/mapintel/${encodeURIComponent(layer)}`));
+    if (Array.isArray(r.items)) return r;
+  } catch {
+    const ls = localStorage.getItem(LS + "intel:" + layer);
+    if (ls) return JSON.parse(ls) as MapIntel;
+  }
+  return { items: [] };
+}
+
+let intelTimer: number | undefined;
+export function saveIntelSoon(layer: string, intel: MapIntel) {
+  localStorage.setItem(LS + "intel:" + layer, JSON.stringify(intel));
+  window.clearTimeout(intelTimer);
+  intelTimer = window.setTimeout(() => {
+    fetch(`api/mapintel/${encodeURIComponent(layer)}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(intel),
+    }).catch(() => undefined);
+  }, 600);
 }

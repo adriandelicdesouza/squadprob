@@ -6,6 +6,7 @@
   GET  /api/sessions          list sessions
   GET|PUT|DELETE /api/sessions/<id>
   GET|PUT /api/paint/<variant>
+  GET|PUT /api/mapintel/<layer>  past HABs/FOBs and zones entered in the map editor
 """
 from __future__ import annotations
 
@@ -127,6 +128,9 @@ class Handler(BaseHTTPRequestHandler):
         if len(p) == 2 and p[0] == "paint" and SAFE.match(p[1]):
             f = self.store / "paint" / f"{p[1]}.json"
             return self.send_file(f, "no-store") if f.exists() else self.send_json({"data": ""})
+        if len(p) == 2 and p[0] == "mapintel" and SAFE.match(p[1]):
+            f = self.store / "mapintel" / f"{p[1]}.json"
+            return self.send_file(f, "no-store") if f.exists() else self.send_json({"items": []})
         self.send_json({"error": "not found"}, 404)
 
     def layer_variant(self, raw: str):
@@ -200,6 +204,11 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict) or not isinstance(body.get("data"), str):
                 return self.send_json({"error": "bad paint"}, 400)
             atomic_write(self.store / "paint" / f"{p[2]}.json", json.dumps({"data": body["data"]}).encode())
+            return self.send_json({"ok": True})
+        if len(p) == 3 and p[:2] == ["api", "mapintel"] and SAFE.match(p[2]):
+            if not isinstance(body, dict) or not isinstance(body.get("items"), list):
+                return self.send_json({"error": "bad map intel"}, 400)
+            atomic_write(self.store / "mapintel" / f"{p[2]}.json", json.dumps({"items": body["items"]}).encode())
             return self.send_json({"ok": True})
         self.send_json({"error": "not found"}, 404)
 

@@ -6,7 +6,8 @@ import type { Unit, Vehicle } from "./types";
 import { combinePaint, COVER, detectCover, detectWater } from "./water";
 import { closeRadial, openRadial, radialJustClosed, radialOpen, RLevel } from "./radial";
 import { EMPTY_HISTORY, History, inferLanes, LaneInfo, laneSignature, midFrom, pointKey } from "./lanes";
-import { fobField } from "./model";
+import { fobField, PriorIntel } from "./model";
+import type { IntelItem, IntelType, MapIntel } from "./types";
 import { VEH_SPEED } from "./types";
 import {
   DEFAULT_CONFIG, IndexEntry, Layer, Mark, MarkType, ModelConfig, PAINT, PAINT_RES, Session, Slot, SlotState, VariantMeta,
@@ -58,6 +59,11 @@ let laneInfo: LaneInfo | null = null;
 let history: History = EMPTY_HISTORY;
 let fob: Float32Array | null = null;
 let showFob = false;
+let intel: MapIntel = { items: [] }; // map-editor entries for the open layer
+let editor = false;
+let showIntel = localStorage.getItem("squadprob:showIntel") !== "0";
+let applyIntel = localStorage.getItem("squadprob:applyIntel") !== "0";
+let intelSel: string | null = null;
 let flagsDirty = true;
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -169,6 +175,8 @@ async function openSession(s: Session) {
   autoWater = meta.image ? await detectWater(`data/variants/${meta.id}/${meta.image.file}`, meta, heights) : null;
   cover = meta.image ? await detectCover(`data/variants/${meta.id}/${meta.image.file}`, autoWater) : null;
   safety = new Map();
+  intel = await store.loadIntel(s.layer);
+  intelSel = null;
   grid = makeGrid(meta);
   updateTerrain(grid, meta, heights, combinePaint(paint, autoWater), layer.border, cfg());
   setupMapLayers();
@@ -240,6 +248,7 @@ function refresh() {
 function refreshAll() {
   updateSliderRange();
   drawMarks();
+  drawIntel();
   drawTicks();
   refresh();
 }
@@ -255,9 +264,10 @@ function computeAndDraw() {
   laneInfo = inferLanes(layer, session, history);
   if (flagsDirty && $("panel").querySelector("#laneList")) queueMicrotask(lanePanel);
   const targets = laneInfo.attractors.map((a) => ({ x: a.x, y: a.y, w: a.role === "attack" ? a.w : 0.6 * a.w }));
-  fob = fobField(grid, layer, session, targets, history.habs, cfg().historyWeight, meta?.fobExclusion ?? 400, currentT(), cfg());
+  const mapIntel = priorIntel();
+  fob = fobField(grid, layer, session, targets, history.habs, cfg().historyWeight, meta?.fobExclusion ?? 400, currentT(), cfg(), mapIntel);
   if (flagsDirty) drawFlags();
-  const ctx: Context = { grid, layer, session, cfg: cfg(), vehicles: vm, targets, history, fob, route: likelyRoutes(), vis: visAt };
+  const ctx: Context = { grid, layer, session, cfg: cfg(), vehicles: vm, targets, history, fob, route: likelyRoutes(), vis: visAt, mapIntel };
   lastCtx = ctx;
   const t0 = performance.now();
   field = evaluate(ctx, currentT());
@@ -1266,6 +1276,7 @@ function settingsPanel() {
     ["visUrban", "Sight radius, urban m", 15, 200, 5],
     ["threatLimit", "Unsafe at enemies nearby", 0.3, 5, 0.1],
     ["staleTau", "Hidden position found after (s)", 60, 900, 30],
+    ["intelWeight", "Map editor entries weight", 0, 2, 0.1],
     ["movingSpeed", "Infantry speed on a heading m/s", 0.5, 6, 0.5],
     ["vehInfo", "Vehicle sighting fades after s", 30, 900, 15],
     ["stackRadius", "Stack radius px", 0, 60, 2],
@@ -1579,7 +1590,214 @@ function markMenu(x: number, y: number): RLevel {
   };
 }
 
+// ---------------- map editor: past HABs/FOBs/rallies and favoured/avoided zones, per layer ----------------
+const intelLayer = L.layerGroup().addTo(map);
+const INTEL_LABEL: Record<IntelType, string> = { hab: "HAB", fob: "FOB", rally: "Rally", hot: "Hot zone", cold: "Avoided zone" };
+const enemyOf = () => (session?.myTeam === 1 ? 2 : 1) as 1 | 2;
+const teamName = (t: 1 | 2) => (t === 1 ? layer?.team1.short : layer?.team2.short) ?? `Team ${t}`;
+
+/** What the model gets from the editor: only the current enemy's entries, scaled by the weight setting. */
+function priorIntel(): PriorIntel | undefined {
+  if (!applyIntel || !session || !intel.items.length) return undefined;
+  const k = Math.max(0, cfg().intelWeight);
+  if (k <= 0) return undefined;
+  const en = enemyOf();
+  const mine = intel.items.filter((i) => i.team === en);
+  return {
+    bases: mine.filter((i) => i.type === "hab" || i.type === "fob" || i.type === "rally").map((i) => ({ x: i.x, y: i.y, w: k * (i.type === "rally" ? 0.4 : i.type === "hab" ? 0.8 : 1) })),
+    zones: mine.filter((i) => i.type === "hot" || i.type === "cold").map((i) => ({ x: i.x, y: i.y, r: i.r ?? 200, s: (i.type === "cold" ? -1 : 1) * Math.min(k, 1.5) * (i.s ?? 1) * (i.type === "cold" ? 0.9 : 1) })),
+  };
+}
+
+function saveIntel() {
+  if (!session) return;
+  store.saveIntelSoon(session.layer, intel);
+  drawIntel();
+  refresh();
+  if (editor && !intelSel) editorPanel();
+}
+
+function drawIntel() {
+  intelLayer.clearLayers();
+  if (!session || !(showIntel || editor)) return;
+  const en = enemyOf();
+  for (const it of intel.items) {
+    const theirs = it.team === en;
+    const col = theirs ? "#ff8a3d" : "#5aa2ff";
+    const dim = !editor && !theirs; // our own side's entries don't affect this match
+    if (it.type === "hot" || it.type === "cold") {
+      const c = L.circle(ll(it.x, it.y), {
+        radius: it.r ?? 200,
+        color: it.type === "hot" ? "#ff4d6d" : "#8b98a8",
+        weight: intelSel === it.id ? 3 : 1.5,
+        dashArray: it.type === "cold" ? "6 6" : undefined,
+        fillOpacity: dim ? 0.03 : it.type === "hot" ? 0.1 : 0.14,
+        fillColor: it.type === "hot" ? "#ff4d6d" : "#3a4350",
+        opacity: dim ? 0.35 : 0.9,
+        interactive: editor,
+      });
+      if (editor) c.on("click", (e) => (L.DomEvent.stopPropagation(e), intelPanel(it.id)));
+      intelLayer.addLayer(c);
+    }
+    const lbl = it.type === "hot" ? "+" : it.type === "cold" ? "−" : it.type === "fob" ? "F" : it.type === "hab" ? "H" : "R";
+    const mk = L.marker(ll(it.x, it.y), {
+      draggable: editor,
+      interactive: editor,
+      icon: L.divIcon({ className: "", html: `<div class="intel ${it.type}${dim ? " dim" : ""}${intelSel === it.id ? " sel" : ""}" style="--c:${col}">${lbl}</div>`, iconSize: [18, 18], iconAnchor: [9, 9] }),
+      title: `Past ${INTEL_LABEL[it.type]} · ${teamName(it.team)}${it.note ? " · " + it.note : ""}`,
+    });
+    if (editor) {
+      mk.on("click", (e) => (L.DomEvent.stopPropagation(e), intelPanel(it.id)));
+      mk.on("dragend", () => {
+        suppressClick = performance.now();
+        const p = xy(mk.getLatLng());
+        it.x = Math.round(p.x);
+        it.y = Math.round(p.y);
+        saveIntel();
+      });
+    }
+    intelLayer.addLayer(mk);
+  }
+}
+
+function addIntel(type: IntelType, team: 1 | 2, x: number, y: number) {
+  const it: IntelItem = { id: uid(), type, team, x: Math.round(x), y: Math.round(y) };
+  if (type === "hot" || type === "cold") {
+    it.r = 200;
+    it.s = 1;
+  }
+  intel.items.push(it);
+  intelSel = null;
+  saveIntel();
+  toast(`Added past ${INTEL_LABEL[type]} (${teamName(team)})`);
+}
+
+function intelMenu(x: number, y: number): RLevel {
+  const en = enemyOf();
+  const teams = (type: IntelType) => (): RLevel => ({
+    title: `Whose ${INTEL_LABEL[type]}?`,
+    items: [en, (3 - en) as 1 | 2].map((t) => ({ label: `${teamName(t)}${t === en ? " (enemy now)" : ""}`, color: t === en ? "#ff8a3d" : "#5aa2ff", action: () => addIntel(type, t, x, y) })),
+  });
+  return {
+    title: "Map editor",
+    items: [
+      { label: "Past HAB", color: "#ff8a3d", children: teams("hab") },
+      { label: "Past FOB", color: "#ffb02e", children: teams("fob") },
+      { label: "Past rally", color: "#e0a050", children: teams("rally") },
+      { label: "Hot zone", title: "They spend a lot of time here", color: "#ff4d6d", children: teams("hot") },
+      { label: "Avoided", title: "They rarely go here", color: "#8b98a8", children: teams("cold") },
+    ],
+  };
+}
+
+function editorPanel() {
+  if (!session || !layer) return;
+  const en = enemyOf();
+  const count = (t: 1 | 2, f: (i: IntelItem) => boolean) => intel.items.filter((i) => i.team === t && f(i)).length;
+  const base = (i: IntelItem) => i.type === "hab" || i.type === "fob" || i.type === "rally";
+  const zone = (i: IntelItem) => !base(i);
+  openPanel(`<h3>Map editor · ${layer.name}</h3>
+    <p class="muted">Click the map to add past HABs, FOBs, rallies, and zones a team favours or avoids. Drag to move, click to edit. Saved for this layer and used in every match you run on it.</p>
+    <table class="kv">
+      <tr><td></td><td>bases</td><td>zones</td></tr>
+      <tr><td>${teamName(en)} (enemy now)</td><td>${count(en, base)}</td><td>${count(en, zone)}</td></tr>
+      <tr><td>${teamName((3 - en) as 1 | 2)}</td><td>${count((3 - en) as 1 | 2, base)}</td><td>${count((3 - en) as 1 | 2, zone)}</td></tr>
+    </table>
+    <label><input type="checkbox" id="eApply" ${applyIntel ? "checked" : ""}> Apply to the model</label>
+    <label>Strength <input id="eW" type="range" min="0" max="2" step="0.1" value="${cfg().intelWeight}"><span>${cfg().intelWeight.toFixed(1)}</span></label>
+    <p class="muted">Only the enemy team's entries count in a match, so entries for both factions are worth keeping: sides swap between matches.</p>
+    <div class="row"><button id="eDone" class="primary">Done (Y)</button></div>`);
+  $("eApply").addEventListener("change", (e) => setApplyIntel((e.target as HTMLInputElement).checked));
+  $("eW").addEventListener("input", (e) => {
+    const v = +(e.target as HTMLInputElement).value;
+    session!.config = { ...(session!.config ?? {}), intelWeight: v };
+    save();
+    (e.target as HTMLInputElement).nextElementSibling!.textContent = v.toFixed(1);
+    refresh();
+  });
+  $("eDone").addEventListener("click", () => setEditor(false));
+}
+
+function intelPanel(id: string) {
+  const it = intel.items.find((i) => i.id === id);
+  if (!it || !session) return;
+  intelSel = id;
+  drawIntel();
+  const zone = it.type === "hot" || it.type === "cold";
+  openPanel(`<h3>Past ${INTEL_LABEL[it.type]}</h3>
+    <label>Type <select id="iType">${(Object.keys(INTEL_LABEL) as IntelType[]).map((t) => `<option value="${t}" ${t === it.type ? "selected" : ""}>${INTEL_LABEL[t]}</option>`).join("")}</select></label>
+    <label>Team <select id="iTeam">${([1, 2] as const).map((t) => `<option value="${t}" ${t === it.team ? "selected" : ""}>${teamName(t)}${t === enemyOf() ? " (enemy now)" : ""}</option>`).join("")}</select></label>
+    ${zone ? `<label>Radius m <input id="iR" type="range" min="50" max="600" step="25" value="${it.r ?? 200}"><span>${it.r ?? 200}</span></label>
+    <label>Strength <input id="iS" type="range" min="0.1" max="${it.type === "hot" ? 3 : 1}" step="0.1" value="${it.s ?? 1}"><span>${(it.s ?? 1).toFixed(1)}</span></label>` : ""}
+    <label>Note <input id="iNote" value="${(it.note ?? "").replace(/"/g, "&quot;")}"></label>
+    <div class="row"><button id="iDel">Delete</button><button id="iBack">Back</button></div>`);
+  const upd = () => saveIntel();
+  $("iType").addEventListener("change", (e) => {
+    it.type = (e.target as HTMLSelectElement).value as IntelType;
+    if ((it.type === "hot" || it.type === "cold") && it.r == null) (it.r = 200), (it.s = 1);
+    if (it.type === "cold" && (it.s ?? 1) > 1) it.s = 1;
+    upd();
+    intelPanel(id);
+  });
+  $("iTeam").addEventListener("change", (e) => ((it.team = +(e.target as HTMLSelectElement).value as 1 | 2), upd()));
+  $("iR")?.addEventListener("input", (e) => {
+    it.r = +(e.target as HTMLInputElement).value;
+    (e.target as HTMLInputElement).nextElementSibling!.textContent = String(it.r);
+    upd();
+  });
+  $("iS")?.addEventListener("input", (e) => {
+    it.s = +(e.target as HTMLInputElement).value;
+    (e.target as HTMLInputElement).nextElementSibling!.textContent = it.s.toFixed(1);
+    upd();
+  });
+  $("iNote").addEventListener("change", (e) => ((it.note = (e.target as HTMLInputElement).value || undefined), upd()));
+  $("iDel").addEventListener("click", () => {
+    intel.items = intel.items.filter((i) => i.id !== id);
+    intelSel = null;
+    saveIntel();
+    editorPanel();
+  });
+  $("iBack").addEventListener("click", () => {
+    intelSel = null;
+    drawIntel();
+    editorPanel();
+  });
+}
+
+function setApplyIntel(on: boolean) {
+  applyIntel = on;
+  localStorage.setItem("squadprob:applyIntel", on ? "1" : "0");
+  refresh();
+}
+
+function setEditor(on: boolean) {
+  if (!session) return;
+  editor = on;
+  intelSel = null;
+  document.body.classList.toggle("editing", on);
+  $("btnEditor").classList.toggle("active", on);
+  if (on) {
+    setTool("select");
+    select(null);
+    editorPanel();
+  } else closePanel();
+  drawIntel();
+}
+
 map.on("click", (e: L.LeafletMouseEvent) => {
+  if (editor && session) {
+    if (performance.now() - suppressClick < 300) return;
+    if (radialOpen()) return closeRadial();
+    if (radialJustClosed()) return;
+    const p = xy(e.latlng);
+    if (intelSel) {
+      intelSel = null;
+      drawIntel();
+      editorPanel();
+    }
+    openRadial(map.getContainer(), e.containerPoint.x, e.containerPoint.y, intelMenu(p.x, p.y), () => undefined);
+    return;
+  }
   if (tool !== "select" || !session) return;
   if (performance.now() - suppressClick < 300) return; // the tail of a mark drag
   if (radialOpen()) return closeRadial();
@@ -1841,6 +2059,14 @@ $("btnHeat").onclick = () => {
   $("btnHeat").classList.toggle("active", showHeat);
   drawHeat();
 };
+$("btnEditor").onclick = () => setEditor(!editor);
+$("btnIntel").classList.toggle("active", showIntel);
+$("btnIntel").onclick = () => {
+  showIntel = !showIntel;
+  localStorage.setItem("squadprob:showIntel", showIntel ? "1" : "0");
+  $("btnIntel").classList.toggle("active", showIntel);
+  drawIntel();
+};
 $("btnFob").onclick = () => {
   showFob = !showFob;
   $("btnFob").classList.toggle("active", showFob);
@@ -1862,6 +2088,8 @@ document.addEventListener("keydown", (e) => {
   if (k === "u") return $("panel").querySelector("#rUnit") ? closePanel() : rosterPanel();
   if (k === "x") return $("btnVeh").click();
   if (k === "i") return $("btnHeat").click();
+  if (k === "y") return setEditor(!editor);
+  if (k === "j") return $("btnIntel").click();
   if ((k === "+" || k === "=" || k === "-") && selected && session) {
     const m = session.marks.find((x) => x.id === selected);
     if (m && m.type !== "cleared") {
