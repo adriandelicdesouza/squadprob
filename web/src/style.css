@@ -156,3 +156,8 @@ table.kv { border-collapse: collapse; margin: 6px 0; font-size: 12px; }
 table.kv td { padding: 2px 8px 2px 0; }
 ul.surf { margin: 4px 0 6px 16px; padding: 0; font-size: 12px; }
 ul.surf li { margin: 2px 0; }
+.tpick { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.tcol { border: 1px solid #353b44; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.tcol.mine { border-color: var(--accent); }
+.tcol label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.tcol select { max-width: 100%; }

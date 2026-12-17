@@ -188,9 +188,10 @@ async function openSession(s: Session) {
   updateTerrain(grid, meta, heights, combinePaint(paint, autoWater), layer.border, cfg());
   setupMapLayers();
   $("sessionName").textContent = s.name;
+  const unitLabel = (id?: string) => (id && units[id] ? `${units[id].faction} ${units[id].type ?? ""}`.trim() : undefined);
   const myF = s.myTeam === 1 ? layer.team1 : layer.team2;
   const enF = s.myTeam === 1 ? layer.team2 : layer.team1;
-  $("layerName").textContent = `${layer.name} · you: ${myF.short ?? "T" + s.myTeam} vs ${enF.short ?? "enemy"}${meta.heightmap ? "" : " · no heightmap"}`;
+  $("layerName").textContent = `${layer.name} · you: ${unitLabel(s.myUnit) ?? myF.short ?? "T" + s.myTeam} vs ${unitLabel(s.enemyUnit) ?? enF.short ?? "enemy"}${meta.heightmap ? "" : " · no heightmap"}`;
   live = true;
   selected = null;
   updateStartBtn();
@@ -1288,7 +1289,7 @@ function rosterPanel() {
   }
   openPanel(`
     <h3>Enemy vehicles</h3>
-    <label>Enemy unit <select id="rUnit">${allowed.length ? "" : `<option>no roster data</option>`}${[...groups.entries()].map(([g, ids]) => `<optgroup label="${g}">${ids.map((id) => `<option value="${id}" ${cur?.id === id ? "selected" : ""}>${units[id].faction} · ${units[id].name ?? units[id].type}${id === layer!.defaultUnits?.[et] ? " (default)" : ""}</option>`).join("")}</optgroup>`).join("")}</select></label>
+    <label>Enemy unit <select id="rUnit">${allowed.length ? "" : `<option>no roster data</option>`}${[...groups.entries()].map(([g, ids]) => `<optgroup label="${g}">${ids.map((id) => `<option value="${id}" ${cur?.id === id ? "selected" : ""} ${session?.myUnit && units[session.myUnit] && !canFace(units[id].faction, units[session.myUnit].faction) ? "disabled" : ""}>${units[id].faction} · ${units[id].name ?? units[id].type}${id === layer!.defaultUnits?.[et] ? " (default)" : ""}</option>`).join("")}</optgroup>`).join("")}</select></label>
     <table class="roster">${rows || `<tr><td class="muted">No vehicles listed for this unit.</td></tr>`}</table>
     <div class="row"><button id="rClose">Close</button></div>
     <p class="muted">Mark a kill with "Destroyed now" on its mark: it respawns at the enemy main after its timer and shows up in the vehicle heat (cyan).</p>`);
@@ -1491,6 +1492,18 @@ async function sessionsDialog() {
   );
 }
 
+// Squad's alliances: factions of one alliance never fight each other, independents can face anyone
+const ALLIANCE: Record<string, string> = {
+  USA: "BLUFOR", USMC: "BLUFOR", BAF: "BLUFOR", CAF: "BLUFOR", ADF: "BLUFOR",
+  RGF: "REDFOR", VDV: "REDFOR",
+  PLA: "PAC", PLANMC: "PAC", PLAAGF: "PAC",
+};
+function canFace(a: string, b: string) {
+  if (a === b) return false;
+  const x = ALLIANCE[a];
+  return !x || x !== ALLIANCE[b];
+}
+
 function newMatchDialog() {
   dialog(`
     <h2>New match</h2>
@@ -1498,8 +1511,8 @@ function newMatchDialog() {
       <div><div class="muted">Map</div><select id="nMap" size="12">${index.map((m) => `<option value="${m.mapId}">${m.mapName}</option>`).join("")}</select></div>
       <div><div class="muted">Layer</div><select id="nLayer" size="12"></select></div>
     </div>
-    <div style="margin-top:10px" class="muted">Your team</div>
-    <div class="row" style="display:flex;gap:8px" id="nTeams"><button disabled>Pick a layer</button></div>
+    <div style="margin-top:10px" class="muted">Teams</div>
+    <div id="nTeams"><button disabled>Pick a layer</button></div>
     <div class="row" style="display:flex;gap:8px;margin-top:12px"><button id="nCancel">Cancel</button></div>`);
   const mapSel = $<HTMLSelectElement>("nMap");
   const laySel = $<HTMLSelectElement>("nLayer");
@@ -1511,19 +1524,52 @@ function newMatchDialog() {
   };
   laySel.onchange = async () => {
     const lay = await getJSON<Layer>(`data/layers/${encodeURIComponent(laySel.value)}.json`);
-    const btn = (t: 1 | 2) => {
-      const f = t === 1 ? lay.team1 : lay.team2;
-      return `<button data-team="${t}" class="primary">Team ${t}: ${f.short ?? ""} ${f.faction ? "· " + f.faction : ""}</button>`;
+    // which faction + unit each team can field on this layer; same-alliance factions can't meet
+    const allowed = (t: 1 | 2) => (lay.units?.[t] ?? []).filter((id) => units[id]);
+    const pick: Record<1 | 2, string | undefined> = {
+      1: lay.defaultUnits?.[1] && units[lay.defaultUnits[1]] ? lay.defaultUnits[1] : allowed(1)[0],
+      2: lay.defaultUnits?.[2] && units[lay.defaultUnits[2]] ? lay.defaultUnits[2] : allowed(2)[0],
     };
-    $("nTeams").innerHTML = btn(1) + btn(2);
-    $("nTeams").querySelectorAll<HTMLButtonElement>("[data-team]").forEach((b) =>
-      b.addEventListener("click", async () => {
+    let mine: 1 | 2 = 1;
+    const render = () => {
+      const side = (t: 1 | 2) => {
+        const other = pick[t === 1 ? 2 : 1];
+        const otherF = other ? units[other].faction : undefined;
+        const ids = allowed(t);
+        const facs = [...new Set(ids.map((id) => units[id].faction))].sort();
+        const ok = (f: string) => !otherF || canFace(f, otherF);
+        // keep the pick eligible
+        if (!pick[t] || !ok(units[pick[t]!].faction)) pick[t] = ids.find((id) => ok(units[id].faction));
+        const curF = pick[t] ? units[pick[t]!].faction : "";
+        const fallback = t === 1 ? lay.team1 : lay.team2;
+        if (!ids.length) return `<div class="tcol ${mine === t ? "mine" : ""}"><b>Team ${t}</b><div class="muted">${fallback.short ?? ""} ${fallback.faction ?? ""} (no roster data)</div><button data-mine="${t}">${mine === t ? "✓ I'm on this team" : "I'm on this team"}</button></div>`;
+        return `<div class="tcol ${mine === t ? "mine" : ""}"><b>Team ${t}</b>
+          <label>Faction <select data-fac="${t}">${facs.map((f) => `<option value="${f}" ${f === curF ? "selected" : ""} ${ok(f) ? "" : "disabled"}>${f} · ${units[ids.find((id) => units[id].faction === f)!].factionName ?? ""}${ok(f) ? "" : " (same alliance)"}</option>`).join("")}</select></label>
+          <label>Unit <select data-unit="${t}">${ids.filter((id) => units[id].faction === curF).map((id) => `<option value="${id}" ${id === pick[t] ? "selected" : ""}>${[units[id].type, units[id].name].filter(Boolean).join(" · ")}${id === lay.defaultUnits?.[t] ? " (default)" : ""}</option>`).join("")}</select></label>
+          <button data-mine="${t}" class="${mine === t ? "primary" : ""}">${mine === t ? "✓ I'm on this team" : "I'm on this team"}</button></div>`;
+      };
+      $("nTeams").innerHTML = `<div class="tpick">${side(1)}${side(2)}</div><div class="row" style="margin-top:8px"><button id="nGo" class="primary">Start: ${pick[mine] ? units[pick[mine]!].faction : "team " + mine} vs ${pick[mine === 1 ? 2 : 1] ? units[pick[mine === 1 ? 2 : 1]!].faction : "enemy"}</button></div>`;
+      $("nTeams").querySelectorAll<HTMLSelectElement>("[data-fac]").forEach((sel) =>
+        sel.addEventListener("change", () => {
+          const t = +sel.dataset.fac! as 1 | 2;
+          const ids = allowed(t).filter((id) => units[id].faction === sel.value);
+          pick[t] = ids.find((id) => id === lay.defaultUnits?.[t]) ?? ids.find((id) => /CombinedArms/i.test(id)) ?? ids[0];
+          render();
+        }),
+      );
+      $("nTeams").querySelectorAll<HTMLSelectElement>("[data-unit]").forEach((sel) =>
+        sel.addEventListener("change", () => ((pick[+sel.dataset.unit! as 1 | 2] = sel.value), render())),
+      );
+      $("nTeams").querySelectorAll<HTMLButtonElement>("[data-mine]").forEach((b) => b.addEventListener("click", () => ((mine = +b.dataset.mine! as 1 | 2), render())));
+      $("nGo").addEventListener("click", async () => {
         const now = new Date();
         const s: Session = {
           id: uid(),
           name: `${lay.name} · ${now.toLocaleDateString()} ${now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`,
           layer: lay.rawName,
-          myTeam: +b.dataset.team! as 1 | 2,
+          myTeam: mine,
+          myUnit: pick[mine],
+          enemyUnit: pick[mine === 1 ? 2 : 1],
           marks: [],
           slotStates: {},
           startWall: null,
@@ -1535,8 +1581,9 @@ function newMatchDialog() {
         await openSession(s);
         save();
         toast("Press Start when the match clock starts");
-      }),
-    );
+      });
+    };
+    render();
   };
   $("nCancel").onclick = () => (session ? closeDialog() : sessionsDialog());
 }
@@ -1769,7 +1816,10 @@ function surfaceText(id: string, defend: boolean): string {
 const intelLayer = L.layerGroup().addTo(map);
 const INTEL_LABEL: Record<IntelType, string> = { hab: "HAB", fob: "FOB", rally: "Rally", hot: "Hot zone", cold: "Avoided zone" };
 const enemyOf = () => (session?.myTeam === 1 ? 2 : 1) as 1 | 2;
-const teamName = (t: 1 | 2) => (t === 1 ? layer?.team1.short : layer?.team2.short) ?? `Team ${t}`;
+const teamName = (t: 1 | 2) => {
+  const id = session ? (t === session.myTeam ? session.myUnit : session.enemyUnit) : undefined;
+  return (id && units[id]?.faction) || (t === 1 ? layer?.team1.short : layer?.team2.short) || `Team ${t}`;
+};
 
 /** What the model gets from the editor: only the current enemy's entries, scaled by the weight setting. */
 function priorIntel(): PriorIntel | undefined {

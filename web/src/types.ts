@@ -64,6 +64,7 @@ export interface Session {
   updated: number;
   config?: Partial<ModelConfig>;
   enemyUnit?: string;
+  myUnit?: string; // your faction + unit type for this match
   slotPoint?: Record<string, string>; // slotId -> confirmed live point name
   chain?: string[]; // stepped picks: pointKey of flag 1, 2, ... counted from our main
   pointExcluded?: Record<string, string[]>; // slotId -> point names known NOT to be live
