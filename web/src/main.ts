@@ -2,6 +2,8 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import "./style.css";
 import { Context, evaluate, Field, geodesic, Grid, makeGrid, mergedConfig, updateTerrain, computeChains } from "./model";
+import type { Unit, Vehicle } from "./types";
+import { VEH_SPEED } from "./types";
 import {
   DEFAULT_CONFIG, IndexEntry, Layer, Mark, MarkType, ModelConfig, PAINT, PAINT_RES, Session, SlotState, VariantMeta,
 } from "./types";
@@ -26,13 +28,16 @@ let showTerrain = false;
 let selected: string | null = null;
 let paintBrush: 0 | 1 | 2 | 3 = PAINT.water;
 let paintRadius = 40;
+let units: Record<string, Unit> = {};
+let showVehicles = true;
+let pendingVeh: string | null = null; // rawType preselected from the roster
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const slider = $<HTMLInputElement>("slider");
 
 // ---------------- map ----------------
 const map = L.map("map", { crs: L.CRS.Simple, minZoom: -4, maxZoom: 4, zoomSnap: 0.25, zoomDelta: 0.5, attributionControl: false, zoomControl: false, doubleClickZoom: false });
-L.control.zoom({ position: "topright" }).addTo(map);
+L.control.zoom({ position: "topleft" }).addTo(map);
 const ll = (x: number, y: number) => L.latLng(-y, x);
 const xy = (p: L.LatLng) => ({ x: p.lng, y: -p.lat });
 let baseLayer: L.ImageOverlay | null = null;
@@ -41,6 +46,9 @@ let heatLayer: L.ImageOverlay | null = null;
 const paintCanvas = document.createElement("canvas");
 paintCanvas.width = paintCanvas.height = PAINT_RES;
 let paintLayer: L.ImageOverlay | null = null;
+const vehCanvas = document.createElement("canvas");
+let vehLayer: L.ImageOverlay | null = null;
+const arrowLayer = L.layerGroup();
 const gridLayer = L.layerGroup();
 const flagLayer = L.layerGroup().addTo(map);
 const markLayer = L.layerGroup().addTo(map);
@@ -68,6 +76,28 @@ function toast(msg: string) {
 function matchNow(): number {
   if (!session) return 0;
   return session.startWall != null ? (Date.now() - session.startWall) / 1000 + session.offset : session.offset;
+}
+function enemyTeamNo(): 1 | 2 {
+  return session?.myTeam === 1 ? 2 : 1;
+}
+function enemyUnit(): Unit | null {
+  if (!session || !layer) return null;
+  const et = String(enemyTeamNo());
+  const id = session.enemyUnit ?? layer.defaultUnits?.[et];
+  return (id && units[id]) || null;
+}
+function enemyVehicles(): Map<string, Vehicle> {
+  const m = new Map<string, Vehicle>();
+  for (const v of enemyUnit()?.vehicles ?? []) if (!m.has(v.rawType)) m.set(v.rawType, v);
+  // fall back to any known vehicle so marks of other types still get stats
+  return m;
+}
+function vehLookup(raw?: string): Vehicle | undefined {
+  if (!raw) return undefined;
+  const e = enemyVehicles().get(raw);
+  if (e) return e;
+  for (const u of Object.values(units)) for (const v of u.vehicles) if (v.rawType === raw) return v;
+  return undefined;
 }
 function cfg(): ModelConfig {
   return session ? mergedConfig(session) : DEFAULT_CONFIG;
@@ -138,6 +168,11 @@ function setupMapLayers() {
   heatCanvas.height = grid.h;
   heatLayer = L.imageOverlay(heatCanvas.toDataURL(), b, { opacity: 0.85, interactive: false }).addTo(map);
   paintLayer = L.imageOverlay(paintCanvas.toDataURL(), b, { opacity: 0.55, interactive: false }).addTo(map);
+  vehLayer?.remove();
+  vehCanvas.width = grid.w;
+  vehCanvas.height = grid.h;
+  vehLayer = L.imageOverlay(vehCanvas.toDataURL(), b, { opacity: 0.9, interactive: false }).addTo(map);
+  arrowLayer.addTo(map);
   drawPaint();
   drawGrid();
   map.setMaxBounds(b.pad(0.25));
@@ -167,7 +202,9 @@ function currentT(): number {
 
 function computeAndDraw() {
   if (!session || !layer || !grid || !meta) return;
-  const ctx: Context = { grid, layer, session, cfg: cfg() };
+  const vm = enemyVehicles();
+  for (const m of session.marks) if (m.veh && !vm.has(m.veh)) { const v = vehLookup(m.veh); if (v) vm.set(m.veh, v); }
+  const ctx: Context = { grid, layer, session, cfg: cfg(), vehicles: vm };
   const t0 = performance.now();
   field = evaluate(ctx, currentT());
   const dt = performance.now() - t0;
@@ -258,11 +295,36 @@ function drawHeat() {
   }
   c2.putImageData(img, 0, 0);
   heatLayer.setUrl(heatCanvas.toDataURL());
+  drawVehHeat();
   $("legend").innerHTML = showTerrain
     ? `<span class="muted">terrain: red = slow, blue = no-go</span>`
     : displayMode === "relative"
       ? `<span class="muted">cold</span><span class="bar"></span><span class="muted">hot (relative)</span>`
       : `<span class="muted">0</span><span class="bar"></span><span class="muted">3+/ha · ${field.total.toFixed(0)} total</span>`;
+}
+
+function drawVehHeat() {
+  if (!field || !vehLayer) return;
+  const { w, h, vehicles } = field;
+  const c2 = vehCanvas.getContext("2d")!;
+  const img = c2.createImageData(w, h);
+  if (showVehicles && !showTerrain) {
+    let mx = 0;
+    for (let c = 0; c < vehicles.length; c++) mx = Math.max(mx, vehicles[c]);
+    if (mx > 0) {
+      for (let c = 0; c < w * h; c++) {
+        const v = Math.pow(vehicles[c] / mx, 0.6);
+        if (v < 0.12) continue;
+        // cyan → blue → white for vehicles, drawn as an outline-ish wash over the infantry heat
+        img.data[c * 4] = Math.round(40 + 200 * v * v);
+        img.data[c * 4 + 1] = Math.round(180 + 60 * v);
+        img.data[c * 4 + 2] = 255;
+        img.data[c * 4 + 3] = Math.round(60 + 140 * v);
+      }
+    }
+  }
+  c2.putImageData(img, 0, 0);
+  vehLayer.setUrl(vehCanvas.toDataURL());
 }
 
 function drawPaint() {
@@ -339,10 +401,7 @@ function drawFlags() {
       m.on("click", (e: L.LeafletMouseEvent) => {
         L.DomEvent.stopPropagation(e);
         if (tool === "paint") return;
-        if (tool !== "select") {
-          const q = xy(e.latlng);
-          return placeMark(q.x, q.y);
-        }
+        if (tool !== "select") return;
         const order: SlotState[] = ["neutral", "active", "enemy", "ours"];
         session!.slotStates[s.id] = order[(order.indexOf(st) + 1) % order.length];
         save();
@@ -381,16 +440,32 @@ function drawMarks() {
       markMarkers.set(m.id, c);
       continue;
     }
-    const dead = (m.type === "rally" || m.type === "hab") && m.end != null && m.end <= t;
-    const label = m.type === "rally" ? "R" : m.type === "hab" ? "H" : m.count > 1 ? String(m.count) : "";
+    const dead = (m.type === "rally" || m.type === "hab" || m.type === "vehicle") && m.end != null && m.end <= t;
+    const vcls = m.type === "vehicle" ? (m.vclass ?? vehLookup(m.veh)?.vehType ?? "V") : "";
+    const label = m.type === "rally" ? "R" : m.type === "hab" ? "H" : m.type === "vehicle" ? vcls.slice(0, 4) : m.count > 1 ? String(m.count) : "";
+    const badge = (m.type === "vehicle" && m.count > 1) || (m.dismounts ?? 0) > 0
+      ? `<span class="badge">${m.type === "vehicle" && m.count > 1 ? "×" + m.count : ""}${m.dismounts ? " +" + m.dismounts : ""}</span>` : "";
     const mk = L.marker(ll(m.x, m.y), {
       draggable: true,
-      icon: L.divIcon({ className: "", html: `<div class="mk ${m.type}${dead ? " dead" : ""}${selected === m.id ? " sel" : ""}">${label}</div>`, iconSize: [22, 22], iconAnchor: [11, 11] }),
-      title: `${m.type} @ ${fmt(m.t)}${m.note ? " · " + m.note : ""}`,
+      icon: L.divIcon({ className: "", html: `<div class="mk ${m.type}${dead ? " dead" : ""}${selected === m.id ? " sel" : ""}">${label}${badge}</div>`, iconSize: m.type === "vehicle" ? [34, 22] : [22, 22], iconAnchor: m.type === "vehicle" ? [17, 11] : [11, 11] }),
+      title: `${m.type}${m.veh ? " " + (vehLookup(m.veh)?.type ?? m.veh) : ""} @ ${fmt(m.t)}${m.count > 1 ? " ×" + m.count : ""}${m.note ? " · " + m.note : ""}`,
     });
     mk.on("click", (e) => {
       L.DomEvent.stopPropagation(e);
+      if (tool === m.type && !(e as L.LeafletMouseEvent).originalEvent.altKey && (m.end == null || m.end > currentT())) {
+        // clicking an existing mark with the same tool stacks onto it
+        m.count = Math.min(20, m.count + 1);
+        m.t = Math.max(m.t, Math.floor(currentT()));
+        commit();
+        toast(`Stacked: ${m.count}`);
+      }
       select(m.id);
+    });
+    mk.on("mousedown", (e: L.LeafletMouseEvent) => {
+      if (!e.originalEvent.shiftKey || m.type === "rally" || m.type === "hab") return;
+      L.DomEvent.stopPropagation(e);
+      mk.dragging?.disable();
+      startHeadingDrag(m, e);
     });
     mk.on("dragend", () => {
       const p = xy(mk.getLatLng());
@@ -402,11 +477,29 @@ function drawMarks() {
     markLayer.addLayer(mk);
     markMarkers.set(m.id, mk);
   }
+  // manual headings: solid arrow, length = 60 s of travel
+  arrowLayer.clearLayers();
+  for (const m of vis) {
+    if (m.heading == null || m.type === "cleared") continue;
+    const sp = m.speed ?? (m.type === "vehicle" ? VEH_SPEED[m.vclass ?? vehLookup(m.veh)?.vehType ?? ""] ?? 10 : cfg().movingSpeed);
+    if (sp <= 0) continue;
+    const len = Math.max(40, Math.min(600, sp * 60));
+    const ex = m.x + Math.cos(m.heading) * len;
+    const ey = m.y + Math.sin(m.heading) * len;
+    const col = m.type === "vehicle" ? "#5cd0ff" : "#ffffff";
+    arrowLayer.addLayer(L.polyline([ll(m.x, m.y), ll(ex, ey)], { color: col, weight: 3, opacity: 0.9, interactive: false }));
+    const hl = Math.min(40, len * 0.3);
+    for (const da of [2.6, -2.6]) {
+      const hx = ex + Math.cos(m.heading + da) * hl;
+      const hy = ey + Math.sin(m.heading + da) * hl;
+      arrowLayer.addLayer(L.polyline([ll(ex, ey), ll(hx, hy)], { color: col, weight: 3, opacity: 0.9, interactive: false }));
+    }
+  }
   // chains
   const chains = computeChains(vis, cfg());
   for (const m of vis) {
     const ch = chains.get(m.id);
-    if (!ch) continue;
+    if (!ch || ch.manual) continue;
     const sp = Math.hypot(ch.vx, ch.vy);
     if (sp > 0.05 && (ch.superseded == null || ch.superseded > t)) {
       const len = Math.min(400, sp * 60);
@@ -426,7 +519,7 @@ function drawMarks() {
 function drawTicks() {
   if (!session) return;
   const max = +slider.max;
-  const colors: Record<string, string> = { seen: "var(--seen)", sound: "var(--sound)", death: "var(--death)", rally: "var(--rally)", hab: "var(--hab)", cleared: "var(--cleared)" };
+  const colors: Record<string, string> = { seen: "var(--seen)", sound: "var(--sound)", death: "var(--death)", rally: "var(--rally)", hab: "var(--hab)", cleared: "var(--cleared)", vehicle: "var(--vehicle)" };
   $("ticks").innerHTML =
     session.marks.map((m) => `<i style="left:${(m.t / max) * 100}%;background:${colors[m.type]}"></i>`).join("") +
     `<i class="now" style="left:${(Math.min(matchNow(), max) / max) * 100}%"></i>`;
@@ -452,6 +545,14 @@ function openPanel(html: string) {
   setTimeout(() => map.invalidateSize(), 0);
 }
 
+const DIRS: [string, number][] = [["N", -Math.PI / 2], ["NE", -Math.PI / 4], ["E", 0], ["SE", Math.PI / 4], ["S", Math.PI / 2], ["SW", (3 * Math.PI) / 4], ["W", Math.PI], ["NW", (-3 * Math.PI) / 4]];
+function compassName(h?: number) {
+  if (h == null) return "unknown";
+  let best = DIRS[0];
+  for (const d of DIRS) if (Math.abs(Math.atan2(Math.sin(h - d[1]), Math.cos(h - d[1]))) < Math.abs(Math.atan2(Math.sin(h - best[1]), Math.cos(h - best[1])))) best = d;
+  return best[0];
+}
+
 function select(id: string | null) {
   selected = id;
   drawMarks();
@@ -459,56 +560,169 @@ function select(id: string | null) {
   const m = session.marks.find((x) => x.id === id);
   if (!m) return closePanel();
   const isSpawn = m.type === "rally" || m.type === "hab";
+  const isVeh = m.type === "vehicle";
+  const mover = !isSpawn && m.type !== "cleared";
+  const roster = enemyUnit()?.vehicles ?? [];
+  const vinfo = vehLookup(m.veh);
+  const defSpeed = isVeh ? VEH_SPEED[m.vclass ?? vinfo?.vehType ?? ""] ?? 10 : cfg().movingSpeed;
+  const grid3 = ["NW", "N", "NE", "W", "", "E", "SW", "S", "SE"];
   openPanel(`
-    <h3>${m.type.toUpperCase()} mark</h3>
-    <div class="muted">${gridRef(m.x, m.y)}</div>
-    <label>Type <select id="mType">${(["seen", "sound", "death", "rally", "hab", "cleared"] as MarkType[]).map((t) => `<option ${t === m.type ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+    <h3>${isVeh ? "VEHICLE" : m.type.toUpperCase()} mark</h3>
+    <div class="muted">${gridRef(m.x, m.y)} · ${fmt(m.t)}</div>
+    <label>Type <select id="mType">${(["seen", "sound", "death", "vehicle", "rally", "hab", "cleared"] as MarkType[]).map((t) => `<option ${t === m.type ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+    ${isVeh ? `<label>Vehicle <select id="mVeh"><option value="">unknown</option>${roster.map((v) => `<option value="${v.rawType}" ${v.rawType === m.veh ? "selected" : ""}>${v.type} (${v.vehType})</option>`).join("")}
+      ${m.veh && !roster.some((v) => v.rawType === m.veh) ? `<option value="${m.veh}" selected>${vinfo?.type ?? m.veh}</option>` : ""}</select></label>
+      ${!m.veh ? `<label>Class <select id="mVcls"><option value="">?</option>${Object.keys(VEH_SPEED).map((c) => `<option ${c === m.vclass ? "selected" : ""}>${c}</option>`).join("")}</select></label>` : ""}
+      ${vinfo ? `<div class="muted">${vinfo.seats} seats · respawn ${vinfo.respawn} min · ${vinfo.tickets ?? "?"} tickets${vinfo.amphibious ? " · amphibious" : ""}${vinfo.atgm ? " · ATGM" : ""}</div>` : ""}` : ""}
     <label>Time <input id="mT" value="${fmt(m.t)}" size="6"></label>
-    ${m.type === "cleared" ? `<label>Radius m <input id="mR" type="number" min="10" max="500" value="${m.r ?? 75}"></label>` : isSpawn ? "" : `<label>Headcount <input id="mCount" type="number" min="1" max="20" value="${m.count}"></label>`}
-    ${isSpawn ? `<label>Destroyed at <input id="mEnd" value="${m.end != null ? fmt(m.end) : ""}" placeholder="still up" size="6"></label><div class="row"><button id="mKill">Destroyed now</button></div>` : ""}
-    ${!isSpawn && m.type !== "cleared" ? `<label>Group <input id="mGroup" value="${m.group ?? ""}" placeholder="auto" size="8" title="Marks with the same group name are chained as one squad"></label>` : ""}
+    ${m.type === "cleared" ? `<label>Radius m <input id="mR" type="number" min="10" max="500" value="${m.r ?? 75}"></label>` : isSpawn ? "" : `
+      <label>${isVeh ? "Vehicles" : "Headcount"} <span class="stack"><button id="mMinus">−</button><input id="mCount" type="number" min="1" max="20" value="${m.count}"><button id="mPlus">+</button></span></label>`}
+    ${isVeh ? `<label title="Infantry seen getting out, or riding it">Dismounts <input id="mDis" type="number" min="0" max="20" value="${m.dismounts ?? 0}"></label>` : ""}
+    ${mover ? `
+      <div class="muted" style="margin-top:8px">Direction · ${compassName(m.heading)}${m.speed === 0 ? " (holding)" : ""}</div>
+      <div class="compass">${grid3.map((d) => d ? `<button data-dir="${d}" class="${compassName(m.heading) === d && m.heading != null && m.speed !== 0 ? "primary" : ""}">${d}</button>` : `<button data-dir="hold" title="Holding position" class="${m.speed === 0 ? "primary" : ""}">■</button>`).join("")}</div>
+      <div class="row"><button data-dir="none" class="${m.heading == null && m.speed !== 0 ? "primary" : ""}">Unknown</button></div>
+      ${m.heading != null && m.speed !== 0 ? `<label>Speed m/s <input id="mSpd" type="range" min="0.5" max="${isVeh ? 25 : 6}" step="0.5" value="${m.speed ?? defSpeed}"><span>${(m.speed ?? defSpeed).toFixed(1)}</span></label>` : ""}
+      <p class="muted">Tip: drag while placing a mark to set its direction. Shift+drag an existing mark sets it too.</p>` : ""}
+    ${isSpawn || isVeh ? `<label>Destroyed at <input id="mEnd" value="${m.end != null ? fmt(m.end) : ""}" placeholder="still up" size="6"></label><div class="row"><button id="mKill">Destroyed now</button></div>` : ""}
+    ${isVeh && m.end != null && vinfo ? `<div class="muted">Back at enemy main ≈ ${fmt(m.end + vinfo.respawn * 60)}</div>` : ""}
+    ${mover && !isVeh ? `<label>Group <input id="mGroup" value="${m.group ?? ""}" placeholder="auto" size="8" title="Marks with the same group name are chained as one squad"></label>` : ""}
     <label>Note <input id="mNote" value="${(m.note ?? "").replace(/"/g, "&quot;")}"></label>
     <div class="row"><button id="mDel">Delete (Del)</button><button id="mClose">Close</button></div>
-    <p class="muted">Drag the mark on the map to move it. Number keys 1–9 set the headcount.</p>`);
+    <p class="muted">Drag the mark to move it. 1–9 set the count; +/− stack.</p>`);
   const on = (id: string, ev: string, fn: (e: Event) => void) => $(id)?.addEventListener(ev, fn);
+  const val = (e: Event) => (e.target as HTMLInputElement).value;
   on("mType", "change", (e) => {
-    m.type = (e.target as HTMLSelectElement).value as MarkType;
+    m.type = val(e) as MarkType;
     commit();
     select(m.id);
   });
+  on("mVeh", "change", (e) => {
+    m.veh = val(e) || undefined;
+    m.vclass = m.veh ? vehLookup(m.veh)?.vehType : m.vclass;
+    commit();
+    select(m.id);
+  });
+  on("mVcls", "change", (e) => {
+    m.vclass = val(e) || undefined;
+    commit();
+  });
   on("mT", "change", (e) => {
-    const v = parseClock((e.target as HTMLInputElement).value);
+    const v = parseClock(val(e));
     if (v != null) m.t = v;
     commit();
   });
   on("mCount", "change", (e) => {
-    m.count = Math.max(1, Math.min(20, +(e.target as HTMLInputElement).value || 1));
+    m.count = Math.max(1, Math.min(20, +val(e) || 1));
+    commit();
+  });
+  on("mPlus", "click", () => {
+    m.count = Math.min(20, m.count + 1);
+    commit();
+    select(m.id);
+  });
+  on("mMinus", "click", () => {
+    m.count = Math.max(1, m.count - 1);
+    commit();
+    select(m.id);
+  });
+  on("mDis", "change", (e) => {
+    m.dismounts = Math.max(0, Math.min(20, +val(e) || 0)) || undefined;
     commit();
   });
   on("mR", "change", (e) => {
-    m.r = Math.max(10, Math.min(500, +(e.target as HTMLInputElement).value || 75));
+    m.r = Math.max(10, Math.min(500, +val(e) || 75));
     commit();
   });
+  on("mSpd", "input", (e) => {
+    m.speed = +val(e);
+    ((e.target as HTMLElement).nextElementSibling as HTMLElement).textContent = m.speed.toFixed(1);
+    commit();
+  });
+  $("panel").querySelectorAll<HTMLButtonElement>("[data-dir]").forEach((b) =>
+    b.addEventListener("click", () => {
+      const d = b.dataset.dir!;
+      if (d === "none") {
+        m.heading = undefined;
+        m.speed = undefined;
+      } else if (d === "hold") {
+        m.heading = undefined;
+        m.speed = 0;
+      } else {
+        m.heading = DIRS.find((x) => x[0] === d)![1];
+        if (!m.speed) m.speed = undefined;
+      }
+      commit();
+      select(m.id);
+    }),
+  );
   on("mEnd", "change", (e) => {
-    const v = (e.target as HTMLInputElement).value.trim();
+    const v = val(e).trim();
     m.end = v ? (parseClock(v) ?? undefined) : undefined;
     commit();
+    select(m.id);
   });
   on("mKill", "click", () => {
-    m.end = Math.round(live ? matchNow() : currentT());
+    m.end = Math.floor(currentT());
     commit();
     select(m.id);
   });
   on("mGroup", "change", (e) => {
-    m.group = (e.target as HTMLInputElement).value.trim() || undefined;
+    m.group = val(e).trim() || undefined;
     commit();
   });
   on("mNote", "change", (e) => {
-    m.note = (e.target as HTMLInputElement).value;
+    m.note = val(e);
     commit();
   });
   on("mDel", "click", () => deleteMark(m.id));
   on("mClose", "click", () => select(null));
+}
+
+function rosterPanel() {
+  if (!session || !layer) return;
+  const et = String(enemyTeamNo());
+  const allowed = (layer.units?.[et] ?? []).filter((id) => units[id]);
+  const cur = enemyUnit();
+  const t = currentT();
+  const rows = (cur?.vehicles ?? []).map((v) => {
+    const ms = session!.marks.filter((m) => m.type === "vehicle" && m.veh === v.rawType && m.t <= t);
+    const dead = ms.filter((m) => m.end != null && m.end <= t);
+    const back = dead.map((m) => m.end! + v.respawn * 60).filter((x) => x > t).sort((a, b) => a - b);
+    const status = [
+      ms.length ? `${ms.length - dead.length} seen` : "",
+      dead.length ? `${dead.length} killed` : "",
+      back.length ? `next back ${fmt(back[0])}` : "",
+      v.delay > 0 && t < v.delay * 60 ? `spawns ${fmt(v.delay * 60)}` : "",
+    ].filter(Boolean).join(" · ");
+    return `<tr><td><b>${v.type}</b><div class="muted">${v.vehType} · ${v.seats} seats · ${v.respawn}m respawn${v.amphibious ? " · amph" : ""}${v.atgm ? " · ATGM" : ""}</div><div>${status}</div></td>
+      <td>×${v.count}</td><td><button data-mark="${v.rawType}" title="Place a sighting of this vehicle">+ mark</button></td></tr>`;
+  }).join("");
+  const groups = new Map<string, string[]>();
+  for (const id of allowed) {
+    const u = units[id];
+    const k = u.factionName || u.faction || "?";
+    (groups.get(k) ?? groups.set(k, []).get(k)!).push(id);
+  }
+  openPanel(`
+    <h3>Enemy vehicles</h3>
+    <label>Enemy unit <select id="rUnit">${allowed.length ? "" : `<option>no roster data</option>`}${[...groups.entries()].map(([g, ids]) => `<optgroup label="${g}">${ids.map((id) => `<option value="${id}" ${cur?.id === id ? "selected" : ""}>${units[id].faction} · ${units[id].name ?? units[id].type}${id === layer!.defaultUnits?.[et] ? " (default)" : ""}</option>`).join("")}</optgroup>`).join("")}</select></label>
+    <table class="roster">${rows || `<tr><td class="muted">No vehicles listed for this unit.</td></tr>`}</table>
+    <div class="row"><button id="rClose">Close</button></div>
+    <p class="muted">Mark a kill with "Destroyed now" on its mark: it respawns at the enemy main after its timer and shows up in the vehicle heat (cyan).</p>`);
+  $("rUnit").addEventListener("change", (e) => {
+    session!.enemyUnit = (e.target as HTMLSelectElement).value;
+    commit();
+    rosterPanel();
+  });
+  $("panel").querySelectorAll<HTMLButtonElement>("[data-mark]").forEach((b) =>
+    b.addEventListener("click", () => {
+      pendingVeh = b.dataset.mark!;
+      setTool("vehicle");
+      toast("Click (or drag for direction) where you saw it");
+    }),
+  );
+  $("rClose").onclick = closePanel;
 }
 
 function commit() {
@@ -735,31 +949,121 @@ function setTool(t: Tool) {
   tool = t;
   document.querySelectorAll<HTMLButtonElement>("#tools [data-tool]").forEach((b) => b.classList.toggle("active", b.dataset.tool === t));
   $("map").classList.toggle("painting", t === "paint");
-  if (t === "paint") {
-    map.dragging.disable();
-    paintPanel();
-  } else {
-    map.dragging.enable();
-    if ($("panel").querySelector("#pR")) closePanel();
-  }
+  if (t !== "vehicle") pendingVeh = null;
+  if (t === "select") map.dragging.enable();
+  else map.dragging.disable(); // left button places marks / paints; right-drag pans
+  if (t === "paint") paintPanel();
+  else if ($("panel").querySelector("#pR")) closePanel();
 }
 
-function placeMark(x: number, y: number) {
+function placeMark(x: number, y: number, heading?: number, forceNew = false) {
   if (!session || tool === "select" || tool === "paint") return;
   const t = Math.floor(currentT());
+  // stacking: a click close to a recent mark of the same type adds to it instead of piling up icons
+  if (!forceNew && tool !== "cleared" && tool !== "rally" && tool !== "hab") {
+    const here = map.latLngToContainerPoint(ll(x, y));
+    let best: Mark | null = null;
+    let bd = Infinity;
+    for (const m of session.marks) {
+      if (m.type !== tool || m.t > t || t - m.t > cfg().stackTime || (m.end != null && m.end <= t)) continue;
+      if (tool === "vehicle" && pendingVeh && m.veh && m.veh !== pendingVeh) continue;
+      const d = here.distanceTo(map.latLngToContainerPoint(ll(m.x, m.y)));
+      if (d < cfg().stackRadius && d < bd) {
+        bd = d;
+        best = m;
+      }
+    }
+    if (best) {
+      best.count = Math.min(20, best.count + 1);
+      best.t = t;
+      if (heading != null) {
+        best.heading = heading;
+        if (best.speed === 0) best.speed = undefined;
+      }
+      commit();
+      select(best.id);
+      toast(`Stacked: ${best.type === "vehicle" ? "×" : ""}${best.count} (Alt+click for a separate mark)`);
+      return;
+    }
+  }
   const m: Mark = { id: uid(), type: tool, x, y, t, count: 1 };
   if (tool === "cleared") m.r = 75;
+  if (heading != null && tool !== "cleared" && tool !== "rally" && tool !== "hab") m.heading = heading;
+  if (tool === "vehicle" && pendingVeh) {
+    m.veh = pendingVeh;
+    m.vclass = vehLookup(pendingVeh)?.vehType;
+  }
   session.marks.push(m);
   commit();
   select(m.id);
 }
 
-map.on("click", (e: L.LeafletMouseEvent) => {
-  if (tool === "paint") return;
-  if (tool === "select") return select(null);
-  const p = xy(e.latlng);
-  placeMark(p.x, p.y);
+map.on("click", () => {
+  if (tool === "select") select(null);
 });
+
+// ---- mark placement with drag-for-direction, right-drag pan, shift-drag heading on existing marks ----
+let placing: { x: number; y: number; px: L.Point; alt: boolean; mark?: Mark } | null = null;
+const preview = L.polyline([], { color: "#ffffff", weight: 3, dashArray: "6 4", interactive: false });
+const MIN_DRAG_PX = 12;
+
+function startHeadingDrag(m: Mark, e: L.LeafletMouseEvent) {
+  placing = { x: m.x, y: m.y, px: map.latLngToContainerPoint(ll(m.x, m.y)), alt: false, mark: m };
+  preview.setLatLngs([ll(m.x, m.y), e.latlng]).addTo(map);
+}
+
+map.on("mousedown", (e: L.LeafletMouseEvent) => {
+  const oe = e.originalEvent;
+  if (oe.button !== 0 || tool === "select" || tool === "paint") return;
+  const p = xy(e.latlng);
+  placing = { x: p.x, y: p.y, px: e.containerPoint, alt: oe.altKey };
+  preview.setLatLngs([e.latlng, e.latlng]).addTo(map);
+});
+map.on("mousemove", (e: L.LeafletMouseEvent) => {
+  if (!placing) return;
+  preview.setLatLngs(placing.px.distanceTo(e.containerPoint) >= MIN_DRAG_PX ? [ll(placing.x, placing.y), e.latlng] : []);
+});
+function finishPlacing(e: { containerPoint: L.Point; latlng: L.LatLng }) {
+  if (!placing) return;
+  const pl = placing;
+  placing = null;
+  preview.remove();
+  const dragged = pl.px.distanceTo(e.containerPoint) >= MIN_DRAG_PX;
+  const q = xy(e.latlng);
+  const heading = dragged ? Math.atan2(q.y - pl.y, q.x - pl.x) : undefined;
+  if (pl.mark) {
+    if (heading != null) {
+      pl.mark.heading = heading;
+      if (pl.mark.speed === 0) pl.mark.speed = undefined;
+      commit();
+      select(pl.mark.id);
+    } else drawMarks();
+    return;
+  }
+  placeMark(pl.x, pl.y, heading, pl.alt);
+}
+map.on("mouseup", (e: L.LeafletMouseEvent) => finishPlacing(e));
+window.addEventListener("mouseup", (e) => {
+  if (placing && e.button === 0) finishPlacing({ containerPoint: map.mouseEventToContainerPoint(e), latlng: map.mouseEventToLatLng(e) });
+});
+
+// right-button drag pans the map in every tool
+{
+  const el = $("map");
+  let rp: { x: number; y: number } | null = null;
+  el.addEventListener("contextmenu", (e) => e.preventDefault());
+  el.addEventListener("mousedown", (e) => {
+    if (e.button === 2) rp = { x: e.clientX, y: e.clientY };
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!rp) return;
+    map.panBy([rp.x - e.clientX, rp.y - e.clientY], { animate: false });
+    rp = { x: e.clientX, y: e.clientY };
+  });
+  window.addEventListener("mouseup", (e) => {
+    if (e.button === 2) rp = null;
+  });
+}
 
 // painting
 let painting = false;
@@ -929,6 +1233,12 @@ $("btnTerrain").onclick = () => {
   refresh();
 };
 $("btnSessions").onclick = sessionsDialog;
+$("btnVeh").onclick = () => {
+  showVehicles = !showVehicles;
+  $("btnVeh").classList.toggle("active", showVehicles);
+  drawVehHeat();
+};
+$("btnRoster").onclick = () => ($("panel").querySelector("#rUnit") ? closePanel() : rosterPanel());
 $("btnSettings").onclick = () => ($("panel").querySelector("#sReset") ? closePanel() : settingsPanel());
 
 document.addEventListener("keydown", (e) => {
@@ -936,7 +1246,18 @@ document.addEventListener("keydown", (e) => {
   if (tgt.tagName === "INPUT" || tgt.tagName === "SELECT" || tgt.tagName === "TEXTAREA") return;
   if (!$("dialog").classList.contains("hidden")) return;
   const k = e.key.toLowerCase();
-  const map2: Record<string, Tool> = { s: "seen", h: "sound", d: "death", r: "rally", b: "hab", c: "cleared", p: "paint" };
+  const map2: Record<string, Tool> = { s: "seen", h: "sound", d: "death", r: "rally", b: "hab", c: "cleared", p: "paint", v: "vehicle" };
+  if (k === "u") return $("panel").querySelector("#rUnit") ? closePanel() : rosterPanel();
+  if (k === "x") return $("btnVeh").click();
+  if ((k === "+" || k === "=" || k === "-") && selected && session) {
+    const m = session.marks.find((x) => x.id === selected);
+    if (m && m.type !== "cleared") {
+      m.count = Math.max(1, Math.min(20, m.count + (k === "-" ? -1 : 1)));
+      commit();
+      select(m.id);
+    }
+    return;
+  }
   if (map2[k]) return setTool(map2[k]);
   if (k === "escape") {
     setTool("select");
@@ -972,6 +1293,7 @@ document.addEventListener("keydown", (e) => {
 (async function boot() {
   try {
     index = await getJSON<IndexEntry[]>("data/index.json");
+    units = await getJSON<Record<string, Unit>>("data/units.json").catch(() => ({}));
   } catch {
     dialog(`<h2>Map data missing</h2><p>Could not load data/index.json. Run tools/build_data.py.</p>`);
     return;

@@ -1,5 +1,5 @@
 // Probability model: terrain-aware spreading kernels around manual marks.
-import { DEFAULT_CONFIG, Layer, Mark, ModelConfig, PAINT, PAINT_RES, Session, SlotState, VariantMeta } from "./types";
+import { DEFAULT_CONFIG, Layer, Mark, ModelConfig, PAINT, PAINT_RES, Session, SlotState, Unit, VariantMeta, VEH_AIR, VEH_SPEED } from "./types";
 
 const MAX_CELLS_SIDE = 300;
 const SQRT2 = Math.SQRT2;
@@ -8,7 +8,10 @@ export interface Grid {
   w: number;
   h: number;
   cell: number; // metres per cell
-  speedF: Float32Array; // 0..1 movement factor per cell
+  speedF: Float32Array; // 0..1 movement factor per cell (infantry)
+  speedV: Float32Array; // ground vehicles (no water)
+  speedA: Float32Array; // amphibious vehicles
+  speedAir: Float32Array; // aircraft: anywhere on the map
   version: number;
 }
 
@@ -16,7 +19,8 @@ export function makeGrid(meta: VariantMeta): Grid {
   const cell = Math.max(8, Math.max(meta.width, meta.height) / MAX_CELLS_SIDE);
   const w = Math.ceil(meta.width / cell);
   const h = Math.ceil(meta.height / cell);
-  return { w, h, cell, speedF: new Float32Array(w * h).fill(1), version: 0 };
+  const n = w * h;
+  return { w, h, cell, speedF: new Float32Array(n).fill(1), speedV: new Float32Array(n).fill(1), speedA: new Float32Array(n).fill(1), speedAir: new Float32Array(n).fill(1), version: 0 };
 }
 
 function pointInPoly(x: number, y: number, poly: [number, number][]) {
@@ -52,21 +56,35 @@ export function updateTerrain(
       const x = (i + 0.5) * cell;
       const y = (j + 0.5) * cell;
       let f = 1;
+      let fv = 1;
       if (heights && hw) {
         const d = cell;
         const gx = (sampleH(x + d, y) - sampleH(x - d, y)) / (2 * d);
         const gy = (sampleH(x, y + d) - sampleH(x, y - d)) / (2 * d);
-        const slope = Math.hypot(gx, gy);
+        const slope = Math.hypot(gx, gy) || 0;
         f *= Math.max(0.05, 1 - slope / cfg.slopeLimit);
+        fv *= slope >= cfg.vehSlopeLimit ? 0 : Math.max(0.05, 1 - slope / cfg.vehSlopeLimit);
       }
       const pu = Math.min(PAINT_RES - 1, Math.floor((x / meta.width) * PAINT_RES));
       const pv = Math.min(PAINT_RES - 1, Math.floor((y / meta.height) * PAINT_RES));
       const p = paint[pv * PAINT_RES + pu];
-      if (p === PAINT.water) f *= cfg.waterFactor;
-      else if (p === PAINT.slow) f *= cfg.slowFactor;
-      else if (p === PAINT.nogo) f = 0;
-      if (useBorder && !pointInPoly(x, y, border!)) f = 0;
-      g.speedF[j * w + i] = f;
+      let fa = fv;
+      if (p === PAINT.water) {
+        f *= cfg.waterFactor;
+        fv = 0;
+        fa = 0.6;
+      } else if (p === PAINT.slow) {
+        f *= cfg.slowFactor;
+        fv *= cfg.vehSlowFactor;
+        fa *= cfg.vehSlowFactor;
+      } else if (p === PAINT.nogo) f = fv = fa = 0;
+      const inside = !useBorder || pointInPoly(x, y, border!);
+      if (!inside) f = fv = fa = 0;
+      const c = j * w + i;
+      g.speedF[c] = f;
+      g.speedV[c] = fv;
+      g.speedA[c] = fa;
+      g.speedAir[c] = inside ? 1 : 0;
     }
   }
   g.version++;
@@ -128,11 +146,14 @@ class Heap {
 const distCache = new Map<string, Float32Array>();
 
 /** Effective (flat-ground equivalent) travel distance in metres from (x,y), capped at maxD. */
-export function geodesic(g: Grid, x: number, y: number, maxD: number): Float32Array {
-  const key = `${g.version}:${Math.round(x)}:${Math.round(y)}:${Math.round(maxD)}`;
+export type Mobility = "inf" | "veh" | "amph" | "air";
+
+export function geodesic(g: Grid, x: number, y: number, maxD: number, mode: Mobility = "inf"): Float32Array {
+  const key = `${mode}:${g.version}:${Math.round(x)}:${Math.round(y)}:${Math.round(maxD)}`;
   const hit = distCache.get(key);
   if (hit) return hit;
-  const { w, h, cell, speedF } = g;
+  const { w, h, cell } = g;
+  const speedF = mode === "veh" ? g.speedV : mode === "amph" ? g.speedA : mode === "air" ? g.speedAir : g.speedF;
   const D = new Float32Array(w * h).fill(Infinity);
   const i0 = Math.min(w - 1, Math.max(0, Math.floor(x / cell)));
   const j0 = Math.min(h - 1, Math.max(0, Math.floor(y / cell)));
@@ -180,10 +201,11 @@ export interface ChainInfo {
   vx: number; // m/s
   vy: number;
   superseded: number | null; // match time when a later mark in the chain appears
+  manual?: boolean; // heading set by hand
 }
 
 export function computeChains(marks: Mark[], cfg: ModelConfig): Map<string, ChainInfo> {
-  const movers = marks.filter((m) => m.type === "seen" || m.type === "sound" || m.type === "death").sort((a, b) => a.t - b.t);
+  const movers = marks.filter((m) => m.type === "seen" || m.type === "sound" || m.type === "death" || m.type === "vehicle").sort((a, b) => a.t - b.t);
   const info = new Map<string, ChainInfo>();
   const next = new Map<string, Mark>(); // mark id -> successor
   const prev = new Map<string, Mark>();
@@ -203,6 +225,7 @@ export function computeChains(marks: Mark[], cfg: ModelConfig): Map<string, Chai
     let bestScore = Infinity;
     for (const p of movers) {
       if (p === m || p.group || next.has(p.id)) continue;
+      if ((p.type === "vehicle") !== (m.type === "vehicle")) continue;
       const dt = m.t - p.t;
       if (dt <= 0 || dt > cfg.chainTime) continue;
       const d = Math.hypot(m.x - p.x, m.y - p.y);
@@ -232,7 +255,14 @@ export function computeChains(marks: Mark[], cfg: ModelConfig): Map<string, Chai
       }
     }
     const n = next.get(m.id);
-    info.set(m.id, { vx, vy, superseded: n ? n.t : null });
+    let manual = false;
+    if (m.heading != null) {
+      const sp = m.speed ?? cfg.movingSpeed;
+      vx = Math.cos(m.heading) * sp;
+      vy = Math.sin(m.heading) * sp;
+      manual = true;
+    }
+    info.set(m.id, { vx, vy, superseded: n ? n.t : null, manual });
   }
   return info;
 }
@@ -244,6 +274,7 @@ export interface Field {
   h: number;
   cell: number;
   expected: Float32Array; // expected enemies per cell (intel + prior)
+  vehicles: Float32Array; // expected enemy vehicles per cell
   intel: Float32Array; // part that comes from marks and spawns
   prior: Float32Array; // enemy main + unknown remainder
   markMass: number;
@@ -255,6 +286,13 @@ export interface Context {
   layer: Layer;
   session: Session;
   cfg: ModelConfig;
+  vehicles?: Map<string, import("./types").Vehicle>; // rawType -> roster entry of the enemy unit
+}
+
+export function vehicleMobility(vclass: string | undefined, amphibious: boolean): Mobility {
+  if (vclass && VEH_AIR.has(vclass)) return "air";
+  if (vclass === "BOAT") return "amph";
+  return amphibious ? "amph" : "veh";
 }
 
 function enemyTeam(s: Session): 1 | 2 {
@@ -291,6 +329,14 @@ export function attractors(layer: Layer, states: Record<string, SlotState>, myTe
  * Add a kernel for a source at (x,y) observed `age` seconds ago into `acc`, with total mass `mass`.
  * ring: [rMin, rMax] makes a ring-shaped initial uncertainty instead of a gaussian.
  */
+interface KernelOpts {
+  ring?: [number, number];
+  manual?: boolean; // heading given by hand: move the blob forward along it
+  mode?: Mobility;
+  spreadSpeed?: number; // m/s, default cfg.speed
+  maxSpeed?: number; // m/s, default cfg.maxSpeed
+}
+
 function addKernel(
   ctx: Context,
   acc: Float32Array,
@@ -302,20 +348,27 @@ function addKernel(
   vx: number,
   vy: number,
   targets: { x: number; y: number; w: number }[],
-  ring?: [number, number],
+  opts: KernelOpts = {},
 ) {
   if (mass <= 1e-4) return;
   const { grid, cfg } = ctx;
-  const { w, h, cell, speedF } = grid;
-  const spread = cfg.speed * age;
-  const ringC = ring ? (ring[0] + ring[1]) / 2 : 0;
-  const s0 = ring ? (ring[1] - ring[0]) / 3 : sigma0;
-  const R = Math.sqrt(s0 * s0 + spread * spread);
-  const reach = ringC + 3 * s0 + Math.min(cfg.maxSpeed * age, 3 * R + spread);
-  const D = geodesic(grid, x, y, reach);
-  // heading term
+  const { w, h, cell } = grid;
+  const mode = opts.mode ?? "inf";
+  const speedF = mode === "veh" ? grid.speedV : mode === "amph" ? grid.speedA : mode === "air" ? grid.speedAir : grid.speedF;
   const sp = Math.hypot(vx, vy);
-  const kH = sp > 0.05 ? cfg.headingK * Math.min(1, sp / 1.5) * Math.min(3, (sp * age) / Math.max(R, 1)) : 0;
+  const manual = !!opts.manual && sp > 0.05;
+  const vmax = opts.maxSpeed ?? cfg.maxSpeed;
+  // a group moving on a known heading spreads less around its expected track
+  const spread = (opts.spreadSpeed ?? cfg.speed) * age * (manual ? 0.55 : 1);
+  const ring = opts.ring ?? (manual ? ([0, 0] as [number, number]) : undefined);
+  const travel = manual ? Math.min(sp * age, vmax * age) : 0;
+  const ringC = opts.ring ? (opts.ring[0] + opts.ring[1]) / 2 : travel;
+  const s0 = opts.ring ? (opts.ring[1] - opts.ring[0]) / 3 : sigma0;
+  const R = Math.sqrt(s0 * s0 + spread * spread);
+  const reach = ringC + 3 * s0 + Math.min(vmax * age, 3 * R + spread);
+  const D = geodesic(grid, x, y, reach, mode);
+  // heading term
+  const kH = sp > 0.05 ? (manual ? 2.5 * cfg.headingK * Math.min(1, travel / Math.max(R, 1) + 0.3) : cfg.headingK * Math.min(1, sp / 1.5) * Math.min(3, (sp * age) / Math.max(R, 1))) : 0;
   const ux = sp > 0.05 ? vx / sp : 0;
   const uy = sp > 0.05 ? vy / sp : 0;
   // objective drift toward nearest target
@@ -370,7 +423,7 @@ function addKernel(
   if (sum <= 0) return;
   // Normalise against the unblocked kernel area so a source hemmed in by no-go cells
   // (e.g. a main on the map edge) does not pile all its mass into a few cells.
-  const area = ring ? (2 * Math.PI * ringC * Math.sqrt(2 * Math.PI) * R) / (cell * cell) : (2 * Math.PI * R * R) / (cell * cell);
+  const area = Math.max((2 * Math.PI * R * R) / (cell * cell), ring ? (2 * Math.PI * ringC * Math.sqrt(2 * Math.PI) * R) / (cell * cell) : 0);
   const k = mass / Math.max(sum, 0.35 * area);
   for (let n = 0; n < tmpIdx.length; n++) acc[tmpIdx[n]] += tmpVal[n] * k;
 }
@@ -379,6 +432,7 @@ export function evaluate(ctx: Context, t: number): Field {
   const { grid, layer, session, cfg } = ctx;
   const { w, h, cell, speedF } = grid;
   const acc = new Float32Array(w * h);
+  const vacc = new Float32Array(w * h);
   const marks = session.marks.filter((m) => m.t <= t);
   const chains = computeChains(marks, cfg);
   const targets = attractors(layer, session.slotStates, session.myTeam);
@@ -404,15 +458,44 @@ export function evaluate(ctx: Context, t: number): Field {
       continue;
     }
     const ch = chains.get(m.id);
+    if (m.type === "vehicle") {
+      const ros = m.veh ? ctx.vehicles?.get(m.veh) : undefined;
+      const vclass = m.vclass ?? ros?.vehType;
+      const vsp = VEH_SPEED[vclass ?? ""] ?? 10;
+      const mode = vehicleMobility(vclass, !!ros?.amphibious);
+      const alive = m.end == null || m.end > t;
+      if (alive) {
+        let vm = m.count * Math.exp(-age / cfg.vehInfo);
+        if (ch?.superseded != null && ch.superseded <= t) vm *= 0.25;
+        addKernel(ctx, vacc, m.x, m.y, age, 30, vm, ch?.vx ?? 0, ch?.vy ?? 0, targets, {
+          manual: ch?.manual, mode, spreadSpeed: vsp * 0.45, maxSpeed: vsp * 1.6,
+        });
+      } else if (ros && ros.respawn > 0) {
+        // destroyed: it comes back from the enemy main after its respawn time
+        const back = m.end! + ros.respawn * 60;
+        const main = layer.slots.find((sl) => sl.team === enemyTeam(session));
+        if (main && t >= back) addKernel(ctx, vacc, main.x, main.y, t - back, 60, m.count, 0, 0, targets, { mode, spreadSpeed: vsp * 0.45, maxSpeed: vsp * 1.6 });
+      }
+      if (m.dismounts) {
+        // infantry that got out here (or is riding it): treat like a sighting of that many
+        const im = m.dismounts * Math.exp(-age / cfg.infoSeen);
+        markMass += im;
+        addKernel(ctx, acc, m.x, m.y, age, cfg.sigmaSeen * 2, im, 0, 0, targets);
+      }
+      continue;
+    }
     const info = m.type === "seen" ? cfg.infoSeen : m.type === "sound" ? cfg.infoSound : cfg.infoDeath;
     let mass = m.count * Math.exp(-age / info);
     if (ch?.superseded != null && ch.superseded <= t) mass *= 0.25;
     markMass += mass;
     if (m.type === "death") {
-      addKernel(ctx, acc, m.x, m.y, age, 0, mass, ch?.vx ?? 0, ch?.vy ?? 0, targets, [cfg.ringMin, cfg.ringMax]);
+      addKernel(ctx, acc, m.x, m.y, age, 0, mass, ch?.vx ?? 0, ch?.vy ?? 0, targets, { ring: [cfg.ringMin, cfg.ringMax], manual: ch?.manual });
     } else {
       const sigma = m.type === "seen" ? cfg.sigmaSeen : cfg.sigmaSound;
-      addKernel(ctx, acc, m.x, m.y, age, sigma, mass, ch?.vx ?? 0, ch?.vy ?? 0, targets);
+      addKernel(ctx, acc, m.x, m.y, age, sigma, mass, ch?.vx ?? 0, ch?.vy ?? 0, targets, {
+        manual: ch?.manual,
+        spreadSpeed: m.speed === 0 ? cfg.speed * 0.3 : undefined, // holding position
+      });
     }
   }
 
@@ -482,7 +565,7 @@ export function evaluate(ctx: Context, t: number): Field {
     total += acc[c];
     prior[c] = Math.max(0, acc[c] - intel[c]);
   }
-  return { w, h, cell, expected: acc, intel, prior, markMass, total };
+  return { w, h, cell, expected: acc, vehicles: vacc, intel, prior, markMass, total };
 }
 
 export function mergedConfig(s: Session): ModelConfig {

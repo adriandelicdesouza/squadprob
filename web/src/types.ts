@@ -1,4 +1,4 @@
-export type MarkType = "seen" | "sound" | "death" | "rally" | "hab" | "cleared";
+export type MarkType = "seen" | "sound" | "death" | "rally" | "hab" | "cleared" | "vehicle";
 
 export interface Mark {
   id: string;
@@ -10,7 +10,36 @@ export interface Mark {
   group?: string; // manual group; empty = auto-chain
   note?: string;
   r?: number; // radius for cleared areas (m)
-  end?: number; // match seconds when a spawn was destroyed
+  end?: number; // match seconds when a spawn / vehicle was destroyed
+  heading?: number; // radians, 0 = east, +pi/2 = south (screen down); undefined = unknown
+  speed?: number; // m/s when moving along heading; 0 = holding position
+  veh?: string; // vehicle rawType (vehicle marks)
+  vclass?: string; // vehicle class (MBT, IFV, APC, ...)
+  dismounts?: number; // infantry that got out of / are carried by this vehicle
+}
+
+export interface Vehicle {
+  type: string;
+  rawType: string;
+  icon: string;
+  count: number;
+  delay: number; // minutes before first spawn
+  respawn: number; // minutes
+  vehType: string;
+  seats: number;
+  amphibious: boolean;
+  atgm: boolean;
+  tickets: number | null;
+  singleUse: boolean;
+}
+
+export interface Unit {
+  id: string;
+  faction: string;
+  factionName: string;
+  name: string;
+  type: string;
+  vehicles: Vehicle[];
 }
 
 export type SlotState = "neutral" | "ours" | "enemy" | "active";
@@ -28,6 +57,7 @@ export interface Session {
   created: number;
   updated: number;
   config?: Partial<ModelConfig>;
+  enemyUnit?: string;
 }
 
 export interface Point {
@@ -60,6 +90,8 @@ export interface Layer {
   lanes: { name: string; slots: string[] }[];
   protectionZones: { team: number; x: number; y: number; r: number }[];
   border?: [number, number][];
+  units?: Record<string, string[]>;
+  defaultUnits?: Record<string, string>;
 }
 
 export interface VariantMeta {
@@ -107,6 +139,12 @@ export interface ModelConfig {
   slowFactor: number;
   chainTime: number; // auto-chain max gap (s)
   chainSpeed: number; // auto-chain max implied speed (m/s)
+  movingSpeed: number; // infantry speed along a manual heading (m/s)
+  vehInfo: number; // vehicle sighting fades after (s)
+  vehSlopeLimit: number;
+  vehSlowFactor: number;
+  stackRadius: number; // px on screen: clicking this close to a recent same-type mark stacks onto it
+  stackTime: number; // s
 }
 
 export const DEFAULT_CONFIG: ModelConfig = {
@@ -132,7 +170,21 @@ export const DEFAULT_CONFIG: ModelConfig = {
   slowFactor: 0.55,
   chainTime: 180,
   chainSpeed: 4,
+  movingSpeed: 2.5,
+  vehInfo: 240,
+  vehSlopeLimit: 0.6,
+  vehSlowFactor: 0.4,
+  stackRadius: 18,
+  stackTime: 90,
 };
+
+/** Rough movement speeds per vehicle class (m/s): average cross-country pace, not top speed. */
+export const VEH_SPEED: Record<string, number> = {
+  MBT: 9, IFV: 10, APC: 11, MGS: 11, TD: 12, MSV: 10, RSV: 12, SPAA: 11, SPA: 9,
+  MRAP: 13, LTV: 14, ULTV: 15, TRAN: 11, LOGI: 11,
+  UH: 40, AH: 40, BOAT: 10,
+};
+export const VEH_AIR = new Set(["UH", "AH"]);
 
 export const PAINT_RES = 512;
 export const PAINT = { none: 0, water: 1, nogo: 2, slow: 3 } as const;

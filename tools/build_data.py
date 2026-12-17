@@ -209,14 +209,73 @@ def parse_graph(layer, slots):
     return [list(e) for e in sorted(edges)], lanes
 
 
-def team_info(t):
+def team_info(t, tc=None):
     t = t or {}
+    if not t and tc:
+        return {"faction": tc.get("defaultFaction"), "short": tc.get("defaultFaction"), "tickets": tc.get("tickets"),
+                "playerPercent": tc.get("playerPercent", 50)}
     return {
         "faction": t.get("faction"),
         "short": t.get("shortName"),
         "tickets": t.get("tickets"),
         "playerPercent": t.get("playerPercent", 50),
     }
+
+
+def norm_vehicle(x):
+    return {
+        "type": x.get("type"), "rawType": x.get("rawType"), "icon": x.get("icon"),
+        "count": x.get("count", 1), "delay": x.get("delay", 0), "respawn": x.get("respawnTime", 0),
+        "vehType": x.get("vehType") or "?", "seats": (x.get("passengerSeats") or 0) + (x.get("driverSeats") or 0),
+        "amphibious": bool(x.get("isAmphibious")), "atgm": bool(x.get("ATGM")), "tickets": x.get("ticketValue"),
+        "singleUse": bool(x.get("singleUse")),
+    }
+
+
+def merge_vehicles(lst):
+    out = {}
+    for v in lst:
+        k = (v["rawType"], v["delay"], v["respawn"])
+        if k in out:
+            out[k]["count"] += v["count"]
+        else:
+            out[k] = dict(v)
+    return list(out.values())
+
+
+def layer_units(L, all_units):
+    """Return ({1:[unitIds], 2:[...]}, {1: default, 2: default}) and fill all_units."""
+    allowed, defaults = {1: [], 2: []}, {}
+    units = L.get("units")
+    if isinstance(units, dict) and units:
+        for key, lst in units.items():
+            team = 1 if "1" in key else 2
+            for u in lst or []:
+                uid = u.get("unitObjectName")
+                if not uid:
+                    continue
+                all_units.setdefault(uid, {
+                    "id": uid, "faction": u.get("shortName") or u.get("factionID"), "factionName": u.get("factionName"),
+                    "name": u.get("displayName"), "type": u.get("type"),
+                    "vehicles": merge_vehicles([norm_vehicle(x) for x in u.get("vehicles") or []]),
+                })
+                allowed[team].append(uid)
+        tc = L.get("teamConfigs") or {}
+        for t in (1, 2):
+            d = (tc.get(f"team{t}") or {}).get("defaultFactionUnit")
+            if d:
+                defaults[t] = d
+    else:
+        for t in (1, 2):
+            team = L.get(f"team{t}") or {}
+            if team.get("vehicles"):
+                uid = f"{L['rawName']}_team{t}"
+                all_units[uid] = {"id": uid, "faction": team.get("shortName"), "factionName": team.get("faction"),
+                                  "name": team.get("teamSetupName") or "Layer default", "type": "Layer default",
+                                  "vehicles": merge_vehicles([norm_vehicle(x) for x in team["vehicles"]])}
+                allowed[t].append(uid)
+                defaults[t] = uid
+    return allowed, defaults
 
 
 def main():
@@ -310,6 +369,7 @@ def main():
         variants[vid]["layers"].append(L)
 
     index = defaultdict(lambda: {"variants": []})
+    all_units: dict[str, dict] = {}
     for vid, v in variants.items():
         x0, y0, x1, y1 = v["corners"]
         vdir = out / "variants" / vid
@@ -373,8 +433,10 @@ def main():
                 for o in z.get("objects") or []:
                     pzs.append({"team": int(z.get("teamid", 0) or 0), "x": round(o["location_x"] / 100 - x0, 1),
                                 "y": round(o["location_y"] / 100 - y0, 1), "r": round(float(o.get("sphereRadius", 15000)) / 100, 1)})
-            lay = {"rawName": L["rawName"], "name": L["Name"], "gamemode": L["gamemode"], "version": L.get("layerVersion"),
-                   "variant": vid, "team1": team_info(L.get("team1")), "team2": team_info(L.get("team2")),
+            allowed, defaults = layer_units(L, all_units)
+            lay = {"units": allowed, "defaultUnits": defaults, "rawName": L["rawName"], "name": L["Name"], "gamemode": L["gamemode"], "version": L.get("layerVersion"),
+                   "variant": vid, "team1": team_info(L.get("team1"), (L.get("teamConfigs") or {}).get("team1")),
+                   "team2": team_info(L.get("team2"), (L.get("teamConfigs") or {}).get("team2")),
                    "slots": slots, "edges": edges, "lanes": lanes, "protectionZones": pzs,
                    "border": [[round(b["location_x"] / 100 - x0, 1), round(b["location_y"] / 100 - y0, 1)]
                               for b in (L.get("border") or []) if "location_x" in b]}
@@ -390,6 +452,20 @@ def main():
     idx = [{"mapId": v["mapId"], "mapName": v["mapName"], "variants": sorted(v["variants"], key=lambda x: -len(x["layers"]))}
            for k, v in sorted(index.items(), key=lambda kv: kv[1]["mapName"])]
     (out / "index.json").write_text(json.dumps(idx, indent=1))
+    # fill stats missing from wiki rosters (seats, tickets, amphibious) from SquadCalc rosters
+    known = {}
+    for u in all_units.values():
+        for v in u["vehicles"]:
+            if v["seats"]:
+                known.setdefault(v["rawType"], v)
+    for u in all_units.values():
+        for v in u["vehicles"]:
+            k = known.get(v["rawType"])
+            if k and not v["seats"]:
+                for f in ("seats", "tickets", "amphibious", "atgm"):
+                    v[f] = k[f]
+    (out / "units.json").write_text(json.dumps(all_units))
+    print(f"units={len(all_units)}")
     print(f"maps={len(idx)} variants={len(variants)}")
 
 

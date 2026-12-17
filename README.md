@@ -12,8 +12,11 @@ See [SPEC.md](SPEC.md).
 - `deploy/` – homeserver user service and data build script
 
 ## Keys
-S seen · H sound · D death · R rally · B HAB · C cleared · P paint · Esc select · 1–9 headcount of the selected mark ·
-Del delete · M display mode · G grid · T terrain cost · L live · Space play · ←/→ scrub (Shift ×4)
+S seen · H sound · D death · V vehicle · R rally · B HAB · C cleared · P paint · Esc select · U enemy vehicle roster · X vehicle heat ·
+1–9 / + / − count of the selected mark · Del delete · M display mode · G grid · T terrain cost · L live · Space play · ←/→ scrub (Shift ×4)
+
+Mouse: drag while placing a mark to give it a direction · Shift+drag an existing mark to re-aim it · click near a recent
+same-type mark (or on it) to stack · Alt+click for a separate mark · right-drag pans in every tool.
 
 ## Run locally
 ```
