@@ -12,6 +12,7 @@ export interface Grid {
   speedV: Float32Array; // ground vehicles (no water)
   speedA: Float32Array; // amphibious vehicles
   speedAir: Float32Array; // aircraft: anywhere on the map
+  water: Uint8Array; // 1 where the cell is water (FOBs can't go there)
   version: number;
 }
 
@@ -20,7 +21,7 @@ export function makeGrid(meta: VariantMeta): Grid {
   const w = Math.ceil(meta.width / cell);
   const h = Math.ceil(meta.height / cell);
   const n = w * h;
-  return { w, h, cell, speedF: new Float32Array(n).fill(1), speedV: new Float32Array(n).fill(1), speedA: new Float32Array(n).fill(1), speedAir: new Float32Array(n).fill(1), version: 0 };
+  return { w, h, cell, speedF: new Float32Array(n).fill(1), speedV: new Float32Array(n).fill(1), speedA: new Float32Array(n).fill(1), speedAir: new Float32Array(n).fill(1), water: new Uint8Array(n), version: 0 };
 }
 
 function pointInPoly(x: number, y: number, poly: [number, number][]) {
@@ -69,6 +70,7 @@ export function updateTerrain(
       const pv = Math.min(PAINT_RES - 1, Math.floor((y / meta.height) * PAINT_RES));
       const p = paint[pv * PAINT_RES + pu];
       let fa = fv;
+      g.water[j * w + i] = p === PAINT.water || p === PAINT.nogo ? 1 : 0;
       if (p === PAINT.water) {
         f *= cfg.waterFactor;
         fv = 0;
@@ -293,7 +295,16 @@ export interface Context {
 }
 
 /** Where enemy FOBs/HABs probably are: 150–400 m behind the objectives they attack or defend, plus past HABs. */
-export function fobField(grid: Grid, layer: Layer, session: Session, targets: { x: number; y: number; w: number }[], habs: [number, number][], hw: number): Float32Array {
+export function fobField(
+  grid: Grid,
+  layer: Layer,
+  session: Session,
+  targets: { x: number; y: number; w: number }[],
+  habs: [number, number][],
+  hw: number,
+  exclusion = 400,
+  t = Infinity,
+): Float32Array {
   const { w, h, cell, speedF } = grid;
   const out = new Float32Array(w * h);
   const main = layer.slots.find((s) => s.team === enemyTeam(session));
@@ -331,11 +342,34 @@ export function fobField(grid: Grid, layer: Layer, session: Session, targets: { 
         }
     }
   }
+  // exclusions: no FOBs in water or no-go terrain, inside either main's protection zone, or within
+  // the map's FOB-to-FOB distance of an enemy HAB already marked this match (the marked one stays)
+  const known = session.marks.filter((m) => m.type === "hab" && m.t <= t);
+  const zones = layer.protectionZones ?? [];
   let mx = 0;
-  for (let c = 0; c < out.length; c++) {
-    if (speedF[c] <= 0) out[c] = 0;
-    mx = Math.max(mx, out[c]);
-  }
+  for (let j = 0; j < h; j++)
+    for (let i = 0; i < w; i++) {
+      const c = j * w + i;
+      if (!out[c]) continue;
+      if (speedF[c] <= 0 || grid.water[c]) {
+        out[c] = 0;
+        continue;
+      }
+      const x = (i + 0.5) * cell;
+      const y = (j + 0.5) * cell;
+      if (zones.some((z) => Math.hypot(x - z.x, y - z.y) < z.r + 25)) {
+        out[c] = 0;
+        continue;
+      }
+      for (const m of known) {
+        const d = Math.hypot(x - m.x, y - m.y);
+        if (d > 40 && d < exclusion) {
+          out[c] = 0;
+          break;
+        }
+      }
+      mx = Math.max(mx, out[c]);
+    }
   if (mx > 0) for (let c = 0; c < out.length; c++) out[c] /= mx;
   return out;
 }

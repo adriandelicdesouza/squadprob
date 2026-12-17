@@ -106,6 +106,7 @@ export interface VariantMeta {
   height: number;
   image: { file: string; source: string } | null;
   heightmap: { file: string; w: number; h: number; source: string } | null;
+  fobExclusion?: number; // min distance between two FOBs of one team (m)
 }
 
 export interface IndexEntry {

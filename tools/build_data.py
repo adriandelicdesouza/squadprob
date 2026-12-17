@@ -314,11 +314,14 @@ def main():
     # heightmap sources
     hsources = []  # (priority, name_slug, corners, zscale, path, label)
     isources = []  # (name_slug, corners, path)
+    fob_excl = {}  # name_slug -> FOB-to-FOB exclusion radius (m), from SquadCalc maps.js
     if args.squadcalc_maps and scdir:
         for m in load_js_array(Path(args.squadcalc_maps), "MAPS"):
             if "MODS" in m["mapURL"]:
                 continue
             base = m["mapURL"].strip("/").split("/")[-1]
+            if m.get("radiusExclusion"):
+                fob_excl[slug(m["name"])] = m["radiusExclusion"]
             c0, c1 = m["SDK_data"]["minimap"]["corner0"], m["SDK_data"]["minimap"]["corner1"]
             cc = (min(c0[0], c1[0]), min(c0[1], c1[1]), max(c0[0], c1[0]), max(c0[1], c1[1]))
             p = scdir / "heightmaps" / base / "heightmap.png"
@@ -421,7 +424,8 @@ def main():
 
         meta = {"id": vid, "mapId": v["mapId"], "mapName": v["mapName"], "minimapTexture": v["minimapTexture"],
                 "width": round(x1 - x0, 1), "height": round(y1 - y0, 1), "worldCorners": v["corners"],
-                "image": image, "heightmap": height}
+                "image": image, "heightmap": height,
+                "fobExclusion": next((r for n, r in fob_excl.items() if any(n[:5] == q[:5] for q in ms)), 400)}
         (vdir / "meta.json").write_text(json.dumps(meta, indent=1))
 
         lay_index = []

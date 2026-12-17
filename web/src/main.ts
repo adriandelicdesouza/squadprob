@@ -232,7 +232,7 @@ function computeAndDraw() {
   for (const m of session.marks) if (m.veh && !vm.has(m.veh)) { const v = vehLookup(m.veh); if (v) vm.set(m.veh, v); }
   laneInfo = inferLanes(layer, session, history);
   const targets = laneInfo.attractors.map((a) => ({ x: a.x, y: a.y, w: a.role === "attack" ? a.w : 0.6 * a.w }));
-  fob = fobField(grid, layer, session, targets, history.habs, cfg().historyWeight);
+  fob = fobField(grid, layer, session, targets, history.habs, cfg().historyWeight, meta?.fobExclusion ?? 400, currentT());
   if (flagsDirty) drawFlags();
   const ctx: Context = { grid, layer, session, cfg: cfg(), vehicles: vm, targets, history, fob };
   const t0 = performance.now();
