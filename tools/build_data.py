@@ -285,7 +285,7 @@ def main():
     # group layers into variants by (mapId, minimap, corners)
     variants: dict[str, dict] = {}
     by_map = defaultdict(list)
-    for L in layers:
+    for L in sorted(layers, key=lambda L: 0 if L.get("minimapTexture") else 1):
         if L["mapId"].lower().startswith("tutorial"):
             continue
         if only and L["mapId"] not in only:
@@ -295,16 +295,17 @@ def main():
             continue
         vid = None
         for k, v in variants.items():
-            if v["mapId"] == L["mapId"] and v["minimapTexture"] == L["minimapTexture"] and approx_same(v["corners"], c):
+            tex = L.get("minimapTexture")
+            if v["mapId"] == L["mapId"] and (not tex or v["minimapTexture"] == tex) and approx_same(v["corners"], c):
                 vid = k
                 break
         if vid is None:
-            vid = slug(L["mapId"] + "_" + L["minimapTexture"])
+            vid = slug(L["mapId"] + "_" + (L.get("minimapTexture") or "main"))
             n = 2
             while vid in variants:
-                vid = slug(L["mapId"] + "_" + L["minimapTexture"]) + str(n)
+                vid = slug(L["mapId"] + "_" + (L.get("minimapTexture") or "main")) + str(n)
                 n += 1
-            variants[vid] = {"id": vid, "mapId": L["mapId"], "mapName": L["mapName"], "minimapTexture": L["minimapTexture"],
+            variants[vid] = {"id": vid, "mapId": L["mapId"], "mapName": L["mapName"], "minimapTexture": L.get("minimapTexture") or L["mapId"],
                              "corners": c, "layers": []}
         variants[vid]["layers"].append(L)
 
