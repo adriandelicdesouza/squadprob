@@ -292,6 +292,41 @@ export interface Context {
   targets?: { x: number; y: number; w: number }[]; // enemy objectives from lane inference
   history?: import("./lanes").History;
   fob?: Float32Array; // FOB likelihood 0..1 per cell
+  route?: { pts: [number, number][]; w: number }[]; // likely cap routes (polylines through the flags), weight = P(lane)
+  corridor?: Float32Array; // filled by evaluate: 1 on the route, (1 - routeK) far from it
+}
+
+let corridorCache: { key: string; f: Float32Array } | null = null;
+/** Multiplier per cell: infantry mostly moves along the cap route between flags. */
+export function routeCorridor(g: Grid, route: { pts: [number, number][]; w: number }[], k: number, sigma: number): Float32Array | undefined {
+  if (!route.length || k <= 0) return undefined;
+  const key = `${g.w}x${g.h}:${k}:${sigma}:${JSON.stringify(route)}`;
+  if (corridorCache?.key === key) return corridorCache.f;
+  const { w, h, cell } = g;
+  const f = new Float32Array(w * h);
+  const wmax = Math.max(...route.map((r) => r.w)) || 1;
+  const segs: [number, number, number, number, number][] = [];
+  for (const r of route) for (let i = 1; i < r.pts.length; i++) segs.push([r.pts[i - 1][0], r.pts[i - 1][1], r.pts[i][0], r.pts[i][1], r.w / wmax]);
+  const inv = 1 / (2 * sigma * sigma);
+  for (let j = 0; j < h; j++)
+    for (let i = 0; i < w; i++) {
+      const x = (i + 0.5) * cell;
+      const y = (j + 0.5) * cell;
+      let best = 0;
+      for (const [ax, ay, bx, by, sw] of segs) {
+        const dx = bx - ax;
+        const dy = by - ay;
+        const L2 = dx * dx + dy * dy || 1;
+        const u = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / L2));
+        const ex = ax + u * dx - x;
+        const ey = ay + u * dy - y;
+        const v = sw * Math.exp(-(ex * ex + ey * ey) * inv);
+        if (v > best) best = v;
+      }
+      f[j * w + i] = 1 - k + k * best;
+    }
+  corridorCache = { key, f };
+  return f;
 }
 
 /** Where enemy FOBs/HABs probably are: 150–400 m behind the objectives they attack or defend, plus past HABs. */
@@ -304,6 +339,7 @@ export function fobField(
   hw: number,
   exclusion = 400,
   t = Infinity,
+  cfg: { fobBuildRadius: number } = { fobBuildRadius: 150 },
 ): Float32Array {
   const { w, h, cell, speedF } = grid;
   const out = new Float32Array(w * h);
@@ -342,9 +378,54 @@ export function fobField(
         }
     }
   }
-  // exclusions: no FOBs in water or no-go terrain, inside either main's protection zone, or within
-  // the map's FOB-to-FOB distance of an enemy HAB already marked this match (the marked one stays)
-  const known = session.marks.filter((m) => m.type === "hab" && m.t <= t);
+  // Emplacements and HABs must sit within the build radius of their FOB radio, so each cluster of
+  // them (one FOB) narrows the radio to where those build circles overlap. A radio you've marked
+  // near a cluster settles it.
+  const br = Math.max(50, cfg.fobBuildRadius);
+  const cur = session.marks.filter((m) => m.t <= t && (m.end == null || m.end > t));
+  const radios = cur.filter((m) => m.type === "radio");
+  const anchors = cur.filter((m) => (m.type === "emplacement" || m.type === "hab") && !radios.some((r) => Math.hypot(r.x - m.x, r.y - m.y) <= br * 1.1));
+  const clusters: Mark[][] = [];
+  for (const a of anchors) {
+    const near = clusters.filter((cl) => cl.some((b) => Math.hypot(a.x - b.x, a.y - b.y) <= 2 * br));
+    const merged = near.flat().concat(a);
+    for (const cl of near) clusters.splice(clusters.indexOf(cl), 1);
+    clusters.push(merged);
+  }
+  if (clusters.length) {
+    let pm = 0;
+    for (let c = 0; c < out.length; c++) pm = Math.max(pm, out[c]);
+    const floor = 0.15 * (pm || 1);
+    const narrowed = new Float32Array(w * h);
+    for (const cl of clusters) {
+      const cx = cl.reduce((a, m) => a + m.x, 0) / cl.length;
+      const cy = cl.reduce((a, m) => a + m.y, 0) / cl.length;
+      const R = br + 60;
+      for (let j = Math.max(0, Math.floor((cy - R * 2) / cell)); j <= Math.min(h - 1, Math.ceil((cy + R * 2) / cell)); j++)
+        for (let i = Math.max(0, Math.floor((cx - R * 2) / cell)); i <= Math.min(w - 1, Math.ceil((cx + R * 2) / cell)); i++) {
+          const x = (i + 0.5) * cell;
+          const y = (j + 0.5) * cell;
+          let v = 1;
+          for (const m of cl) {
+            const d = Math.hypot(x - m.x, y - m.y);
+            if (d > br) v *= Math.exp(-(((d - br) / 20) ** 2));
+            if (v < 1e-3) break;
+          }
+          if (v < 1e-3) continue;
+          const c = j * w + i;
+          narrowed[c] = Math.max(narrowed[c], v * (out[c] + floor));
+        }
+    }
+    // a known FOB outweighs the generic guess elsewhere
+    let nm = 0;
+    for (let c = 0; c < narrowed.length; c++) nm = Math.max(nm, narrowed[c]);
+    if (nm > 0) for (let c = 0; c < out.length; c++) out[c] = 0.25 * out[c] + (narrowed[c] / nm) * (pm || 1);
+  }
+
+  // exclusions: no FOBs in water or no-go terrain, inside either main's protection zone, or too
+  // close to a FOB already known this match. Around a marked radio: nothing else within the
+  // FOB-to-FOB radius. Around a HAB (its radio is within the build radius of it): no other radio
+  // between the build radius and the exclusion radius minus the build radius.
   const zones = layer.protectionZones ?? [];
   let mx = 0;
   for (let j = 0; j < h; j++)
@@ -361,12 +442,20 @@ export function fobField(
         out[c] = 0;
         continue;
       }
-      for (const m of known) {
+      let ex = false;
+      for (const m of radios) {
         const d = Math.hypot(x - m.x, y - m.y);
-        if (d > 40 && d < exclusion) {
-          out[c] = 0;
-          break;
+        if (d > 30 && d < exclusion) ex = true;
+      }
+      if (!ex)
+        for (const m of cur) {
+          if (m.type !== "hab") continue;
+          const d = Math.hypot(x - m.x, y - m.y);
+          if (d > br && d < exclusion - br) ex = true;
         }
+      if (ex) {
+        out[c] = 0;
+        continue;
       }
       mx = Math.max(mx, out[c]);
     }
@@ -503,6 +592,7 @@ function addKernel(
   const j0 = Math.max(0, Math.floor((y - reach) / cell));
   const j1 = Math.min(h - 1, Math.ceil((y + reach) / cell));
   const inv2R2 = 1 / (2 * R * R);
+  const corr = mode === "inf" ? ctx.corridor : undefined;
   const tmpIdx: number[] = [];
   const tmpVal: number[] = [];
   let sum = 0;
@@ -523,6 +613,8 @@ function addKernel(
         if (kH) v *= Math.exp(kH * ((px * ux + py * uy) / dl - 1));
         if (kO) v *= Math.exp(kO * ((px * ox + py * oy) / dl - 1));
       }
+      // keep to the cap route unless you've told it where this group is going
+      if (corr && !manual) v *= corr[c];
       if (v < 1e-5) continue;
       tmpIdx.push(c);
       tmpVal.push(v);
@@ -540,6 +632,7 @@ function addKernel(
 export function evaluate(ctx: Context, t: number): Field {
   const { grid, layer, session, cfg } = ctx;
   const { w, h, cell, speedF } = grid;
+  ctx.corridor = ctx.route ? routeCorridor(grid, ctx.route, Math.min(1, Math.max(0, cfg.routeK)), Math.max(30, cfg.routeSigma)) : undefined;
   const acc = new Float32Array(w * h);
   const vacc = new Float32Array(w * h);
   const marks = session.marks.filter((m) => m.t <= t);
@@ -549,7 +642,7 @@ export function evaluate(ctx: Context, t: number): Field {
 
   for (const m of marks) {
     const age = t - m.t;
-    if (m.type === "cleared") continue;
+    if (m.type === "cleared" || m.type === "emplacement" || m.type === "radio") continue;
     if (m.type === "rally" || m.type === "hab") {
       const weight = m.type === "hab" ? cfg.habWeight : cfg.rallyWeight;
       const tEnd = m.end != null && m.end <= t ? m.end : t;
@@ -640,6 +733,7 @@ export function evaluate(ctx: Context, t: number): Field {
           v += tg.w * Math.exp(-(d * d) / (2 * 250 * 250));
         }
         if (ctx.fob) v += 0.3 * ctx.fob[c];
+        if (ctx.corridor) v *= ctx.corridor[c];
         bg[c] = v;
         sum += v;
       }

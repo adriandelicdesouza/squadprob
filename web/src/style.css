@@ -10,6 +10,8 @@
   --death: #b14cf0;
   --rally: #3fb950;
   --hab: #1f9d55;
+  --emp: #9c7a3c;
+  --radio: #3ce66e;
   --cleared: #4aa3ff;
   --vehicle: #22b8f0;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -116,3 +118,6 @@ table.roster td { border-bottom: 1px solid #2a2f37; padding: 6px 4px; vertical-a
 @keyframes nextpulse { 0%,100% { box-shadow: 0 0 0 2px #fff, 0 0 6px #fff; } 50% { box-shadow: 0 0 0 5px rgba(255,255,255,0.5), 0 0 14px #fff; } }
 .stepkey { display: flex; gap: 3px; margin: 6px 0; }
 .stepkey span { flex: 1; text-align: center; font-size: 11px; font-weight: 700; border-radius: 4px; padding: 2px 0; color: white; text-shadow: 0 0 2px #000; }
+
+.dot.emplacement { background: var(--emp); border-radius: 2px; transform: rotate(45deg); } .dot.radio { background: var(--radio); border-radius: 50%; box-shadow: 0 0 0 2px #111 inset; }
+.mk.emplacement { background: var(--emp); border-radius: 3px; } .mk.radio { background: #145c2c; border: 2px solid var(--radio); border-radius: 4px; font-size: 8px; }

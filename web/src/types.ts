@@ -1,4 +1,4 @@
-export type MarkType = "seen" | "sound" | "death" | "rally" | "hab" | "cleared" | "vehicle";
+export type MarkType = "seen" | "sound" | "death" | "rally" | "hab" | "cleared" | "vehicle" | "emplacement" | "radio";
 
 export interface Mark {
   id: string;
@@ -135,6 +135,7 @@ export interface ModelConfig {
   headingK: number;
   objectiveK: number;
   habWeight: number;
+  fobBuildRadius: number; // deployables and HABs must be within this of a FOB radio (m)
   rallyWeight: number;
   mainWeight: number;
   spawnHorizon: number; // seconds of emission history kept
@@ -152,6 +153,8 @@ export interface ModelConfig {
   stackRadius: number; // px on screen: clicking this close to a recent same-type mark stacks onto it
   stackTime: number; // s
   historyWeight: number; // how much past matches shape the background prior (0..1)
+  routeK: number; // how strongly infantry keeps to the likely cap route (0 = ignore, 1 = only along it)
+  routeSigma: number; // half-width of the route corridor (m)
 }
 
 export const DEFAULT_CONFIG: ModelConfig = {
@@ -167,6 +170,7 @@ export const DEFAULT_CONFIG: ModelConfig = {
   headingK: 1.5,
   objectiveK: 1.0,
   habWeight: 4,
+  fobBuildRadius: 150,
   rallyWeight: 2,
   mainWeight: 3,
   spawnHorizon: 300,
@@ -184,6 +188,8 @@ export const DEFAULT_CONFIG: ModelConfig = {
   stackRadius: 18,
   stackTime: 90,
   historyWeight: 0.5,
+  routeK: 0.6,
+  routeSigma: 140,
 };
 
 /** Rough movement speeds per vehicle class (m/s): average cross-country pace, not top speed. */
