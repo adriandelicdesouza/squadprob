@@ -17,6 +17,8 @@ export interface Mark {
   vclass?: string; // vehicle class (MBT, IFV, APC, ...)
   dismounts?: number; // infantry that got out of / are carried by this vehicle
   kind?: "squad" | "fob" | "emplacement"; // friendly marks: what of ours is here
+  cover?: "hidden" | "blown"; // friendly marks: does the enemy know this position (unset = undiscovered)
+  since?: number; // friendly marks: match time the position was last moved (staleness counts from here)
 }
 
 export interface Vehicle {
@@ -157,7 +159,8 @@ export interface ModelConfig {
   visField: number; // how far you can see/clear around you in open ground (m)
   visForest: number; // ... in forest
   visUrban: number; // ... in built-up areas
-  threatLimit: number; // expected enemies near a friendly position that make it unsafe
+  threatLimit: number;
+  staleTau: number; // seconds until an undiscovered friendly position is probably found // expected enemies near a friendly position that make it unsafe
   routeK: number; // how strongly infantry keeps to the likely cap route (0 = ignore, 1 = only along it)
   routeSigma: number; // half-width of the route corridor (m)
 }
@@ -197,6 +200,7 @@ export const DEFAULT_CONFIG: ModelConfig = {
   visForest: 50,
   visUrban: 40,
   threatLimit: 1,
+  staleTau: 300,
   routeK: 0.6,
   routeSigma: 140,
 };

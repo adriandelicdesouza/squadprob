@@ -136,6 +136,7 @@ table.roster td { border-bottom: 1px solid #2a2f37; padding: 6px 4px; vertical-a
 
 .dot.friendly { background: #2f81f7; border-radius: 50%; box-shadow: 0 0 0 2px #fff inset; }
 .mk.friendly { background: #1d4f9c; border-color: #8cc0ff; border-radius: 6px; }
+.mk.friendly.blown { border-color: #ff5a5a; box-shadow: 0 0 0 2px rgba(255,90,90,.55); }
 body.linking #map { cursor: alias; }
 body.linking .mk { cursor: alias; }
 .mk .safe { position: absolute; bottom: -12px; left: 50%; transform: translateX(-50%); font-size: 9px; font-weight: 700; padding: 0 4px; border-radius: 6px; white-space: nowrap; border: 1px solid #000; }

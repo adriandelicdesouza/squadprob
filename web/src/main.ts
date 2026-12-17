@@ -1,7 +1,7 @@
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import "./style.css";
-import { Context, evaluate, Field, geodesic, Grid, makeGrid, mergedConfig, updateTerrain, computeChains, threatAround } from "./model";
+import { Context, evaluate, Field, geodesic, Grid, makeGrid, mergedConfig, updateTerrain, computeChains, threatAround, exposure } from "./model";
 import type { Unit, Vehicle } from "./types";
 import { combinePaint, COVER, detectCover, detectWater } from "./water";
 import { closeRadial, openRadial, radialJustClosed, radialOpen, RLevel } from "./radial";
@@ -712,7 +712,9 @@ async function runSafety(t0: number, fr: Mark[]) {
       if (!pending.has(m.id)) continue;
       const r = visAt(m.x, m.y);
       const inner = (m.kind ?? "squad") === "squad" ? r : 0;
-      if (threatAround(f, m.x, m.y, inner, inner + 150) >= cfg().threatLimit) {
+      // an enemy that knows where you are comes with purpose: fewer of them make it unsafe
+      const limit = cfg().threatLimit * (1 - 0.25 * exposure(m, t0 + dt, cfg().staleTau));
+      if (threatAround(f, m.x, m.y, inner, inner + 150) >= limit) {
         res.set(m.id, dt);
         pending.delete(m.id);
       }
@@ -728,6 +730,12 @@ function safetyBadge(s: number | null) {
   const cls = s == null ? "ok" : s <= 30 ? "bad" : s <= 180 ? "warn" : "ok";
   const txt = s == null ? "10m+" : s === 0 ? "!" : s < 60 ? `${s}s` : `${Math.round(s / 60)}m`;
   return `<span class="safe ${cls}">${txt}</span>`;
+}
+function staleText(m: Mark) {
+  if (m.cover === "blown") return "Position blown: enemies are drawn to it.";
+  const age = Math.max(0, Math.floor(currentT()) - (m.since ?? m.t));
+  const e = exposure(m, Math.floor(currentT()), cfg().staleTau);
+  return `Undiscovered, held ${age < 60 ? age + " s" : Math.round(age / 60) + " min"} (≈${Math.round(e * 100)}% chance it's been found). Moving it resets this.`;
 }
 function safetyText(s: number | null) {
   if (s == null) return "Safe for 10+ minutes on current intel.";
@@ -853,7 +861,7 @@ function drawMarks() {
     const safeBadge = m.type === "friendly" && !dead && safety.has(m.id) ? safetyBadge(safety.get(m.id)!) : "";
     const mk = L.marker(ll(m.x, m.y), {
       draggable: true,
-      icon: L.divIcon({ className: "", html: `<div class="mk ${m.type}${dead ? " dead" : ""}${selected === m.id ? " sel" : ""}">${label}${badge}${safeBadge}</div>`, iconSize: m.type === "vehicle" ? [34, 22] : [22, 22], iconAnchor: m.type === "vehicle" ? [17, 11] : [11, 11] }),
+      icon: L.divIcon({ className: "", html: `<div class="mk ${m.type}${m.type === "friendly" && m.cover === "blown" ? " blown" : ""}${dead ? " dead" : ""}${selected === m.id ? " sel" : ""}">${label}${badge}${safeBadge}</div>`, iconSize: m.type === "vehicle" ? [34, 22] : [22, 22], iconAnchor: m.type === "vehicle" ? [17, 11] : [11, 11] }),
       title: `${m.type}${m.veh ? " " + (vehLookup(m.veh)?.type ?? m.veh) : ""} @ ${fmt(m.t)}${m.count > 1 ? " ×" + m.count : ""}${m.note ? " · " + m.note : ""}`,
     });
     mk.on("click", (e) => {
@@ -884,6 +892,11 @@ function drawMarks() {
       const p = xy(mk.getLatLng());
       m.x = p.x;
       m.y = p.y;
+      if (m.type === "friendly") {
+        // a friendly that moved is a fresh, unknown position again
+        m.since = Math.floor(currentT());
+        m.cover = undefined;
+      }
       save();
       refresh();
     });
@@ -1021,6 +1034,7 @@ function select(id: string | null) {
       ${m.heading != null && m.speed !== 0 ? `<label>Speed m/s <input id="mSpd" type="range" min="0.5" max="${isVeh ? 25 : 6}" step="0.5" value="${m.speed ?? defSpeed}"><span>${(m.speed ?? defSpeed).toFixed(1)}</span></label>` : ""}
       <p class="muted">Tip: drag while placing a mark to set its direction. Shift+drag an existing mark sets it too.</p>` : ""}
     ${isSpawn || isVeh || isFobBit || m.type === "friendly" ? `<label>${m.type === "friendly" ? "Left at" : "Destroyed at"} <input id="mEnd" value="${m.end != null ? fmt(m.end) : ""}" placeholder="${m.type === "friendly" ? "still here" : "still up"}" size="6"></label><div class="row"><button id="mKill">${m.type === "friendly" ? "Left now" : "Destroyed now"}</button></div>` : ""}
+    ${m.type === "friendly" ? `<div class="muted" style="margin-top:8px">Cover</div><div class="row"><button id="mHidden" class="${m.cover !== "blown" ? "primary" : ""}">Undiscovered</button><button id="mBlown" class="${m.cover === "blown" ? "primary" : ""}">Blown</button></div><p class="muted">${staleText(m)}</p>` : ""}
     ${m.type === "friendly" ? `<p class="muted">${safety.has(m.id) ? safetyText(safety.get(m.id)!) : "Working out how long this stays safe…"}</p>` : ""}
     ${isVeh && m.end != null && vinfo ? `<div class="muted">Back at enemy main ≈ ${fmt(m.end + vinfo.respawn * 60)}</div>` : ""}
     ${mover ? `<div class="row"><button id="mLink" title="Then click another mark of the same squad (K)">🔗 Link to…</button>${m.group ? `<button id="mUnlink">Unlink</button>` : ""}</div>
@@ -1097,6 +1111,17 @@ function select(id: string | null) {
   on("mEnd", "change", (e) => {
     const v = val(e).trim();
     m.end = v ? (parseClock(v) ?? undefined) : undefined;
+    commit();
+    select(m.id);
+  });
+  on("mHidden", "click", () => {
+    m.cover = undefined;
+    m.since = Math.floor(currentT()); // marking it undiscovered again restarts the clock
+    commit();
+    select(m.id);
+  });
+  on("mBlown", "click", () => {
+    m.cover = "blown";
     commit();
     select(m.id);
   });
@@ -1240,6 +1265,7 @@ function settingsPanel() {
     ["visForest", "Sight radius, forest m", 15, 200, 5],
     ["visUrban", "Sight radius, urban m", 15, 200, 5],
     ["threatLimit", "Unsafe at enemies nearby", 0.3, 5, 0.1],
+    ["staleTau", "Hidden position found after (s)", 60, 900, 30],
     ["movingSpeed", "Infantry speed on a heading m/s", 0.5, 6, 0.5],
     ["vehInfo", "Vehicle sighting fades after s", 30, 900, 15],
     ["stackRadius", "Stack radius px", 0, 60, 2],

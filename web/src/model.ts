@@ -653,7 +653,9 @@ export function evaluate(ctx: Context, t: number): Field {
     .map((m) => {
       const base = m.kind && m.kind !== "squad" ? 0.5 : 0.7 * Math.min(1, (m.count + 1) / 5);
       const fade = m.end != null && m.end <= t ? Math.exp(-(t - m.end) / 120) : 1;
-      return { x: m.x, y: m.y, w: base * fade };
+      // a blown position pulls enemies in hard; a hidden one pulls more the longer it sits still
+      const e = exposure(m, t, cfg.staleTau);
+      return { x: m.x, y: m.y, w: base * fade * (0.3 + 0.9 * e) };
     })
     .filter((c) => c.w > 0.05);
   const targets = [...(ctx.targets ?? attractors(layer, session.slotStates, session.myTeam)), ...contacts];
@@ -824,6 +826,13 @@ export function mergedConfig(s: Session): ModelConfig {
 }
 
 /** Expected enemies in the ring r0..r1 around a spot: how much is closing in on a position. */
+/** 0..1, how likely the enemy knows where this friendly position is: 1 when blown, growing with staleness otherwise. */
+export function exposure(m: Mark, t: number, staleTau: number): number {
+  if (m.cover === "blown") return 1;
+  const age = Math.max(0, t - (m.since ?? m.t));
+  return 1 - Math.exp(-age / Math.max(1, staleTau));
+}
+
 const priorFloor = new WeakMap<Field, number>();
 
 export function threatAround(f: Field, x: number, y: number, r0: number, r1: number): number {
