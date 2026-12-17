@@ -58,6 +58,10 @@ export interface Session {
   updated: number;
   config?: Partial<ModelConfig>;
   enemyUnit?: string;
+  slotPoint?: Record<string, string>; // slotId -> confirmed live point name
+  pointExcluded?: Record<string, string[]>; // slotId -> point names known NOT to be live
+  slotExcluded?: Record<string, boolean>; // derived: every point of the slot excluded
+  summary?: { lane?: string; points: Record<string, string> }; // fed to the history baseline
 }
 
 export interface Point {
@@ -145,6 +149,7 @@ export interface ModelConfig {
   vehSlowFactor: number;
   stackRadius: number; // px on screen: clicking this close to a recent same-type mark stacks onto it
   stackTime: number; // s
+  historyWeight: number; // how much past matches shape the background prior (0..1)
 }
 
 export const DEFAULT_CONFIG: ModelConfig = {
@@ -176,6 +181,7 @@ export const DEFAULT_CONFIG: ModelConfig = {
   vehSlowFactor: 0.4,
   stackRadius: 18,
   stackTime: 90,
+  historyWeight: 0.5,
 };
 
 /** Rough movement speeds per vehicle class (m/s): average cross-country pace, not top speed. */

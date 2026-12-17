@@ -287,6 +287,57 @@ export interface Context {
   session: Session;
   cfg: ModelConfig;
   vehicles?: Map<string, import("./types").Vehicle>; // rawType -> roster entry of the enemy unit
+  targets?: { x: number; y: number; w: number }[]; // enemy objectives from lane inference
+  history?: import("./lanes").History;
+  fob?: Float32Array; // FOB likelihood 0..1 per cell
+}
+
+/** Where enemy FOBs/HABs probably are: 150–400 m behind the objectives they attack or defend, plus past HABs. */
+export function fobField(grid: Grid, layer: Layer, session: Session, targets: { x: number; y: number; w: number }[], habs: [number, number][], hw: number): Float32Array {
+  const { w, h, cell, speedF } = grid;
+  const out = new Float32Array(w * h);
+  const main = layer.slots.find((s) => s.team === enemyTeam(session));
+  for (const tg of targets) {
+    let dx = 0;
+    let dy = 0;
+    if (main) {
+      const d = Math.hypot(main.x - tg.x, main.y - tg.y) || 1;
+      dx = (main.x - tg.x) / d;
+      dy = (main.y - tg.y) / d;
+    }
+    const R = 450;
+    const i0 = Math.max(0, Math.floor((tg.x - R) / cell));
+    const i1 = Math.min(w - 1, Math.ceil((tg.x + R) / cell));
+    const j0 = Math.max(0, Math.floor((tg.y - R) / cell));
+    const j1 = Math.min(h - 1, Math.ceil((tg.y + R) / cell));
+    for (let j = j0; j <= j1; j++)
+      for (let i = i0; i <= i1; i++) {
+        const px = (i + 0.5) * cell - tg.x;
+        const py = (j + 0.5) * cell - tg.y;
+        const d = Math.hypot(px, py);
+        if (d > R) continue;
+        const side = main && d > 1 ? 0.55 + 0.45 * ((px * dx + py * dy) / d) : 1;
+        out[j * w + i] += tg.w * Math.exp(-((d - 260) ** 2) / (2 * 110 * 110)) * side;
+      }
+  }
+  if (habs.length && hw > 0) {
+    const k = (hw * Math.max(...targets.map((t) => t.w), 0.5)) / Math.sqrt(habs.length);
+    for (const [x, y] of habs) {
+      const R = 200;
+      for (let j = Math.max(0, Math.floor((y - R) / cell)); j <= Math.min(h - 1, Math.ceil((y + R) / cell)); j++)
+        for (let i = Math.max(0, Math.floor((x - R) / cell)); i <= Math.min(w - 1, Math.ceil((x + R) / cell)); i++) {
+          const d = Math.hypot((i + 0.5) * cell - x, (j + 0.5) * cell - y);
+          out[j * w + i] += k * Math.exp(-(d * d) / (2 * 70 * 70));
+        }
+    }
+  }
+  let mx = 0;
+  for (let c = 0; c < out.length; c++) {
+    if (speedF[c] <= 0) out[c] = 0;
+    mx = Math.max(mx, out[c]);
+  }
+  if (mx > 0) for (let c = 0; c < out.length; c++) out[c] /= mx;
+  return out;
 }
 
 export function vehicleMobility(vclass: string | undefined, amphibious: boolean): Mobility {
@@ -435,7 +486,7 @@ export function evaluate(ctx: Context, t: number): Field {
   const vacc = new Float32Array(w * h);
   const marks = session.marks.filter((m) => m.t <= t);
   const chains = computeChains(marks, cfg);
-  const targets = attractors(layer, session.slotStates, session.myTeam);
+  const targets = ctx.targets ?? attractors(layer, session.slotStates, session.myTeam);
   let markMass = 0;
 
   for (const m of marks) {
@@ -530,11 +581,36 @@ export function evaluate(ctx: Context, t: number): Field {
           const d = Math.hypot(tg.x - x, tg.y - y);
           v += tg.w * Math.exp(-(d * d) / (2 * 250 * 250));
         }
+        if (ctx.fob) v += 0.3 * ctx.fob[c];
         bg[c] = v;
         sum += v;
       }
     }
-    if (sum > 0) for (let c = 0; c < bg.length; c++) acc[c] += (bg[c] / sum) * remaining;
+    // past matches: where enemies were seen around this point of the match
+    const hist = ctx.history;
+    const hw = Math.min(1, Math.max(0, cfg.historyWeight));
+    let hsum = 0;
+    let hg: Float32Array | null = null;
+    if (hist && hist.sightings.length && hw > 0) {
+      hg = new Float32Array(w * h);
+      const R = 180;
+      for (const [x, y, ht, n] of hist.sightings) {
+        const tw = n * Math.exp(-Math.abs(ht - t) / 600);
+        if (tw < 0.02) continue;
+        for (let j = Math.max(0, Math.floor((y - R) / cell)); j <= Math.min(h - 1, Math.ceil((y + R) / cell)); j++)
+          for (let i = Math.max(0, Math.floor((x - R) / cell)); i <= Math.min(w - 1, Math.ceil((x + R) / cell)); i++) {
+            const c = j * w + i;
+            if (speedF[c] <= 0) continue;
+            const d = Math.hypot((i + 0.5) * cell - x, (j + 0.5) * cell - y);
+            const v = tw * Math.exp(-(d * d) / (2 * 70 * 70));
+            hg[c] += v;
+            hsum += v;
+          }
+      }
+    }
+    // blend: history gets more say the more matches back it up
+    const hb = hg && hsum > 0 ? hw * Math.min(1, (hist!.matches || 1) / 5) : 0;
+    if (sum > 0) for (let c = 0; c < bg.length; c++) acc[c] += ((1 - hb) * (bg[c] / sum) + (hb && hg ? hb * (hg[c] / hsum) : 0)) * remaining;
   }
 
   // cleared areas drain what was there before they were checked, then refill

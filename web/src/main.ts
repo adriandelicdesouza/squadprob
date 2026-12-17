@@ -3,6 +3,8 @@ import "leaflet/dist/leaflet.css";
 import "./style.css";
 import { Context, evaluate, Field, geodesic, Grid, makeGrid, mergedConfig, updateTerrain, computeChains } from "./model";
 import type { Unit, Vehicle } from "./types";
+import { EMPTY_HISTORY, History, inferLanes, LaneInfo, laneSignature } from "./lanes";
+import { fobField } from "./model";
 import { VEH_SPEED } from "./types";
 import {
   DEFAULT_CONFIG, IndexEntry, Layer, Mark, MarkType, ModelConfig, PAINT, PAINT_RES, Session, SlotState, VariantMeta,
@@ -31,6 +33,11 @@ let paintRadius = 40;
 let units: Record<string, Unit> = {};
 let showVehicles = true;
 let pendingVeh: string | null = null; // rawType preselected from the roster
+let laneInfo: LaneInfo | null = null;
+let history: History = EMPTY_HISTORY;
+let fob: Float32Array | null = null;
+let showFob = false;
+let flagsDirty = true;
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const slider = $<HTMLInputElement>("slider");
@@ -116,6 +123,7 @@ function gridRef(x: number, y: number): string {
 }
 function save() {
   if (!session) return;
+  updateSummary();
   $("saveState").textContent = "saving…";
   store.saveSessionSoon(session, (ok) => ($("saveState").textContent = ok ? "saved" : "offline (kept locally)"));
 }
@@ -147,9 +155,24 @@ async function openSession(s: Session) {
   live = true;
   selected = null;
   updateStartBtn();
-  drawFlags();
+  history = EMPTY_HISTORY;
+  laneInfo = null;
+  flagsDirty = true;
+  loadHistory();
   refreshAll();
   localStorage.setItem("squadprob:lastId", s.id);
+}
+
+async function loadHistory() {
+  if (!session) return;
+  const enemy = session.myTeam === 1 ? 2 : 1;
+  try {
+    history = await getJSON<History>(`api/history?layer=${encodeURIComponent(session.layer)}&enemy=${enemy}&exclude=${encodeURIComponent(session.id)}`);
+  } catch {
+    history = EMPTY_HISTORY;
+  }
+  flagsDirty = true;
+  refresh();
 }
 
 function setupMapLayers() {
@@ -204,7 +227,11 @@ function computeAndDraw() {
   if (!session || !layer || !grid || !meta) return;
   const vm = enemyVehicles();
   for (const m of session.marks) if (m.veh && !vm.has(m.veh)) { const v = vehLookup(m.veh); if (v) vm.set(m.veh, v); }
-  const ctx: Context = { grid, layer, session, cfg: cfg(), vehicles: vm };
+  laneInfo = inferLanes(layer, session, history);
+  const targets = laneInfo.attractors.map((a) => ({ x: a.x, y: a.y, w: a.role === "attack" ? a.w : 0.6 * a.w }));
+  fob = fobField(grid, layer, session, targets, history.habs, cfg().historyWeight);
+  if (flagsDirty) drawFlags();
+  const ctx: Context = { grid, layer, session, cfg: cfg(), vehicles: vm, targets, history, fob };
   const t0 = performance.now();
   field = evaluate(ctx, currentT());
   const dt = performance.now() - t0;
@@ -308,13 +335,23 @@ function drawVehHeat() {
   const { w, h, vehicles } = field;
   const c2 = vehCanvas.getContext("2d")!;
   const img = c2.createImageData(w, h);
+  if (showFob && fob && !showTerrain) {
+    for (let c = 0; c < w * h; c++) {
+      const v = fob[c];
+      if (v < 0.15) continue;
+      img.data[c * 4] = 60;
+      img.data[c * 4 + 1] = 230;
+      img.data[c * 4 + 2] = 110;
+      img.data[c * 4 + 3] = Math.round(50 + 150 * v);
+    }
+  }
   if (showVehicles && !showTerrain) {
     let mx = 0;
     for (let c = 0; c < vehicles.length; c++) mx = Math.max(mx, vehicles[c]);
     if (mx > 0) {
       for (let c = 0; c < w * h; c++) {
         const v = Math.pow(vehicles[c] / mx, 0.6);
-        if (v < 0.12) continue;
+        if (v < 0.12 || (showFob && img.data[c * 4 + 3] > 0 && v < 0.4)) continue;
         // cyan → blue → white for vehicles, drawn as an outline-ish wash over the infantry heat
         img.data[c * 4] = Math.round(40 + 200 * v * v);
         img.data[c * 4 + 1] = Math.round(180 + 60 * v);
@@ -365,15 +402,42 @@ function drawGrid() {
 }
 
 function drawFlags() {
+  flagsDirty = false;
   flagLayer.clearLayers();
   if (!layer || !session) return;
   const states = session.slotStates;
   const pos = new Map(layer.slots.map((s) => [s.id, s]));
-  for (const [a, b] of layer.edges) {
-    const A = pos.get(a);
-    const B = pos.get(b);
-    if (A && B) flagLayer.addLayer(L.polyline([ll(A.x, A.y), ll(B.x, B.y)], { color: "#ffffff", weight: 1.5, opacity: 0.35, dashArray: "4 6", interactive: false }));
+  const li = laneInfo;
+  // lanes: thicker and brighter the more likely they are
+  if (li) {
+    for (const l of li.lanes) {
+      if (l.p < 0.01) continue;
+      const pts: L.LatLng[] = [];
+      for (const id of l.slots) {
+        const s = pos.get(id)!;
+        // use the most likely point of each cluster
+        let best = s.points[0] ?? { x: s.x, y: s.y, name: "" };
+        let bp = -1;
+        for (const p of s.points) {
+          const v = li.pointP.get(`${id}|${p.name}`) ?? 0;
+          if (v > bp) {
+            bp = v;
+            best = p;
+          }
+        }
+        pts.push(ll(best.x, best.y));
+      }
+      flagLayer.addLayer(L.polyline(pts, { color: "#ffd84d", weight: 1 + 5 * l.p, opacity: 0.15 + 0.6 * l.p, interactive: false }));
+    }
+  } else {
+    for (const [a, b] of layer.edges) {
+      const A = pos.get(a);
+      const B = pos.get(b);
+      if (A && B) flagLayer.addLayer(L.polyline([ll(A.x, A.y), ll(B.x, B.y)], { color: "#ffffff", weight: 1.5, opacity: 0.35, dashArray: "4 6", interactive: false }));
+    }
   }
+  const attackP = new Map<string, number>();
+  for (const a of li?.attractors ?? []) attackP.set(`${a.slot}|${a.point}`, (attackP.get(`${a.slot}|${a.point}`) ?? 0) + (a.role === "attack" ? a.w : 0));
   for (const s of layer.slots) {
     if (s.team) {
       const mine = s.team === session.myTeam;
@@ -386,31 +450,78 @@ function drawFlags() {
       continue;
     }
     const st = states[s.id] ?? "neutral";
-    // each point of a cluster gets its own marker; clicking any sets the whole slot
+    const chosen = session.slotPoint?.[s.id];
+    const excl = new Set(session.pointExcluded?.[s.id] ?? []);
     for (const p of s.points) {
+      const key = `${s.id}|${p.name}`;
+      const pp = li?.pointP.get(key) ?? 1;
+      const isChosen = chosen === p.name;
+      const pst = chosen && !isChosen ? "neutral" : st;
+      const dim = excl.has(p.name) || (chosen && !isChosen) ? " dim" : "";
+      const att = attackP.get(key) ?? 0;
+      const pct = s.points.length > 1 || (li && li.lanes.length > 1) ? `<span class="pct">${Math.round(pp * 100)}%</span>` : "";
       const m = L.marker(ll(p.x, p.y), {
         icon: L.divIcon({
           className: "",
-          html: `<div class="flag ${st}">${s.order}</div><div class="flag-label">${p.name}</div>`,
+          html: `<div class="flag ${pst}${dim}${att > 0.25 ? " target" : ""}" style="opacity:${excl.has(p.name) ? 0.35 : Math.max(0.45, Math.min(1, 0.35 + pp))}">${excl.has(p.name) ? "✕" : s.order}${pct}</div><div class="flag-label">${p.name}</div>`,
           iconSize: [26, 26],
           iconAnchor: [13, 13],
         }),
-        title: `${p.name}: ${st} (click to cycle: active → enemy → ours → neutral)`,
+        title: `${p.name}: ${pst} · ${Math.round(pp * 100)}% live${att > 0 ? ` · enemy objective ${Math.round(att * 100)}%` : ""}\nClick: cycle active → enemy → ours → neutral (confirms this point). Alt+click: not this point.`,
         riseOnHover: true,
       });
       m.on("click", (e: L.LeafletMouseEvent) => {
         L.DomEvent.stopPropagation(e);
-        if (tool === "paint") return;
-        if (tool !== "select") return;
-        const order: SlotState[] = ["neutral", "active", "enemy", "ours"];
-        session!.slotStates[s.id] = order[(order.indexOf(st) + 1) % order.length];
+        if (tool !== "select" || !session) return;
+        if (e.originalEvent.altKey) {
+          const list = new Set(session.pointExcluded?.[s.id] ?? []);
+          if (list.has(p.name)) list.delete(p.name);
+          else list.add(p.name);
+          session.pointExcluded = { ...(session.pointExcluded ?? {}), [s.id]: [...list] };
+        } else {
+          const order: SlotState[] = ["neutral", "active", "enemy", "ours"];
+          const cur = chosen && chosen !== p.name ? "neutral" : st;
+          const next = order[(order.indexOf(cur) + 1) % order.length];
+          session.slotStates[s.id] = next;
+          session.slotPoint = { ...(session.slotPoint ?? {}) };
+          if (next === "neutral") delete session.slotPoint[s.id];
+          else session.slotPoint[s.id] = p.name;
+        }
+        flagsDirty = true;
         save();
-        drawFlags();
         refresh();
+        if ($("panel").querySelector("#laneList")) lanePanel();
       });
       flagLayer.addLayer(m);
     }
   }
+}
+
+function lanePanel() {
+  if (!session || !layer || !laneInfo) return;
+  const li = laneInfo;
+  const byId = new Map(layer.slots.map((s) => [s.id, s]));
+  const tops = li.attractors.filter((a) => a.role === "attack").sort((a, b) => b.w - a.w).slice(0, 5);
+  openPanel(`
+    <h3>Lanes and objectives</h3>
+    <p class="muted">${history.matches ? `Using ${history.matches} past match${history.matches > 1 ? "es" : ""} on this map as the prior.` : "No past matches on this layer yet: uniform prior."}</p>
+    <div id="laneList">${li.lanes.filter((l) => l.p > 0.001).slice(0, 12).map((l) => `<div class="lane"><span>${l.name}</span><span class="bar"><i style="width:${(l.p * 100).toFixed(0)}%"></i></span><b>${(l.p * 100).toFixed(0)}%</b></div>`).join("") || "<p class='muted'>No consistent lane.</p>"}</div>
+    <h3 style="margin-top:12px">Enemy is probably attacking</h3>
+    ${tops.map((a) => `<div>${a.point} <span class="muted">(${byId.get(a.slot)?.order ?? ""})</span> · ${(a.w * 100).toFixed(0)}%</div>`).join("") || "<p class='muted'>—</p>"}
+    <p class="muted">Click a flag to confirm it (cycles active, enemy, ours, neutral). Alt+click a flag to rule it out. Lanes and flags not consistent with what you confirmed drop to 0%.</p>
+    <div class="row"><button id="lClose">Close</button></div>`);
+  $("lClose").onclick = closePanel;
+}
+
+function updateSummary() {
+  if (!session || !layer) return;
+  // Judge the lane from this match's own flags only, so history can't confirm itself.
+  const top = inferLanes(layer, session, EMPTY_HISTORY).lanes[0];
+  const knownCount = Object.values(session.slotStates).filter((v) => v !== "neutral").length;
+  session.summary = {
+    lane: top && top.consistent && top.p > 0.98 && knownCount > 0 ? laneSignature(top.slots) : undefined,
+    points: { ...(session.slotPoint ?? {}) },
+  };
 }
 
 const markMarkers = new Map<string, L.Marker | L.Circle>();
@@ -789,6 +900,11 @@ function settingsPanel() {
     ["slowFactor", "Slow-paint speed factor", 0.05, 1, 0.05],
     ["chainTime", "Auto-chain max gap s", 0, 600, 15],
     ["chainSpeed", "Auto-chain max speed m/s", 1, 8, 0.5],
+    ["historyWeight", "Past matches weight", 0, 1, 0.05],
+    ["movingSpeed", "Infantry speed on a heading m/s", 0.5, 6, 0.5],
+    ["vehInfo", "Vehicle sighting fades after s", 30, 900, 15],
+    ["stackRadius", "Stack radius px", 0, 60, 2],
+    ["stackTime", "Stack window s", 0, 600, 15],
   ];
   openPanel(
     `<h3>Model settings</h3><p class="muted">Saved with this session.</p>` +
@@ -1238,6 +1354,12 @@ $("btnVeh").onclick = () => {
   $("btnVeh").classList.toggle("active", showVehicles);
   drawVehHeat();
 };
+$("btnFob").onclick = () => {
+  showFob = !showFob;
+  $("btnFob").classList.toggle("active", showFob);
+  drawVehHeat();
+};
+$("btnLanes").onclick = () => ($("panel").querySelector("#laneList") ? closePanel() : lanePanel());
 $("btnRoster").onclick = () => ($("panel").querySelector("#rUnit") ? closePanel() : rosterPanel());
 $("btnSettings").onclick = () => ($("panel").querySelector("#sReset") ? closePanel() : settingsPanel());
 
@@ -1247,6 +1369,8 @@ document.addEventListener("keydown", (e) => {
   if (!$("dialog").classList.contains("hidden")) return;
   const k = e.key.toLowerCase();
   const map2: Record<string, Tool> = { s: "seen", h: "sound", d: "death", r: "rally", b: "hab", c: "cleared", p: "paint", v: "vehicle" };
+  if (k === "a") return $("panel").querySelector("#laneList") ? closePanel() : lanePanel();
+  if (k === "f") return $("btnFob").click();
   if (k === "u") return $("panel").querySelector("#rUnit") ? closePanel() : rosterPanel();
   if (k === "x") return $("btnVeh").click();
   if ((k === "+" || k === "=" || k === "-") && selected && session) {

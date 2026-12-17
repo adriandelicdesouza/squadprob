@@ -18,7 +18,7 @@ import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 SAFE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 MAX_BODY = 8 * 1024 * 1024
@@ -119,6 +119,8 @@ class Handler(BaseHTTPRequestHandler):
                     continue
             out.sort(key=lambda s: -s["updated"])
             return self.send_json(out)
+        if p == ["history"]:
+            return self.send_json(self.history())
         if len(p) == 2 and p[0] == "sessions" and SAFE.match(p[1]):
             f = self.store / "sessions" / f"{p[1]}.json"
             return self.send_file(f, "no-store") if f.exists() else self.send_json({"error": "not found"}, 404)
@@ -126,6 +128,61 @@ class Handler(BaseHTTPRequestHandler):
             f = self.store / "paint" / f"{p[1]}.json"
             return self.send_file(f, "no-store") if f.exists() else self.send_json({"data": ""})
         self.send_json({"error": "not found"}, 404)
+
+    def layer_variant(self, raw: str):
+        if not SAFE.match(raw or ""):
+            return None
+        cache = getattr(Handler, "_lv", None)
+        if cache is None:
+            cache = Handler._lv = {}
+        if raw not in cache:
+            try:
+                cache[raw] = json.loads((self.data / "layers" / f"{raw}.json").read_text()).get("variant")
+            except (OSError, ValueError):
+                cache[raw] = None
+        return cache[raw]
+
+    def history(self):
+        """Aggregate saved matches into baselines for one layer / variant / enemy side."""
+        q = parse_qs(urlparse(self.path).query)
+        layer = (q.get("layer") or [""])[0]
+        enemy = (q.get("enemy") or [""])[0]
+        exclude = (q.get("exclude") or [""])[0]
+        variant = self.layer_variant(layer)
+        out = {"matches": 0, "laneCounts": {}, "pointCounts": {}, "sightings": [], "habs": []}
+        for f in (self.store / "sessions").glob("*.json"):
+            try:
+                s = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            if s.get("id") == exclude or not s.get("marks") and not s.get("summary"):
+                continue
+            same_layer = s.get("layer") == layer
+            if not same_layer and (variant is None or self.layer_variant(s.get("layer", "")) != variant):
+                continue
+            s_enemy = "2" if s.get("myTeam") == 1 else "1"
+            out["matches"] += 1
+            summ = s.get("summary") or {}
+            if same_layer:
+                if summ.get("lane"):
+                    out["laneCounts"][summ["lane"]] = out["laneCounts"].get(summ["lane"], 0) + 1
+                for slot, pt in (summ.get("points") or {}).items():
+                    d = out["pointCounts"].setdefault(slot, {})
+                    d[pt] = d.get(pt, 0) + 1
+            if s_enemy != enemy:
+                continue  # positions only make sense with the enemy on the same side of the map
+            for m in s.get("marks", []):
+                try:
+                    x, y, t = float(m["x"]), float(m["y"]), float(m["t"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if m.get("type") in ("seen", "sound", "death"):
+                    out["sightings"].append([round(x), round(y), round(t), int(m.get("count") or 1)])
+                elif m.get("type") == "vehicle" and m.get("dismounts"):
+                    out["sightings"].append([round(x), round(y), round(t), int(m["dismounts"])])
+                elif m.get("type") in ("hab", "rally"):
+                    out["habs"].append([round(x), round(y)])
+        return out
 
     def do_PUT(self):
         p = self.route()

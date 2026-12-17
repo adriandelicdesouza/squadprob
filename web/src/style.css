@@ -97,3 +97,11 @@ button.toggle.on { background: #2b4b2f; border-color: #3fb950; }
 table.roster { width: 100%; border-collapse: collapse; margin: 8px 0; }
 table.roster td { border-bottom: 1px solid #2a2f37; padding: 6px 4px; vertical-align: top; font-size: 13px; }
 #panel select { max-width: 170px; }
+
+.flag { position: relative; }
+.flag .pct { position: absolute; top: -10px; left: 18px; font-size: 9px; background: #111; border-radius: 6px; padding: 0 3px; color: #ffd84d; font-weight: 600; }
+.flag.dim { filter: grayscale(1); }
+.flag.target { box-shadow: 0 0 0 3px #ff3b3b, 0 0 10px #ff3b3b; }
+.lane { display: grid; grid-template-columns: 90px 1fr 40px; gap: 6px; align-items: center; margin: 3px 0; }
+.lane .bar { height: 8px; background: #2a2f37; border-radius: 4px; overflow: hidden; }
+.lane .bar i { display: block; height: 100%; background: #ffd84d; }
