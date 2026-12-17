@@ -1,9 +1,9 @@
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import "./style.css";
-import { Context, evaluate, Field, geodesic, Grid, makeGrid, mergedConfig, updateTerrain, computeChains } from "./model";
+import { Context, evaluate, Field, geodesic, Grid, makeGrid, mergedConfig, updateTerrain, computeChains, threatAround } from "./model";
 import type { Unit, Vehicle } from "./types";
-import { combinePaint, detectWater } from "./water";
+import { combinePaint, COVER, detectCover, detectWater } from "./water";
 import { closeRadial, openRadial, radialJustClosed, radialOpen, RLevel } from "./radial";
 import { EMPTY_HISTORY, History, inferLanes, LaneInfo, laneSignature, midFrom, pointKey } from "./lanes";
 import { fobField } from "./model";
@@ -32,6 +32,18 @@ let showTerrain = false;
 let selected: string | null = null;
 let paintBrush: number = PAINT.water;
 let autoWater: Uint8Array | null = null;
+let cover: Uint8Array | null = null; // ground cover per paint cell (field / forest / urban / water)
+let showCover = false;
+let safety = new Map<string, number | null>(); // friendly mark id -> seconds it stays safe (null = beyond horizon)
+/** How far a squad sees and clears around a spot, from the ground cover there. */
+function visAt(x: number, y: number): number {
+  const c = cfg();
+  if (!cover || !meta) return c.visField;
+  const u = Math.min(PAINT_RES - 1, Math.max(0, Math.floor((x / meta.width) * PAINT_RES)));
+  const v = Math.min(PAINT_RES - 1, Math.max(0, Math.floor((y / meta.height) * PAINT_RES)));
+  const k = cover[v * PAINT_RES + u];
+  return k === COVER.forest ? c.visForest : k === COVER.urban ? c.visUrban : c.visField;
+}
 let paintRadius = 40;
 let units: Record<string, Unit> = {};
 let showVehicles = true;
@@ -155,6 +167,8 @@ async function openSession(s: Session) {
   }
   paint = await store.loadPaint(layer.variant);
   autoWater = meta.image ? await detectWater(`data/variants/${meta.id}/${meta.image.file}`, meta, heights) : null;
+  cover = meta.image ? await detectCover(`data/variants/${meta.id}/${meta.image.file}`, autoWater) : null;
+  safety = new Map();
   grid = makeGrid(meta);
   updateTerrain(grid, meta, heights, combinePaint(paint, autoWater), layer.border, cfg());
   setupMapLayers();
@@ -214,6 +228,7 @@ function setupMapLayers() {
 
 // ---------------- rendering ----------------
 let renderQueued = false;
+let lastCtx: Context | null = null;
 function refresh() {
   if (renderQueued) return;
   renderQueued = true;
@@ -242,7 +257,8 @@ function computeAndDraw() {
   const targets = laneInfo.attractors.map((a) => ({ x: a.x, y: a.y, w: a.role === "attack" ? a.w : 0.6 * a.w }));
   fob = fobField(grid, layer, session, targets, history.habs, cfg().historyWeight, meta?.fobExclusion ?? 400, currentT(), cfg());
   if (flagsDirty) drawFlags();
-  const ctx: Context = { grid, layer, session, cfg: cfg(), vehicles: vm, targets, history, fob, route: likelyRoutes() };
+  const ctx: Context = { grid, layer, session, cfg: cfg(), vehicles: vm, targets, history, fob, route: likelyRoutes(), vis: visAt };
+  lastCtx = ctx;
   const t0 = performance.now();
   field = evaluate(ctx, currentT());
   const dt = performance.now() - t0;
@@ -250,6 +266,7 @@ function computeAndDraw() {
   drawMarks();
   $("tLabel").textContent = fmt(currentT());
   $("tLabel").title = `model ${dt.toFixed(0)} ms`;
+  scheduleSafety();
 }
 
 function colormap(v: number): [number, number, number, number] {
@@ -274,7 +291,16 @@ function drawHeat() {
   const { w, h, expected, cell } = field;
   const c2 = heatCanvas.getContext("2d")!;
   const img = c2.createImageData(w, h);
-  if (showTerrain) {
+  if (showCover && cover && meta) {
+    const cols: Record<number, [number, number, number, number]> = { 1: [30, 140, 60, 150], 2: [170, 120, 230, 150], 3: [40, 110, 230, 120] };
+    for (let j = 0; j < h; j++)
+      for (let i = 0; i < w; i++) {
+        const u = Math.min(PAINT_RES - 1, Math.floor((((i + 0.5) * cell) / meta.width) * PAINT_RES));
+        const v = Math.min(PAINT_RES - 1, Math.floor((((j + 0.5) * cell) / meta.height) * PAINT_RES));
+        const col = cols[cover[v * PAINT_RES + u]];
+        if (col) img.data.set(col, (j * w + i) * 4);
+      }
+  } else if (showTerrain) {
     for (let c = 0; c < w * h; c++) {
       const f = grid.speedF[c];
       img.data[c * 4] = f <= 0 ? 0 : 255;
@@ -339,7 +365,9 @@ function drawHeat() {
   c2.putImageData(img, 0, 0);
   heatLayer.setUrl(heatCanvas.toDataURL());
   drawVehHeat();
-  $("legend").innerHTML = showTerrain
+  $("legend").innerHTML = showCover
+    ? `<span class="muted">cover: <b style="color:#3cbf6a">forest</b> ${cfg().visForest} m · <b style="color:#b98af0">urban</b> ${cfg().visUrban} m · open ${cfg().visField} m sight</span>`
+    : showTerrain
     ? `<span class="muted">terrain: red = slow, blue = no-go</span>`
     : displayMode === "relative"
       ? `<span class="muted">cold</span><span class="bar"></span><span class="muted">hot (relative)</span>`
@@ -645,6 +673,68 @@ function likelyRoutes(): { pts: [number, number][]; w: number }[] {
     }));
 }
 
+// ---- how long friendly positions stay safe: run the model forward and watch the ring around each ----
+const SAFETY_STEPS = [0, 30, 60, 120, 180, 300, 480, 600];
+let safetyTimer = 0;
+let safetyRun = 0;
+let safetySig = "";
+let safetyAt = 0;
+function scheduleSafety() {
+  if (!session) return;
+  const t0 = Math.floor(currentT());
+  const fr = session.marks.filter((m) => m.type === "friendly" && m.t <= t0 && (m.end == null || m.end > t0));
+  if (!fr.length) {
+    if (safety.size) {
+      safety = new Map();
+      drawMarks();
+    }
+    return;
+  }
+  // marks changed, or time moved on by 10 s
+  const sig = JSON.stringify(session.marks) + JSON.stringify(session.slotStates) + (session.chain ?? []).join() + Math.floor(t0 / 10);
+  if (sig === safetySig && performance.now() - safetyAt < 10000) return;
+  safetySig = sig;
+  window.clearTimeout(safetyTimer);
+  safetyTimer = window.setTimeout(() => runSafety(t0, fr), 600);
+}
+async function runSafety(t0: number, fr: Mark[]) {
+  const run = ++safetyRun;
+  const base = lastCtx;
+  if (!base || !session) return;
+  const ctx: Context = { ...base, session: { ...session, marks: session.marks.filter((m) => m.t <= t0) } };
+  const res = new Map<string, number | null>(fr.map((m) => [m.id, null]));
+  const pending = new Set(fr.map((m) => m.id));
+  for (const dt of SAFETY_STEPS) {
+    await new Promise((r) => setTimeout(r, 0));
+    if (run !== safetyRun) return;
+    const f = evaluate(ctx, t0 + dt);
+    for (const m of fr) {
+      if (!pending.has(m.id)) continue;
+      const r = visAt(m.x, m.y);
+      const inner = (m.kind ?? "squad") === "squad" ? r : 0;
+      if (threatAround(f, m.x, m.y, inner, inner + 150) >= cfg().threatLimit) {
+        res.set(m.id, dt);
+        pending.delete(m.id);
+      }
+    }
+    if (!pending.size) break;
+  }
+  safetyAt = performance.now();
+  safety = res;
+  drawMarks();
+  if (selected && fr.some((m) => m.id === selected)) select(selected);
+}
+function safetyBadge(s: number | null) {
+  const cls = s == null ? "ok" : s <= 30 ? "bad" : s <= 180 ? "warn" : "ok";
+  const txt = s == null ? "10m+" : s === 0 ? "!" : s < 60 ? `${s}s` : `${Math.round(s / 60)}m`;
+  return `<span class="safe ${cls}">${txt}</span>`;
+}
+function safetyText(s: number | null) {
+  if (s == null) return "Safe for 10+ minutes on current intel.";
+  if (s === 0) return `Unsafe now: about ${cfg().threatLimit}+ enemies expected just outside your sight radius.`;
+  return `Safe for about ${s < 60 ? s + " s" : Math.round(s / 60) + " min"} on current intel, then enemies are likely close.`;
+}
+
 function updateSummary() {
   if (!session || !layer) return;
   // Judge the lane from this match's own flags only, so history can't confirm itself.
@@ -755,14 +845,15 @@ function drawMarks() {
       markMarkers.set(m.id, c);
       continue;
     }
-    const dead = (STATIC_TYPES.has(m.type) || m.type === "vehicle") && m.end != null && m.end <= t;
+    const dead = (STATIC_TYPES.has(m.type) || m.type === "vehicle" || m.type === "friendly") && m.end != null && m.end <= t;
     const vcls = m.type === "vehicle" ? (m.vclass ?? vehLookup(m.veh)?.vehType ?? "V") : "";
-    const label = m.type === "rally" ? "R" : m.type === "hab" ? "H" : m.type === "emplacement" ? "E" : m.type === "radio" ? "FOB" : m.type === "vehicle" ? vcls.slice(0, 4) : m.count > 1 ? String(m.count) : "";
+    const label = m.type === "friendly" && m.kind === "fob" ? "F" : m.type === "friendly" && m.kind === "emplacement" ? "E" : m.type === "rally" ? "R" : m.type === "hab" ? "H" : m.type === "emplacement" ? "E" : m.type === "radio" ? "FOB" : m.type === "vehicle" ? vcls.slice(0, 4) : m.count > 1 ? String(m.count) : "";
     const badge = (m.type === "vehicle" && m.count > 1) || (m.dismounts ?? 0) > 0
       ? `<span class="badge">${m.type === "vehicle" && m.count > 1 ? "×" + m.count : ""}${m.dismounts ? " +" + m.dismounts : ""}</span>` : "";
+    const safeBadge = m.type === "friendly" && !dead && safety.has(m.id) ? safetyBadge(safety.get(m.id)!) : "";
     const mk = L.marker(ll(m.x, m.y), {
       draggable: true,
-      icon: L.divIcon({ className: "", html: `<div class="mk ${m.type}${dead ? " dead" : ""}${selected === m.id ? " sel" : ""}">${label}${badge}</div>`, iconSize: m.type === "vehicle" ? [34, 22] : [22, 22], iconAnchor: m.type === "vehicle" ? [17, 11] : [11, 11] }),
+      icon: L.divIcon({ className: "", html: `<div class="mk ${m.type}${dead ? " dead" : ""}${selected === m.id ? " sel" : ""}">${label}${badge}${safeBadge}</div>`, iconSize: m.type === "vehicle" ? [34, 22] : [22, 22], iconAnchor: m.type === "vehicle" ? [17, 11] : [11, 11] }),
       title: `${m.type}${m.veh ? " " + (vehLookup(m.veh)?.type ?? m.veh) : ""} @ ${fmt(m.t)}${m.count > 1 ? " ×" + m.count : ""}${m.note ? " · " + m.note : ""}`,
     });
     mk.on("click", (e) => {
@@ -798,6 +889,10 @@ function drawMarks() {
     });
     markLayer.addLayer(mk);
     markMarkers.set(m.id, mk);
+    if (m.type === "friendly" && !dead && (m.kind ?? "squad") === "squad") {
+      // what this squad can see: no unknown enemies inside
+      markLayer.addLayer(L.circle(ll(m.x, m.y), { radius: visAt(m.x, m.y), color: "#5aa2ff", weight: 1.5, dashArray: "4 4", fillColor: "#5aa2ff", fillOpacity: 0.07, interactive: false }));
+    }
     if (m.type === "radio" && !dead) {
       // build radius (deployables and HABs go inside it) and FOB-to-FOB exclusion (no other FOB inside it)
       markLayer.addLayer(L.circle(ll(m.x, m.y), { radius: cfg().fobBuildRadius, color: "#3ce66e", weight: 2, fillOpacity: 0.06, interactive: false }));
@@ -925,7 +1020,8 @@ function select(id: string | null) {
       <div class="row"><button data-dir="none" class="${m.heading == null && m.speed !== 0 ? "primary" : ""}">Unknown</button></div>
       ${m.heading != null && m.speed !== 0 ? `<label>Speed m/s <input id="mSpd" type="range" min="0.5" max="${isVeh ? 25 : 6}" step="0.5" value="${m.speed ?? defSpeed}"><span>${(m.speed ?? defSpeed).toFixed(1)}</span></label>` : ""}
       <p class="muted">Tip: drag while placing a mark to set its direction. Shift+drag an existing mark sets it too.</p>` : ""}
-    ${isSpawn || isVeh || isFobBit ? `<label>Destroyed at <input id="mEnd" value="${m.end != null ? fmt(m.end) : ""}" placeholder="still up" size="6"></label><div class="row"><button id="mKill">Destroyed now</button></div>` : ""}
+    ${isSpawn || isVeh || isFobBit || m.type === "friendly" ? `<label>${m.type === "friendly" ? "Left at" : "Destroyed at"} <input id="mEnd" value="${m.end != null ? fmt(m.end) : ""}" placeholder="${m.type === "friendly" ? "still here" : "still up"}" size="6"></label><div class="row"><button id="mKill">${m.type === "friendly" ? "Left now" : "Destroyed now"}</button></div>` : ""}
+    ${m.type === "friendly" ? `<p class="muted">${safety.has(m.id) ? safetyText(safety.get(m.id)!) : "Working out how long this stays safe…"}</p>` : ""}
     ${isVeh && m.end != null && vinfo ? `<div class="muted">Back at enemy main ≈ ${fmt(m.end + vinfo.respawn * 60)}</div>` : ""}
     ${mover ? `<div class="row"><button id="mLink" title="Then click another mark of the same squad (K)">🔗 Link to…</button>${m.group ? `<button id="mUnlink">Unlink</button>` : ""}</div>
       <p class="muted">${m.group ? `Linked: ${session.marks.filter((x) => x.group === m.group).length} marks move as one known track.` : "Link marks of one squad and the heat follows the direction they actually moved, then bends toward the fight or objective."}</p>` : ""}
@@ -1140,6 +1236,10 @@ function settingsPanel() {
     ["historyWeight", "Past matches weight", 0, 1, 0.05],
     ["routeK", "Keep to cap route", 0, 1, 0.05],
     ["routeSigma", "Route corridor width m", 40, 400, 10],
+    ["visField", "Sight radius, open ground m", 50, 400, 10],
+    ["visForest", "Sight radius, forest m", 15, 200, 5],
+    ["visUrban", "Sight radius, urban m", 15, 200, 5],
+    ["threatLimit", "Unsafe at enemies nearby", 0.3, 5, 0.1],
     ["movingSpeed", "Infantry speed on a heading m/s", 0.5, 6, 0.5],
     ["vehInfo", "Vehicle sighting fades after s", 30, 900, 15],
     ["stackRadius", "Stack radius px", 0, 60, 2],
@@ -1343,7 +1443,7 @@ function placeMark(x: number, y: number, heading?: number, forceNew = false) {
     }
   }
   const m: Mark = { id: uid(), type: tool, x, y, t, count: 1 };
-  if (tool === "cleared") m.r = 75;
+  if (tool === "cleared") m.r = Math.round(visAt(x, y));
   if (heading != null && !NO_HEADING.has(tool)) m.heading = heading;
   if ((tool === "emplacement" || tool === "radio") && !showFob) $("btnFob").click();
   if (tool === "vehicle" && pendingVeh) {
@@ -1359,11 +1459,13 @@ function placeMark(x: number, y: number, heading?: number, forceNew = false) {
 const MENU_COLORS: Record<string, string> = { seen: "#e5484d", sound: "#f5a524", death: "#a855f7", vehicle: "#5cd0ff", fob: "#1f9d55", cleared: "#3b82f6" };
 let menuPin: L.CircleMarker | null = null;
 
-function createMark(type: MarkType, x: number, y: number, o: { count?: number; heading?: number; veh?: string } = {}) {
+function createMark(type: MarkType, x: number, y: number, o: { count?: number; heading?: number; veh?: string; kind?: Mark["kind"] } = {}) {
   if (!session) return;
   const m: Mark = { id: uid(), type, x, y, t: Math.floor(currentT()), count: o.count ?? 1 };
   if (type === "cleared") m.r = 75;
   if (o.heading != null) m.heading = o.heading;
+  if (o.kind) m.kind = o.kind;
+  if (type === "cleared") m.r = Math.round(visAt(x, y));
   if (o.veh) {
     m.veh = o.veh;
     m.vclass = vehLookup(o.veh)?.vehType;
@@ -1433,8 +1535,19 @@ function markMenu(x: number, y: number): RLevel {
       {
         label: "Friendly",
         color: "#2f81f7",
-        title: "Our squad is here: enemies aren't standing on us, and nearby ones get drawn to the contact",
-        children: () => ({ title: "How many of us", items: [1, 2, 3, 4, 5, 6, 8, 9].map((n) => ({ label: String(n), color: "#2f81f7", action: () => createMark("friendly", x, y, { count: n }) })) }),
+        title: "Ours: a squad (clears what it can see), or a FOB / emplacement to watch",
+        children: () => ({
+          title: "Ours",
+          items: [
+            {
+              label: "Squad",
+              color: "#2f81f7",
+              children: () => ({ title: "How many of us", items: [1, 2, 3, 4, 5, 6, 8, 9].map((n) => ({ label: String(n), color: "#2f81f7", action: () => createMark("friendly", x, y, { count: n, kind: "squad" }) })) }),
+            },
+            { label: "Our FOB", color: "#2f81f7", action: () => createMark("friendly", x, y, { kind: "fob" }) },
+            { label: "Our emplacement", color: "#2f81f7", action: () => createMark("friendly", x, y, { kind: "emplacement" }) },
+          ],
+        }),
       },
     ],
   };
@@ -1682,8 +1795,13 @@ $("btnGrid").onclick = () => {
   drawGrid();
 };
 $("btnTerrain").onclick = () => {
-  showTerrain = !showTerrain;
-  $("btnTerrain").classList.toggle("active", showTerrain);
+  // cycles: off → movement cost → ground cover → off
+  if (!showTerrain && !showCover) showTerrain = true;
+  else if (showTerrain) {
+    showTerrain = false;
+    showCover = true;
+  } else showCover = false;
+  $("btnTerrain").classList.toggle("active", showTerrain || showCover);
   refresh();
 };
 $("btnSessions").onclick = sessionsDialog;

@@ -99,3 +99,70 @@ export function combinePaint(paint: Uint8Array, auto: Uint8Array | null): Uint8A
   }
   return out;
 }
+
+/** Ground cover classes for sight lines. */
+export const COVER = { field: 0, forest: 1, urban: 2, water: 3 } as const;
+
+/**
+ * Classify the minimap into open ground, forest and built-up areas. Forest is dark green; built-up is
+ * grey/white and busy (roofs, streets); everything else is open. Rough, but good enough to say how far
+ * a squad can see and clear around itself.
+ */
+export async function detectCover(url: string, water: Uint8Array | null): Promise<Uint8Array> {
+  const R = PAINT_RES;
+  const out = new Uint8Array(R * R);
+  const img = new Image();
+  img.src = url;
+  try {
+    await img.decode();
+  } catch {
+    return out;
+  }
+  const cv = document.createElement("canvas");
+  cv.width = cv.height = R;
+  const c2 = cv.getContext("2d", { willReadFrequently: true })!;
+  c2.drawImage(img, 0, 0, R, R);
+  const px = c2.getImageData(0, 0, R, R).data;
+  const N = R * R;
+  const lum = new Float32Array(N);
+  for (let i = 0; i < N; i++) lum[i] = (px[i * 4] + px[i * 4 + 1] + px[i * 4 + 2]) / 3;
+  const forest = new Uint8Array(N);
+  const urban = new Uint8Array(N);
+  for (let y = 0; y < R; y++)
+    for (let x = 0; x < R; x++) {
+      const i = y * R + x;
+      const r = px[i * 4], g = px[i * 4 + 1], b = px[i * 4 + 2];
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      // local texture: spread of brightness in a 3×3 window
+      let mn = 255;
+      let mx = 0;
+      for (let dy = -1; dy <= 1; dy++)
+        for (let dx = -1; dx <= 1; dx++) {
+          const v = lum[Math.min(R - 1, Math.max(0, y + dy)) * R + Math.min(R - 1, Math.max(0, x + dx))];
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        }
+      const tex = mx - mn;
+      if (g >= r - 4 && g >= b + 4 && lum[i] < 110 && sat > 12) forest[i] = 1;
+      else if (sat < 22 && (tex > 28 || lum[i] > 165)) urban[i] = 1;
+    }
+  const f2 = smooth(forest, 13);
+  const u2 = smooth(urban, 16);
+  for (let i = 0; i < N; i++) out[i] = water && water[i] ? COVER.water : u2[i] ? COVER.urban : f2[i] ? COVER.forest : COVER.field;
+  return out;
+}
+
+function smooth(src: Uint8Array, k: number) {
+  const R = PAINT_RES;
+  const out = new Uint8Array(src.length);
+  for (let y = 0; y < R; y++)
+    for (let x = 0; x < R; x++) {
+      let s = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        const yy = Math.min(R - 1, Math.max(0, y + dy));
+        for (let dx = -2; dx <= 2; dx++) s += src[yy * R + Math.min(R - 1, Math.max(0, x + dx))];
+      }
+      out[y * R + x] = s >= k ? 1 : 0; // at least k of the 25 cells in the 5×5 window
+    }
+  return out;
+}

@@ -295,6 +295,7 @@ export interface Context {
   fob?: Float32Array; // FOB likelihood 0..1 per cell
   route?: { pts: [number, number][]; w: number }[]; // likely cap routes (polylines through the flags), weight = P(lane)
   corridor?: Float32Array; // filled by evaluate: 1 on the route, (1 - routeK) far from it
+  vis?: (x: number, y: number) => number; // sight/clearing radius at a spot (m), from ground cover
 }
 
 let corridorCache: { key: string; f: Float32Array } | null = null;
@@ -646,9 +647,14 @@ export function evaluate(ctx: Context, t: number): Field {
   const marks = session.marks.filter((m) => m.t <= t);
   const chains = computeChains(marks, cfg);
   // friendly positions are contacts: nearby enemies get pulled toward the fight
+  // (a position stays a contact while it's held, then fades once you've left it)
   const contacts = marks
     .filter((m) => m.type === "friendly")
-    .map((m) => ({ x: m.x, y: m.y, w: 0.7 * Math.min(1, (m.count + 1) / 5) * Math.exp(-(t - m.t) / 300) }))
+    .map((m) => {
+      const base = m.kind && m.kind !== "squad" ? 0.5 : 0.7 * Math.min(1, (m.count + 1) / 5);
+      const fade = m.end != null && m.end <= t ? Math.exp(-(t - m.end) / 120) : 1;
+      return { x: m.x, y: m.y, w: base * fade };
+    })
     .filter((c) => c.w > 0.05);
   const targets = [...(ctx.targets ?? attractors(layer, session.slotStates, session.myTeam)), ...contacts];
   let markMass = 0;
@@ -781,10 +787,14 @@ export function evaluate(ctx: Context, t: number): Field {
   // cleared areas drain what was there before they were checked, then refill
   for (const m of marks) {
     if (m.type !== "cleared" && m.type !== "friendly") continue;
+    if (m.type === "friendly" && m.kind && m.kind !== "squad") continue; // an unmanned FOB/emplacement sees nothing
     const age = t - m.t;
-    const strength = m.type === "friendly" ? 0.9 * Math.exp(-age / 90) : Math.exp(-age / cfg.clearedRefill);
+    // a squad standing somewhere knows there's nobody within its sight radius: hard zero while it's
+    // there, refilling after it leaves
+    const friendly = m.type === "friendly";
+    const strength = friendly ? (m.end != null && m.end <= t ? Math.exp(-(t - m.end) / 90) : 1) : 0.95 * Math.exp(-age / cfg.clearedRefill);
     if (strength < 0.02) continue;
-    const r = m.type === "friendly" ? 40 + 8 * Math.min(10, m.count) : m.r ?? 75;
+    const r = friendly ? (ctx.vis?.(m.x, m.y) ?? 100) : m.r ?? 75;
     const i0 = Math.max(0, Math.floor((m.x - r * 1.5) / cell));
     const i1 = Math.min(w - 1, Math.ceil((m.x + r * 1.5) / cell));
     const j0 = Math.max(0, Math.floor((m.y - r * 1.5) / cell));
@@ -793,7 +803,7 @@ export function evaluate(ctx: Context, t: number): Field {
       for (let i = i0; i <= i1; i++) {
         const d = Math.hypot((i + 0.5) * cell - m.x, (j + 0.5) * cell - m.y);
         const edge = d <= r ? 1 : Math.max(0, 1 - (d - r) / (0.5 * r));
-        const f = 1 - 0.95 * strength * edge;
+        const f = 1 - strength * edge;
         acc[j * w + i] *= f;
         intel[j * w + i] *= f;
       }
@@ -811,4 +821,26 @@ export function evaluate(ctx: Context, t: number): Field {
 
 export function mergedConfig(s: Session): ModelConfig {
   return { ...DEFAULT_CONFIG, ...(s.config ?? {}) };
+}
+
+/** Expected enemies in the ring r0..r1 around a spot: how much is closing in on a position. */
+const priorFloor = new WeakMap<Field, number>();
+
+export function threatAround(f: Field, x: number, y: number, r0: number, r1: number): number {
+  // Threat = intel plus the part of the prior above its median, so the
+  // uniform background of unknown enemies doesn't count as an approaching force.
+  const { w, h, cell, intel, prior } = f;
+  let floor = priorFloor.get(f);
+  if (floor === undefined) {
+    const s = Array.from(prior).filter((v) => v > 0).sort((a, b) => a - b);
+    floor = s.length ? s[Math.floor(s.length / 2)] : 0;
+    priorFloor.set(f, floor);
+  }
+  let sum = 0;
+  for (let j = Math.max(0, Math.floor((y - r1) / cell)); j <= Math.min(h - 1, Math.ceil((y + r1) / cell)); j++)
+    for (let i = Math.max(0, Math.floor((x - r1) / cell)); i <= Math.min(w - 1, Math.ceil((x + r1) / cell)); i++) {
+      const d = Math.hypot((i + 0.5) * cell - x, (j + 0.5) * cell - y);
+      if (d >= r0 && d <= r1) sum += intel[j * w + i] + Math.max(0, prior[j * w + i] - floor);
+    }
+  return sum;
 }

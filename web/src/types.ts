@@ -16,6 +16,7 @@ export interface Mark {
   veh?: string; // vehicle rawType (vehicle marks)
   vclass?: string; // vehicle class (MBT, IFV, APC, ...)
   dismounts?: number; // infantry that got out of / are carried by this vehicle
+  kind?: "squad" | "fob" | "emplacement"; // friendly marks: what of ours is here
 }
 
 export interface Vehicle {
@@ -153,6 +154,10 @@ export interface ModelConfig {
   stackRadius: number; // px on screen: clicking this close to a recent same-type mark stacks onto it
   stackTime: number; // s
   historyWeight: number; // how much past matches shape the background prior (0..1)
+  visField: number; // how far you can see/clear around you in open ground (m)
+  visForest: number; // ... in forest
+  visUrban: number; // ... in built-up areas
+  threatLimit: number; // expected enemies near a friendly position that make it unsafe
   routeK: number; // how strongly infantry keeps to the likely cap route (0 = ignore, 1 = only along it)
   routeSigma: number; // half-width of the route corridor (m)
 }
@@ -188,6 +193,10 @@ export const DEFAULT_CONFIG: ModelConfig = {
   stackRadius: 18,
   stackTime: 90,
   historyWeight: 0.5,
+  visField: 150,
+  visForest: 50,
+  visUrban: 40,
+  threatLimit: 1,
   routeK: 0.6,
   routeSigma: 140,
 };

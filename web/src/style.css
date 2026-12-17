@@ -138,3 +138,7 @@ table.roster td { border-bottom: 1px solid #2a2f37; padding: 6px 4px; vertical-a
 .mk.friendly { background: #1d4f9c; border-color: #8cc0ff; border-radius: 6px; }
 body.linking #map { cursor: alias; }
 body.linking .mk { cursor: alias; }
+.mk .safe { position: absolute; bottom: -12px; left: 50%; transform: translateX(-50%); font-size: 9px; font-weight: 700; padding: 0 4px; border-radius: 6px; white-space: nowrap; border: 1px solid #000; }
+.mk .safe.ok { background: #1f9d55; color: #fff; }
+.mk .safe.warn { background: #f5a524; color: #111; }
+.mk .safe.bad { background: #e5484d; color: #fff; animation: nextpulse 1s infinite; }
