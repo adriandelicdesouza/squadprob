@@ -111,6 +111,8 @@ table.roster td { border-bottom: 1px solid #2a2f37; padding: 6px 4px; vertical-a
 .flag.step { color: white; text-shadow: 0 0 2px #000, 0 0 2px #000; border-color: rgba(255,255,255,0.7); font-size: 10px; letter-spacing: 1px; }
 .flag.step.st-ours { border: 3px solid #2f81f7; }
 .flag.step.st-enemy { border: 3px solid #e5484d; }
+.flag.step.st-present { border: 3px solid #f0f3f6; }
+.flag.gone { opacity: 0.25; transform: scale(0.45); filter: grayscale(1); box-shadow: none; }
 .flag.step.st-active { border: 3px solid #f5a524; box-shadow: 0 0 8px #f5a524; }
 .flag.step.picked { outline: 2px solid white; outline-offset: 2px; }
 .flag.step.next { animation: nextpulse 1.2s ease-in-out infinite; cursor: pointer; }

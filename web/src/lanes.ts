@@ -175,8 +175,16 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
     if (l.p < 1e-3 || !l.consistent) continue;
     const ours = midFrom(layer, l.slots, session.myTeam);
     ours.forEach((id, k) => {
-      for (const p of byId.get(id)!.points) {
+      // once a point of a cluster is confirmed (any state, or picked as a step), the cluster's other
+      // points are out of this match; points you ruled out are out too
+      const sl = byId.get(id)!;
+      const pin = session.slotPoint?.[id];
+      const ex = new Set(session.pointExcluded?.[id] ?? []);
+      for (const p of sl.points) {
         const key = pointKey(p);
+        const pinnedElsewhere = pin && pin !== key && !(pin === p.name && !sl.points.some((q) => q !== p && q.name === p.name));
+        const chainElsewhere = k < chain.length && sl.points.some((q) => pointKey(q) === chain[k]) && chain[k] !== key;
+        if (pinnedElsewhere || chainElsewhere || ex.has(p.name)) continue;
         if (!steps.has(key)) steps.set(key, new Set());
         steps.get(key)!.add(k + 1);
         if (k === chain.length) next.add(key);

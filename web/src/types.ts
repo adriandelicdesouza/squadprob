@@ -47,7 +47,8 @@ export interface Unit {
   vehicles: Vehicle[];
 }
 
-export type SlotState = "neutral" | "ours" | "enemy" | "active";
+// neutral = unknown; present = confirmed in this layer but not capped by anyone
+export type SlotState = "neutral" | "ours" | "enemy" | "active" | "present";
 
 export interface Session {
   id: string;

@@ -566,18 +566,20 @@ function drawFlags() {
     const dead = !picked && li && stepsArr.length === 0;
     const bg = stepBackground(stepsArr.length ? stepsArr : slots.map((s) => relOrder(s)));
     const label = stepsArr.length ? stepsArr.join(" ") : excluded ? "✕" : String(relOrder(slots[0]));
-    const cls = ["flag", "step", `st-${st}`, impliedSt !== "neutral" && explicitSt === "neutral" ? "implied" : "", picked ? "picked" : "", isNext ? "next" : "", dead || excluded || (chain.length && !picked && !isNext && stepsArr.every((k) => k < nextStep)) ? "dim" : "", att > 0.25 ? "target" : ""].join(" ");
+    // ruled out by what you confirmed: shrink it right down instead of leaving a full-size 0% flag
+    const gone = !picked && explicitSt === "neutral" && !excluded && !!li && li.lanes.some((l) => l.consistent) && (stepsArr.length === 0 || pp < 0.005);
+    const cls = ["flag", "step", `st-${st}`, gone ? "gone" : "", impliedSt !== "neutral" && explicitSt === "neutral" ? "implied" : "", picked ? "picked" : "", isNext ? "next" : "", dead || excluded || (chain.length && !picked && !isNext && stepsArr.every((k) => k < nextStep)) ? "dim" : "", att > 0.25 ? "target" : ""].join(" ");
     const pct = li && (li.lanes.length > 1 || slots.some((s) => s.points.length > 1)) && !picked ? `<span class="pct">${Math.round(pp * 100)}%</span>` : "";
     const m = L.marker(ll(p.x, p.y), {
       icon: L.divIcon({
         className: "",
-        html: `<div class="${cls}" style="background:${bg}">${label}${pct}</div><div class="flag-label">${p.name}</div>`,
+        html: `<div class="${cls}" style="background:${bg}">${gone ? "" : label}${gone ? "" : pct}</div>${gone ? "" : `<div class="flag-label">${p.name}</div>`}`,
         iconSize: [26, 26],
         iconAnchor: [13, 13],
       }),
       title: `${p.name}: ${picked ? `picked as flag ${stepIdx + 1} · ` : ""}${st}${stepsArr.length ? ` · could be flag ${stepsArr.join(" or ")}` : ""} · ${Math.round(pp * 100)}% live${att > 0 ? ` · enemy objective ${Math.round(att * 100)}%` : ""}\nClick: menu to pick or set its state. Alt+click: not this point.`,
       riseOnHover: true,
-      zIndexOffset: isNext ? 500 : picked ? 300 : 0,
+      zIndexOffset: isNext ? 500 : picked ? 300 : gone ? -200 : 0,
     });
     const after = () => {
       flagsDirty = true;
@@ -618,7 +620,8 @@ function drawFlags() {
         { label: "Ours", color: "#2f81f7", action: () => setState("ours") },
         { label: "Enemy", color: "#e5484d", action: () => setState("enemy") },
         { label: "Active", title: "Contested / being capped now", color: "#ffb02e", action: () => setState("active") },
-        { label: "Neutral", color: "#8b98a8", action: () => setState("neutral") },
+        { label: "Neutral", title: "Confirmed in this layer, not capped by anyone", color: "#d0d7de", action: () => setState("present") },
+        { label: "Unknown", title: "Clear what you set here", color: "#8b98a8", action: () => setState("neutral") },
         { label: excluded ? "Allow point" : "Not here", title: "This point is (not) in the layer this match (Alt+click)", color: "#555", action: toggleExcluded },
       );
       openRadial(map.getContainer(), cp.x, cp.y, { title: p.name, items }, () => undefined);
