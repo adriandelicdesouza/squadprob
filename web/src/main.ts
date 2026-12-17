@@ -601,7 +601,7 @@ function drawFlags() {
         // a picked step already pins the point; otherwise setting a state confirms this point for its cluster
         if (picked) continue;
         if (next === "neutral") delete session!.slotPoint[s.id];
-        else if (useSlots.length === 1) session!.slotPoint[s.id] = key;
+        else session!.slotPoint[s.id] = key; // pins each cluster holding this point to it; the lane picks which cluster
       }
       after();
     };

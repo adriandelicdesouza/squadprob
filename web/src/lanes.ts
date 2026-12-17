@@ -95,6 +95,27 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
   const byId = new Map(layer.slots.map((s) => [s.id, s]));
   const chain = session.chain ?? [];
   const known = layer.slots.filter((s) => !s.team && stateOf(session, s.id) !== "neutral").map((s) => s.id);
+  // A point can sit in several alternative clusters (Fallujah's Askari Hill is in both step-2
+  // clusters). Setting its state marks all of them, but a lane only runs through one: known
+  // clusters that share a point and a state form a group, and a lane needs just one of each group.
+  const knownGroups: string[][] = [];
+  for (const id of known) {
+    const s = byId.get(id)!;
+    const keys = new Set(s.points.map((p) => pointKey(p)));
+    const pin = session.slotPoint?.[id];
+    const g = knownGroups.find((grp) =>
+      grp.some((o) => {
+        const so = byId.get(o)!;
+        if (stateOf(session, o) !== stateOf(session, id)) return false;
+        const po = session.slotPoint?.[o];
+        // pinned to points: same point; otherwise any shared point
+        if (pin && po) return pin === po;
+        return so.points.some((p) => keys.has(pointKey(p)));
+      }),
+    );
+    if (g) g.push(id);
+    else knownGroups.push([id]);
+  }
   const excluded = new Set(
     layer.slots.filter((s) => !s.team && s.points.length && (session.pointExcluded?.[s.id]?.length ?? 0) >= s.points.length).map((s) => s.id),
   );
@@ -105,7 +126,7 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
     const set = new Set(l.slots);
     const ours = midFrom(layer, l.slots, session.myTeam);
     const chainOk = chain.every((key, k) => !!ours[k] && byId.get(ours[k])!.points.some((p) => pointKey(p) === key));
-    const consistent = chainOk && known.every((k) => set.has(k)) && !l.slots.some((k) => excluded.has(k));
+    const consistent = chainOk && knownGroups.every((g) => g.some((k) => set.has(k))) && !l.slots.some((k) => excluded.has(k));
     const prior = (1 + (hist.laneCounts[laneSignature(l.slots)] ?? 0)) / (lanes.length + totalHist);
     return { ...l, consistent, w: consistent ? prior : 0 };
   });
@@ -114,7 +135,7 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
     // contradictory input: fall back to how many confirmed slots each lane explains
     for (const l of scored) {
       const set = new Set(l.slots);
-      l.w = 1e-3 + known.filter((k) => set.has(k)).length;
+      l.w = 1e-3 + knownGroups.filter((g) => g.some((k) => set.has(k))).length;
     }
     Z = scored.reduce((a, l) => a + l.w, 0);
   }
