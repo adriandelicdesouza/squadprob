@@ -146,32 +146,39 @@ export function inferLanes(layer: Layer, session: Session, hist: History = EMPTY
       if (o === 2) first2 = Math.min(first2, i);
       if (o === -1 && contested < 0) contested = i;
     });
-    let frontIdx: number[];
-    if (contested >= 0) frontIdx = [contested];
-    else if (last1 >= 0 || first2 < mid.length) {
-      // the first unowned slots after team 1's last and before team 2's first
-      const a = last1 + 1;
-      const b = first2 - 1;
-      frontIdx = a <= b ? (a === b ? [a] : [a, b]) : [Math.min(Math.max(last1, 0), mid.length - 1)];
-    } else {
-      // nothing known: likely around the middle of the lane
-      const c = (mid.length - 1) / 2;
-      frontIdx = [Math.floor(c), Math.ceil(c)];
+    // front weights over slot indices. Contested flags pin it; otherwise the front lies in the
+    // unknown gap between the two sides' held flags, most likely near the middle of the lane.
+    const fw = new Map<number, number>();
+    if (contested >= 0) fw.set(contested, 1);
+    else {
+      let a = last1 + 1;
+      let b = first2 - 1;
+      if (a > b) {
+        // no gap (sides adjacent or contradictory): the boundary flags themselves
+        a = Math.min(Math.max(last1, 0), mid.length - 1);
+        b = Math.min(Math.max(first2, 0), mid.length - 1);
+        if (a > b) [a, b] = [b, a];
+      }
+      const centre = Math.min(b, Math.max(a, (mid.length - 1) / 2));
+      let z = 0;
+      for (let i = a; i <= b; i++) {
+        const v = Math.exp(-((i - centre) ** 2) / (2 * 0.7 * 0.7));
+        fw.set(i, v);
+        z += v;
+      }
+      for (const [i, v] of fw) fw.set(i, v / z);
     }
-    const fset = new Set(frontIdx);
-    mid.forEach((id, i) => {
-      if (fset.has(i)) front.set(id, (front.get(id) ?? 0) + l.p / fset.size);
-    });
+    for (const [i, v] of fw) front.set(mid[i], (front.get(mid[i]) ?? 0) + l.p * v);
     // enemy attacks the front slot(s) and defends the slot behind them on their side
     const dir = enemy === 1 ? -1 : 1; // index step toward the enemy's own main
-    for (const i of frontIdx) {
+    for (const [i, v] of fw) {
       const a = att.get(mid[i]) ?? { attack: 0, defend: 0 };
-      a.attack += l.p / frontIdx.length;
+      a.attack += l.p * v;
       att.set(mid[i], a);
       const j = i + dir;
-      if (j >= 0 && j < mid.length && !fset.has(j)) {
+      if (j >= 0 && j < mid.length && !fw.has(j)) {
         const d = att.get(mid[j]) ?? { attack: 0, defend: 0 };
-        d.defend += (0.5 * l.p) / frontIdx.length;
+        d.defend += 0.5 * l.p * v;
         att.set(mid[j], d);
       }
     }

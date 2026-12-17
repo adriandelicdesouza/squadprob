@@ -193,4 +193,4 @@ export const VEH_SPEED: Record<string, number> = {
 export const VEH_AIR = new Set(["UH", "AH"]);
 
 export const PAINT_RES = 512;
-export const PAINT = { none: 0, water: 1, nogo: 2, slow: 3 } as const;
+export const PAINT = { none: 0, water: 1, nogo: 2, slow: 3, land: 4 } as const;

@@ -412,7 +412,28 @@ function addKernel(
   // a group moving on a known heading spreads less around its expected track
   const spread = (opts.spreadSpeed ?? cfg.speed) * age * (manual ? 0.55 : 1);
   const ring = opts.ring ?? (manual ? ([0, 0] as [number, number]) : undefined);
-  const travel = manual ? Math.min(sp * age, vmax * age) : 0;
+  let travel = manual ? Math.min(sp * age, vmax * age) : 0;
+  if (travel > 0) {
+    // walk the heading until the travel budget is spent or terrain blocks it: a group heading
+    // into deep water stops at the shore instead of appearing on the far side
+    const ux0 = vx / sp;
+    const uy0 = vy / sp;
+    let used = 0;
+    let dist = 0;
+    const step = cell * 0.5;
+    while (used < travel) {
+      const nx = x + ux0 * (dist + step);
+      const ny = y + uy0 * (dist + step);
+      const ci = Math.floor(nx / cell);
+      const cj = Math.floor(ny / cell);
+      if (ci < 0 || cj < 0 || ci >= w || cj >= h) break;
+      const f = speedF[cj * w + ci];
+      if (f <= 0) break;
+      used += step / f;
+      dist += step;
+    }
+    travel = Math.min(travel, used);
+  }
   const ringC = opts.ring ? (opts.ring[0] + opts.ring[1]) / 2 : travel;
   const s0 = opts.ring ? (opts.ring[1] - opts.ring[0]) / 3 : sigma0;
   const R = Math.sqrt(s0 * s0 + spread * spread);
@@ -462,8 +483,11 @@ function addKernel(
         const px = (i + 0.5) * cell - x;
         const py = (j + 0.5) * cell - y;
         const pl = Math.hypot(px, py) || 1;
-        if (kH) v *= Math.exp(kH * ((px * ux + py * uy) / pl - 1));
-        if (kO) v *= Math.exp(kO * ((px * ox + py * oy) / pl - 1));
+        // direction terms use the path length, so cells only reachable by a long detour
+        // (around a lake or channel) don't count as "straight ahead"
+        const dl = Math.max(pl, d);
+        if (kH) v *= Math.exp(kH * ((px * ux + py * uy) / dl - 1));
+        if (kO) v *= Math.exp(kO * ((px * ox + py * oy) / dl - 1));
       }
       if (v < 1e-5) continue;
       tmpIdx.push(c);

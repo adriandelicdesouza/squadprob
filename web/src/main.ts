@@ -3,6 +3,7 @@ import "leaflet/dist/leaflet.css";
 import "./style.css";
 import { Context, evaluate, Field, geodesic, Grid, makeGrid, mergedConfig, updateTerrain, computeChains } from "./model";
 import type { Unit, Vehicle } from "./types";
+import { combinePaint, detectWater } from "./water";
 import { EMPTY_HISTORY, History, inferLanes, LaneInfo, laneSignature } from "./lanes";
 import { fobField } from "./model";
 import { VEH_SPEED } from "./types";
@@ -28,7 +29,8 @@ let displayMode: "relative" | "count" = "relative";
 let showGrid = true;
 let showTerrain = false;
 let selected: string | null = null;
-let paintBrush: 0 | 1 | 2 | 3 = PAINT.water;
+let paintBrush: number = PAINT.water;
+let autoWater: Uint8Array | null = null;
 let paintRadius = 40;
 let units: Record<string, Unit> = {};
 let showVehicles = true;
@@ -145,8 +147,9 @@ async function openSession(s: Session) {
     heights = new Float32Array(buf);
   }
   paint = await store.loadPaint(layer.variant);
+  autoWater = meta.image ? await detectWater(`data/variants/${meta.id}/${meta.image.file}`, meta, heights) : null;
   grid = makeGrid(meta);
-  updateTerrain(grid, meta, heights, paint, layer.border, cfg());
+  updateTerrain(grid, meta, heights, combinePaint(paint, autoWater), layer.border, cfg());
   setupMapLayers();
   $("sessionName").textContent = s.name;
   const myF = s.myTeam === 1 ? layer.team1 : layer.team2;
@@ -372,8 +375,12 @@ function drawPaint() {
     2: [0, 0, 0, 220],
     3: [60, 160, 60, 150],
   };
+  const autoCol: Record<number, [number, number, number, number]> = { 1: [40, 120, 255, 110], 2: [0, 0, 0, 170] };
+  const showAuto = tool === "paint";
   for (let i = 0; i < paint.length; i++) {
-    const c = col[paint[i]];
+    let c: [number, number, number, number] | undefined = col[paint[i]];
+    if (paint[i] === PAINT.land) c = showAuto ? [190, 150, 90, 90] : undefined;
+    if (!c && showAuto && autoWater) c = autoCol[autoWater[i]];
     if (!c) continue;
     img.data.set(c, i * 4);
   }
@@ -851,16 +858,16 @@ function deleteMark(id: string) {
 function paintPanel() {
   openPanel(`
     <h3>Paint terrain</h3>
-    <p class="muted">Saved for this map and reused in every match. Left-drag to paint.</p>
+    <p class="muted">Saved for this map and reused in every match. Left-drag to paint. Water is detected from the minimap automatically (faint blue = swimmable, faint black = deeper than 3 m on the heightmap, no-go). Paint over it to correct it: "land" removes detected water, "erase" goes back to the detected value.</p>
     <div class="row">
-      ${[["water", PAINT.water], ["no-go", PAINT.nogo], ["slow", PAINT.slow], ["erase", PAINT.none]].map(([n, v]) => `<button class="pb ${paintBrush === v ? "primary" : ""}" data-v="${v}">${n}</button>`).join("")}
+      ${[["water", PAINT.water], ["no-go", PAINT.nogo], ["slow", PAINT.slow], ["land", PAINT.land], ["erase", PAINT.none]].map(([n, v]) => `<button class="pb ${paintBrush === v ? "primary" : ""}" data-v="${v}">${n}</button>`).join("")}
     </div>
     <label>Brush radius <input id="pR" type="range" min="10" max="200" value="${paintRadius}"><span id="pRv">${paintRadius} m</span></label>
     <div class="row"><button id="pClear">Clear all paint</button></div>
     <p class="muted">Water and slow slow movement down; no-go blocks it (walls, cliffs, deep water). Press T to see the combined movement cost.</p>`);
   $("panel").querySelectorAll<HTMLButtonElement>(".pb").forEach((b) =>
     b.addEventListener("click", () => {
-      paintBrush = +b.dataset.v! as 0 | 1 | 2 | 3;
+      paintBrush = +b.dataset.v! as number;
       paintPanel();
     }),
   );
@@ -1068,6 +1075,7 @@ function setTool(t: Tool) {
   if (t !== "vehicle") pendingVeh = null;
   if (t === "select") map.dragging.enable();
   else map.dragging.disable(); // left button places marks / paints; right-drag pans
+  drawPaint();
   if (t === "paint") paintPanel();
   else if ($("panel").querySelector("#pR")) closePanel();
 }
@@ -1251,7 +1259,7 @@ function paintChanged() {
   paintSaveTimer = window.setTimeout(() => v && store.savePaint(v, paint).catch(() => toast("Paint saved locally only")), 600);
 }
 function terrainChanged() {
-  if (grid && meta && layer) updateTerrain(grid, meta, heights, paint, layer.border, cfg());
+  if (grid && meta && layer) updateTerrain(grid, meta, heights, combinePaint(paint, autoWater), layer.border, cfg());
 }
 
 // timeline
