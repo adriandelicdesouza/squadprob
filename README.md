@@ -5,8 +5,8 @@ match goes (contacts, flags, spawns, your own units) and it shows where the enem
 and where they are likely to be next. Every input is manual: no screen capture, no game API.
 
 **v2** is a native Windows app written in Rust ([spec](SPEC.md) for v1; the v2 spec lives in the
-project files). v1, the web version, is kept as the `v1.0.0` release and its code is still under
-`web/` for reference.
+project files). v1, the web version, is retired: its code and the build that ran on the homeserver are kept in
+the `v1.0.0` release, and squad.delicsouza.com now serves only the v2 data endpoint.
 
 ## v2 milestone 1: Live mode
 - **Picker**: searchable maps with thumbnails, layers grouped by game mode with a flag preview,
@@ -44,7 +44,7 @@ middle drag pans, wheel zooms, right click opens the radial menu.
   world grid with geodesic distances, the presence field, rule weights, frame cache. No UI.
 - `crates/app` – the Windows app (eframe/egui on wgpu, DirectX 12).
 - `server/server.py` – homeserver data endpoint: `/data` (built map data) and `/api/v2`
-  (matches, outcomes, learned weights). The v1 routes are still there.
+  (matches, outcomes, learned weights). The v1 web app and its routes were retired.
 - `tools/build_data.py` – builds normalized map data from the Squad Wiki pipeline, SquadCalc and
   squadmc heightmaps.
 - `.github/workflows/windows.yml` – builds Windows ARM64 and x64 on every push; a `v2*` tag
