@@ -8,6 +8,7 @@ mod keys;
 mod live;
 mod net;
 mod picker;
+mod radial;
 mod store;
 mod style;
 mod widgets;
