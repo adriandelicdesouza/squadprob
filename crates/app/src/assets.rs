@@ -171,6 +171,8 @@ pub struct MatchData {
     pub minimap: Option<egui::ColorImage>,
     pub grid: Arc<Grid>,
     pub has_heights: bool,
+    /// Shaded elevation overlay (SquadMC-style colour ramp) from the heightmap.
+    pub elevation: Option<egui::ColorImage>,
     pub prep_ms: u128,
 }
 
@@ -211,7 +213,79 @@ pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<Matc
         layer: Arc::new(layer),
         minimap,
         grid: Arc::new(grid),
+        elevation: heights.as_ref().map(|(v, w, h)| elevation_image(v, *w, *h)),
         has_heights: heights.is_some(),
         prep_ms: t0.elapsed().as_millis(),
     })
+}
+
+/// Colour ramp from the lowest to the highest point, as in SquadMC: deep blue,
+/// green lowlands, tan hills, pale peaks.
+const ELEV_RAMP: [(f32, [f32; 3]); 5] = [
+    (0.0, [29.0, 59.0, 107.0]),
+    (0.25, [47.0, 125.0, 91.0]),
+    (0.5, [127.0, 181.0, 74.0]),
+    (0.75, [201.0, 162.0, 74.0]),
+    (1.0, [244.0, 241.0, 232.0]),
+];
+
+fn ramp(t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    for w in ELEV_RAMP.windows(2) {
+        let (t0, c0) = w[0];
+        let (t1, c1) = w[1];
+        if t <= t1 {
+            let f = (t - t0) / (t1 - t0);
+            return [0, 1, 2].map(|k| c0[k] + (c1[k] - c0[k]) * f);
+        }
+    }
+    ELEV_RAMP[4].1
+}
+
+/// Heightmap to an RGBA overlay: the colour ramp, lit from the north-west so slopes read.
+fn elevation_image(h: &[f32], w: usize, hh: usize) -> egui::ColorImage {
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for &v in h.iter().take(w * hh) {
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    let span = (hi - lo).max(1.0);
+    let at = |x: usize, y: usize| h[y.min(hh - 1) * w + x.min(w - 1)];
+    let mut px = Vec::with_capacity(w * hh * 4);
+    for y in 0..hh {
+        for x in 0..w {
+            let v = at(x, y);
+            let (xl, xr) = (x.saturating_sub(1), (x + 1).min(w - 1));
+            let (yu, yd) = (y.saturating_sub(1), (y + 1).min(hh - 1));
+            // slope toward the light (north-west) gives a brighter face
+            let dzdx = (at(xr, y) - at(xl, y)) * 0.5;
+            let dzdy = (at(x, yd) - at(x, yu)) * 0.5;
+            let shade = (0.6 + 0.4 * ((dzdx + dzdy) * 0.5).clamp(-1.0, 1.0)).clamp(0.4, 1.0);
+            let c = ramp((v - lo) / span);
+            px.extend_from_slice(&[(c[0] * shade) as u8, (c[1] * shade) as u8, (c[2] * shade) as u8, 150]);
+        }
+    }
+    egui::ColorImage::from_rgba_unmultiplied([w, hh], &px)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevation_runs_low_to_high() {
+        // 3x2 heightmap: one low corner, one high corner
+        let h = [0.0, 50.0, 100.0, 10.0, 60.0, 100.0];
+        let img = elevation_image(&h, 3, 2);
+        assert_eq!(img.width(), 3);
+        assert_eq!(img.height(), 2);
+        let low = img.as_raw()[0..3].to_vec();
+        let high = img.as_raw()[8..11].to_vec();
+        // low is dark blue-ish, high is pale
+        assert!(low[2] > low[0]);
+        // ColorImage stores premultiplied alpha (150/255), so compare against the low end
+        assert!(high[0] > low[0] && high[0] > 120);
+    }
 }

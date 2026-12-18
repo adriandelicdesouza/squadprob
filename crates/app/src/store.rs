@@ -94,6 +94,8 @@ pub struct Settings {
     pub heat_opacity: f32,
     pub show_grid: bool,
     pub show_vehicles: bool,
+    /// Shaded elevation overlay from the heightmap.
+    pub show_elevation: bool,
     /// Seconds of future shown past "now" on the timeline.
     pub future_span: f32,
     /// Fallback token storage on platforms without a credential store (development only).
@@ -112,6 +114,7 @@ impl Default for Settings {
             heat_opacity: 0.75,
             show_grid: true,
             show_vehicles: true,
+            show_elevation: false,
             future_span: 600.0,
             dev_token: None,
         }
