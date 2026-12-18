@@ -1,5 +1,5 @@
 [Unit]
-Description=squadprob (squad.delicsouza.com) enemy infantry probability map
+Description=squadprob v2 data endpoint (map data + /api/v2) behind squad.delicsouza.com
 After=network.target
 
 [Service]
