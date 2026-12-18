@@ -187,6 +187,69 @@ pub fn situation(
     Situation { slots, lanes, split, targets, routes }
 }
 
+/// The lane the picks point to, read from our main outward: flags confirmed on it imply the
+/// states of the flags behind (Ours, Active) or beyond (Theirs) them, and the next flag to pick.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Snap {
+    /// The lane index, when one lane carries the picks (not split between lanes).
+    pub lane: Option<usize>,
+    /// Slot index -> state implied by the picks, for slots the user hasn't set.
+    pub implied: BTreeMap<usize, FlagState>,
+    /// The first flag on the lane from our main that nothing has decided yet.
+    pub next: Option<usize>,
+}
+
+pub fn snap(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> Snap {
+    let enemy_team = if my_team == 1 { 2 } else { 1 };
+    let sit = situation(layer, flags, my_team, 1.0, 0.4);
+    let mut out = Snap::default();
+    if sit.split || sit.lanes.is_empty() {
+        return out;
+    }
+    let best = sit.lanes.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(l, _)| l);
+    let Some(lane) = best else { return out };
+    let seqs = lane_seqs(layer, enemy_team);
+    let Some(enemy_first) = seqs.get(lane) else { return out };
+    // lane_seqs runs from the enemy main; our order runs from ours
+    let ours_first: Vec<usize> = enemy_first.iter().rev().copied().filter(|&i| layer.slots[i].team.is_none()).collect();
+    out.lane = Some(lane);
+    let decided = |i: usize| flags_of(layer, flags, i).is_some();
+    for (p, &si) in ours_first.iter().enumerate() {
+        match slot_view(&layer.slots[si], flags).state {
+            FlagState::Ours | FlagState::Active => {
+                // we hold this flag: the ones behind it (toward our main) are ours too
+                for &q in &ours_first[..p] {
+                    if !decided(q) {
+                        out.implied.insert(q, FlagState::Ours);
+                    }
+                }
+            }
+            FlagState::Theirs => {
+                // they hold this flag: the ones beyond it (toward their main) are theirs
+                for &q in &ours_first[p + 1..] {
+                    if !decided(q) {
+                        out.implied.insert(q, FlagState::Theirs);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.next = ours_first.iter().copied().find(|&q| !decided(q) && !out.implied.contains_key(&q));
+    out
+}
+
+/// The state a slot's own flags give it, if the user set one.
+fn flags_of(layer: &Layer, flags: &BTreeMap<String, FlagState>, i: usize) -> Option<FlagState> {
+    let s = &layer.slots[i];
+    let v = slot_view(s, flags);
+    if v.live.is_some() {
+        Some(v.state)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,6 +331,22 @@ mod tests {
         let mut one = BTreeMap::new();
         one.insert(point_key("B", "B1"), FlagState::Ours);
         assert!(!situation(&l, &one, 1, 1.0, 0.4).split);
+    }
+
+    #[test]
+    fn ours_implies_the_flags_behind_and_flipping_moves_them() {
+        let l = layer();
+        let mut f = BTreeMap::new();
+        // north lane: M1 - A - B - M2. B1 is ours: A is behind it on our side and implied ours
+        f.insert(point_key("B", "B1"), FlagState::Ours);
+        let sn = snap(&l, &f, 1);
+        assert_eq!(sn.lane, Some(0));
+        assert_eq!(sn.implied.get(&1), Some(&FlagState::Ours));
+        // flip B to theirs: now A is not ours, and it's the next flag to pick from our main
+        f.insert(point_key("B", "B1"), FlagState::Theirs);
+        let sn = snap(&l, &f, 1);
+        assert_eq!(sn.implied.get(&1), None);
+        assert_eq!(sn.next, Some(1));
     }
 
     #[test]

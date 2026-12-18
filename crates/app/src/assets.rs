@@ -173,6 +173,8 @@ pub struct MatchData {
     pub has_heights: bool,
     /// Shaded elevation overlay (SquadMC-style colour ramp) from the heightmap.
     pub elevation: Option<egui::ColorImage>,
+    /// Topographic contour lines from the same heightmap.
+    pub contours: Option<egui::ColorImage>,
     pub prep_ms: u128,
 }
 
@@ -214,6 +216,7 @@ pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<Matc
         minimap,
         grid: Arc::new(grid),
         elevation: heights.as_ref().map(|(v, w, h)| elevation_image(v, *w, *h)),
+        contours: heights.as_ref().map(|(v, w, h)| contour_image(v, *w, *h)),
         has_heights: heights.is_some(),
         prep_ms: t0.elapsed().as_millis(),
     })
@@ -268,6 +271,36 @@ fn elevation_image(h: &[f32], w: usize, hh: usize) -> egui::ColorImage {
         }
     }
     egui::ColorImage::from_rgba_unmultiplied([w, hh], &px)
+}
+
+/// Contour lines every `step` metres: a pixel is on a line where its height band differs from its right or lower neighbour.
+fn contour_image(h: &[f32], w: usize, hh: usize) -> egui::ColorImage {
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for &v in h.iter().take(w * hh) {
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    // about 14 lines across the height range, on a round interval
+    let raw = ((hi - lo).max(1.0) / 14.0).max(1.0);
+    let step = [1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0].into_iter().find(|s| *s >= raw).unwrap_or(100.0);
+    let band = |v: f32| ((v - lo) / step).floor() as i64;
+    let at = |x: usize, y: usize| h[y * w + x];
+    let mut px = vec![0u8; w * hh * 4];
+    for y in 0..hh {
+        for x in 0..w {
+            let b = band(at(x, y));
+            let right = x + 1 < w && band(at(x + 1, y)) != b;
+            let down = y + 1 < hh && band(at(x, y + 1)) != b;
+            if right || down {
+                let i = (y * w + x) * 4;
+                // premultiplied: alpha 200 of a pale line
+                px[i..i + 4].copy_from_slice(&[200, 190, 150, 200]);
+            }
+        }
+    }
+    egui::ColorImage::from_rgba_premultiplied([w, hh], &px)
 }
 
 #[cfg(test)]

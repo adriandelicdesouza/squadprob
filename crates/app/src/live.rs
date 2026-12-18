@@ -128,6 +128,7 @@ pub struct Live {
     cache: FrameCache,
     minimap_tex: Option<egui::TextureHandle>,
     elevation_tex: Option<egui::TextureHandle>,
+    contour_tex: Option<egui::TextureHandle>,
     heat_tex: Option<egui::TextureHandle>,
     heat_key: (u64, i64, HeatMode, u32, bool),
     heat_peak: f32,
@@ -150,6 +151,14 @@ pub struct Live {
     outcomes_open: bool,
     /// An outcome waiting for the map click that says where it happened.
     pending_outcome: Option<OutcomeKind>,
+    /// Seconds a rally point lasts if not burned (from settings).
+    rally_life: f32,
+    mortar_open: bool,
+    /// The next map click sets the firing point (true) or the target (false).
+    mortar_pick: Option<bool>,
+    mortar_from: Option<(f32, f32)>,
+    mortar_to: Option<(f32, f32)>,
+    mortar_dh: f32,
     hover_world: Option<(f32, f32)>,
     last_frame: std::time::Instant,
     input_latency: Option<(std::time::Instant, f32)>,
@@ -177,6 +186,7 @@ impl Live {
             cache: FrameCache::new(threads),
             minimap_tex,
             elevation_tex: data.elevation.clone().map(|img| ctx.load_texture("elevation", img, egui::TextureOptions::LINEAR)),
+            contour_tex: data.contours.clone().map(|img| ctx.load_texture("contours", img, egui::TextureOptions::LINEAR)),
             heat_tex: None,
             heat_key: (u64::MAX, 0, HeatMode::Relative, 0, false),
             heat_peak: 0.0,
@@ -198,6 +208,12 @@ impl Live {
             dirty_save: None,
             outcomes_open: false,
             pending_outcome: None,
+            rally_life: squadprob_core::session::RALLY_LIFE_S,
+            mortar_open: false,
+            mortar_pick: None,
+            mortar_from: None,
+            mortar_to: None,
+            mortar_dh: 0.0,
             hover_world: None,
             last_frame: std::time::Instant::now(),
             input_latency: None,
@@ -309,6 +325,7 @@ impl Live {
         veh: Option<(String, String)>,
     ) -> MarkId {
         let t = self.stamp_t();
+        let rally_life = self.rally_life;
         let fk = friendly.unwrap_or(self.friendly_kind);
         let n_friendly = self.session.state.marks.iter().filter(|m| m.kind == MarkKind::Friendly).count();
         let mut new_id = 0;
@@ -317,6 +334,10 @@ impl Live {
             *next += 1;
             new_id = id;
             let mut m = Mark::new(id, kind, x, y, t);
+            if kind == MarkKind::Rally {
+                // a rally expires on its own unless burned first
+                m.end = Some(t + rally_life);
+            }
             if let Some(hd) = heading {
                 m.heading = Some(hd);
                 m.speed = speed;
@@ -494,6 +515,8 @@ impl Live {
     // ---------------------------------------------------------------- UI
 
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus, settings_ui: &mut dyn FnMut(&mut egui::Ui)) -> LiveEvent {
+        self.rally_life = settings.rally_life_s;
+        self.mortar_panel(ui.ctx(), settings);
         let ctx = ui.ctx().clone();
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.25);
         self.last_frame = std::time::Instant::now();
@@ -613,7 +636,13 @@ impl Live {
             ui.add(egui::Slider::new(&mut settings.heat_opacity, 0.1..=1.0).text("Opacity"));
             ui.checkbox(&mut settings.show_vehicles, "Include enemy vehicles in heat");
             ui.checkbox(&mut settings.show_grid, "Grid and keypads");
+            ui.checkbox(&mut self.mortar_open, "Mortar calculator");
             ui.add_enabled(self.data.elevation.is_some(), egui::Checkbox::new(&mut settings.show_elevation, "Elevation overlay (heightmap)"));
+            ui.add(egui::Slider::new(&mut settings.rally_life_s, 300.0..=3600.0).step_by(60.0).text("Rally lifetime (s)"));
+            ui.add_enabled_ui(self.data.elevation.is_some() && settings.show_elevation, |ui| {
+                ui.checkbox(&mut settings.elevation_topo, "Topo contour lines instead of colour");
+                ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Elevation opacity"));
+            });
             ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
             ui.label(RichText::new(format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell,
                 if self.data.has_heights { "" } else { " · no heightmap for this map" })).size(11.0).color(style::TEXT_DIM));
@@ -876,9 +905,23 @@ impl Live {
                 ui.label(RichText::new("Your picks are on different lanes, so each lane gets the weight of the picks it explains.").size(10.5).color(style::ACCENT));
             }
         }
+        // the lane the picks point to: implied flags and the next flag to pick
+        let sn = squadprob_core::flags::snap(&layer, &flags, self.session.my_team);
+        if let Some(li) = sn.lane {
+            let name = layer.lanes.get(li).map(|l| l.name.clone()).unwrap_or_else(|| "Line".into());
+            ui.label(RichText::new(format!("Snapped to lane {name}")).size(11.5).color(style::FRIEND));
+            if let Some(n) = sn.next {
+                ui.label(RichText::new(format!("Next flag to pick: {}", layer.slots[n].name)).size(11.5));
+            }
+        }
         let mut set: Option<(String, FlagState)> = None;
-        for slot in layer.slots.iter().filter(|s| s.team.is_none()) {
+        for (si, slot) in layer.slots.iter().enumerate().filter(|(_, s)| s.team.is_none()) {
             let sv = slot_view(slot, &flags);
+            if sv.state == FlagState::Neutral {
+                if let Some(imp) = sn.implied.get(&si) {
+                    ui.label(RichText::new(format!("{}: implied {}", slot.name, imp.label())).size(11.0).color(style::flag_color(*imp)));
+                }
+            }
             for (pi, p) in slot.points.iter().enumerate() {
                 let key = point_key(&slot.id, &p.name);
                 let st = flags.get(&key).copied().unwrap_or_default();
@@ -1020,6 +1063,66 @@ impl Live {
                 o.kind = k;
             }
             self.after_change(None);
+        }
+    }
+
+    /// Mortar calculator: firing point and target from the map, the height difference, and the
+    /// elevation in mils for each charge.
+    fn mortar_panel(&mut self, ctx: &egui::Context, settings: &mut Settings) {
+        if !self.mortar_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Mortar calculator").open(&mut open).default_width(330.0).show(ctx, |ui| {
+            ui.label(RichText::new("Set both points by clicking the map. The solution is the high-angle (mortar) elevation.").size(11.0).color(style::TEXT_DIM));
+            ui.horizontal(|ui| {
+                let f = if self.mortar_pick == Some(true) { "Click the firing point…" } else { "Set firing point" };
+                if ui.button(f).clicked() {
+                    self.mortar_pick = Some(true);
+                }
+                let t = if self.mortar_pick == Some(false) { "Click the target…" } else { "Set target" };
+                if ui.button(t).clicked() {
+                    self.mortar_pick = Some(false);
+                }
+            });
+            let grid = |p: Option<(f32, f32)>| p.map(|(x, y)| style::grid_ref(x, y)).unwrap_or_else(|| "not set".into());
+            ui.label(format!("Firing point {}   ·   Target {}", grid(self.mortar_from), grid(self.mortar_to)));
+            ui.horizontal(|ui| {
+                ui.label("Target height vs firing point (m)");
+                ui.add(egui::DragValue::new(&mut self.mortar_dh).speed(1.0).range(-300.0..=300.0));
+            });
+            if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
+                let d = (b.0 - a.0).hypot(b.1 - a.1);
+                ui.label(RichText::new(format!("Distance {d:.0} m")).strong());
+                egui::Grid::new("mortar-grid").num_columns(3).striped(true).show(ui, |ui| {
+                    ui.label(RichText::new("Charge").strong());
+                    ui.label(RichText::new("Max range").strong());
+                    ui.label(RichText::new("Elevation").strong());
+                    ui.end_row();
+                    for (i, v) in settings.mortar_charges.iter().enumerate() {
+                        ui.label(format!("{}", i + 1));
+                        ui.label(format!("{:.0} m", squadprob_core::mortar::max_range(*v)));
+                        match squadprob_core::mortar::elevation_mils(*v, d, self.mortar_dh) {
+                            Some(m) => ui.label(RichText::new(format!("{m:.0} mil")).color(style::ACCENT)),
+                            None => ui.label(RichText::new("out of range").color(style::TEXT_DIM)),
+                        };
+                        ui.end_row();
+                    }
+                });
+            }
+            ui.separator();
+            ui.label(RichText::new("Muzzle speed per charge (m/s)").size(11.0).strong());
+            ui.label(RichText::new("Placeholder speeds. Check them against the game before you fire on them.").size(10.5).color(style::TEXT_DIM));
+            for (i, v) in settings.mortar_charges.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Charge {}", i + 1));
+                    ui.add(egui::DragValue::new(v).speed(1.0).range(10.0..=400.0));
+                });
+            }
+        });
+        if !open {
+            self.mortar_open = false;
+            self.mortar_pick = None;
         }
     }
 
@@ -1332,8 +1435,10 @@ impl Live {
             painter.rect_filled(map_rect, 0.0, Color32::from_rgb(52, 58, 50));
         }
         if settings.show_elevation {
-            if let Some(t) = &self.elevation_tex {
-                painter.image(t.id(), map_rect, uv, Color32::WHITE);
+            let tex = if settings.elevation_topo { &self.contour_tex } else { &self.elevation_tex };
+            if let Some(t) = tex {
+                let tint = Color32::from_white_alpha((settings.elevation_opacity.clamp(0.0, 1.0) * 255.0) as u8);
+                painter.image(t.id(), map_rect, uv, tint);
             }
         }
         if let Some(t) = &self.heat_tex {
@@ -1346,6 +1451,13 @@ impl Live {
         }
         self.draw_layer(&painter, rect);
         self.draw_marks(&painter, rect);
+        // mortar calculator: firing point, target and the line between
+        if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
+            let (pa, pb) = (self.to_screen(rect, a.0, a.1), self.to_screen(rect, b.0, b.1));
+            painter.line_segment([pa, pb], Stroke::new(1.5, style::ACCENT));
+            painter.circle_filled(pa, 5.0, style::FRIEND);
+            painter.circle_filled(pb, 5.0, style::ENEMY);
+        }
 
         // ------------------------------------------------ input
         let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
@@ -1430,7 +1542,15 @@ impl Live {
         }
         if resp.clicked_by(PointerButton::Primary) {
             if let Some(pp) = resp.interact_pointer_pos() {
-                if let Some(kind) = self.pending_outcome.take() {
+                if let Some(is_from) = self.mortar_pick.take() {
+                    // the mortar calculator takes the click as a point
+                    let w = self.to_world(rect, pp);
+                    if is_from {
+                        self.mortar_from = Some(w);
+                    } else {
+                        self.mortar_to = Some(w);
+                    }
+                } else if let Some(kind) = self.pending_outcome.take() {
                     // the place for a pending outcome: the encounter is the marks near here now
                     let w = self.to_world(rect, pp);
                     let t = self.stamp_t();
@@ -1923,7 +2043,8 @@ impl Live {
             }
             MarkKind::Cleared => {}
             _ => {
-                if m.end.is_none() {
+                // open (not yet ended, or a rally still within its lifetime): end it; otherwise bring it back
+                if m.end.is_none_or(|e| e > self.view_t) {
                     // a rally is burned (its enemies' spawn is gone), not destroyed
                     let end_label = if m.kind == MarkKind::Rally { "Burned" } else { "Destroyed" };
                     items.push(Node::leaf(end_label, red, mk(MOp::SetEnd(true))));

@@ -156,8 +156,7 @@ pub struct Mark {
     pub fob: Option<MarkId>,
 }
 
-/// How long a rally point stays usable if nobody burns it first (s).
-/// Placeholder until confirmed against the game: change here, not in the callers.
+/// Default for how long a rally point stays usable if nobody burns it first (s). A setting in the app.
 pub const RALLY_LIFE_S: f32 = 900.0;
 
 fn one() -> u32 {
@@ -199,9 +198,7 @@ impl Mark {
         self.count.saturating_sub(killed)
     }
     pub fn active_at(&self, t: f32) -> bool {
-        // a rally point expires on its own; anything else lasts until it ends
-        let expires = if self.kind == MarkKind::Rally { self.t + RALLY_LIFE_S } else { f32::INFINITY };
-        self.t <= t && self.end.is_none_or(|e| e > t) && expires > t
+        self.t <= t && self.end.is_none_or(|e| e > t)
     }
     /// Earliest match time this mark influences.
     pub fn t_min(&self) -> f32 {

@@ -96,6 +96,14 @@ pub struct Settings {
     pub show_vehicles: bool,
     /// Shaded elevation overlay from the heightmap.
     pub show_elevation: bool,
+    /// Show topographic contour lines instead of the colour ramp.
+    pub elevation_topo: bool,
+    /// Opacity of the elevation overlay, 0..1.
+    pub elevation_opacity: f32,
+    /// How long a rally point lasts if not burned first (s).
+    pub rally_life_s: f32,
+    /// Muzzle speed (m/s) of each mortar charge, for the calculator.
+    pub mortar_charges: Vec<f32>,
     /// Seconds of future shown past "now" on the timeline.
     pub future_span: f32,
     /// Fallback token storage on platforms without a credential store (development only).
@@ -115,6 +123,11 @@ impl Default for Settings {
             show_grid: true,
             show_vehicles: true,
             show_elevation: false,
+            elevation_topo: false,
+            elevation_opacity: 0.6,
+            rally_life_s: 900.0,
+            // placeholder speeds: replace with values checked against the game
+            mortar_charges: vec![70.0, 110.0, 150.0, 190.0, 240.0],
             future_span: 600.0,
             dev_token: None,
         }
