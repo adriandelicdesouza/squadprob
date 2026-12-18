@@ -1,0 +1,229 @@
+//! Local storage: settings, the session write-ahead cache, the data cache, and the Cloudflare
+//! Access service token (Windows Credential Manager on Windows).
+
+use serde::{Deserialize, Serialize};
+use squadprob_core::session::Session;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::keys::Keymap;
+
+pub fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub root: PathBuf,
+}
+
+impl Paths {
+    pub fn detect() -> Paths {
+        let root = std::env::var_os("SQUADPROB_HOME")
+            .map(PathBuf::from)
+            .or_else(|| directories::ProjectDirs::from("com", "delicsouza", "squadprob").map(|p| p.data_local_dir().to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("squadprob-data"));
+        let p = Paths { root };
+        for d in [p.sessions(), p.cache(), p.exports()] {
+            let _ = std::fs::create_dir_all(d);
+        }
+        p
+    }
+    pub fn settings(&self) -> PathBuf {
+        self.root.join("settings.json")
+    }
+    pub fn sessions(&self) -> PathBuf {
+        self.root.join("sessions")
+    }
+    pub fn session(&self, id: &str) -> PathBuf {
+        self.sessions().join(format!("{id}.json"))
+    }
+    pub fn sync_state(&self) -> PathBuf {
+        self.root.join("sync.json")
+    }
+    pub fn cache(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+    pub fn exports(&self) -> PathBuf {
+        self.root.join("exports")
+    }
+}
+
+/// Write via a temp file and rename, so a crash never leaves a half-written file.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recent {
+    pub layer: String,
+    pub layer_name: String,
+    pub variant: String,
+    pub map_name: String,
+    pub my_team: u8,
+    pub units: [Option<String>; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HeatMode {
+    /// Normalised to the hottest cell in view.
+    #[default]
+    Relative,
+    /// Absolute expected enemies per hectare.
+    Headcount,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Homeserver base URL (serves /data and /api/v2).
+    pub server: String,
+    /// Use this folder of built map data instead of the server (offline / development).
+    pub local_data: Option<String>,
+    pub recents: Vec<Recent>,
+    pub keymap: Keymap,
+    pub heat_mode: HeatMode,
+    pub heat_opacity: f32,
+    pub show_grid: bool,
+    pub show_vehicles: bool,
+    /// Seconds of future shown past "now" on the timeline.
+    pub future_span: f32,
+    /// Fallback token storage on platforms without a credential store (development only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dev_token: Option<(String, String)>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            server: "https://squad.delicsouza.com".into(),
+            local_data: None,
+            recents: Vec::new(),
+            keymap: Keymap::default(),
+            heat_mode: HeatMode::Relative,
+            heat_opacity: 0.75,
+            show_grid: true,
+            show_vehicles: true,
+            future_span: 600.0,
+            dev_token: None,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(p: &Paths) -> Settings {
+        std::fs::read(p.settings()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+    pub fn save(&self, p: &Paths) {
+        if let Ok(b) = serde_json::to_vec_pretty(self) {
+            let _ = atomic_write(&p.settings(), &b);
+        }
+    }
+    pub fn push_recent(&mut self, r: Recent) {
+        self.recents.retain(|x| !(x.layer == r.layer && x.my_team == r.my_team && x.units == r.units));
+        self.recents.insert(0, r);
+        self.recents.truncate(5);
+    }
+}
+
+/// Revisions already uploaded, per session id.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncState {
+    pub synced: HashMap<String, u64>,
+}
+
+impl SyncState {
+    pub fn load(p: &Paths) -> SyncState {
+        std::fs::read(p.sync_state()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+    pub fn save(&self, p: &Paths) {
+        if let Ok(b) = serde_json::to_vec(self) {
+            let _ = atomic_write(&p.sync_state(), &b);
+        }
+    }
+}
+
+pub fn save_session_local(p: &Paths, s: &Session) -> std::io::Result<()> {
+    let b = serde_json::to_vec(s).map_err(std::io::Error::other)?;
+    atomic_write(&p.session(&s.id), &b)
+}
+
+pub fn load_session_local(p: &Paths, id: &str) -> Option<Session> {
+    std::fs::read(p.session(id)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// Local sessions, newest first.
+pub fn list_sessions_local(p: &Paths) -> Vec<Session> {
+    let mut out: Vec<Session> = std::fs::read_dir(p.sessions())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|b| serde_json::from_slice(&b).ok())
+        .collect();
+    out.sort_by_key(|s: &Session| -s.updated);
+    out
+}
+
+pub fn new_session_id() -> String {
+    // time-ordered, unique enough for one person's matches
+    let ms = wall_ms();
+    let r: u32 = (std::process::id() ^ (ms as u32).rotate_left(13)).wrapping_mul(2654435761);
+    format!("m{ms:x}{:06x}", r & 0xff_ffff)
+}
+
+// ---- Cloudflare Access service token ----
+
+const KEYRING_SERVICE: &str = "squadprob-cf-access";
+
+#[derive(Debug, Clone, Default)]
+pub struct Token {
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl Token {
+    pub fn is_set(&self) -> bool {
+        !self.client_id.is_empty() && !self.client_secret.is_empty()
+    }
+}
+
+#[cfg(windows)]
+pub fn load_token(_s: &Settings) -> Token {
+    let get = |user: &str| keyring::Entry::new(KEYRING_SERVICE, user).and_then(|e| e.get_password()).unwrap_or_default();
+    Token { client_id: get("client_id"), client_secret: get("client_secret") }
+}
+
+#[cfg(windows)]
+pub fn store_token(_s: &mut Settings, t: &Token) -> Result<(), String> {
+    for (user, v) in [("client_id", &t.client_id), ("client_secret", &t.client_secret)] {
+        let e = keyring::Entry::new(KEYRING_SERVICE, user).map_err(|e| e.to_string())?;
+        if v.is_empty() {
+            let _ = e.delete_credential();
+        } else {
+            e.set_password(v).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn load_token(s: &Settings) -> Token {
+    let _ = KEYRING_SERVICE;
+    s.dev_token.clone().map(|(a, b)| Token { client_id: a, client_secret: b }).unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+pub fn store_token(s: &mut Settings, t: &Token) -> Result<(), String> {
+    s.dev_token = if t.is_set() { Some((t.client_id.clone(), t.client_secret.clone())) } else { None };
+    Ok(())
+}
