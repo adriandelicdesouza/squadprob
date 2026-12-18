@@ -66,6 +66,9 @@ pub struct Situation {
     pub slots: Vec<SlotView>,
     /// (lane index, weight) for lanes still consistent with confirmed flags.
     pub lanes: Vec<(usize, f32)>,
+    /// True when the confirmed flags don't fit one lane (picks on different lanes). The lane
+    /// weights then come from how many confirmed flags each lane explains, as in v1.
+    pub split: bool,
     pub targets: Vec<Target>,
     pub routes: Vec<Route>,
 }
@@ -119,11 +122,20 @@ pub fn situation(
     // a lane is ruled out when a slot off it has a confirmed point
     let confirmed: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].live.is_some() && layer.slots[i].team.is_none()).collect();
     let mut ok: Vec<usize> = (0..seqs.len()).filter(|&l| confirmed.iter().all(|c| seqs[l].contains(c))).collect();
-    if ok.is_empty() {
+    let split = ok.is_empty() && !confirmed.is_empty();
+    let lanes: Vec<(usize, f32)> = if split {
+        // contradictory input (picks on different lanes): weight each lane by how many confirmed flags it explains
         ok = (0..seqs.len()).collect();
-    }
-    let wl = 1.0 / ok.len() as f32;
-    let lanes: Vec<(usize, f32)> = ok.iter().map(|&l| (l, wl)).collect();
+        let hits: Vec<f32> = ok.iter().map(|&l| 1e-3 + confirmed.iter().filter(|c| seqs[l].contains(c)).count() as f32).collect();
+        let z: f32 = hits.iter().sum();
+        ok.iter().zip(hits).map(|(&l, h)| (l, h / z)).collect()
+    } else {
+        if ok.is_empty() {
+            ok = (0..seqs.len()).collect();
+        }
+        let wl = 1.0 / ok.len() as f32;
+        ok.iter().map(|&l| (l, wl)).collect()
+    };
 
     let mut tw: BTreeMap<usize, f32> = BTreeMap::new();
     let active: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].state == FlagState::Active).collect();
@@ -133,6 +145,7 @@ pub fn situation(
         }
     } else {
         for &l in &ok {
+            let wl = lanes.iter().find(|(x, _)| *x == l).map_or(0.0, |(_, w)| *w);
             let seq = &seqs[l];
             // walk from the enemy main: first slot they don't hold is the next attack; the last one
             // they hold is what they defend
@@ -166,9 +179,12 @@ pub fn situation(
     let targets = tw.into_iter().map(|(i, w)| Target { x: slots[i].x, y: slots[i].y, w }).collect();
     let routes = ok
         .iter()
-        .map(|&l| Route { pts: seqs[l].iter().map(|&i| (slots[i].x, slots[i].y)).collect(), w: wl })
+        .map(|&l| Route {
+            pts: seqs[l].iter().map(|&i| (slots[i].x, slots[i].y)).collect(),
+            w: lanes.iter().find(|(x, _)| *x == l).map_or(0.0, |(_, w)| *w),
+        })
         .collect();
-    Situation { slots, lanes, targets, routes }
+    Situation { slots, lanes, split, targets, routes }
 }
 
 #[cfg(test)]
@@ -233,6 +249,25 @@ mod tests {
         let a = s.targets.iter().find(|t| t.x == 1100.0).unwrap();
         assert!((a.w - 0.6).abs() < 1e-6);
         assert!(s.targets.iter().any(|t| t.x == 2050.0 && (t.w - 0.4).abs() < 1e-6));
+    }
+
+    #[test]
+    fn picks_on_different_lanes_split_the_weight() {
+        let l = layer();
+        let mut f = BTreeMap::new();
+        // B1 is on "north" only, C1 on "south" only: no single lane fits both
+        f.insert(point_key("B", "B1"), FlagState::Ours);
+        f.insert(point_key("C", "C1"), FlagState::Ours);
+        let s = situation(&l, &f, 1, 1.0, 0.4);
+        assert!(s.split);
+        let total: f32 = s.lanes.iter().map(|(_, w)| w).sum();
+        assert!((total - 1.0).abs() < 1e-5);
+        // each lane explains one of the two picks, so they share the weight equally
+        assert!(s.lanes.iter().all(|(_, w)| (w - 0.5).abs() < 1e-3));
+        // a single-lane pick is not split
+        let mut one = BTreeMap::new();
+        one.insert(point_key("B", "B1"), FlagState::Ours);
+        assert!(!situation(&l, &one, 1, 1.0, 0.4).split);
     }
 
     #[test]
