@@ -6,6 +6,7 @@ pub mod field;
 pub mod flags;
 pub mod frames;
 pub mod grid;
+pub mod mortar;
 pub mod rules;
 pub mod session;
 pub mod terrain;

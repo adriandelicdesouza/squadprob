@@ -36,6 +36,8 @@ pub struct Picker {
     layer_data: HashMap<String, Arc<Layer>>,
     my_team: u8,
     units: [Option<String>; 2],
+    /// Search text for each team's unit list.
+    unit_filter: [String; 2],
 }
 
 fn mode_rank(m: &str) -> u8 {
@@ -66,6 +68,7 @@ impl Picker {
             layer_data: HashMap::new(),
             my_team: 1,
             units: [None, None],
+            unit_filter: [String::new(), String::new()],
         }
     }
 
@@ -384,17 +387,18 @@ impl Picker {
                                     self.my_team = team;
                                 }
                                 ui.label(RichText::new(ti.faction.clone().unwrap_or_default()).color(style::TEXT_DIM));
-                                let allowed = ld.allowed_units(team);
-                                let cur = self.units[k].clone();
-                                let label = |id: &str| unit_label(&cat.units, id);
-                                egui::ComboBox::from_id_salt(("unit", team))
-                                    .width(ui.available_width())
-                                    .selected_text(cur.as_deref().map(label).unwrap_or_else(|| "Layer default".into()))
-                                    .show_ui(ui, |ui| {
-                                        for u in allowed {
-                                            ui.selectable_value(&mut self.units[k], Some(u.clone()), label(u));
-                                        }
-                                    });
+                                // every unit in the catalogue, the layer's own default marked and listed first
+                                let default = ld.default_unit(team).map(String::from);
+                                let mut items: Vec<(String, String)> = cat.units.iter().map(|(id, u)| (id.clone(), u.label())).collect();
+                                items.sort_by(|a, b| a.1.cmp(&b.1));
+                                if let Some(d) = &default {
+                                    if let Some(pos) = items.iter().position(|(id, _)| id == d) {
+                                        let it = items.remove(pos);
+                                        items.insert(0, (it.0, format!("{} (layer default)", it.1)));
+                                    }
+                                }
+                                let cur_label = self.units[k].as_deref().map(|id| unit_label(&cat.units, id)).unwrap_or_else(|| "Pick a unit".into());
+                                searchable_combo(ui, ("unit", team), &mut self.units[k], &items, &mut self.unit_filter[k], &cur_label);
                                 if let Some(u) = self.units[k].as_ref().and_then(|u| cat.units.get(u)) {
                                     let vs: Vec<String> = u.vehicles.iter().map(|v| format!("{}×{}", v.count, v.name)).collect();
                                     if !vs.is_empty() {
@@ -423,6 +427,24 @@ impl Picker {
         }
         out
     }
+}
+
+/// A dropdown with a type-to-search box above the list.
+fn searchable_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, current: &mut Option<String>, items: &[(String, String)], filter: &mut String, cur_label: &str) {
+    egui::ComboBox::from_id_salt(id).width(ui.available_width()).selected_text(cur_label).show_ui(ui, |ui| {
+        // the search box has focus as soon as the list opens, so typing filters straight away
+        let search = ui.add(egui::TextEdit::singleline(filter).hint_text("Type to search").desired_width(f32::INFINITY));
+        search.request_focus();
+        let q = filter.trim().to_lowercase();
+        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+            for (uid, lbl) in items.iter().filter(|(_, l)| q.is_empty() || l.to_lowercase().contains(&q)) {
+                if ui.selectable_label(current.as_deref() == Some(uid.as_str()), lbl).clicked() {
+                    *current = Some(uid.clone());
+                    ui.close();
+                }
+            }
+        });
+    });
 }
 
 pub fn unit_label(units: &Units, id: &str) -> String {
