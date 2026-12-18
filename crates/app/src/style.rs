@@ -1,0 +1,237 @@
+//! Look and feel close to Squad's in-game map: dark translucent panels, red enemy markers, blue
+//! friendlies, the lettered grid with keypads, and a warm heat ramp.
+
+use egui::{Align2, Color32, FontId, Pos2, Shape, Stroke, Vec2};
+use squadprob_core::session::{FlagState, FriendlyKind, MarkKind};
+
+pub const BG: Color32 = Color32::from_rgb(18, 21, 25);
+pub const PANEL: Color32 = Color32::from_rgba_premultiplied(22, 26, 31, 245);
+pub const PANEL_2: Color32 = Color32::from_rgb(32, 37, 44);
+pub const TEXT: Color32 = Color32::from_rgb(222, 226, 230);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(140, 148, 156);
+pub const ACCENT: Color32 = Color32::from_rgb(232, 176, 64);
+pub const ENEMY: Color32 = Color32::from_rgb(222, 52, 44);
+pub const ENEMY_DARK: Color32 = Color32::from_rgb(110, 18, 16);
+pub const FRIEND: Color32 = Color32::from_rgb(64, 156, 255);
+pub const FRIEND_DARK: Color32 = Color32::from_rgb(16, 52, 96);
+pub const CLEARED: Color32 = Color32::from_rgb(90, 200, 120);
+pub const ACTIVE: Color32 = Color32::from_rgb(250, 214, 80);
+pub const NEUTRAL: Color32 = Color32::from_rgb(235, 235, 235);
+pub const FUTURE: Color32 = Color32::from_rgb(70, 54, 110);
+
+pub fn apply(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = PANEL;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = Color32::from_rgb(12, 14, 17);
+    v.faint_bg_color = PANEL_2;
+    v.selection.bg_fill = Color32::from_rgb(150, 105, 25);
+    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.hyperlink_color = ACCENT;
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.inactive.bg_fill = PANEL_2;
+    v.widgets.inactive.weak_bg_fill = PANEL_2;
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 55, 64);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(70, 60, 40);
+    ctx.set_visuals(v);
+    ctx.global_style_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(6.0, 5.0);
+        s.spacing.button_padding = Vec2::new(8.0, 3.0);
+    });
+}
+
+pub fn flag_color(s: FlagState) -> Color32 {
+    match s {
+        FlagState::Neutral => NEUTRAL,
+        FlagState::Active => ACTIVE,
+        FlagState::Ours => FRIEND,
+        FlagState::Theirs => ENEMY,
+        FlagState::ConfirmedNeutral => Color32::from_rgb(200, 200, 200),
+    }
+}
+
+pub fn mark_color(k: MarkKind) -> Color32 {
+    match k {
+        MarkKind::Friendly => FRIEND,
+        MarkKind::Cleared => CLEARED,
+        _ => ENEMY,
+    }
+}
+
+/// Heat ramp: transparent -> amber -> orange -> red -> crimson. `v` in 0..1.
+pub fn heat(v: f32, opacity: f32) -> [u8; 4] {
+    let v = v.clamp(0.0, 1.0);
+    if v < 0.2 {
+        return [0, 0, 0, 0];
+    }
+    const STOPS: [(f32, [f32; 3]); 5] = [
+        (0.0, [255.0, 236.0, 120.0]),
+        (0.3, [255.0, 190.0, 50.0]),
+        (0.55, [245.0, 110.0, 30.0]),
+        (0.8, [215.0, 30.0, 30.0]),
+        (1.0, [175.0, 15.0, 45.0]),
+    ];
+    let mut c = STOPS[4].1;
+    for w in STOPS.windows(2) {
+        if v <= w[1].0 {
+            let a = (v - w[0].0) / (w[1].0 - w[0].0);
+            c = [0, 1, 2].map(|i| w[0].1[i] + (w[1].1[i] - w[0].1[i]) * a);
+            break;
+        }
+    }
+    let alpha = ((v - 0.2) / 0.8).clamp(0.0, 1.0).powf(0.8) * 0.9 * opacity;
+    [c[0] as u8, c[1] as u8, c[2] as u8, (alpha * 255.0) as u8]
+}
+
+fn outline() -> Stroke {
+    Stroke::new(1.5, Color32::from_black_alpha(220))
+}
+
+/// Draw a mark icon centred at `p`. `s` is the icon half-size in points. `fade` 0..1 dims old marks.
+pub fn draw_mark(painter: &egui::Painter, p: Pos2, kind: MarkKind, friendly: Option<FriendlyKind>, s: f32, fade: f32, selected: bool) {
+    let col = mark_color(kind).gamma_multiply(0.35 + 0.65 * fade);
+    let dark = if kind == MarkKind::Friendly { FRIEND_DARK } else { ENEMY_DARK };
+    if selected {
+        painter.circle_stroke(p, s * 1.7, Stroke::new(2.0, ACCENT));
+    }
+    match kind {
+        MarkKind::Seen => {
+            let pts = vec![p + Vec2::new(0.0, -s), p + Vec2::new(s, 0.0), p + Vec2::new(0.0, s), p + Vec2::new(-s, 0.0)];
+            painter.add(Shape::convex_polygon(pts, col, outline()));
+            painter.circle_filled(p, s * 0.28, dark);
+        }
+        MarkKind::Sound => {
+            painter.circle_stroke(p, s * 0.95, Stroke::new(3.0, Color32::from_black_alpha(200)));
+            painter.circle_stroke(p, s * 0.95, Stroke::new(2.0, col));
+            painter.circle_stroke(p, s * 0.5, Stroke::new(2.0, col));
+            painter.circle_filled(p, s * 0.18, col);
+        }
+        MarkKind::Death => {
+            painter.circle_filled(p, s, Color32::from_black_alpha(200));
+            let d = s * 0.6;
+            let st = Stroke::new(2.5, col);
+            painter.line_segment([p + Vec2::new(-d, -d), p + Vec2::new(d, d)], st);
+            painter.line_segment([p + Vec2::new(-d, d), p + Vec2::new(d, -d)], st);
+        }
+        MarkKind::Rally => {
+            let pole = Stroke::new(2.0, Color32::from_black_alpha(230));
+            painter.line_segment([p + Vec2::new(-s * 0.6, s), p + Vec2::new(-s * 0.6, -s)], pole);
+            let pts = vec![p + Vec2::new(-s * 0.6, -s), p + Vec2::new(s, -s * 0.45), p + Vec2::new(-s * 0.6, s * 0.1)];
+            painter.add(Shape::convex_polygon(pts, col, outline()));
+        }
+        MarkKind::Hab => {
+            let pts = vec![
+                p + Vec2::new(0.0, -s),
+                p + Vec2::new(s, -s * 0.1),
+                p + Vec2::new(s * 0.75, s * 0.9),
+                p + Vec2::new(-s * 0.75, s * 0.9),
+                p + Vec2::new(-s, -s * 0.1),
+            ];
+            painter.add(Shape::convex_polygon(pts, col, outline()));
+            painter.rect_filled(egui::Rect::from_center_size(p + Vec2::new(0.0, s * 0.45), Vec2::new(s * 0.45, s * 0.8)), 0.0, dark);
+        }
+        MarkKind::Fob => {
+            let r = egui::Rect::from_center_size(p, Vec2::splat(s * 2.0));
+            painter.rect_filled(r, 2.0, col);
+            painter.rect_stroke(r, 2.0, outline(), egui::StrokeKind::Outside);
+            painter.text(p, Align2::CENTER_CENTER, "F", FontId::proportional(s * 1.3), dark);
+        }
+        MarkKind::Vehicle => {
+            let r = egui::Rect::from_center_size(p, Vec2::new(s * 2.4, s * 1.5));
+            painter.rect_filled(r, s * 0.5, col);
+            painter.rect_stroke(r, s * 0.5, outline(), egui::StrokeKind::Outside);
+            painter.circle_filled(p + Vec2::new(-s * 0.6, s * 0.75), s * 0.3, dark);
+            painter.circle_filled(p + Vec2::new(s * 0.6, s * 0.75), s * 0.3, dark);
+        }
+        MarkKind::Cleared => {
+            painter.circle_stroke(p, s, Stroke::new(2.0, col));
+            let st = Stroke::new(2.5, col);
+            painter.line_segment([p + Vec2::new(-s * 0.5, 0.0), p + Vec2::new(-s * 0.1, s * 0.45)], st);
+            painter.line_segment([p + Vec2::new(-s * 0.1, s * 0.45), p + Vec2::new(s * 0.55, -s * 0.4)], st);
+        }
+        MarkKind::Friendly => {
+            let fk = friendly.unwrap_or_default();
+            match fk {
+                FriendlyKind::Squad | FriendlyKind::Fireteam | FriendlyKind::Player => {
+                    let r = match fk {
+                        FriendlyKind::Squad => s,
+                        FriendlyKind::Fireteam => s * 0.8,
+                        _ => s * 0.6,
+                    };
+                    painter.circle_filled(p, r, col);
+                    painter.circle_stroke(p, r, outline());
+                }
+                FriendlyKind::Vehicle => {
+                    let r = egui::Rect::from_center_size(p, Vec2::new(s * 2.4, s * 1.5));
+                    painter.rect_filled(r, s * 0.5, col);
+                    painter.rect_stroke(r, s * 0.5, outline(), egui::StrokeKind::Outside);
+                }
+                FriendlyKind::Rally => draw_mark(painter, p, MarkKind::Rally, None, s, fade, false),
+                FriendlyKind::Hab => draw_mark(painter, p, MarkKind::Hab, None, s, fade, false),
+                FriendlyKind::Fob => draw_mark(painter, p, MarkKind::Fob, None, s, fade, false),
+            }
+            if matches!(fk, FriendlyKind::Rally | FriendlyKind::Hab | FriendlyKind::Fob) {
+                // recolour the enemy-shaped icon blue
+                painter.circle_stroke(p, s * 1.25, Stroke::new(2.0, FRIEND));
+            }
+        }
+    }
+}
+
+/// Small label with a dark halo, readable at any zoom.
+pub fn label(painter: &egui::Painter, p: Pos2, anchor: Align2, text: &str, size: f32, color: Color32) {
+    let font = FontId::proportional(size);
+    for d in [Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0), Vec2::new(1.0, -1.0), Vec2::new(-1.0, -1.0)] {
+        painter.text(p + d, anchor, text, font.clone(), Color32::from_black_alpha(200));
+    }
+    painter.text(p, anchor, text, font, color);
+}
+
+/// Grid column letter like Squad's minimap grid (A, B, ... Z, AA, ...).
+pub fn grid_letter(i: usize) -> String {
+    let mut i = i;
+    let mut s = String::new();
+    loop {
+        s.insert(0, (b'A' + (i % 26) as u8) as char);
+        if i < 26 {
+            break;
+        }
+        i = i / 26 - 1;
+    }
+    s
+}
+
+/// Grid reference like "C4-7" (300 m square, then the 100 m keypad).
+pub fn grid_ref(x: f32, y: f32) -> String {
+    if x < 0.0 || y < 0.0 {
+        return String::new();
+    }
+    let col = (x / 300.0) as usize;
+    let row = (y / 300.0) as usize + 1;
+    let kx = ((x % 300.0) / 100.0) as usize;
+    let ky = ((y % 300.0) / 100.0) as usize;
+    let keypad = 7 - ky * 3 + kx;
+    format!("{}{}-{}", grid_letter(col), row, keypad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_refs() {
+        assert_eq!(grid_letter(0), "A");
+        assert_eq!(grid_letter(25), "Z");
+        assert_eq!(grid_letter(26), "AA");
+        assert_eq!(grid_ref(10.0, 10.0), "A1-7");
+        assert_eq!(grid_ref(250.0, 250.0), "A1-3");
+        assert_eq!(grid_ref(650.0, 450.0), "C2-4");
+        assert_eq!(grid_ref(860.0, 450.0), "C2-6");
+    }
+
+    #[test]
+    fn heat_ramp_is_transparent_at_zero() {
+        assert_eq!(heat(0.0, 1.0)[3], 0);
+        assert!(heat(1.0, 1.0)[3] > 200);
+    }
+}

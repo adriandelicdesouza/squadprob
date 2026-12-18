@@ -1,0 +1,66 @@
+name: windows
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v2*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # ARM64 first (the main PC), then x64
+        target: [aarch64-pc-windows-msvc, x86_64-pc-windows-msvc]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add ${{ matrix.target }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+      - name: Test (x64 runner runs the tests natively)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: cargo test --workspace --release
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }} -p squadprob
+      - name: Package
+        shell: pwsh
+        run: |
+          $arch = if ("${{ matrix.target }}" -like "aarch64*") { "arm64" } else { "x64" }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/squadprob.exe dist/
+          Copy-Item README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath "squadprob-windows-$arch.zip" -Force
+          "ARCH=$arch" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - uses: actions/upload-artifact@v4
+        with:
+          name: squadprob-windows-${{ env.ARCH }}
+          path: squadprob-windows-${{ env.ARCH }}.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v2')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" out/*.zip --repo "$GITHUB_REPOSITORY" --title "${GITHUB_REF_NAME}" --notes "squadprob ${GITHUB_REF_NAME}: Windows ARM64 and x64 builds." --prerelease

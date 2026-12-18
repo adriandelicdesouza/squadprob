@@ -1,0 +1,273 @@
+//! Normalized game data, as produced by `tools/build_data.py` and served by the homeserver under `/data`.
+//!
+//! Coordinates are metres local to a variant's minimap: x east from its west edge, y south from its north edge.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexEntry {
+    pub map_id: String,
+    pub map_name: String,
+    pub variants: Vec<IndexVariant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexVariant {
+    pub id: String,
+    #[serde(default)]
+    pub minimap: String,
+    #[serde(default)]
+    pub has_image: bool,
+    #[serde(default)]
+    pub has_heightmap: bool,
+    pub layers: Vec<IndexLayer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexLayer {
+    pub raw_name: String,
+    pub name: String,
+    pub gamemode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileRef {
+    pub file: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeightRef {
+    pub file: String,
+    pub w: usize,
+    pub h: usize,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VariantMeta {
+    pub id: String,
+    pub map_id: String,
+    pub map_name: String,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub image: Option<FileRef>,
+    #[serde(default)]
+    pub heightmap: Option<HeightRef>,
+    #[serde(default = "default_fob_exclusion")]
+    pub fob_exclusion: f32,
+}
+
+fn default_fob_exclusion() -> f32 {
+    400.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Point {
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "default_point_r")]
+    pub r: f32,
+}
+
+fn default_point_r() -> f32 {
+    50.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Slot {
+    pub id: String,
+    #[serde(default)]
+    pub order: i32,
+    /// Some(1|2) for a team's main base.
+    #[serde(default)]
+    pub team: Option<u8>,
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default)]
+    pub points: Vec<Point>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInfo {
+    #[serde(default)]
+    pub faction: Option<String>,
+    #[serde(default)]
+    pub short: Option<String>,
+    #[serde(default)]
+    pub tickets: Option<f32>,
+    #[serde(default)]
+    pub player_percent: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Lane {
+    pub name: String,
+    pub slots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProtectionZone {
+    #[serde(default)]
+    pub team: u8,
+    pub x: f32,
+    pub y: f32,
+    pub r: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Layer {
+    pub raw_name: String,
+    pub name: String,
+    pub gamemode: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    pub variant: String,
+    #[serde(default)]
+    pub team1: TeamInfo,
+    #[serde(default)]
+    pub team2: TeamInfo,
+    pub slots: Vec<Slot>,
+    #[serde(default)]
+    pub edges: Vec<(String, String)>,
+    #[serde(default)]
+    pub lanes: Vec<Lane>,
+    #[serde(default)]
+    pub protection_zones: Vec<ProtectionZone>,
+    #[serde(default)]
+    pub border: Vec<(f32, f32)>,
+    /// "1" / "2" -> unit ids allowed for that team.
+    #[serde(default)]
+    pub units: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub default_units: HashMap<String, String>,
+}
+
+impl Layer {
+    pub fn team(&self, t: u8) -> &TeamInfo {
+        if t == 1 {
+            &self.team1
+        } else {
+            &self.team2
+        }
+    }
+    pub fn main_of(&self, team: u8) -> Option<&Slot> {
+        self.slots.iter().find(|s| s.team == Some(team))
+    }
+    pub fn allowed_units(&self, team: u8) -> &[String] {
+        self.units.get(&team.to_string()).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+    pub fn default_unit(&self, team: u8) -> Option<&str> {
+        self.default_units
+            .get(&team.to_string())
+            .map(|s| s.as_str())
+            .or_else(|| self.allowed_units(team).first().map(|s| s.as_str()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Vehicle {
+    #[serde(rename = "type")]
+    pub name: String,
+    pub raw_type: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default = "one")]
+    pub count: u32,
+    #[serde(default)]
+    pub delay: f32,
+    #[serde(default)]
+    pub respawn: f32,
+    #[serde(default)]
+    pub veh_type: String,
+    #[serde(default)]
+    pub seats: u32,
+    #[serde(default)]
+    pub amphibious: bool,
+    #[serde(default)]
+    pub atgm: bool,
+    #[serde(default)]
+    pub tickets: Option<f32>,
+    #[serde(default)]
+    pub single_use: bool,
+}
+
+fn one() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unit {
+    pub id: String,
+    #[serde(default)]
+    pub faction: Option<String>,
+    #[serde(default)]
+    pub faction_name: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub vehicles: Vec<Vehicle>,
+}
+
+impl Unit {
+    pub fn label(&self) -> String {
+        let f = self.faction.clone().unwrap_or_else(|| "?".into());
+        let n = self.name.clone().unwrap_or_else(|| self.id.clone());
+        match &self.kind {
+            Some(k) if !k.is_empty() && k != "Layer default" => format!("{f} · {k} · {n}"),
+            _ => format!("{f} · {n}"),
+        }
+    }
+}
+
+pub type Units = HashMap<String, Unit>;
+
+/// Rough cross-country speed per vehicle class (m/s), not top speed. Ported from v1.
+pub fn vehicle_speed(class: &str) -> f32 {
+    match class {
+        "MBT" | "SPA" => 9.0,
+        "IFV" | "MSV" => 10.0,
+        "APC" | "MGS" | "SPAA" | "TRAN" | "LOGI" => 11.0,
+        "TD" | "RSV" => 12.0,
+        "MRAP" => 13.0,
+        "LTV" => 14.0,
+        "ULTV" => 15.0,
+        "UH" | "AH" => 40.0,
+        "BOAT" => 10.0,
+        _ => 10.0,
+    }
+}
+
+pub fn is_air(class: &str) -> bool {
+    matches!(class, "UH" | "AH")
+}
+
+/// Decode `height.bin`: little-endian f32 heights, row-major.
+pub fn decode_heights(bytes: &[u8], w: usize, h: usize) -> Option<Vec<f32>> {
+    if bytes.len() < w * h * 4 {
+        return None;
+    }
+    Some(
+        bytes
+            .chunks_exact(4)
+            .take(w * h)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+    )
+}

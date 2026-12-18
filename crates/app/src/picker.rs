@@ -1,0 +1,468 @@
+//! The match picker (spec §5): map -> layer -> teams -> Start, all with mouse or arrows/Enter/Esc,
+//! plus one-click re-entry for the last five combinations.
+
+use crate::assets::{load_layer, Catalog, Job, Thumbs};
+use crate::net::Remote;
+use crate::store::Recent;
+use crate::style;
+use egui::{Color32, Key, RichText, Sense, Vec2};
+use parking_lot::RwLock;
+use squadprob_core::data::{IndexEntry, IndexLayer, IndexVariant, Layer, Units};
+use squadprob_core::session::Session;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Map,
+    Layer,
+    Teams,
+}
+
+pub enum PickerOutcome {
+    Start(Recent),
+    Resume(String),
+}
+
+pub struct Picker {
+    step: Step,
+    search: String,
+    focus_search: bool,
+    map_sel: usize,
+    layer_sel: usize,
+    map: Option<IndexEntry>,
+    layer_pick: Option<(IndexVariant, IndexLayer)>,
+    layers: HashMap<String, Job<Layer>>,
+    layer_data: HashMap<String, Arc<Layer>>,
+    my_team: u8,
+    units: [Option<String>; 2],
+}
+
+fn mode_rank(m: &str) -> u8 {
+    match m {
+        "RAAS" => 0,
+        "AAS" => 1,
+        "Invasion" => 2,
+        "Insurgency" => 3,
+        "Destruction" => 4,
+        "TC" | "Territory Control" => 5,
+        "Seed" => 8,
+        "Training" => 9,
+        _ => 6,
+    }
+}
+
+impl Picker {
+    pub fn new() -> Picker {
+        Picker {
+            step: Step::Map,
+            search: String::new(),
+            focus_search: true,
+            map_sel: 0,
+            layer_sel: 0,
+            map: None,
+            layer_pick: None,
+            layers: HashMap::new(),
+            layer_data: HashMap::new(),
+            my_team: 1,
+            units: [None, None],
+        }
+    }
+
+    fn filtered<'a>(&self, cat: &'a Catalog) -> Vec<&'a IndexEntry> {
+        let q = self.search.to_lowercase();
+        cat.maps
+            .iter()
+            .filter(|m| m.variants.iter().any(|v| !v.layers.is_empty()))
+            .filter(|m| q.is_empty() || m.map_name.to_lowercase().contains(&q) || m.map_id.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    fn layer_list(map: &IndexEntry) -> Vec<(IndexVariant, IndexLayer)> {
+        let mut out: Vec<(IndexVariant, IndexLayer)> =
+            map.variants.iter().flat_map(|v| v.layers.iter().map(move |l| (v.clone(), l.clone()))).collect();
+        out.sort_by(|a, b| {
+            (mode_rank(&a.1.gamemode), &a.1.gamemode, natural(&a.1.name)).cmp(&(mode_rank(&b.1.gamemode), &b.1.gamemode, natural(&b.1.name)))
+        });
+        out
+    }
+
+    fn layer(&mut self, ctx: &egui::Context, remote: &Arc<RwLock<Remote>>, raw: &str) -> Option<Arc<Layer>> {
+        if let Some(l) = self.layer_data.get(raw) {
+            return Some(l.clone());
+        }
+        let job = self.layers.entry(raw.to_string()).or_insert_with(|| {
+            let (r, raw) = (remote.read().clone(), raw.to_string());
+            Job::spawn("layer", ctx, move || load_layer(&r, &raw))
+        });
+        if let Some(Ok(l)) = job.take() {
+            let l = Arc::new(l);
+            self.layer_data.insert(raw.to_string(), l.clone());
+            return Some(l);
+        }
+        None
+    }
+
+    fn enter_teams(&mut self, l: &Layer) {
+        self.units = [l.default_unit(1).map(String::from), l.default_unit(2).map(String::from)];
+        self.step = Step::Teams;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        cat: &Catalog,
+        thumbs: &mut Thumbs,
+        remote: &Arc<RwLock<Remote>>,
+        recents: &[Recent],
+        resumable: &[Session],
+    ) -> Option<PickerOutcome> {
+        let ctx = ui.ctx().clone();
+        let mut out = None;
+        let (up, down, enter, esc) = ctx.input(|i| {
+            (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Enter), i.key_pressed(Key::Escape))
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("squadprob").size(22.0).strong().color(style::ACCENT));
+            ui.label(RichText::new("v2 · Live").size(14.0).color(style::TEXT_DIM));
+            ui.add_space(16.0);
+            let crumbs = match self.step {
+                Step::Map => "1  Map".to_string(),
+                Step::Layer => format!("1  {}  ›  2  Layer", self.map.as_ref().map(|m| m.map_name.as_str()).unwrap_or("")),
+                Step::Teams => format!(
+                    "1  {}  ›  2  {}  ›  3  Teams",
+                    self.map.as_ref().map(|m| m.map_name.as_str()).unwrap_or(""),
+                    self.layer_pick.as_ref().map(|l| l.1.name.as_str()).unwrap_or("")
+                ),
+            };
+            ui.label(RichText::new(crumbs).size(15.0).color(style::TEXT));
+        });
+        ui.separator();
+
+        if self.step == Step::Map && (!recents.is_empty() || !resumable.is_empty()) {
+            ui.horizontal_wrapped(|ui| {
+                if !resumable.is_empty() {
+                    ui.label(RichText::new("Resume").color(style::TEXT_DIM));
+                    for s in resumable.iter().take(3) {
+                        let txt = format!(
+                            "{} · {} marks · {}",
+                            if s.name.is_empty() { s.layer.clone() } else { s.name.clone() },
+                            s.state.marks.len(),
+                            squadprob_core::session::fmt_clock(s.clock.now(crate::store::wall_ms()))
+                        );
+                        if ui.button(txt).clicked() {
+                            out = Some(PickerOutcome::Resume(s.id.clone()));
+                        }
+                    }
+                    ui.add_space(12.0);
+                }
+                if !recents.is_empty() {
+                    ui.label(RichText::new("Recent").color(style::TEXT_DIM));
+                    for r in recents {
+                        let units: Vec<String> = r
+                            .units
+                            .iter()
+                            .map(|u| u.as_ref().and_then(|u| cat.units.get(u)).and_then(|u| u.faction.clone()).unwrap_or_else(|| "?".into()))
+                            .collect();
+                        let txt = format!("{}  ·  {} vs {}  ·  team {}", r.layer_name, units[0], units[1], r.my_team);
+                        if ui.button(txt).on_hover_text("Start this again").clicked() {
+                            out = Some(PickerOutcome::Start(r.clone()));
+                        }
+                    }
+                }
+            });
+            ui.separator();
+        }
+
+        match self.step {
+            Step::Map => {
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search maps…  (type to filter, arrows and Enter)").desired_width(360.0));
+                if self.focus_search {
+                    resp.request_focus();
+                    self.focus_search = false;
+                }
+                if resp.changed() {
+                    self.map_sel = 0;
+                }
+                let maps = self.filtered(cat);
+                if down {
+                    self.map_sel = (self.map_sel + 1).min(maps.len().saturating_sub(1));
+                }
+                if up {
+                    self.map_sel = self.map_sel.saturating_sub(1);
+                }
+                let mut choose = if enter && !maps.is_empty() { Some(self.map_sel.min(maps.len() - 1)) } else { None };
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    let tile = Vec2::new(200.0, 236.0);
+                    let cols = ((ui.available_width() / (tile.x + 8.0)) as usize).max(1);
+                    egui::Grid::new("maps").spacing(Vec2::splat(8.0)).show(ui, |ui| {
+                        for (i, m) in maps.iter().enumerate() {
+                            let v = m.variants.iter().max_by_key(|v| v.layers.len()).unwrap();
+                            let tex = thumbs.get(&ctx, &v.id);
+                            let n: usize = m.variants.iter().map(|v| v.layers.len()).sum();
+                            let (rect, resp) = ui.allocate_exact_size(tile, Sense::click());
+                            let sel = i == self.map_sel;
+                            let p = ui.painter();
+                            p.rect_filled(rect, 4.0, if sel || resp.hovered() { style::PANEL_2 } else { style::PANEL });
+                            if sel {
+                                p.rect_stroke(rect, 4.0, egui::Stroke::new(2.0, style::ACCENT), egui::StrokeKind::Inside);
+                            }
+                            let img = egui::Rect::from_min_size(rect.min + Vec2::new(4.0, 4.0), Vec2::splat(192.0));
+                            match tex {
+                                Some(t) => {
+                                    p.image(t, img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                                }
+                                None => {
+                                    p.rect_filled(img, 2.0, Color32::from_rgb(28, 32, 36));
+                                }
+                            }
+                            p.text(
+                                rect.left_bottom() + Vec2::new(8.0, -22.0),
+                                egui::Align2::LEFT_CENTER,
+                                &m.map_name,
+                                egui::FontId::proportional(15.0),
+                                style::TEXT,
+                            );
+                            p.text(
+                                rect.left_bottom() + Vec2::new(8.0, -8.0),
+                                egui::Align2::LEFT_CENTER,
+                                format!("{n} layers"),
+                                egui::FontId::proportional(11.0),
+                                style::TEXT_DIM,
+                            );
+                            if resp.clicked() {
+                                choose = Some(i);
+                            }
+                            if (i + 1) % cols == 0 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                });
+                if let Some(i) = choose {
+                    self.map = Some(maps[i].clone());
+                    self.step = Step::Layer;
+                    self.layer_sel = 0;
+                }
+            }
+            Step::Layer => {
+                let Some(map) = self.map.clone() else {
+                    self.step = Step::Map;
+                    return None;
+                };
+                let list = Self::layer_list(&map);
+                if down {
+                    self.layer_sel = (self.layer_sel + 1).min(list.len().saturating_sub(1));
+                }
+                if up {
+                    self.layer_sel = self.layer_sel.saturating_sub(1);
+                }
+                if esc {
+                    self.step = Step::Map;
+                    self.focus_search = true;
+                }
+                let mut choose = if enter && !list.is_empty() { Some(self.layer_sel.min(list.len() - 1)) } else { None };
+                ui.horizontal(|ui| {
+                    if ui.button("‹ Back").clicked() {
+                        self.step = Step::Map;
+                        self.focus_search = true;
+                    }
+                    ui.label(RichText::new("Pick a layer (arrows and Enter, Esc back)").color(style::TEXT_DIM));
+                });
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    let mut last_mode = String::new();
+                    for (i, (v, l)) in list.iter().enumerate() {
+                        if l.gamemode != last_mode {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(&l.gamemode).size(16.0).strong().color(style::ACCENT));
+                            last_mode = l.gamemode.clone();
+                        }
+                        let sel = i == self.layer_sel;
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(720.0), 84.0), Sense::click());
+                        if sel && (up || down) {
+                            ui.scroll_to_rect(rect, None);
+                        }
+                        let painter = ui.painter().clone();
+                        painter.rect_filled(rect, 4.0, if sel || resp.hovered() { style::PANEL_2 } else { style::PANEL });
+                        if sel {
+                            painter.rect_stroke(rect, 4.0, egui::Stroke::new(2.0, style::ACCENT), egui::StrokeKind::Inside);
+                        }
+                        let img = egui::Rect::from_min_size(rect.min + Vec2::new(4.0, 4.0), Vec2::splat(76.0));
+                        if let Some(t) = thumbs.get(&ctx, &v.id) {
+                            painter.image(t, img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        } else {
+                            painter.rect_filled(img, 2.0, Color32::from_rgb(28, 32, 36));
+                        }
+                        // flag thumbnail: load the layer lazily for rows on screen
+                        if ui.is_rect_visible(rect) {
+                            if let Some(ld) = self.layer(&ctx, remote, &l.raw_name) {
+                                // positions are in metres; the thumbnail covers the variant (approximate with flag extents)
+                                let (w, h) = thumbs.extent(&v.id).unwrap_or_else(|| variant_extent(&ld));
+                                for s in &ld.slots {
+                                    let col = match s.team {
+                                        Some(1) => style::FRIEND,
+                                        Some(_) => style::ENEMY,
+                                        None => style::NEUTRAL,
+                                    };
+                                    for p in &s.points {
+                                        let q = img.min + Vec2::new(p.x / w * img.width(), p.y / h * img.height());
+                                        painter.circle_filled(q, 2.5, col);
+                                    }
+                                }
+                                let t1 = ld.team1.short.clone().or(ld.team1.faction.clone()).unwrap_or_default();
+                                let t2 = ld.team2.short.clone().or(ld.team2.faction.clone()).unwrap_or_default();
+                                painter.text(
+                                    rect.min + Vec2::new(92.0, 50.0),
+                                    egui::Align2::LEFT_TOP,
+                                    format!("{t1} vs {t2}  ·  {} flags", ld.slots.iter().filter(|s| s.team.is_none()).count()),
+                                    egui::FontId::proportional(12.0),
+                                    style::TEXT_DIM,
+                                );
+                            }
+                        }
+                        painter.text(rect.min + Vec2::new(92.0, 18.0), egui::Align2::LEFT_TOP, &l.name, egui::FontId::proportional(16.0), style::TEXT);
+                        if resp.clicked() {
+                            choose = Some(i);
+                        }
+                    }
+                });
+                if let Some(i) = choose {
+                    let (v, l) = list[i].clone();
+                    let raw = l.raw_name.clone();
+                    self.layer_pick = Some((v, l));
+                    if let Some(ld) = self.layer(&ctx, remote, &raw) {
+                        self.enter_teams(&ld);
+                    } else {
+                        self.units = [None, None];
+                        self.step = Step::Teams;
+                    }
+                }
+            }
+            Step::Teams => {
+                let Some((v, l)) = self.layer_pick.clone() else {
+                    self.step = Step::Layer;
+                    return None;
+                };
+                if esc {
+                    self.step = Step::Layer;
+                    return None;
+                }
+                let ld = self.layer(&ctx, remote, &l.raw_name);
+                ui.horizontal(|ui| {
+                    if ui.button("‹ Back").clicked() {
+                        self.step = Step::Layer;
+                    }
+                    ui.label(RichText::new("Pick your side and each team's faction and unit (Enter starts, Esc back)").color(style::TEXT_DIM));
+                });
+                let Some(ld) = ld else {
+                    ui.spinner();
+                    return None;
+                };
+                if self.units == [None, None] {
+                    self.units = [ld.default_unit(1).map(String::from), ld.default_unit(2).map(String::from)];
+                }
+                ui.add_space(8.0);
+                ui.columns(2, |cols| {
+                    for (k, ui) in cols.iter_mut().enumerate() {
+                        let team = (k + 1) as u8;
+                        let ti = ld.team(team);
+                        let mine = self.my_team == team;
+                        egui::Frame::new()
+                            .fill(if mine { style::FRIEND_DARK } else { style::PANEL_2 })
+                            .corner_radius(6.0)
+                            .inner_margin(12.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(format!("Team {team}")).size(18.0).strong());
+                                    if let Some(t) = ti.tickets {
+                                        ui.label(RichText::new(format!("{t:.0} tickets")).color(style::TEXT_DIM));
+                                    }
+                                });
+                                if ui.radio(mine, "I'm on this team").clicked() {
+                                    self.my_team = team;
+                                }
+                                ui.label(RichText::new(ti.faction.clone().unwrap_or_default()).color(style::TEXT_DIM));
+                                let allowed = ld.allowed_units(team);
+                                let cur = self.units[k].clone();
+                                let label = |id: &str| unit_label(&cat.units, id);
+                                egui::ComboBox::from_id_salt(("unit", team))
+                                    .width(ui.available_width())
+                                    .selected_text(cur.as_deref().map(label).unwrap_or_else(|| "Layer default".into()))
+                                    .show_ui(ui, |ui| {
+                                        for u in allowed {
+                                            ui.selectable_value(&mut self.units[k], Some(u.clone()), label(u));
+                                        }
+                                    });
+                                if let Some(u) = self.units[k].as_ref().and_then(|u| cat.units.get(u)) {
+                                    let vs: Vec<String> = u.vehicles.iter().map(|v| format!("{}×{}", v.count, v.name)).collect();
+                                    if !vs.is_empty() {
+                                        ui.label(RichText::new(vs.join(", ")).size(11.0).color(style::TEXT_DIM));
+                                    }
+                                }
+                            });
+                    }
+                });
+                ui.add_space(12.0);
+                let start = ui.add(egui::Button::new(RichText::new("  Start  ").size(20.0).strong()).fill(Color32::from_rgb(150, 105, 25)));
+                if start.clicked() || enter {
+                    out = Some(PickerOutcome::Start(Recent {
+                        layer: l.raw_name.clone(),
+                        layer_name: l.name.clone(),
+                        variant: v.id.clone(),
+                        map_name: self.map.as_ref().map(|m| m.map_name.clone()).unwrap_or_default(),
+                        my_team: self.my_team,
+                        units: self.units.clone(),
+                    }));
+                }
+            }
+        }
+        if out.is_some() {
+            *self = Picker::new();
+        }
+        out
+    }
+}
+
+pub fn unit_label(units: &Units, id: &str) -> String {
+    units.get(id).map(|u| u.label()).unwrap_or_else(|| id.to_string())
+}
+
+/// Rough extent of a layer's variant in metres, from mains, flags and the border.
+fn variant_extent(l: &Layer) -> (f32, f32) {
+    let mut w = 1.0f32;
+    let mut h = 1.0f32;
+    for (x, y) in &l.border {
+        w = w.max(*x);
+        h = h.max(*y);
+    }
+    for s in &l.slots {
+        for p in &s.points {
+            w = w.max(p.x * 1.05);
+            h = h.max(p.y * 1.05);
+        }
+    }
+    let m = w.max(h);
+    (m, m)
+}
+
+/// Sort key that orders "v2" before "v10".
+fn natural(s: &str) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut text = String::new();
+    let mut num = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+        } else {
+            if !num.is_empty() {
+                out.push((std::mem::take(&mut text), num.parse().unwrap_or(0)));
+                num.clear();
+            }
+            text.push(c);
+        }
+    }
+    out.push((text, num.parse().unwrap_or(0)));
+    out
+}

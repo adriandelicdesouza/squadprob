@@ -1,0 +1,11 @@
+//! squadprob core: Squad map data, the live match session, the enemy presence model and the frame
+//! cache that keeps scrubbing smooth. No UI, no I/O beyond parsing.
+
+pub mod data;
+pub mod field;
+pub mod flags;
+pub mod frames;
+pub mod grid;
+pub mod rules;
+pub mod session;
+pub mod terrain;

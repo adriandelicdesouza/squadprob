@@ -1,0 +1,1860 @@
+//! Live mode (spec §6): the Squad-style map with marks, flags and the enemy heatmap, the timeline
+//! with smooth scrubbing into the past and the forecast, the sidebar, and the outcome log.
+
+use crate::assets::MatchData;
+use crate::keys::{Action, Keymap};
+use crate::picker::unit_label;
+use crate::store::{wall_ms, HeatMode, Settings};
+use crate::style;
+use egui::{Align2, Color32, CornerRadius, Key, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
+use squadprob_core::data::{Units, Vehicle};
+use squadprob_core::field::ModelInput;
+use squadprob_core::flags::{point_ruled_out, slot_view};
+use squadprob_core::frames::{blend_into, FrameCache, STEP};
+use squadprob_core::rules::{Config, Rules};
+use squadprob_core::session::*;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Generic Squad roles for the optional kit field (faction-specific kit lists aren't in the data yet).
+const KITS: [&str; 16] = [
+    "Squad Leader",
+    "Rifleman",
+    "Medic",
+    "Automatic Rifleman",
+    "Machine Gunner",
+    "Grenadier",
+    "Light Anti-Tank",
+    "Heavy Anti-Tank",
+    "Marksman",
+    "Sniper",
+    "Combat Engineer",
+    "Crewman",
+    "Pilot",
+    "Scout",
+    "Raider",
+    "Ambusher",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tool {
+    Select,
+    Place(MarkKind),
+}
+
+#[derive(Debug, Clone)]
+enum Drag {
+    /// Moving a mark: preview only until release.
+    Move { id: MarkId, grab: Vec2, to: (f32, f32) },
+    /// Moving one vertex of a cleared polygon.
+    Vertex { id: MarkId, idx: usize, to: (f32, f32) },
+    /// Placing a mark while dragging out its heading (or a cleared circle's radius).
+    Place { kind: MarkKind, from: (f32, f32), to: (f32, f32) },
+    Pan,
+    None,
+}
+
+#[derive(Debug, Clone)]
+enum Radial {
+    Mark { id: MarkId, at: Pos2 },
+    Flag { slot: usize, point: usize, at: Pos2 },
+    Empty { world: (f32, f32), at: Pos2 },
+}
+
+struct View {
+    /// World point at the centre of the map rect (m).
+    center: (f32, f32),
+    /// Screen points per metre.
+    zoom: f32,
+    fitted: bool,
+}
+
+pub enum LiveEvent {
+    None,
+    BackToPicker,
+    Toast(String),
+    Export,
+}
+
+pub struct Live {
+    pub session: Session,
+    history: History,
+    pub data: MatchData,
+    units: Arc<Units>,
+    enemy_vehicles: Arc<HashMap<String, Vehicle>>,
+    my_vehicles: Vec<Vehicle>,
+    pub rules: Rules,
+    cfg: Config,
+    cache: FrameCache,
+    minimap_tex: Option<egui::TextureHandle>,
+    heat_tex: Option<egui::TextureHandle>,
+    heat_key: (u64, i64, HeatMode, u32, bool),
+    heat_peak: f32,
+    exp_buf: Vec<f32>,
+    veh_buf: Vec<f32>,
+    rgba: Vec<u8>,
+    view: View,
+    tool: Tool,
+    friendly_kind: FriendlyKind,
+    pub selected: Option<MarkId>,
+    drag: Drag,
+    poly: Vec<(f32, f32)>,
+    radial: Option<Radial>,
+    view_t: f32,
+    follow: bool,
+    playing: bool,
+    clock_input: String,
+    time_edit: Option<(MarkId, String)>,
+    pub dirty_save: Option<std::time::Instant>,
+    outcomes_open: bool,
+    hover_world: Option<(f32, f32)>,
+    last_frame: std::time::Instant,
+    input_latency: Option<(std::time::Instant, f32)>,
+    last_latency_ms: Option<f32>,
+}
+
+impl Live {
+    pub fn new(session: Session, data: MatchData, units: Arc<Units>, rules: Rules, ctx: &egui::Context) -> Live {
+        let enemy_unit = session.unit_of(session.enemy_team()).and_then(|u| units.get(u));
+        let enemy_vehicles: HashMap<String, Vehicle> =
+            enemy_unit.map(|u| u.vehicles.iter().map(|v| (v.raw_type.clone(), v.clone())).collect()).unwrap_or_default();
+        let my_vehicles = session.unit_of(session.my_team).and_then(|u| units.get(u)).map(|u| u.vehicles.clone()).unwrap_or_default();
+        let minimap_tex = data.minimap.clone().map(|img| {
+            ctx.load_texture("minimap", img, egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR })
+        });
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(1).clamp(1, 12);
+        let now = session.clock.now(wall_ms());
+        let mut live = Live {
+            history: History::default(),
+            enemy_vehicles: Arc::new(enemy_vehicles),
+            my_vehicles,
+            units,
+            rules,
+            cfg: Config::default(),
+            cache: FrameCache::new(threads),
+            minimap_tex,
+            heat_tex: None,
+            heat_key: (u64::MAX, 0, HeatMode::Relative, 0, false),
+            heat_peak: 0.0,
+            exp_buf: Vec::new(),
+            veh_buf: Vec::new(),
+            rgba: Vec::new(),
+            view: View { center: (data.meta.width * 0.5, data.meta.height * 0.5), zoom: 0.2, fitted: false },
+            tool: Tool::Select,
+            friendly_kind: FriendlyKind::Squad,
+            selected: None,
+            drag: Drag::None,
+            poly: Vec::new(),
+            radial: None,
+            view_t: now,
+            follow: true,
+            playing: false,
+            clock_input: String::new(),
+            time_edit: None,
+            dirty_save: None,
+            outcomes_open: false,
+            hover_world: None,
+            last_frame: std::time::Instant::now(),
+            input_latency: None,
+            last_latency_ms: None,
+            session,
+            data,
+        };
+        live.push_input(None);
+        live
+    }
+
+    pub fn now(&self) -> f32 {
+        self.session.clock.now(wall_ms())
+    }
+
+    fn model_input(&self) -> ModelInput {
+        ModelInput {
+            grid: self.data.grid.clone(),
+            layer: self.data.layer.clone(),
+            my_team: self.session.my_team,
+            state: Arc::new(self.session.state.clone()),
+            rules: self.rules,
+            cfg: self.cfg,
+            enemy_vehicles: self.enemy_vehicles.clone(),
+        }
+    }
+
+    fn push_input(&mut self, dirty_from: Option<f32>) {
+        self.cache.set_input(Arc::new(self.model_input()), dirty_from);
+    }
+
+    pub fn set_rules(&mut self, r: Rules) {
+        if r != self.rules {
+            self.rules = r;
+            self.push_input(None);
+        }
+    }
+
+    /// Apply an undoable edit; invalidates only the frames it touches.
+    fn edit(&mut self, f: impl FnOnce(&mut EditState, &mut u64)) {
+        let before = self.session.state.clone();
+        let mut next = self.session.next_id.max(1);
+        f(&mut self.session.state, &mut next);
+        self.session.next_id = next;
+        if self.session.state == before {
+            return;
+        }
+        let dirty = before.dirty_from(&self.session.state);
+        self.history.record(before);
+        self.after_change(dirty);
+    }
+
+    fn after_change(&mut self, dirty: Option<f32>) {
+        self.session.revision += 1;
+        self.session.updated = wall_ms();
+        if let Some(t) = dirty {
+            self.push_input(Some(t));
+            self.input_latency = Some((std::time::Instant::now(), t.max(self.view_t)));
+        }
+        self.dirty_save = Some(std::time::Instant::now());
+    }
+
+    fn undo(&mut self) {
+        if let Some(prev) = self.history.undo(&self.session.state) {
+            let dirty = self.session.state.dirty_from(&prev);
+            self.session.state = prev;
+            self.after_change(dirty);
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.history.redo(&self.session.state) {
+            let dirty = self.session.state.dirty_from(&next);
+            self.session.state = next;
+            self.after_change(dirty);
+        }
+    }
+
+    /// Match time new marks are stamped with: now, or the scrub cursor when you've scrubbed away.
+    fn stamp_t(&self) -> f32 {
+        let now = self.now();
+        if self.follow || self.view_t > now {
+            now
+        } else {
+            self.view_t
+        }
+    }
+
+    /// End of the recorded part of the timeline (the forecast follows it).
+    fn timeline_end(&self) -> f32 {
+        self.now().max(60.0)
+    }
+
+    fn place(&mut self, kind: MarkKind, x: f32, y: f32, heading: Option<(f32, f32)>, radius: Option<f32>) -> MarkId {
+        let t = self.stamp_t();
+        let fk = self.friendly_kind;
+        let n_friendly = self.session.state.marks.iter().filter(|m| m.kind == MarkKind::Friendly).count();
+        let mut new_id = 0;
+        self.edit(|st, next| {
+            let id = *next;
+            *next += 1;
+            new_id = id;
+            let mut m = Mark::new(id, kind, x, y, t);
+            if let Some((hd, sp)) = heading {
+                m.heading = Some(hd);
+                m.speed = Some(sp);
+            }
+            if let Some(r) = radius {
+                m.r = Some(r);
+            }
+            if kind == MarkKind::Friendly {
+                m.friendly = Some(fk);
+                m.label = match fk {
+                    FriendlyKind::Squad => format!("SQ{}", n_friendly + 1),
+                    _ => String::new(),
+                };
+                if fk == FriendlyKind::Squad {
+                    m.count = 6;
+                }
+            }
+            st.marks.push(m);
+        });
+        self.selected = Some(new_id);
+        new_id
+    }
+
+    fn finish_poly(&mut self) {
+        if self.poly.len() >= 3 {
+            let pts = std::mem::take(&mut self.poly);
+            let (cx, cy) = pts.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
+            let n = pts.len() as f32;
+            let id = self.place(MarkKind::Cleared, cx / n, cy / n, None, None);
+            self.edit(|st, _| {
+                if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
+                    m.poly = pts;
+                }
+            });
+        }
+        self.poly.clear();
+    }
+
+    fn arm(&mut self, kind: MarkKind) {
+        self.tool = match (self.tool, kind) {
+            (Tool::Place(MarkKind::Rally), MarkKind::Rally) => Tool::Place(MarkKind::Hab),
+            (Tool::Place(MarkKind::Hab), MarkKind::Rally) => Tool::Place(MarkKind::Rally),
+            (Tool::Place(MarkKind::Friendly), MarkKind::Friendly) => {
+                let i = FriendlyKind::ALL.iter().position(|k| *k == self.friendly_kind).unwrap_or(0);
+                self.friendly_kind = FriendlyKind::ALL[(i + 1) % FriendlyKind::ALL.len()];
+                Tool::Place(MarkKind::Friendly)
+            }
+            _ => Tool::Place(kind),
+        };
+        self.poly.clear();
+    }
+
+    pub fn handle_actions(&mut self, actions: &[Action], settings: &mut Settings) -> LiveEvent {
+        let mut ev = LiveEvent::None;
+        for a in actions {
+            match a {
+                Action::Seen => self.arm(MarkKind::Seen),
+                Action::Sound => self.arm(MarkKind::Sound),
+                Action::Death => self.arm(MarkKind::Death),
+                Action::RallyHab => self.arm(MarkKind::Rally),
+                Action::Fob => self.arm(MarkKind::Fob),
+                Action::Vehicle => self.arm(MarkKind::Vehicle),
+                Action::Cleared => self.arm(MarkKind::Cleared),
+                Action::Friendly => self.arm(MarkKind::Friendly),
+                Action::Select => {
+                    if self.radial.is_some() {
+                        self.radial = None;
+                    } else if !self.poly.is_empty() {
+                        self.poly.clear();
+                    } else if self.tool != Tool::Select {
+                        self.tool = Tool::Select;
+                    } else {
+                        self.selected = None;
+                    }
+                }
+                Action::Plan => ev = LiveEvent::Toast("Plan mode arrives in milestone 2.".into()),
+                Action::Live => {
+                    self.follow = true;
+                    self.tool = Tool::Select;
+                }
+                Action::PlayPause => {
+                    if self.follow {
+                        self.follow = false;
+                        self.playing = false;
+                    } else {
+                        self.playing = !self.playing;
+                    }
+                }
+                Action::Now => {
+                    self.follow = true;
+                    self.playing = false;
+                }
+                Action::Undo => self.undo(),
+                Action::Redo => self.redo(),
+                Action::Delete => {
+                    if let Some(id) = self.selected.take() {
+                        self.edit(|st, _| st.marks.retain(|m| m.id != id));
+                    }
+                }
+                Action::HeatMode => {
+                    settings.heat_mode = match settings.heat_mode {
+                        HeatMode::Relative => HeatMode::Headcount,
+                        HeatMode::Headcount => HeatMode::Relative,
+                    }
+                }
+                Action::Grid => settings.show_grid = !settings.show_grid,
+                Action::StepBack => {
+                    self.view_t = (self.view_t - STEP).max(0.0);
+                    self.follow = false;
+                }
+                Action::StepForward => {
+                    self.view_t += STEP;
+                    self.follow = false;
+                }
+                Action::LogOutcome => self.outcomes_open = true,
+            }
+        }
+        ev
+    }
+
+    /// Count keys 1-9 and +/- act on the selected mark.
+    fn count_keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() || self.radial.is_some() {
+            return;
+        }
+        let Some(id) = self.selected else { return };
+        let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        let mut set: Option<u32> = None;
+        let mut delta: i32 = 0;
+        ctx.input(|i| {
+            for (n, k) in keys.iter().enumerate() {
+                if i.key_pressed(*k) && !i.modifiers.any() {
+                    set = Some(n as u32 + 1);
+                }
+            }
+            if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+                delta += 1;
+            }
+            if i.key_pressed(Key::Minus) {
+                delta -= 1;
+            }
+        });
+        if set.is_some() || delta != 0 {
+            self.edit(|st, _| {
+                if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
+                    if let Some(n) = set {
+                        m.count = n;
+                    }
+                    m.count = (m.count as i32 + delta).max(1) as u32;
+                }
+            });
+        }
+    }
+
+    // ---------------------------------------------------------------- UI
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus, settings_ui: &mut dyn FnMut(&mut egui::Ui)) -> LiveEvent {
+        let ctx = ui.ctx().clone();
+        let dt = self.last_frame.elapsed().as_secs_f32().min(0.25);
+        self.last_frame = std::time::Instant::now();
+        let mut ev = self.handle_actions(&keymap.pressed(&ctx), settings);
+        self.count_keys(&ctx);
+
+        let now = self.now();
+        if self.follow {
+            self.view_t = now;
+        } else if self.playing {
+            self.view_t += dt;
+            if self.view_t >= now && self.view_t - dt < now {
+                self.follow = true;
+                self.playing = false;
+            }
+        }
+        let end = self.timeline_end() + settings.future_span;
+        self.view_t = self.view_t.clamp(0.0, end);
+        self.cache.set_focus(self.view_t, now, end);
+
+        egui::Panel::left("sidebar").resizable(true).default_size(310.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let e = self.sidebar(ui, settings, keymap, sync, settings_ui);
+                if !matches!(e, LiveEvent::None) {
+                    ev = e;
+                }
+            });
+        });
+        egui::Panel::bottom("timeline").exact_size(112.0).show(ui, |ui| {
+            self.timeline(ui, settings);
+        });
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            self.map(ui, settings, keymap);
+        });
+
+        // keep the clock, playback and incoming frames moving
+        if self.session.clock.running() || self.playing {
+            ctx.request_repaint();
+        } else {
+            let (r, w) = self.cache.progress();
+            if r < w {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            }
+        }
+        ev
+    }
+
+    // ---------------------------------------------------------------- sidebar
+
+    fn sidebar(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus, settings_ui: &mut dyn FnMut(&mut egui::Ui)) -> LiveEvent {
+        let mut ev = LiveEvent::None;
+        let layer = self.data.layer.clone();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("squadprob").strong().color(style::ACCENT));
+            ui.label(RichText::new("LIVE").strong().color(style::ENEMY));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (dot, tip) = match (sync.online, sync.pending) {
+                    (Some(true), 0) => (style::CLEARED, "Synced to the homeserver".to_string()),
+                    (Some(false), n) => (style::ENEMY, format!("Offline, {n} waiting: {}", sync.last_error.clone().unwrap_or_default())),
+                    (_, n) if n > 0 => (style::ACTIVE, format!("{n} waiting to sync")),
+                    _ => (style::TEXT_DIM, "Not synced yet".to_string()),
+                };
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 5.0, dot);
+                resp.on_hover_text(tip);
+            });
+        });
+        ui.label(RichText::new(&layer.name).size(15.0).strong());
+        let u = |t: u8| self.session.unit_of(t).map(|id| unit_label(&self.units, id)).unwrap_or_else(|| "Layer default".into());
+        ui.label(RichText::new(format!("You: {}", u(self.session.my_team))).size(11.5).color(style::FRIEND));
+        ui.label(RichText::new(format!("Enemy: {}", u(self.session.enemy_team()))).size(11.5).color(style::ENEMY));
+        ui.horizontal(|ui| {
+            if ui.button("‹ New match").clicked() {
+                ev = LiveEvent::BackToPicker;
+            }
+            if ui.button("Export").on_hover_text("Save this match as a .json file").clicked() {
+                ev = LiveEvent::Export;
+            }
+            if ui.add_enabled(self.history.can_undo(), egui::Button::new("Undo")).on_hover_text(keymap.text(Action::Undo)).clicked() {
+                self.undo();
+            }
+            if ui.add_enabled(self.history.can_redo(), egui::Button::new("Redo")).on_hover_text(keymap.text(Action::Redo)).clicked() {
+                self.redo();
+            }
+        });
+        ui.separator();
+
+        egui::CollapsingHeader::new(RichText::new("Marks").strong()).id_salt("sec-marks").default_open(true).show(ui, |ui| {
+            self.marks_section(ui, keymap);
+        });
+        egui::CollapsingHeader::new(RichText::new("Flags").strong()).id_salt("sec-flags").default_open(false).show(ui, |ui| {
+            self.flags_section(ui);
+        });
+        egui::CollapsingHeader::new(RichText::new("Units").strong()).id_salt("sec-units").default_open(false).show(ui, |ui| {
+            self.units_section(ui);
+        });
+        let open = std::mem::take(&mut self.outcomes_open);
+        egui::CollapsingHeader::new(RichText::new("Outcomes").strong())
+            .id_salt("sec-outcomes")
+            .default_open(false)
+            .open(if open { Some(true) } else { None })
+            .show(ui, |ui| {
+                self.outcomes_section(ui);
+            });
+        egui::CollapsingHeader::new(RichText::new("Plans").strong().color(style::TEXT_DIM)).id_salt("sec-plans").show(ui, |ui| {
+            ui.label(RichText::new("Forking plans, routes and the scorecard arrive in milestone 2.").color(style::TEXT_DIM));
+        });
+        egui::CollapsingHeader::new(RichText::new("Scenario").strong().color(style::TEXT_DIM)).id_salt("sec-scenario").show(ui, |ui| {
+            ui.label(RichText::new("The scenario builder arrives in milestone 2.").color(style::TEXT_DIM));
+        });
+        egui::CollapsingHeader::new(RichText::new("View").strong()).id_salt("sec-view").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Heat");
+                ui.selectable_value(&mut settings.heat_mode, HeatMode::Relative, "Likelihood");
+                ui.selectable_value(&mut settings.heat_mode, HeatMode::Headcount, "Headcount");
+            });
+            ui.add(egui::Slider::new(&mut settings.heat_opacity, 0.1..=1.0).text("Opacity"));
+            ui.checkbox(&mut settings.show_vehicles, "Include enemy vehicles in heat");
+            ui.checkbox(&mut settings.show_grid, "Grid and keypads");
+            ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
+            ui.label(RichText::new(format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell,
+                if self.data.has_heights { "" } else { " · no heightmap for this map" })).size(11.0).color(style::TEXT_DIM));
+            ui.label(RichText::new(format!("Map prepared in {} ms", self.data.prep_ms)).size(11.0).color(style::TEXT_DIM));
+            if let Some(ms) = self.last_latency_ms {
+                ui.label(RichText::new(format!("Last update shown {ms:.0} ms after the edit")).size(11.0).color(style::TEXT_DIM));
+            }
+        });
+        egui::CollapsingHeader::new(RichText::new("Settings").strong()).id_salt("sec-settings").show(ui, |ui| {
+            settings_ui(ui);
+        });
+        ev
+    }
+
+    fn marks_section(&mut self, ui: &mut egui::Ui, keymap: &Keymap) {
+        let tools: [(Action, MarkKind); 8] = [
+            (Action::Seen, MarkKind::Seen),
+            (Action::Sound, MarkKind::Sound),
+            (Action::Death, MarkKind::Death),
+            (Action::RallyHab, MarkKind::Rally),
+            (Action::Fob, MarkKind::Fob),
+            (Action::Vehicle, MarkKind::Vehicle),
+            (Action::Cleared, MarkKind::Cleared),
+            (Action::Friendly, MarkKind::Friendly),
+        ];
+        egui::Grid::new("tools").num_columns(2).spacing(Vec2::new(4.0, 4.0)).show(ui, |ui| {
+            for (i, (a, k)) in tools.iter().enumerate() {
+                let armed = match (self.tool, k) {
+                    (Tool::Place(MarkKind::Hab), MarkKind::Rally) => true,
+                    (Tool::Place(t), k) => t == *k,
+                    _ => false,
+                };
+                let name = match (self.tool, k) {
+                    (Tool::Place(MarkKind::Hab), MarkKind::Rally) => "HAB".to_string(),
+                    (_, MarkKind::Rally) => "Rally / HAB".to_string(),
+                    (_, MarkKind::Friendly) => format!("Friendly: {}", self.friendly_kind.label()),
+                    _ => k.label().to_string(),
+                };
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(138.0, 26.0), Sense::click());
+                let p = ui.painter();
+                p.rect_filled(rect, 3.0, if armed { Color32::from_rgb(90, 64, 20) } else if resp.hovered() { style::PANEL_2 } else { Color32::from_rgb(26, 30, 36) });
+                if armed {
+                    p.rect_stroke(rect, 3.0, Stroke::new(1.5, style::ACCENT), StrokeKind::Inside);
+                }
+                let shown = if *k == MarkKind::Rally && self.tool == Tool::Place(MarkKind::Hab) { MarkKind::Hab } else { *k };
+                style::draw_mark(p, rect.left_center() + Vec2::new(13.0, 0.0), shown, Some(self.friendly_kind), 7.0, 1.0, false);
+                p.text(rect.left_center() + Vec2::new(26.0, 0.0), Align2::LEFT_CENTER, &name, egui::FontId::proportional(12.0), style::TEXT);
+                p.text(rect.right_center() - Vec2::new(5.0, 0.0), Align2::RIGHT_CENTER, keymap.text(*a), egui::FontId::monospace(11.0), style::TEXT_DIM);
+                if resp.clicked() {
+                    self.arm(*k);
+                }
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+        ui.label(
+            RichText::new("Click to place · drag while placing sets heading (cleared: radius) · cleared: click points, double-click or Enter to finish · 1-9 sets count · right-click for actions")
+                .size(10.5)
+                .color(style::TEXT_DIM),
+        );
+        ui.separator();
+        if let Some(id) = self.selected {
+            if self.session.mark(id).is_some() {
+                self.mark_editor(ui, id);
+                ui.separator();
+            } else {
+                self.selected = None;
+            }
+        }
+        // recent marks, newest first
+        let now = self.view_t;
+        let mut list: Vec<(MarkId, MarkKind, Option<FriendlyKind>, f32, u32, String)> = self
+            .session
+            .state
+            .marks
+            .iter()
+            .map(|m| (m.id, m.kind, m.friendly, m.t, m.count, m.label.clone()))
+            .collect();
+        list.sort_by(|a, b| b.3.total_cmp(&a.3));
+        ui.label(RichText::new(format!("{} marks", list.len())).size(11.0).color(style::TEXT_DIM));
+        for (id, kind, fk, t, count, lbl) in list.into_iter().take(40) {
+            let sel = self.selected == Some(id);
+            let future = t > now;
+            let txt = format!(
+                "{}  {}{}{}",
+                fmt_clock(t),
+                if kind == MarkKind::Friendly { fk.unwrap_or_default().label() } else { kind.label() },
+                if count > 1 && kind != MarkKind::Cleared { format!(" ×{count}") } else { String::new() },
+                if lbl.is_empty() { String::new() } else { format!(" {lbl}") }
+            );
+            let r = ui.selectable_label(sel, RichText::new(txt).size(12.0).color(if future { style::TEXT_DIM } else { style::mark_color(kind) }));
+            if r.clicked() {
+                self.selected = Some(id);
+                if let Some(m) = self.session.mark(id) {
+                    self.view.center = (m.x, m.y);
+                }
+            }
+        }
+    }
+
+    fn mark_editor(&mut self, ui: &mut egui::Ui, id: MarkId) {
+        let Some(m) = self.session.mark(id).cloned() else { return };
+        let mut e = m.clone();
+        ui.horizontal(|ui| {
+            style::draw_mark(ui.painter(), ui.cursor().min + Vec2::new(9.0, 9.0), m.kind, m.friendly, 7.0, 1.0, false);
+            ui.add_space(20.0);
+            ui.label(RichText::new(m.kind.label()).strong());
+            ui.label(RichText::new(style::grid_ref(m.x, m.y)).monospace().color(style::TEXT_DIM));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Delete").clicked() {
+                    e.id = u64::MAX; // sentinel: delete
+                }
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Time");
+            let txt = match &mut self.time_edit {
+                Some((tid, s)) if *tid == id => s,
+                _ => {
+                    self.time_edit = Some((id, fmt_clock(m.t)));
+                    &mut self.time_edit.as_mut().unwrap().1
+                }
+            };
+            let r = ui.add(egui::TextEdit::singleline(txt).desired_width(64.0));
+            if r.lost_focus() {
+                if let Some(t) = parse_clock(txt) {
+                    e.t = t;
+                }
+                self.time_edit = None;
+            }
+            if m.kind != MarkKind::Cleared {
+                ui.label("Count");
+                ui.add(egui::DragValue::new(&mut e.count).range(1..=60));
+            }
+        });
+        match m.kind {
+            MarkKind::Friendly => {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("fk").selected_text(e.friendly.unwrap_or_default().label()).show_ui(ui, |ui| {
+                        for k in FriendlyKind::ALL {
+                            ui.selectable_value(&mut e.friendly, Some(k), k.label());
+                        }
+                    });
+                    ui.add(egui::TextEdit::singleline(&mut e.label).hint_text("Label e.g. SQ2").desired_width(90.0));
+                });
+                if e.friendly == Some(FriendlyKind::Vehicle) {
+                    vehicle_combo(ui, "fveh", &self.my_vehicles, &mut e.vehicle, &mut e.vclass);
+                }
+            }
+            MarkKind::Vehicle => {
+                let roster: Vec<Vehicle> = self.enemy_vehicles.values().cloned().collect();
+                vehicle_combo(ui, "eveh", &roster, &mut e.vehicle, &mut e.vclass);
+            }
+            MarkKind::Seen | MarkKind::Sound | MarkKind::Death => {
+                egui::ComboBox::from_id_salt("kit").selected_text(e.kit.clone().unwrap_or_else(|| "Kit (optional)".into())).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut e.kit, None, "Unknown");
+                    for k in KITS {
+                        ui.selectable_value(&mut e.kit, Some(k.to_string()), k);
+                    }
+                });
+            }
+            MarkKind::Cleared => {
+                if e.poly.len() < 3 {
+                    let mut r = e.r.unwrap_or(75.0);
+                    if ui.add(egui::Slider::new(&mut r, 20.0..=500.0).text("Radius (m)")).changed() {
+                        e.r = Some(r);
+                    }
+                } else {
+                    ui.label(RichText::new(format!("Area with {} points (drag the corners to edit)", e.poly.len())).size(11.0).color(style::TEXT_DIM));
+                }
+            }
+            _ => {}
+        }
+        if m.kind.is_contact() {
+            ui.horizontal(|ui| {
+                match e.heading {
+                    Some(h) => {
+                        ui.label(format!("Heading {:.0}°", (h.to_degrees() + 90.0).rem_euclid(360.0)));
+                        let mut holding = e.speed == Some(0.0);
+                        if ui.checkbox(&mut holding, "Holding").changed() {
+                            e.speed = Some(if holding { 0.0 } else { 2.5 });
+                        }
+                        if ui.small_button("Clear").clicked() {
+                            e.heading = None;
+                            e.speed = None;
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new("No heading (drag while placing, or Shift+drag the mark)").size(11.0).color(style::TEXT_DIM));
+                    }
+                }
+            });
+            ui.checkbox(&mut e.solo, "Separate group (never auto-link)");
+        }
+        // destroyed / left / kills
+        ui.horizontal(|ui| {
+            let what = match m.kind {
+                MarkKind::Friendly => "Left position",
+                MarkKind::Vehicle | MarkKind::Rally | MarkKind::Hab | MarkKind::Fob => "Destroyed",
+                _ => "",
+            };
+            if !what.is_empty() {
+                let mut ended = e.end.is_some();
+                if ui.checkbox(&mut ended, what).changed() {
+                    e.end = if ended { Some(self.stamp_t().max(e.t)) } else { None };
+                }
+                if let Some(t) = e.end {
+                    ui.label(RichText::new(format!("at {}", fmt_clock(t))).color(style::TEXT_DIM));
+                }
+            }
+            if matches!(m.kind, MarkKind::Seen | MarkKind::Sound | MarkKind::Death | MarkKind::Fob) {
+                if ui.small_button("Killed 1").clicked() {
+                    e.kills.push(Kill { t: self.stamp_t().max(e.t), n: 1 });
+                }
+                let k: u32 = e.kills.iter().map(|k| k.n).sum();
+                if k > 0 {
+                    ui.label(RichText::new(format!("{k} killed")).color(style::TEXT_DIM));
+                    if ui.small_button("clear").on_hover_text("Clear kills").clicked() {
+                        e.kills.clear();
+                    }
+                }
+            }
+        });
+        ui.add(egui::TextEdit::singleline(&mut e.note).hint_text("Note").desired_width(f32::INFINITY));
+        if e.id == u64::MAX {
+            self.selected = None;
+            self.edit(|st, _| st.marks.retain(|x| x.id != id));
+        } else if e != m {
+            // text fields commit on every change; coalesce typing into one undo step per field focus
+            let typing = e.note != m.note || e.label != m.label;
+            if typing {
+                if let Some(x) = self.session.mark_mut(id) {
+                    *x = e;
+                }
+                self.after_change(None);
+            } else {
+                self.edit(|st, _| {
+                    if let Some(x) = st.marks.iter_mut().find(|x| x.id == id) {
+                        *x = e;
+                    }
+                });
+            }
+        }
+    }
+
+    fn flags_section(&mut self, ui: &mut egui::Ui) {
+        let layer = self.data.layer.clone();
+        let flags = self.session.state.flags_at(self.view_t);
+        ui.label(RichText::new("Click a flag on the map to cycle it, right-click for all states.").size(10.5).color(style::TEXT_DIM));
+        let mut set: Option<(String, FlagState)> = None;
+        for slot in layer.slots.iter().filter(|s| s.team.is_none()) {
+            let sv = slot_view(slot, &flags);
+            for (pi, p) in slot.points.iter().enumerate() {
+                let key = point_key(&slot.id, &p.name);
+                let st = flags.get(&key).copied().unwrap_or_default();
+                let out = point_ruled_out(slot, pi, &flags);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 5.0, if out { style::TEXT_DIM } else { style::flag_color(sv.state.max_with(st)) });
+                    let name = RichText::new(&p.name).size(12.0);
+                    ui.label(if out { name.strikethrough().color(style::TEXT_DIM) } else { name });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt(("flag", &key)).width(110.0).selected_text(st.label()).show_ui(ui, |ui| {
+                            for s in FlagState::CYCLE {
+                                if ui.selectable_label(st == s, s.label()).clicked() {
+                                    set = Some((key.clone(), s));
+                                }
+                            }
+                        });
+                    });
+                });
+            }
+        }
+        if let Some((k, s)) = set {
+            self.set_flag(k, s);
+        }
+    }
+
+    fn set_flag(&mut self, key: String, state: FlagState) {
+        let t = self.stamp_t();
+        self.edit(|st, _| {
+            // a second change at the same moment replaces the first
+            st.flag_events.retain(|e| !(e.key == key && (e.t - t).abs() < 0.5));
+            st.flag_events.push(FlagEvent { t, key, state });
+        });
+    }
+
+    fn units_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Your squads, vehicles and spawns. G places one (press G again to switch type).").size(10.5).color(style::TEXT_DIM));
+        let t = self.view_t;
+        let mine: Vec<Mark> = self.session.state.marks.iter().filter(|m| m.kind == MarkKind::Friendly && m.active_at(t)).cloned().collect();
+        if mine.is_empty() {
+            ui.label(RichText::new("None placed yet.").color(style::TEXT_DIM));
+        }
+        for m in mine {
+            ui.horizontal(|ui| {
+                let sel = self.selected == Some(m.id);
+                let name = format!("{} {}", m.friendly.unwrap_or_default().label(), m.label);
+                if ui.selectable_label(sel, name).clicked() {
+                    self.selected = Some(m.id);
+                }
+                ui.label(RichText::new(style::grid_ref(m.x, m.y)).monospace().size(11.0).color(style::TEXT_DIM));
+                ui.label(RichText::new(format!("since {}", fmt_clock(m.t))).size(11.0).color(style::TEXT_DIM));
+            });
+        }
+    }
+
+    fn outcomes_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Log what happened. Each entry keeps the full map state at that moment for the model to learn from.").size(10.5).color(style::TEXT_DIM));
+        let t = self.stamp_t();
+        let mut add: Option<OutcomeKind> = None;
+        egui::Grid::new("outcome-buttons").num_columns(2).spacing(Vec2::new(4.0, 4.0)).show(ui, |ui| {
+            let b = |ui: &mut egui::Ui, txt: &str, c: Color32| ui.add_sized(Vec2::new(138.0, 24.0), egui::Button::new(RichText::new(txt).color(c)));
+            if b(ui, "Our squad lost", style::FRIEND).clicked() {
+                add = Some(OutcomeKind::SquadLost { side: Side::Mine, label: String::new() });
+            }
+            if b(ui, "Enemy squad lost", style::ENEMY).clicked() {
+                add = Some(OutcomeKind::SquadLost { side: Side::Enemy, label: String::new() });
+            }
+            ui.end_row();
+            if b(ui, "Our vehicle lost", style::FRIEND).clicked() {
+                add = Some(OutcomeKind::VehicleLost { side: Side::Mine, vehicle: None, vclass: None });
+            }
+            if b(ui, "Enemy vehicle lost", style::ENEMY).clicked() {
+                add = Some(OutcomeKind::VehicleLost { side: Side::Enemy, vehicle: None, vclass: None });
+            }
+            ui.end_row();
+            if b(ui, "Our FOB lost", style::FRIEND).clicked() {
+                add = Some(OutcomeKind::FobLost { side: Side::Mine });
+            }
+            if b(ui, "Enemy FOB lost", style::ENEMY).clicked() {
+                add = Some(OutcomeKind::FobLost { side: Side::Enemy });
+            }
+            ui.end_row();
+            if b(ui, "Match won", style::CLEARED).clicked() {
+                add = Some(OutcomeKind::MatchResult { winner: Side::Mine, tickets_left: None });
+            }
+            if b(ui, "Match lost", style::TEXT).clicked() {
+                add = Some(OutcomeKind::MatchResult { winner: Side::Enemy, tickets_left: None });
+            }
+            ui.end_row();
+        });
+        if let Some(kind) = add {
+            let snap = self.session.state.snapshot_at(t);
+            self.edit(|st, next| {
+                let id = *next;
+                *next += 1;
+                st.outcomes.push(Outcome { id, t, kind, logged_at: wall_ms(), snapshot: snap });
+            });
+        }
+        ui.label(RichText::new(format!("Logged at {} (the {}).", fmt_clock(t), if self.follow { "match clock" } else { "scrub cursor" })).size(10.5).color(style::TEXT_DIM));
+        let mut del: Option<u64> = None;
+        let mut change: Option<(u64, OutcomeKind)> = None;
+        let mut outs = self.session.state.outcomes.clone();
+        outs.sort_by(|a, b| b.t.total_cmp(&a.t));
+        for o in &outs {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(fmt_clock(o.t)).monospace().size(12.0));
+                ui.label(RichText::new(o.kind.describe()).size(12.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("x").clicked() {
+                        del = Some(o.id);
+                    }
+                });
+            });
+            let mut k = o.kind.clone();
+            match &mut k {
+                OutcomeKind::SquadLost { label, .. } => {
+                    ui.add(egui::TextEdit::singleline(label).hint_text("Which squad (optional)").desired_width(f32::INFINITY));
+                }
+                OutcomeKind::VehicleLost { side, vehicle, vclass } => {
+                    let roster: Vec<Vehicle> = if *side == Side::Mine { self.my_vehicles.clone() } else { self.enemy_vehicles.values().cloned().collect() };
+                    vehicle_combo(ui, ("ov", o.id), &roster, vehicle, vclass);
+                }
+                _ => {}
+            }
+            if k != o.kind {
+                change = Some((o.id, k));
+            }
+        }
+        if let Some(id) = del {
+            self.edit(|st, _| st.outcomes.retain(|o| o.id != id));
+        }
+        if let Some((id, k)) = change {
+            if let Some(o) = self.session.state.outcomes.iter_mut().find(|o| o.id == id) {
+                o.kind = k;
+            }
+            self.after_change(None);
+        }
+    }
+
+    // ---------------------------------------------------------------- timeline
+
+    fn timeline(&mut self, ui: &mut egui::Ui, settings: &Settings) {
+        let now = self.now();
+        let end = self.timeline_end() + settings.future_span;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(fmt_clock(now)).size(26.0).monospace().strong().color(if self.session.clock.running() { style::TEXT } else { style::TEXT_DIM }));
+            let running = self.session.clock.running();
+            if !running && ui.button("Start clock").on_hover_text("Press when the in-game match clock starts").clicked() {
+                self.session.clock.sync(wall_ms(), self.session.clock.offset);
+                self.after_change(None);
+            }
+            let r = ui.add(egui::TextEdit::singleline(&mut self.clock_input).hint_text("mm:ss").desired_width(56.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if ui.button("Sync").on_hover_text("Set the match clock to the time you typed").clicked() || enter {
+                if let Some(t) = parse_clock(&self.clock_input) {
+                    self.session.clock.sync(wall_ms(), t);
+                    self.clock_input.clear();
+                    self.follow = true;
+                    self.after_change(None);
+                }
+            }
+            if running && ui.small_button("Stop").clicked() {
+                self.session.clock.stop(wall_ms());
+                self.after_change(None);
+            }
+            ui.separator();
+            let play = if self.playing { "Pause" } else { "Play" };
+            if ui.button(play).on_hover_text("Play / pause the scrub cursor").clicked() {
+                self.playing = !self.playing;
+                self.follow = false;
+            }
+            if ui.add_enabled(!self.follow, egui::Button::new("Now")).clicked() {
+                self.follow = true;
+                self.playing = false;
+            }
+            let dt = self.view_t - now;
+            let shown = if self.follow {
+                RichText::new("LIVE").color(style::ENEMY).strong()
+            } else if dt > 1.0 {
+                RichText::new(format!("Forecast +{}", fmt_clock(dt))).color(Color32::from_rgb(190, 160, 255)).strong()
+            } else {
+                RichText::new(format!("Past {}  ({} ago)", fmt_clock(self.view_t), fmt_clock(-dt))).color(style::ACCENT)
+            };
+            ui.label(shown);
+            let (r, w) = self.cache.progress();
+            if r < w {
+                ui.spinner();
+                ui.label(RichText::new(format!("{r}/{w}")).size(11.0).color(style::TEXT_DIM));
+            }
+        });
+
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui.available_height() - 2.0), Sense::click_and_drag());
+        let p = ui.painter_at(rect);
+        let x_of = |t: f32| rect.left() + (t / end).clamp(0.0, 1.0) * rect.width();
+        let t_of = |x: f32| ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) * end;
+        p.rect_filled(rect, 3.0, Color32::from_rgb(14, 16, 19));
+        let fut = Rect::from_min_max(Pos2::new(x_of(now), rect.top()), rect.max);
+        p.rect_filled(fut, 0.0, style::FUTURE.gamma_multiply(0.45));
+        // hatch the forecast
+        let mut x = fut.left();
+        while x < fut.right() {
+            p.line_segment([Pos2::new(x, fut.bottom()), Pos2::new((x + 10.0).min(fut.right()), fut.top())], Stroke::new(1.0, style::FUTURE.gamma_multiply(0.6)));
+            x += 9.0;
+        }
+        // minute ticks
+        let step = if end > 3600.0 { 300.0 } else if end > 1200.0 { 120.0 } else { 60.0 };
+        let mut t = 0.0;
+        while t <= end {
+            let x = x_of(t);
+            p.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.top() + 6.0)], Stroke::new(1.0, style::TEXT_DIM));
+            if t <= now {
+                p.text(Pos2::new(x + 2.0, rect.top() + 7.0), Align2::LEFT_TOP, fmt_clock(t), egui::FontId::proportional(10.0), style::TEXT_DIM);
+            }
+            t += step;
+        }
+        for f in [30.0, 60.0, 120.0, 300.0, 600.0, 900.0] {
+            if now + f <= end {
+                let x = x_of(now + f);
+                p.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.top() + 10.0)], Stroke::new(1.0, Color32::from_rgb(190, 160, 255)));
+                let l = if f < 60.0 { format!("+{f:.0}s") } else { format!("+{:.0}m", f / 60.0) };
+                p.text(Pos2::new(x + 2.0, rect.top() + 9.0), Align2::LEFT_TOP, l, egui::FontId::proportional(10.0), Color32::from_rgb(190, 160, 255));
+            }
+        }
+        // cached frames strip
+        let strip_y = rect.bottom() - 3.0;
+        for i in self.cache.ready_indices() {
+            let (a, b) = (x_of(i as f32 * STEP), x_of((i + 1) as f32 * STEP));
+            p.line_segment([Pos2::new(a, strip_y), Pos2::new(b, strip_y)], Stroke::new(2.0, Color32::from_rgb(60, 110, 70)));
+        }
+        // mark and outcome ticks
+        let mid = rect.center().y + 6.0;
+        for m in &self.session.state.marks {
+            let x = x_of(m.t);
+            p.line_segment([Pos2::new(x, mid - 8.0), Pos2::new(x, mid + 8.0)], Stroke::new(2.0, style::mark_color(m.kind)));
+        }
+        for o in &self.session.state.outcomes {
+            let x = x_of(o.t);
+            let c = Pos2::new(x, mid + 16.0);
+            p.add(Shape::convex_polygon(vec![c + Vec2::new(0.0, -5.0), c + Vec2::new(5.0, 0.0), c + Vec2::new(0.0, 5.0), c + Vec2::new(-5.0, 0.0)], style::ACCENT, Stroke::NONE));
+        }
+        for e in &self.session.state.flag_events {
+            let x = x_of(e.t);
+            p.circle_filled(Pos2::new(x, mid - 14.0), 3.0, style::flag_color(e.state));
+        }
+        // now and cursor
+        let xn = x_of(now);
+        p.line_segment([Pos2::new(xn, rect.top()), Pos2::new(xn, rect.bottom())], Stroke::new(2.0, style::ENEMY));
+        let xc = x_of(self.view_t);
+        p.line_segment([Pos2::new(xc, rect.top()), Pos2::new(xc, rect.bottom())], Stroke::new(2.0, style::ACCENT));
+        p.add(Shape::convex_polygon(
+            vec![Pos2::new(xc - 6.0, rect.top()), Pos2::new(xc + 6.0, rect.top()), Pos2::new(xc, rect.top() + 8.0)],
+            style::ACCENT,
+            Stroke::NONE,
+        ));
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if resp.dragged() || resp.clicked() {
+                let t = t_of(pos.x);
+                if (pos.x - xn).abs() <= 4.0 {
+                    self.follow = true;
+                } else {
+                    self.view_t = t;
+                    self.follow = false;
+                }
+                self.playing = false;
+            }
+        }
+        if let Some(h) = resp.hover_pos() {
+            p.text(Pos2::new(h.x, rect.bottom() - 6.0), Align2::CENTER_BOTTOM, fmt_clock(t_of(h.x)), egui::FontId::proportional(10.0), style::TEXT);
+        }
+    }
+
+    // ---------------------------------------------------------------- map
+
+    fn to_screen(&self, rect: Rect, x: f32, y: f32) -> Pos2 {
+        rect.center() + Vec2::new((x - self.view.center.0) * self.view.zoom, (y - self.view.center.1) * self.view.zoom)
+    }
+
+    fn to_world(&self, rect: Rect, p: Pos2) -> (f32, f32) {
+        let d = (p - rect.center()) / self.view.zoom;
+        (self.view.center.0 + d.x, self.view.center.1 + d.y)
+    }
+
+    fn update_heat(&mut self, ctx: &egui::Context, settings: &Settings) {
+        let key = (
+            self.cache.version(),
+            (self.view_t * 20.0) as i64,
+            settings.heat_mode,
+            (settings.heat_opacity * 100.0) as u32,
+            settings.show_vehicles,
+        );
+        if key == self.heat_key && self.heat_tex.is_some() {
+            return;
+        }
+        let Some((a, b, alpha)) = self.cache.sample(self.view_t) else { return };
+        self.heat_key = key;
+        blend_into(&a, &b, alpha, &mut self.exp_buf, &mut self.veh_buf);
+        let n = a.w * a.h;
+        if settings.show_vehicles {
+            for c in 0..n {
+                self.exp_buf[c] += 3.0 * self.veh_buf[c];
+            }
+        }
+        let cell = self.data.grid.cell;
+        let per_ha = 10000.0 / (cell * cell);
+        // tone mapping: square root so a tight fresh sighting doesn't wash out everything else
+        let reference = match settings.heat_mode {
+            HeatMode::Relative => {
+                // the 99.5th percentile of a sample, so one hot cell doesn't set the scale
+                let mut sample: Vec<f32> = self.exp_buf.iter().step_by(5).copied().filter(|v| *v > 1e-6).collect();
+                let r = if sample.is_empty() {
+                    1.0
+                } else {
+                    let k = ((sample.len() - 1) as f32 * 0.995) as usize;
+                    *sample.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1
+                };
+                self.heat_peak = r * per_ha;
+                r.max(1e-6)
+            }
+            HeatMode::Headcount => {
+                // full colour at 3 enemies per hectare
+                self.heat_peak = 3.0;
+                3.0 / per_ha
+            }
+        };
+        let inv = 1.0 / reference;
+        self.rgba.resize(n * 4, 0);
+        for c in 0..n {
+            let px = style::heat((self.exp_buf[c] * inv).sqrt(), settings.heat_opacity);
+            self.rgba[c * 4..c * 4 + 4].copy_from_slice(&px);
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([a.w, a.h], &self.rgba);
+        match &mut self.heat_tex {
+            Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+            None => self.heat_tex = Some(ctx.load_texture("heat", img, egui::TextureOptions::LINEAR)),
+        }
+        if let Some((t0, t_target)) = self.input_latency {
+            if a.t <= t_target && b.t + STEP >= t_target && alpha >= 0.0 {
+                self.last_latency_ms = Some(t0.elapsed().as_secs_f32() * 1000.0);
+                self.input_latency = None;
+            }
+        }
+    }
+
+    fn mark_hit(&self, rect: Rect, pos: Pos2) -> Option<MarkId> {
+        let mut best: Option<(f32, MarkId)> = None;
+        for m in &self.session.state.marks {
+            if m.t > self.view_t + 0.5 {
+                continue;
+            }
+            let p = self.to_screen(rect, m.x, m.y);
+            let d = p.distance(pos);
+            if d <= 14.0 && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, m.id));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    fn vertex_hit(&self, rect: Rect, pos: Pos2) -> Option<(MarkId, usize)> {
+        let id = self.selected?;
+        let m = self.session.mark(id)?;
+        m.poly.iter().enumerate().find(|(_, q)| self.to_screen(rect, q.0, q.1).distance(pos) <= 10.0).map(|(i, _)| (id, i))
+    }
+
+    fn flag_hit(&self, rect: Rect, pos: Pos2) -> Option<(usize, usize)> {
+        for (si, s) in self.data.layer.slots.iter().enumerate() {
+            if s.team.is_some() {
+                continue;
+            }
+            for (pi, p) in s.points.iter().enumerate() {
+                let c = self.to_screen(rect, p.x, p.y);
+                let r = (p.r * self.view.zoom).max(12.0);
+                if c.distance(pos) <= r.min(26.0) {
+                    return Some((si, pi));
+                }
+            }
+        }
+        None
+    }
+
+    fn map(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap) {
+        let ctx = ui.ctx().clone();
+        let rect = ui.available_rect_before_wrap();
+        let resp = ui.interact(rect, ui.scope_id().with("map"), Sense::click_and_drag());
+        let (mw, mh) = (self.data.meta.width, self.data.meta.height);
+        if !self.view.fitted && rect.width() > 10.0 {
+            self.view.zoom = (rect.width() / mw).min(rect.height() / mh) * 0.95;
+            self.view.center = (mw * 0.5, mh * 0.5);
+            self.view.fitted = true;
+        }
+        // zoom around the cursor
+        if let Some(hp) = resp.hover_pos() {
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let f = (scroll * 0.0018).exp() * pinch;
+            if (f - 1.0).abs() > 1e-4 {
+                let before = self.to_world(rect, hp);
+                let fit = (rect.width() / mw).min(rect.height() / mh);
+                self.view.zoom = (self.view.zoom * f).clamp(fit * 0.5, 4.0);
+                let after = self.to_world(rect, hp);
+                self.view.center.0 += before.0 - after.0;
+                self.view.center.1 += before.1 - after.1;
+            }
+            self.hover_world = Some(self.to_world(rect, hp));
+        } else {
+            self.hover_world = None;
+        }
+        // pan with right or middle drag (and left drag on empty map in select mode)
+        if resp.dragged_by(PointerButton::Secondary) || resp.dragged_by(PointerButton::Middle) || matches!(self.drag, Drag::Pan) && resp.dragged_by(PointerButton::Primary) {
+            let d = resp.drag_delta() / self.view.zoom;
+            self.view.center.0 -= d.x;
+            self.view.center.1 -= d.y;
+        }
+
+        self.update_heat(&ctx, settings);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, style::BG);
+        let map_rect = Rect::from_min_max(self.to_screen(rect, 0.0, 0.0), self.to_screen(rect, mw, mh));
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        if let Some(t) = &self.minimap_tex {
+            painter.image(t.id(), map_rect, uv, Color32::WHITE);
+        } else {
+            painter.rect_filled(map_rect, 0.0, Color32::from_rgb(52, 58, 50));
+        }
+        if let Some(t) = &self.heat_tex {
+            let g = &self.data.grid;
+            let hr = Rect::from_min_max(self.to_screen(rect, 0.0, 0.0), self.to_screen(rect, g.w as f32 * g.cell, g.h as f32 * g.cell));
+            painter.image(t.id(), hr, uv, Color32::WHITE);
+        }
+        if settings.show_grid {
+            self.draw_grid(&painter, rect, map_rect);
+        }
+        self.draw_layer(&painter, rect);
+        self.draw_marks(&painter, rect);
+
+        // ------------------------------------------------ input
+        let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+        let shift = ui.input(|i| i.modifiers.shift);
+        if resp.drag_started_by(PointerButton::Primary) {
+            if let Some(start) = ui.input(|i| i.pointer.press_origin()) {
+                let w = self.to_world(rect, start);
+                self.radial = None;
+                self.drag = match self.tool {
+                    Tool::Place(kind) if kind != MarkKind::Cleared || self.poly.is_empty() => Drag::Place { kind, from: w, to: w },
+                    Tool::Place(_) => Drag::None,
+                    Tool::Select => {
+                        if let Some((id, idx)) = self.vertex_hit(rect, start) {
+                            Drag::Vertex { id, idx, to: w }
+                        } else if let Some(id) = self.mark_hit(rect, start) {
+                            self.selected = Some(id);
+                            let m = self.session.mark(id).unwrap();
+                            if shift && m.kind.is_contact() {
+                                Drag::Place { kind: MarkKind::Seen, from: (m.x, m.y), to: w } // re-aim heading
+                            } else {
+                                Drag::Move { id, grab: Vec2::new(w.0 - m.x, w.1 - m.y), to: (m.x, m.y) }
+                            }
+                        } else {
+                            Drag::Pan
+                        }
+                    }
+                };
+            }
+        }
+        if resp.dragged_by(PointerButton::Primary) {
+            if let Some(pp) = pointer {
+                let w = self.to_world(rect, pp);
+                match &mut self.drag {
+                    Drag::Move { grab, to, .. } => *to = (w.0 - grab.x, w.1 - grab.y),
+                    Drag::Vertex { to, .. } => *to = w,
+                    Drag::Place { to, .. } => *to = w,
+                    _ => {}
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            let d = std::mem::replace(&mut self.drag, Drag::None);
+            match d {
+                Drag::Move { id, to, .. } => self.commit_move(id, to),
+                Drag::Vertex { id, idx, to } => self.edit(|st, _| {
+                    if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
+                        if idx < m.poly.len() {
+                            m.poly[idx] = to;
+                        }
+                    }
+                }),
+                Drag::Place { kind, from, to } => {
+                    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+                    let len = dx.hypot(dy);
+                    let moved = len * self.view.zoom > 8.0;
+                    if self.tool == Tool::Select {
+                        // Shift+drag re-aims the selected contact
+                        if let (Some(id), true) = (self.selected, moved) {
+                            self.edit(|st, _| {
+                                if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
+                                    m.heading = Some(dy.atan2(dx));
+                                    m.speed.get_or_insert(2.5);
+                                }
+                            });
+                        }
+                    } else if kind == MarkKind::Cleared {
+                        if moved {
+                            self.place(kind, from.0, from.1, None, Some(len.max(15.0)));
+                        } else {
+                            self.poly.push(from);
+                        }
+                    } else if moved && kind.is_contact() {
+                        self.place(kind, from.0, from.1, Some((dy.atan2(dx), 2.5)), None);
+                    } else {
+                        self.place(kind, from.0, from.1, None, None);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if resp.clicked_by(PointerButton::Primary) {
+            if let Some(pp) = resp.interact_pointer_pos() {
+                if let Some(rad) = self.radial.take() {
+                    self.radial_click(rad, pp, rect);
+                } else {
+                    let w = self.to_world(rect, pp);
+                    match self.tool {
+                        Tool::Place(MarkKind::Cleared) => {
+                            let double = resp.double_clicked();
+                            if double && self.poly.len() >= 3 {
+                                self.finish_poly();
+                            } else if !double {
+                                self.poly.push(w);
+                            }
+                        }
+                        Tool::Place(kind) => {
+                            self.place(kind, w.0, w.1, None, None);
+                        }
+                        Tool::Select => {
+                            if let Some(id) = self.mark_hit(rect, pp) {
+                                self.selected = Some(id);
+                            } else if let Some((si, pi)) = self.flag_hit(rect, pp) {
+                                let slot = &self.data.layer.slots[si];
+                                let key = point_key(&slot.id, &slot.points[pi].name);
+                                let cur = self.session.state.flags_at(self.view_t).get(&key).copied().unwrap_or_default();
+                                self.set_flag(key, cur.next());
+                            } else {
+                                self.selected = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if resp.secondary_clicked() {
+            if let Some(pp) = resp.interact_pointer_pos() {
+                self.radial = Some(if let Some(id) = self.mark_hit(rect, pp) {
+                    self.selected = Some(id);
+                    Radial::Mark { id, at: pp }
+                } else if let Some((slot, point)) = self.flag_hit(rect, pp) {
+                    Radial::Flag { slot, point, at: pp }
+                } else {
+                    Radial::Empty { world: self.to_world(rect, pp), at: pp }
+                });
+            }
+        }
+        if ui.input(|i| i.key_pressed(Key::Enter)) && !self.poly.is_empty() && !ctx.egui_wants_keyboard_input() {
+            self.finish_poly();
+        }
+
+        // previews
+        match &self.drag {
+            Drag::Move { id, to, .. } => {
+                if let Some(m) = self.session.mark(*id) {
+                    let p = self.to_screen(rect, to.0, to.1);
+                    painter.line_segment([self.to_screen(rect, m.x, m.y), p], Stroke::new(1.0, style::ACCENT));
+                    style::draw_mark(&painter, p, m.kind, m.friendly, 10.0, 1.0, true);
+                }
+            }
+            Drag::Vertex { to, .. } => {
+                painter.circle_stroke(self.to_screen(rect, to.0, to.1), 6.0, Stroke::new(2.0, style::ACCENT));
+            }
+            Drag::Place { kind, from, to } => {
+                let a = self.to_screen(rect, from.0, from.1);
+                let b = self.to_screen(rect, to.0, to.1);
+                if *kind == MarkKind::Cleared && self.tool != Tool::Select {
+                    painter.circle(a, a.distance(b), style::CLEARED.gamma_multiply(0.15), Stroke::new(2.0, style::CLEARED));
+                } else {
+                    painter.arrow(a, b - a, Stroke::new(2.5, style::ACCENT));
+                    if self.tool != Tool::Select {
+                        style::draw_mark(&painter, a, *kind, Some(self.friendly_kind), 10.0, 1.0, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !self.poly.is_empty() {
+            let mut pts: Vec<Pos2> = self.poly.iter().map(|q| self.to_screen(rect, q.0, q.1)).collect();
+            if let Some(h) = resp.hover_pos() {
+                pts.push(h);
+            }
+            painter.add(Shape::line(pts.clone(), Stroke::new(2.0, style::CLEARED)));
+            for p in &pts {
+                painter.circle_filled(*p, 3.5, style::CLEARED);
+            }
+        }
+        // cursor hint for the armed tool
+        if let (Tool::Place(k), Some(h)) = (self.tool, resp.hover_pos()) {
+            if matches!(self.drag, Drag::None) {
+                style::draw_mark(&painter, h + Vec2::new(16.0, 16.0), k, Some(self.friendly_kind), 7.0, 0.8, false);
+            }
+        }
+        if let Some(rad) = self.radial.clone() {
+            self.draw_radial(&painter, &rad, rect, &ctx);
+        }
+        self.hud(&painter, rect, settings, keymap);
+    }
+
+    fn commit_move(&mut self, id: MarkId, to: (f32, f32)) {
+        let now = self.now();
+        let Some(m) = self.session.mark(id).cloned() else { return };
+        if (m.x - to.0).hypot(m.y - to.1) < 0.5 {
+            return;
+        }
+        // moving one of our units during the match starts a new position, keeping its history
+        if m.kind == MarkKind::Friendly && self.follow && now - m.t > 5.0 && m.end.is_none() {
+            let mut new_id = 0;
+            self.edit(|st, next| {
+                new_id = *next;
+                *next += 1;
+                if let Some(old) = st.marks.iter_mut().find(|x| x.id == id) {
+                    old.end = Some(now);
+                }
+                let mut n = m.clone();
+                n.id = new_id;
+                n.t = now;
+                n.x = to.0;
+                n.y = to.1;
+                n.end = None;
+                st.marks.push(n);
+            });
+            self.selected = Some(new_id);
+        } else {
+            self.edit(|st, _| {
+                if let Some(x) = st.marks.iter_mut().find(|x| x.id == id) {
+                    let (dx, dy) = (to.0 - x.x, to.1 - x.y);
+                    x.x = to.0;
+                    x.y = to.1;
+                    for q in &mut x.poly {
+                        q.0 += dx;
+                        q.1 += dy;
+                    }
+                }
+            });
+        }
+    }
+
+    fn draw_grid(&self, painter: &egui::Painter, rect: Rect, map_rect: Rect) {
+        let (mw, mh) = (self.data.meta.width, self.data.meta.height);
+        let z = self.view.zoom;
+        let major = Stroke::new(1.0, Color32::from_black_alpha(140));
+        let minor = Stroke::new(0.5, Color32::from_black_alpha(70));
+        let show_keypads = 100.0 * z > 22.0;
+        let mut x = 0.0;
+        let mut i = 0usize;
+        while x <= mw + 0.1 {
+            let sx = self.to_screen(rect, x, 0.0).x;
+            painter.line_segment([Pos2::new(sx, map_rect.top()), Pos2::new(sx, map_rect.bottom())], major);
+            if x + 300.0 <= mw + 150.0 {
+                let lx = self.to_screen(rect, x + 150.0, 0.0).x;
+                style::label(painter, Pos2::new(lx, map_rect.top().max(rect.top()) + 2.0), Align2::CENTER_TOP, &style::grid_letter(i), 12.0, style::TEXT);
+            }
+            if show_keypads {
+                for k in 1..3 {
+                    let kx = self.to_screen(rect, x + 100.0 * k as f32, 0.0).x;
+                    painter.line_segment([Pos2::new(kx, map_rect.top()), Pos2::new(kx, map_rect.bottom())], minor);
+                }
+            }
+            x += 300.0;
+            i += 1;
+        }
+        let mut y = 0.0;
+        let mut j = 1usize;
+        while y <= mh + 0.1 {
+            let sy = self.to_screen(rect, 0.0, y).y;
+            painter.line_segment([Pos2::new(map_rect.left(), sy), Pos2::new(map_rect.right(), sy)], major);
+            if y + 300.0 <= mh + 150.0 {
+                let ly = self.to_screen(rect, 0.0, y + 150.0).y;
+                style::label(painter, Pos2::new(map_rect.left().max(rect.left()) + 3.0, ly), Align2::LEFT_CENTER, &j.to_string(), 12.0, style::TEXT);
+            }
+            if show_keypads {
+                for k in 1..3 {
+                    let ky = self.to_screen(rect, 0.0, y + 100.0 * k as f32).y;
+                    painter.line_segment([Pos2::new(map_rect.left(), ky), Pos2::new(map_rect.right(), ky)], minor);
+                }
+            }
+            y += 300.0;
+            j += 1;
+        }
+    }
+
+    fn draw_layer(&self, painter: &egui::Painter, rect: Rect) {
+        let layer = &self.data.layer;
+        let flags = self.session.state.flags_at(self.view_t);
+        // playable border
+        if layer.border.len() >= 3 {
+            let mut pts: Vec<Pos2> = layer.border.iter().map(|(x, y)| self.to_screen(rect, *x, *y)).collect();
+            pts.push(pts[0]);
+            painter.add(Shape::line(pts, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 80, 60, 140))));
+        }
+        for z in &layer.protection_zones {
+            let c = if z.team == self.session.my_team { style::FRIEND } else { style::ENEMY };
+            painter.circle_stroke(self.to_screen(rect, z.x, z.y), z.r * self.view.zoom, Stroke::new(1.5, c.gamma_multiply(0.7)));
+        }
+        // lane lines between flags (thin), then flags
+        let mut order: Vec<&squadprob_core::data::Slot> = layer.slots.iter().collect();
+        order.sort_by_key(|s| s.order);
+        for (a, b) in &layer.edges {
+            let (Some(sa), Some(sb)) = (layer.slots.iter().find(|s| &s.id == a), layer.slots.iter().find(|s| &s.id == b)) else { continue };
+            let (va, vb) = (slot_view(sa, &flags), slot_view(sb, &flags));
+            painter.line_segment([self.to_screen(rect, va.x, va.y), self.to_screen(rect, vb.x, vb.y)], Stroke::new(1.0, Color32::from_white_alpha(40)));
+        }
+        for slot in order {
+            if let Some(t) = slot.team {
+                let p = self.to_screen(rect, slot.x, slot.y);
+                let c = if t == self.session.my_team { style::FRIEND } else { style::ENEMY };
+                painter.rect_filled(Rect::from_center_size(p, Vec2::splat(16.0)), 3.0, c);
+                painter.rect_stroke(Rect::from_center_size(p, Vec2::splat(16.0)), 3.0, Stroke::new(1.5, Color32::BLACK), StrokeKind::Outside);
+                style::label(painter, p + Vec2::new(0.0, 12.0), Align2::CENTER_TOP, "MAIN", 11.0, c);
+                continue;
+            }
+            let sv = slot_view(slot, &flags);
+            let tag = if slot.order > 0 && slot.order < 100 { slot.order.to_string() } else { String::new() };
+            for (pi, pt) in slot.points.iter().enumerate() {
+                let key = point_key(&slot.id, &pt.name);
+                let st = flags.get(&key).copied().unwrap_or_default();
+                let out = point_ruled_out(slot, pi, &flags);
+                let p = self.to_screen(rect, pt.x, pt.y);
+                let r = (pt.r * self.view.zoom).clamp(9.0, 60.0);
+                let col = if out { Color32::from_gray(110) } else { style::flag_color(st) };
+                let alpha = if out { 0.35 } else { 1.0 };
+                let fill = if st == FlagState::Active { 0.35 } else { 0.18 };
+                painter.circle_filled(p, r, col.gamma_multiply(fill * alpha));
+                painter.circle_stroke(p, r, Stroke::new(if st == FlagState::Active { 4.0 } else { 2.0 }, col.gamma_multiply(alpha)));
+                if st == FlagState::ConfirmedNeutral {
+                    painter.circle_stroke(p, r + 3.0, Stroke::new(1.0, col));
+                }
+                if !tag.is_empty() {
+                    let badge = Rect::from_center_size(p, Vec2::splat(18.0));
+                    painter.rect_filled(badge, CornerRadius::same(3), Color32::from_black_alpha((200.0 * alpha) as u8));
+                    painter.text(p, Align2::CENTER_CENTER, &tag, egui::FontId::proportional(12.0), col.gamma_multiply(alpha));
+                }
+                let show_name = self.view.zoom > 0.35 || (sv.live == Some(pi) && st != FlagState::Neutral);
+                if show_name && !out {
+                    style::label(painter, p + Vec2::new(0.0, r + 2.0), Align2::CENTER_TOP, &pt.name, 11.5, style::TEXT);
+                }
+            }
+        }
+    }
+
+    fn draw_marks(&self, painter: &egui::Painter, rect: Rect) {
+        let t = self.view_t;
+        let z = self.view.zoom;
+        let s = (8.0 + z * 14.0).clamp(7.0, 13.0);
+        let mut marks: Vec<&Mark> = self.session.state.marks.iter().filter(|m| m.t <= t + 0.5).collect();
+        // areas first, then spawns, then contacts, friendlies on top
+        marks.sort_by_key(|m| match m.kind {
+            MarkKind::Cleared => 0,
+            MarkKind::Rally | MarkKind::Hab | MarkKind::Fob => 1,
+            MarkKind::Friendly => 3,
+            _ => 2,
+        });
+        for m in marks {
+            let age = t - m.t;
+            let ended = m.end.is_some_and(|e| e <= t);
+            if ended && t - m.end.unwrap() > 180.0 && m.kind != MarkKind::Friendly {
+                continue;
+            }
+            if m.kind == MarkKind::Friendly && ended {
+                continue; // an old position: its track is drawn by the newer one
+            }
+            let fade = match m.kind {
+                MarkKind::Seen => (-age / 240.0).exp().max(0.25),
+                MarkKind::Sound | MarkKind::Death => (-age / 180.0).exp().max(0.25),
+                MarkKind::Vehicle => (-age / 240.0).exp().max(0.3),
+                MarkKind::Cleared => (-age / 90.0).exp().max(0.15),
+                _ => 1.0,
+            } * if ended { 0.4 } else { 1.0 };
+            let p = self.to_screen(rect, m.x, m.y);
+            let sel = self.selected == Some(m.id);
+            if m.kind == MarkKind::Cleared {
+                let col = style::CLEARED;
+                if m.poly.len() >= 3 {
+                    let pts: Vec<Pos2> = m.poly.iter().map(|q| self.to_screen(rect, q.0, q.1)).collect();
+                    let mut closed = pts.clone();
+                    closed.push(pts[0]);
+                    painter.add(Shape::line(closed, Stroke::new(2.0, col.gamma_multiply(fade))));
+                    if sel {
+                        for q in &pts {
+                            painter.circle(*q, 5.0, style::BG, Stroke::new(2.0, style::ACCENT));
+                        }
+                    }
+                } else {
+                    let r = m.r.unwrap_or(75.0) * z;
+                    painter.circle(p, r, col.gamma_multiply(0.12 * fade), Stroke::new(2.0, col.gamma_multiply(fade)));
+                }
+            }
+            // known heading
+            if let (Some(h), true) = (m.heading, m.kind.is_contact()) {
+                let len = if m.speed == Some(0.0) { 0.0 } else { 26.0 };
+                if len > 0.0 {
+                    painter.arrow(p, Vec2::new(h.cos(), h.sin()) * len, Stroke::new(2.0, style::ENEMY.gamma_multiply(fade)));
+                }
+            }
+            // friendly sight / clearing radius
+            if m.kind == MarkKind::Friendly && m.friendly.unwrap_or_default().observes() {
+                let r = self.data.grid.sight(m.x, m.y, &self.cfg) * z;
+                painter.circle_stroke(p, r, Stroke::new(1.0, style::FRIEND.gamma_multiply(0.5)));
+            }
+            style::draw_mark(painter, p, m.kind, m.friendly, s, fade, sel);
+            if ended {
+                let d = s * 0.9;
+                painter.line_segment([p + Vec2::new(-d, -d), p + Vec2::new(d, d)], Stroke::new(2.0, Color32::BLACK));
+                painter.line_segment([p + Vec2::new(-d, d), p + Vec2::new(d, -d)], Stroke::new(2.0, Color32::BLACK));
+            }
+            // label: count, type, age
+            let mut lbl = String::new();
+            let alive = m.alive(t);
+            if m.kind != MarkKind::Cleared && (alive > 1 || m.count > 1) {
+                lbl.push_str(&format!("{alive}"));
+                if alive != m.count {
+                    lbl.push_str(&format!("/{}", m.count));
+                }
+            }
+            if m.kind == MarkKind::Vehicle {
+                if let Some(c) = m.vclass.as_ref() {
+                    lbl.push(' ');
+                    lbl.push_str(c);
+                }
+            }
+            if m.kind == MarkKind::Friendly && !m.label.is_empty() {
+                lbl.push(' ');
+                lbl.push_str(&m.label);
+            }
+            if m.kind.is_contact() && age > 5.0 {
+                lbl.push_str(&format!(" {}", fmt_clock(age)));
+            }
+            let lbl = lbl.trim();
+            if !lbl.is_empty() {
+                let c = if m.kind == MarkKind::Friendly { style::FRIEND } else { style::TEXT };
+                style::label(painter, p + Vec2::new(s + 3.0, -s * 0.2), Align2::LEFT_CENTER, lbl, 11.0, c.gamma_multiply(0.5 + 0.5 * fade));
+            }
+        }
+    }
+
+    fn radial_items(&self, rad: &Radial) -> Vec<String> {
+        match rad {
+            Radial::Mark { id, .. } => {
+                let Some(m) = self.session.mark(*id) else { return vec![] };
+                let mut v = vec!["Delete".to_string(), "+1".into(), "−1".into()];
+                match m.kind {
+                    MarkKind::Friendly => v.push(if m.end.is_some() { "Back here".into() } else { "Left".into() }),
+                    MarkKind::Vehicle | MarkKind::Rally | MarkKind::Hab | MarkKind::Fob => {
+                        v.push(if m.end.is_some() { "Restore".into() } else { "Destroyed".into() })
+                    }
+                    _ => v.push("Killed 1".into()),
+                }
+                if m.kind.is_contact() {
+                    v.push(if m.solo { "Link again".into() } else { "Separate".into() });
+                    v.push("Holding".into());
+                    v.push("Clear heading".into());
+                }
+                v
+            }
+            Radial::Flag { .. } => FlagState::CYCLE.iter().map(|s| s.label().to_string()).collect(),
+            Radial::Empty { .. } => {
+                let mut v: Vec<String> = [MarkKind::Seen, MarkKind::Sound, MarkKind::Death, MarkKind::Rally, MarkKind::Hab, MarkKind::Fob, MarkKind::Vehicle, MarkKind::Friendly]
+                    .iter()
+                    .map(|k| k.label().to_string())
+                    .collect();
+                v.push("Cleared 75 m".into());
+                v
+            }
+        }
+    }
+
+    fn radial_at(rad: &Radial) -> Pos2 {
+        match rad {
+            Radial::Mark { at, .. } | Radial::Flag { at, .. } | Radial::Empty { at, .. } => *at,
+        }
+    }
+
+    fn radial_geom(n: usize, at: Pos2, i: usize) -> Pos2 {
+        let r = 62.0 + (n as f32 - 5.0).max(0.0) * 5.0;
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / n as f32;
+        at + Vec2::new(a.cos(), a.sin()) * r
+    }
+
+    fn draw_radial(&mut self, painter: &egui::Painter, rad: &Radial, rect: Rect, ctx: &egui::Context) {
+        let items = self.radial_items(rad);
+        let at = Self::radial_at(rad);
+        let n = items.len().max(1);
+        let hover = ctx.pointer_hover_pos();
+        painter.circle_filled(at, 4.0, style::ACCENT);
+        for (i, it) in items.iter().enumerate() {
+            let c = Self::radial_geom(n, at, i);
+            let r = Rect::from_center_size(c, Vec2::new(92.0, 24.0));
+            let hot = hover.is_some_and(|h| r.contains(h));
+            painter.rect_filled(r, 12.0, if hot { Color32::from_rgb(110, 78, 24) } else { Color32::from_rgba_unmultiplied(20, 23, 28, 235) });
+            painter.rect_stroke(r, 12.0, Stroke::new(1.0, style::ACCENT.gamma_multiply(0.6)), StrokeKind::Inside);
+            painter.text(c, Align2::CENTER_CENTER, format!("{} {}", i + 1, it), egui::FontId::proportional(12.0), style::TEXT);
+        }
+        // number keys pick, Backspace closes
+        let mut pick = None;
+        ctx.input(|i| {
+            let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+            for (k, key) in keys.iter().enumerate() {
+                if i.key_pressed(*key) && k < items.len() {
+                    pick = Some(k);
+                }
+            }
+        });
+        if ctx.input(|i| i.key_pressed(Key::Backspace)) {
+            self.radial = None;
+        }
+        if let Some(k) = pick {
+            self.radial = None;
+            self.radial_apply(rad.clone(), k, rect);
+        }
+    }
+
+    fn radial_click(&mut self, rad: Radial, pos: Pos2, rect: Rect) {
+        let items = self.radial_items(&rad);
+        let at = Self::radial_at(&rad);
+        for i in 0..items.len() {
+            let c = Self::radial_geom(items.len(), at, i);
+            if Rect::from_center_size(c, Vec2::new(92.0, 24.0)).contains(pos) {
+                self.radial_apply(rad, i, rect);
+                return;
+            }
+        }
+    }
+
+    fn radial_apply(&mut self, rad: Radial, i: usize, _rect: Rect) {
+        let t = self.stamp_t();
+        match rad {
+            Radial::Flag { slot, point, .. } => {
+                let s = &self.data.layer.slots[slot];
+                let key = point_key(&s.id, &s.points[point].name);
+                self.set_flag(key, FlagState::CYCLE[i]);
+            }
+            Radial::Empty { world, .. } => {
+                let kinds = [MarkKind::Seen, MarkKind::Sound, MarkKind::Death, MarkKind::Rally, MarkKind::Hab, MarkKind::Fob, MarkKind::Vehicle, MarkKind::Friendly, MarkKind::Cleared];
+                if let Some(k) = kinds.get(i) {
+                    self.place(*k, world.0, world.1, None, None);
+                }
+            }
+            Radial::Mark { id, .. } => {
+                let items = self.radial_items(&Radial::Mark { id, at: Pos2::ZERO });
+                let Some(what) = items.get(i).cloned() else { return };
+                if what == "Delete" {
+                    self.selected = None;
+                    self.edit(|st, _| st.marks.retain(|m| m.id != id));
+                    return;
+                }
+                self.edit(|st, _| {
+                    let Some(m) = st.marks.iter_mut().find(|m| m.id == id) else { return };
+                    match what.as_str() {
+                        "+1" => m.count += 1,
+                        "−1" => m.count = m.count.saturating_sub(1).max(1),
+                        "Left" | "Destroyed" => m.end = Some(t.max(m.t)),
+                        "Back here" | "Restore" => m.end = None,
+                        "Killed 1" => m.kills.push(Kill { t: t.max(m.t), n: 1 }),
+                        "Separate" | "Link again" => m.solo = !m.solo,
+                        "Holding" => {
+                            m.speed = Some(0.0);
+                            m.heading.get_or_insert(0.0);
+                        }
+                        "Clear heading" => {
+                            m.heading = None;
+                            m.speed = None;
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        }
+    }
+
+    fn hud(&self, painter: &egui::Painter, rect: Rect, settings: &Settings, keymap: &Keymap) {
+        // top-left: tool and cursor grid ref
+        let tool = match self.tool {
+            Tool::Select => format!(
+                "Select  ·  place marks with {} {} {} {} {} {} {} {}",
+                keymap.text(Action::Seen),
+                keymap.text(Action::Sound),
+                keymap.text(Action::Death),
+                keymap.text(Action::RallyHab),
+                keymap.text(Action::Fob),
+                keymap.text(Action::Vehicle),
+                keymap.text(Action::Cleared),
+                keymap.text(Action::Friendly)
+            ),
+            Tool::Place(MarkKind::Friendly) => format!("Placing: Friendly {}", self.friendly_kind.label()),
+            Tool::Place(k) => format!("Placing: {}", k.label()),
+        };
+        let stamp = if self.follow || self.view_t > self.now() { String::new() } else { format!("  ·  new marks at {}", fmt_clock(self.view_t)) };
+        style::label(painter, rect.min + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, &format!("{tool}{stamp}"), 13.0, style::TEXT);
+        if let Some((x, y)) = self.hover_world {
+            style::label(painter, rect.min + Vec2::new(10.0, 26.0), Align2::LEFT_TOP, &style::grid_ref(x, y), 13.0, style::ACCENT);
+        }
+        // top-right: heat legend
+        let w = 180.0;
+        let lr = Rect::from_min_size(Pos2::new(rect.right() - w - 12.0, rect.top() + 10.0), Vec2::new(w, 12.0));
+        for k in 0..60 {
+            let v = k as f32 / 59.0;
+            let [r, g, b, a] = style::heat(v, 1.0);
+            let x0 = lr.left() + v * (w - 3.0);
+            painter.rect_filled(Rect::from_min_size(Pos2::new(x0, lr.top()), Vec2::new(w / 60.0 + 1.0, 12.0)), 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
+        }
+        painter.rect_stroke(lr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(200)), StrokeKind::Outside);
+        let (title, hi) = match settings.heat_mode {
+            HeatMode::Relative => ("Enemy likelihood (relative)".to_string(), format!("top ≈ {:.1} per hectare", self.heat_peak)),
+            HeatMode::Headcount => ("Expected enemies".to_string(), format!("{:.0}+ per hectare", self.heat_peak)),
+        };
+        style::label(painter, lr.left_bottom() + Vec2::new(0.0, 3.0), Align2::LEFT_TOP, &title, 11.0, style::TEXT);
+        style::label(painter, lr.right_bottom() + Vec2::new(0.0, 16.0), Align2::RIGHT_TOP, &hi, 10.5, style::TEXT_DIM);
+        if self.view_t > self.now() + 1.0 {
+            let txt = format!("FORECAST  +{}", fmt_clock(self.view_t - self.now()));
+            style::label(painter, Pos2::new(rect.center().x, rect.top() + 10.0), Align2::CENTER_TOP, &txt, 16.0, Color32::from_rgb(200, 175, 255));
+        } else if !self.follow {
+            style::label(painter, Pos2::new(rect.center().x, rect.top() + 10.0), Align2::CENTER_TOP, &format!("PAST  {}", fmt_clock(self.view_t)), 16.0, style::ACCENT);
+        }
+    }
+}
+
+trait MaxWith {
+    fn max_with(self, o: FlagState) -> FlagState;
+}
+impl MaxWith for FlagState {
+    fn max_with(self, o: FlagState) -> FlagState {
+        if self == FlagState::Neutral {
+            o
+        } else {
+            self
+        }
+    }
+}
+
+fn vehicle_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, roster: &[Vehicle], vehicle: &mut Option<String>, vclass: &mut Option<String>) {
+    let cur = vehicle
+        .as_ref()
+        .and_then(|v| roster.iter().find(|r| &r.raw_type == v))
+        .map(|r| format!("{} ({})", r.name, r.veh_type))
+        .or_else(|| vclass.clone())
+        .unwrap_or_else(|| "Vehicle type (optional)".into());
+    egui::ComboBox::from_id_salt(id).width(ui.available_width().min(260.0)).selected_text(cur).show_ui(ui, |ui| {
+        if ui.selectable_label(vehicle.is_none() && vclass.is_none(), "Unknown").clicked() {
+            *vehicle = None;
+            *vclass = None;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for r in roster {
+            if !seen.insert(r.raw_type.clone()) {
+                continue;
+            }
+            if ui.selectable_label(vehicle.as_deref() == Some(&r.raw_type), format!("{} ({})", r.name, r.veh_type)).clicked() {
+                *vehicle = Some(r.raw_type.clone());
+                *vclass = Some(r.veh_type.clone());
+            }
+        }
+        ui.separator();
+        for c in ["MBT", "IFV", "APC", "MRAP", "LTV", "TRAN", "LOGI", "UH", "AH", "BOAT"] {
+            if ui.selectable_label(vehicle.is_none() && vclass.as_deref() == Some(c), c).clicked() {
+                *vehicle = None;
+                *vclass = Some(c.to_string());
+            }
+        }
+    });
+}

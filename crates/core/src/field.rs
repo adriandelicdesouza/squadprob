@@ -1,0 +1,740 @@
+//! The enemy presence field (spec §8.2): terrain-aware spreading kernels around marks and spawns,
+//! drifting toward objectives under the rule weights, drained by cleared areas and our own eyes.
+//! Ported from v1's model.ts and evaluated at any match time, past or future.
+
+use crate::data::{is_air, vehicle_speed, Layer, Vehicle};
+use crate::flags::{situation, Route, Target};
+use crate::grid::{Grid, Mobility};
+use crate::rules::{Config, Rules};
+use crate::session::{EditState, FriendlyKind, Mark, MarkId, MarkKind};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Everything the field reads. Cheap to clone (big parts are shared).
+#[derive(Clone)]
+pub struct ModelInput {
+    pub grid: Arc<Grid>,
+    pub layer: Arc<Layer>,
+    pub my_team: u8,
+    pub state: Arc<EditState>,
+    pub rules: Rules,
+    pub cfg: Config,
+    /// rawType -> roster entry of the enemy unit.
+    pub enemy_vehicles: Arc<HashMap<String, Vehicle>>,
+}
+
+impl ModelInput {
+    pub fn enemy_team(&self) -> u8 {
+        if self.my_team == 1 {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Field {
+    pub w: usize,
+    pub h: usize,
+    pub cell: f32,
+    pub t: f32,
+    /// Expected enemy infantry per cell (intel + prior).
+    pub expected: Vec<f32>,
+    /// Expected enemy vehicles per cell.
+    pub vehicles: Vec<f32>,
+    /// The part of `expected` that comes from marks and spawns.
+    pub intel: Vec<f32>,
+    pub total: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ChainInfo {
+    vx: f32,
+    vy: f32,
+    superseded: Option<f32>,
+    carry: Option<f32>,
+    manual: bool,
+}
+
+fn compute_chains(marks: &[&Mark], cfg: &Config) -> HashMap<MarkId, ChainInfo> {
+    let mut movers: Vec<&Mark> = marks.iter().copied().filter(|m| m.kind.is_contact()).collect();
+    movers.sort_by(|a, b| a.t.total_cmp(&b.t));
+    let mut next: HashMap<MarkId, &Mark> = HashMap::new();
+    let mut prev: HashMap<MarkId, &Mark> = HashMap::new();
+    let mut groups: HashMap<u32, Vec<&Mark>> = HashMap::new();
+    for m in &movers {
+        if let Some(g) = m.group {
+            groups.entry(g).or_default().push(m);
+        }
+    }
+    for list in groups.values() {
+        for p in list.windows(2) {
+            next.insert(p[0].id, p[1]);
+            prev.insert(p[1].id, p[0]);
+        }
+    }
+    for m in &movers {
+        if m.group.is_some() || m.solo || prev.contains_key(&m.id) {
+            continue;
+        }
+        let mut best: Option<&Mark> = None;
+        let mut best_score = f32::INFINITY;
+        for p in &movers {
+            if p.id == m.id || p.group.is_some() || p.solo || next.contains_key(&p.id) {
+                continue;
+            }
+            if (p.kind == MarkKind::Vehicle) != (m.kind == MarkKind::Vehicle) {
+                continue;
+            }
+            let dt = m.t - p.t;
+            if dt <= 0.0 || dt > cfg.chain_time {
+                continue;
+            }
+            let d = (m.x - p.x).hypot(m.y - p.y);
+            let lim = 60.0 + cfg.chain_speed * dt;
+            if d > lim {
+                continue;
+            }
+            let score = d / lim + dt / cfg.chain_time;
+            if score < best_score {
+                best_score = score;
+                best = Some(p);
+            }
+        }
+        if let Some(b) = best {
+            next.insert(b.id, m);
+            prev.insert(m.id, b);
+        }
+    }
+    let mut out = HashMap::new();
+    for m in &movers {
+        let p = prev.get(&m.id);
+        let (mut vx, mut vy) = (0.0, 0.0);
+        if let Some(p) = p {
+            if m.t > p.t {
+                vx = (m.x - p.x) / (m.t - p.t);
+                vy = (m.y - p.y) / (m.t - p.t);
+                let sp = vx.hypot(vy);
+                if sp > cfg.max_speed {
+                    vx *= cfg.max_speed / sp;
+                    vy *= cfg.max_speed / sp;
+                }
+            }
+        }
+        let mut manual = m.group.is_some() && p.is_some_and(|p| m.t > p.t) && vx.hypot(vy) > 0.05;
+        if let Some(hd) = m.heading {
+            let sp = m.speed.unwrap_or(cfg.moving_speed);
+            vx = hd.cos() * sp;
+            vy = hd.sin() * sp;
+            manual = true;
+        }
+        let n = next.get(&m.id);
+        let carry = n.map(|n| {
+            if m.kind == MarkKind::Vehicle {
+                0.25
+            } else {
+                (1.0 - n.count as f32 / m.count.max(1) as f32).clamp(0.35, 1.0)
+            }
+        });
+        out.insert(m.id, ChainInfo { vx, vy, superseded: n.map(|n| n.t), carry, manual });
+    }
+    out
+}
+
+struct KernelOpts {
+    ring: Option<(f32, f32)>,
+    manual: bool,
+    mode: Mobility,
+    spread_speed: f32,
+    max_speed: f32,
+}
+
+struct Ctx<'a> {
+    g: &'a Grid,
+    cfg: &'a Config,
+    rules: &'a Rules,
+    targets: &'a [Target],
+    corridor: Option<&'a [f32]>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32, mass: f32, vx: f32, vy: f32, o: &KernelOpts) {
+    if mass <= 1e-4 {
+        return;
+    }
+    let g = ctx.g;
+    let cfg = ctx.cfg;
+    let (w, h, cell) = (g.w, g.h, g.cell);
+    let speed = g.speed(o.mode);
+    let age = age.max(0.0);
+    let sp = vx.hypot(vy);
+    let manual = o.manual && sp > 0.05;
+    let vmax = o.max_speed;
+    let spread = o.spread_speed * age * if manual { 0.55 } else { 1.0 } / (1.0 + age / cfg.spread_sat.max(60.0));
+    let mut travel = if manual { (sp * age).min(vmax * age) } else { 0.0 };
+    if travel > 0.0 {
+        // walk the heading until the budget is spent or terrain blocks it
+        let (ux0, uy0) = (vx / sp, vy / sp);
+        let (mut used, mut dist) = (0.0f32, 0.0f32);
+        let step = cell * 0.5;
+        while used < travel {
+            let nx = x + ux0 * (dist + step);
+            let ny = y + uy0 * (dist + step);
+            if nx < 0.0 || ny < 0.0 || nx >= w as f32 * cell || ny >= h as f32 * cell {
+                break;
+            }
+            let f = speed[g.cell_of(nx, ny)];
+            if f <= 0.0 {
+                break;
+            }
+            used += step / f;
+            dist += step;
+        }
+        travel = travel.min(used);
+    }
+    let ring = o.ring.or(if manual { Some((0.0, 0.0)) } else { None });
+    let ring_c = match o.ring {
+        Some((a, b)) => (a + b) * 0.5,
+        None => travel,
+    };
+    let s0 = match o.ring {
+        Some((a, b)) => (b - a) / 3.0,
+        None => sigma0,
+    };
+    let r = (s0 * s0 + spread * spread).sqrt().max(1.0);
+    let reach = ring_c + 3.0 * s0 + (vmax * age).min(3.0 * r + spread);
+    let dist = g.geodesic(x, y, o.mode);
+    let fade = (-age / 240.0).exp().max(0.35);
+    let kh = if sp > 0.05 {
+        fade * if manual {
+            2.5 * ctx.rules.heading * (travel / r + 0.3).min(1.0)
+        } else {
+            ctx.rules.heading * (sp / 1.5).min(1.0) * ((sp * age) / r).min(3.0)
+        }
+    } else {
+        0.0
+    };
+    let (ux, uy) = if sp > 0.05 { (vx / sp, vy / sp) } else { (0.0, 0.0) };
+    let (mut ox, mut oy, mut ko) = (0.0, 0.0, 0.0);
+    if !ctx.targets.is_empty() {
+        let mut bd = f32::INFINITY;
+        let mut bt = ctx.targets[0];
+        for t in ctx.targets {
+            if t.w <= 0.0 {
+                continue;
+            }
+            let dd = (t.x - x).hypot(t.y - y);
+            let mut d = dd / t.w;
+            if sp > 0.05 {
+                d *= 1.6 - 0.6 * (((t.x - x) * vx + (t.y - y) * vy) / (dd.max(1.0) * sp));
+            }
+            if d < bd {
+                bd = d;
+                bt = *t;
+            }
+        }
+        let d = (bt.x - x).hypot(bt.y - y);
+        if d > 30.0 && bd.is_finite() {
+            ox = (bt.x - x) / d;
+            oy = (bt.y - y) / d;
+            ko = bt.w.min(2.0) * (spread / d).min(1.0);
+        }
+    }
+    let i0 = ((x - reach) / cell).floor().max(0.0) as usize;
+    let i1 = (((x + reach) / cell).ceil() as usize).min(w - 1);
+    let j0 = ((y - reach) / cell).floor().max(0.0) as usize;
+    let j1 = (((y + reach) / cell).ceil() as usize).min(h - 1);
+    let inv2r2 = 1.0 / (2.0 * r * r);
+    let corr = if o.mode == Mobility::Infantry && !manual { ctx.corridor } else { None };
+    let mut tmp: Vec<(usize, f32)> = Vec::with_capacity(1024);
+    let mut sum = 0.0f32;
+    for j in j0..=j1 {
+        for i in i0..=i1 {
+            let c = j * w + i;
+            let d = dist[c];
+            if !(d <= reach) || speed[c] <= 0.0 {
+                continue;
+            }
+            let e = if ring.is_some() { d - ring_c } else { d };
+            let mut v = (-e * e * inv2r2).exp();
+            if kh != 0.0 || ko != 0.0 {
+                let px = (i as f32 + 0.5) * cell - x;
+                let py = (j as f32 + 0.5) * cell - y;
+                let pl = px.hypot(py).max(1.0);
+                let dl = pl.max(d);
+                if kh != 0.0 {
+                    v *= (kh * ((px * ux + py * uy) / dl - 1.0)).exp();
+                }
+                if ko != 0.0 {
+                    v *= (ko * ((px * ox + py * oy) / dl - 1.0)).exp();
+                }
+            }
+            if let Some(cr) = corr {
+                v *= cr[c];
+            }
+            if v < 1e-5 {
+                continue;
+            }
+            tmp.push((c, v));
+            sum += v;
+        }
+    }
+    if sum <= 0.0 {
+        return;
+    }
+    // normalise against the unblocked kernel area so a hemmed-in source doesn't pile up its mass
+    let tau = std::f32::consts::TAU;
+    let area = ((tau * r * r) / (cell * cell)).max(if ring.is_some() {
+        (tau * ring_c * (tau).sqrt() * r) / (cell * cell)
+    } else {
+        0.0
+    });
+    let k = mass / sum.max(0.35 * area);
+    for (c, v) in tmp {
+        acc[c] += v * k;
+    }
+}
+
+fn route_corridor(g: &Grid, routes: &[Route], k: f32, sigma: f32) -> Option<Vec<f32>> {
+    if routes.is_empty() || k <= 0.0 {
+        return None;
+    }
+    let wmax = routes.iter().map(|r| r.w).fold(0.0, f32::max).max(1e-6);
+    let mut segs = Vec::new();
+    for r in routes {
+        for p in r.pts.windows(2) {
+            segs.push((p[0].0, p[0].1, p[1].0, p[1].1, r.w / wmax));
+        }
+    }
+    let inv = 1.0 / (2.0 * sigma * sigma);
+    let k = k.clamp(0.0, 1.0);
+    let mut f = vec![0f32; g.w * g.h];
+    for (c, out) in f.iter_mut().enumerate() {
+        let (x, y) = g.center(c);
+        let mut best = 0f32;
+        for &(ax, ay, bx, by, sw) in &segs {
+            let (dx, dy) = (bx - ax, by - ay);
+            let l2 = (dx * dx + dy * dy).max(1.0);
+            let u = (((x - ax) * dx + (y - ay) * dy) / l2).clamp(0.0, 1.0);
+            let ex = ax + u * dx - x;
+            let ey = ay + u * dy - y;
+            let v = sw * (-(ex * ex + ey * ey) * inv).exp();
+            best = best.max(v);
+        }
+        *out = 1.0 - k + k * best;
+    }
+    Some(f)
+}
+
+fn mobility_of(vclass: Option<&str>, amphibious: bool) -> Mobility {
+    match vclass {
+        Some(c) if is_air(c) => Mobility::Air,
+        Some("BOAT") => Mobility::Amphibious,
+        _ if amphibious => Mobility::Amphibious,
+        _ => Mobility::Vehicle,
+    }
+}
+
+fn point_in_poly(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Distance from a point to a polygon's edge (0 inside).
+fn poly_outside_dist(x: f32, y: f32, poly: &[(f32, f32)]) -> f32 {
+    if point_in_poly(x, y, poly) {
+        return 0.0;
+    }
+    let mut best = f32::INFINITY;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (ax, ay) = poly[j];
+        let (bx, by) = poly[i];
+        let (dx, dy) = (bx - ax, by - ay);
+        let l2 = (dx * dx + dy * dy).max(1e-6);
+        let u = (((x - ax) * dx + (y - ay) * dy) / l2).clamp(0.0, 1.0);
+        best = best.min((ax + u * dx - x).hypot(ay + u * dy - y));
+        j = i;
+    }
+    best
+}
+
+pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
+    let g = &*inp.grid;
+    let cfg = &inp.cfg;
+    let rules = &inp.rules;
+    let (w, h, cell) = (g.w, g.h, g.cell);
+    let n = w * h;
+    let mut acc = vec![0f32; n];
+    let mut vacc = vec![0f32; n];
+    let marks: Vec<&Mark> = inp.state.marks.iter().filter(|m| m.t <= t).collect();
+    let chains = compute_chains(&marks, cfg);
+    let flags = inp.state.flags_at(t);
+    let sit = situation(&inp.layer, &flags, inp.my_team, rules.objective, rules.defend);
+    let corridor = route_corridor(g, &sit.routes, rules.lane, cfg.route_sigma.max(30.0));
+
+    // our positions are contacts: nearby enemies get pulled toward the fight
+    let mut targets = sit.targets.clone();
+    for m in &marks {
+        if m.kind != MarkKind::Friendly {
+            continue;
+        }
+        let kind = m.friendly.unwrap_or_default();
+        let base = match kind {
+            FriendlyKind::Squad => 0.7 * ((m.count as f32 + 1.0) / 5.0).min(1.0),
+            FriendlyKind::Fob | FriendlyKind::Hab => 0.6,
+            _ => 0.4,
+        };
+        let fade = match m.end {
+            Some(e) if e <= t => (-(t - e) / 120.0).exp(),
+            _ => 1.0,
+        };
+        let wgt = base * fade * rules.engage_friendly;
+        if wgt > 0.05 {
+            targets.push(Target { x: m.x, y: m.y, w: wgt });
+        }
+    }
+    let ctx = Ctx { g, cfg, rules, targets: &targets, corridor: corridor.as_deref() };
+    let inf = |spread: f32| KernelOpts { ring: None, manual: false, mode: Mobility::Infantry, spread_speed: spread, max_speed: cfg.max_speed };
+    let mut mark_mass = 0f32;
+
+    // how engaged a contact is with our squads (0..1)
+    let engagement = |x: f32, y: f32| -> f32 {
+        let mut e = 0f32;
+        for f in &marks {
+            if f.kind != MarkKind::Friendly || !f.friendly.unwrap_or_default().observes() || !f.active_at(t) {
+                continue;
+            }
+            e = e.max((-(f.x - x).hypot(f.y - y) / 150.0).exp());
+        }
+        e
+    };
+
+    for m in &marks {
+        let age = t - m.t;
+        match m.kind {
+            MarkKind::Cleared | MarkKind::Friendly => continue,
+            MarkKind::Rally | MarkKind::Hab | MarkKind::Fob => {
+                let weight = match m.kind {
+                    MarkKind::Hab => rules.hab_spawn,
+                    MarkKind::Rally => rules.rally_spawn,
+                    _ => rules.fob_spawn,
+                };
+                let destroyed = m.end.is_some_and(|e| e <= t);
+                let t_end = if destroyed { m.end.unwrap() } else { t };
+                let step = 30.0;
+                let k = (cfg.spawn_horizon / step).ceil().max(1.0) as usize;
+                let decay = if destroyed { (-(t - t_end) / cfg.info_seen).exp() } else { 1.0 };
+                for s in 0..k {
+                    let emit_t = t_end - s as f32 * step;
+                    if emit_t < m.t {
+                        break;
+                    }
+                    let mass = weight / k as f32 * decay;
+                    add_kernel(&ctx, &mut acc, m.x, m.y, t - emit_t, 15.0, mass, 0.0, 0.0, &inf(rules.spread_speed));
+                    mark_mass += mass;
+                }
+                if m.kind == MarkKind::Fob && !destroyed && m.count > 1 {
+                    // defenders dug in around the radio
+                    let mass = m.count as f32 - 1.0;
+                    add_kernel(&ctx, &mut acc, m.x, m.y, 0.0, 70.0, mass, 0.0, 0.0, &inf(0.0));
+                    mark_mass += mass;
+                }
+            }
+            MarkKind::Vehicle => {
+                let ch = chains.get(&m.id).copied().unwrap_or_default();
+                let ros = m.vehicle.as_ref().and_then(|v| inp.enemy_vehicles.get(v));
+                let vclass = m.vclass.as_deref().or(ros.map(|r| r.veh_type.as_str()));
+                let vsp = vehicle_speed(vclass.unwrap_or(""));
+                let mode = mobility_of(vclass, ros.is_some_and(|r| r.amphibious));
+                let vo = |manual| KernelOpts { ring: None, manual, mode, spread_speed: vsp * 0.45, max_speed: vsp * 1.6 };
+                if m.end.is_none_or(|e| e > t) {
+                    let mut vm = m.count as f32 * (-age / cfg.veh_info).exp();
+                    if ch.superseded.is_some_and(|s| s <= t) {
+                        vm *= ch.carry.unwrap_or(0.25);
+                    }
+                    add_kernel(&ctx, &mut vacc, m.x, m.y, age, 30.0, vm, ch.vx, ch.vy, &vo(ch.manual));
+                } else if let Some(r) = ros.filter(|r| r.respawn > 0.0) {
+                    // destroyed: it comes back from the enemy main after its respawn time
+                    let back = m.end.unwrap() + r.respawn * 60.0;
+                    if let Some(main) = inp.layer.main_of(inp.enemy_team()) {
+                        if t >= back {
+                            add_kernel(&ctx, &mut vacc, main.x, main.y, t - back, 60.0, m.count as f32, 0.0, 0.0, &vo(false));
+                        }
+                    }
+                }
+            }
+            MarkKind::Seen | MarkKind::Sound | MarkKind::Death => {
+                let ch = chains.get(&m.id).copied().unwrap_or_default();
+                let info = match m.kind {
+                    MarkKind::Seen => cfg.info_seen,
+                    MarkKind::Sound => cfg.info_sound,
+                    _ => cfg.info_death,
+                };
+                let eng = engagement(m.x, m.y);
+                let fl = rules.info_floor.clamp(0.0, 1.0) * (1.0 - eng);
+                let mut mass = m.alive(t) as f32 * (fl + (1.0 - fl) * (-age / (info * (1.0 - 0.6 * eng))).exp());
+                if ch.superseded.is_some_and(|s| s <= t) {
+                    mass *= ch.carry.unwrap_or(0.5);
+                }
+                mark_mass += mass;
+                if m.kind == MarkKind::Death {
+                    let o = KernelOpts { ring: Some((cfg.ring_min, cfg.ring_max)), manual: ch.manual, ..inf(rules.spread_speed) };
+                    add_kernel(&ctx, &mut acc, m.x, m.y, age, 0.0, mass, ch.vx, ch.vy, &o);
+                } else {
+                    let sigma = if m.kind == MarkKind::Seen { cfg.sigma_seen } else { cfg.sigma_sound };
+                    let spread = if m.speed == Some(0.0) { rules.spread_speed * 0.3 } else { rules.spread_speed };
+                    let o = KernelOpts { manual: ch.manual, ..inf(spread) };
+                    add_kernel(&ctx, &mut acc, m.x, m.y, age, sigma, mass, ch.vx, ch.vy, &o);
+                }
+            }
+        }
+    }
+
+    let mut intel = acc.clone();
+    // the enemy main keeps emitting
+    if let Some(main) = inp.layer.main_of(inp.enemy_team()) {
+        if rules.main_spawn > 0.0 {
+            let step = 30.0;
+            let k = (cfg.spawn_horizon / step).ceil().max(1.0) as usize;
+            for s in 0..k {
+                let a = 60.0 + s as f32 * step;
+                if a > t + 60.0 {
+                    break;
+                }
+                add_kernel(&ctx, &mut acc, main.x, main.y, a, 40.0, rules.main_spawn / k as f32, 0.0, 0.0, &inf(rules.spread_speed));
+            }
+            mark_mass += rules.main_spawn;
+        }
+    }
+
+    // background: the enemies we know nothing about, biased toward objectives, the lane and cover
+    let remaining = (cfg.enemy_count - mark_mass).max(0.0);
+    if remaining > 0.0 {
+        let mut bg = vec![0f32; n];
+        let mut sum = 0f32;
+        let speed = &g.speed_inf;
+        for c in 0..n {
+            if speed[c] <= 0.0 {
+                continue;
+            }
+            let (x, y) = g.center(c);
+            let mut v = 0.15f32;
+            for tg in &targets {
+                let d2 = (tg.x - x).powi(2) + (tg.y - y).powi(2);
+                v += tg.w * (-d2 / (2.0 * 250.0 * 250.0)).exp();
+            }
+            v *= match g.cover[c] {
+                crate::terrain::COVER_FOREST | crate::terrain::COVER_URBAN => 1.0 + rules.prefer_cover,
+                crate::terrain::COVER_OPEN => (1.0 - rules.avoid_open).max(0.05),
+                _ => 1.0,
+            };
+            if let Some(cr) = &corridor {
+                v *= cr[c];
+            }
+            bg[c] = v;
+            sum += v;
+        }
+        if sum > 0.0 {
+            let k = remaining / sum;
+            for c in 0..n {
+                acc[c] += bg[c] * k;
+            }
+        }
+    }
+
+    // cleared areas and our own eyes drain what was there, then it refills
+    for m in &marks {
+        let friendly = m.kind == MarkKind::Friendly;
+        if m.kind != MarkKind::Cleared && !friendly {
+            continue;
+        }
+        if friendly && !m.friendly.unwrap_or_default().observes() {
+            continue;
+        }
+        let age = t - m.t;
+        let strength = if friendly {
+            match m.end {
+                Some(e) if e <= t => (-(t - e) / 90.0).exp(),
+                _ => 1.0,
+            }
+        } else {
+            0.95 * (-age / cfg.cleared_refill).exp()
+        };
+        if strength < 0.02 {
+            continue;
+        }
+        let poly = if !friendly && m.poly.len() >= 3 { Some(&m.poly) } else { None };
+        let r = if friendly { g.sight(m.x, m.y, cfg) } else { m.r.unwrap_or(75.0) };
+        let (bx0, by0, bx1, by1) = match poly {
+            Some(p) => {
+                let pad = 40.0;
+                let xs = p.iter().map(|q| q.0);
+                let ys = p.iter().map(|q| q.1);
+                (
+                    xs.clone().fold(f32::INFINITY, f32::min) - pad,
+                    ys.clone().fold(f32::INFINITY, f32::min) - pad,
+                    xs.fold(f32::NEG_INFINITY, f32::max) + pad,
+                    ys.fold(f32::NEG_INFINITY, f32::max) + pad,
+                )
+            }
+            None => (m.x - r * 1.5, m.y - r * 1.5, m.x + r * 1.5, m.y + r * 1.5),
+        };
+        let i0 = (bx0 / cell).floor().max(0.0) as usize;
+        let i1 = ((bx1 / cell).ceil().max(0.0) as usize).min(w - 1);
+        let j0 = (by0 / cell).floor().max(0.0) as usize;
+        let j1 = ((by1 / cell).ceil().max(0.0) as usize).min(h - 1);
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                let x = (i as f32 + 0.5) * cell;
+                let y = (j as f32 + 0.5) * cell;
+                let edge = match poly {
+                    Some(p) => (1.0 - poly_outside_dist(x, y, p) / 40.0).max(0.0),
+                    None => {
+                        let d = (x - m.x).hypot(y - m.y);
+                        if d <= r {
+                            1.0
+                        } else {
+                            (1.0 - (d - r) / (0.5 * r)).max(0.0)
+                        }
+                    }
+                };
+                let f = 1.0 - strength * edge;
+                let c = j * w + i;
+                acc[c] *= f;
+                intel[c] *= f;
+            }
+        }
+    }
+
+    let total = acc.iter().sum();
+    Field { w, h, cell, t, expected: acc, vehicles: vacc, intel, total }
+}
+
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+    use crate::data::{Point, Slot, VariantMeta};
+    use crate::terrain::TerrainMap;
+
+    pub(crate) fn test_input(marks: Vec<Mark>) -> ModelInput {
+        let meta = VariantMeta {
+            id: "v".into(),
+            map_id: "m".into(),
+            map_name: "m".into(),
+            width: 2000.0,
+            height: 2000.0,
+            image: None,
+            heightmap: None,
+            fob_exclusion: 400.0,
+        };
+        let mut cfg = Config::default();
+        cfg.max_cells = 100;
+        let grid = Grid::build(&meta, None, &TerrainMap::empty(), &[], &cfg);
+        let slot = |id: &str, team: Option<u8>, x: f32, y: f32| Slot {
+            id: id.into(),
+            order: 0,
+            team,
+            name: id.into(),
+            x,
+            y,
+            points: vec![Point { name: id.into(), x, y, r: 50.0 }],
+        };
+        let layer = Layer {
+            raw_name: "L".into(),
+            name: "L".into(),
+            gamemode: "RAAS".into(),
+            version: None,
+            variant: "v".into(),
+            team1: Default::default(),
+            team2: Default::default(),
+            slots: vec![slot("M1", Some(1), 100.0, 1000.0), slot("A", None, 1000.0, 1000.0), slot("M2", Some(2), 1900.0, 1000.0)],
+            edges: vec![],
+            lanes: vec![],
+            protection_zones: vec![],
+            border: vec![],
+            units: Default::default(),
+            default_units: Default::default(),
+        };
+        ModelInput {
+            grid: Arc::new(grid),
+            layer: Arc::new(layer),
+            my_team: 1,
+            state: Arc::new(EditState { marks, ..Default::default() }),
+            rules: Rules::default(),
+            cfg,
+            enemy_vehicles: Arc::new(HashMap::new()),
+        }
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tests_support::test_input;
+    use super::*;
+
+    fn mass_near(f: &Field, x: f32, y: f32, r: f32) -> f32 {
+        let mut s = 0.0;
+        for c in 0..f.w * f.h {
+            let cx = ((c % f.w) as f32 + 0.5) * f.cell;
+            let cy = ((c / f.w) as f32 + 0.5) * f.cell;
+            if (cx - x).hypot(cy - y) <= r {
+                s += f.expected[c];
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn total_matches_enemy_count() {
+        let inp = test_input(vec![]);
+        let f = evaluate(&inp, 300.0);
+        assert!((f.total - inp.cfg.enemy_count).abs() < 1.0, "total {}", f.total);
+    }
+
+    #[test]
+    fn sighting_concentrates_then_spreads() {
+        let mut m = Mark::new(1, MarkKind::Seen, 600.0, 400.0, 100.0);
+        m.count = 6;
+        let inp = test_input(vec![m]);
+        let fresh = mass_near(&evaluate(&inp, 100.0), 600.0, 400.0, 60.0);
+        let later = mass_near(&evaluate(&inp, 400.0), 600.0, 400.0, 60.0);
+        assert!(fresh > 4.0, "fresh {fresh}");
+        assert!(later < fresh * 0.5, "later {later} fresh {fresh}");
+        // before the mark existed it contributes nothing
+        let before = mass_near(&evaluate(&inp, 50.0), 600.0, 400.0, 60.0);
+        assert!(before < 1.0, "before {before}");
+    }
+
+    #[test]
+    fn friendly_squad_clears_its_surroundings() {
+        let mut f = Mark::new(1, MarkKind::Friendly, 1000.0, 1000.0, 0.0);
+        f.friendly = Some(FriendlyKind::Squad);
+        let with = evaluate(&test_input(vec![f]), 200.0);
+        let without = evaluate(&test_input(vec![]), 200.0);
+        assert!(mass_near(&with, 1000.0, 1000.0, 80.0) < 0.05 * mass_near(&without, 1000.0, 1000.0, 80.0).max(1e-3) + 1e-3);
+    }
+
+    #[test]
+    fn heading_moves_mass_forward() {
+        let mut m = Mark::new(1, MarkKind::Seen, 500.0, 500.0, 0.0);
+        m.count = 5;
+        m.heading = Some(0.0); // east
+        m.speed = Some(2.5);
+        let f = evaluate(&test_input(vec![m]), 120.0);
+        let ahead = mass_near(&f, 800.0, 500.0, 100.0);
+        let behind = mass_near(&f, 200.0, 500.0, 100.0);
+        assert!(ahead > 3.0 * behind.max(1e-3), "ahead {ahead} behind {behind}");
+    }
+}

@@ -3,3 +3,4 @@ web/dist/
 data/
 *.pyc
 __pycache__/
+/target

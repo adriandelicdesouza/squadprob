@@ -7,6 +7,15 @@
   GET|PUT|DELETE /api/sessions/<id>
   GET|PUT /api/paint/<variant>
   GET|PUT /api/mapintel/<layer>  past HABs/FOBs and zones entered in the map editor
+
+v2 (desktop app; the server is a data endpoint only):
+  GET  /api/v2/health
+  GET  /api/v2/matches                 list of matches (newest first)
+  GET|PUT /api/v2/matches/<id>         one match session; an older revision never overwrites a newer one
+  GET  /api/v2/outcomes?layer=<raw>    logged outcomes with their match context
+  GET  /api/v2/weights?layer=<raw>     learned rule weights: global, layer, and the layer's outcome count
+  PUT  /api/v2/weights/global
+  PUT  /api/v2/weights/layer/<raw>
 """
 from __future__ import annotations
 
@@ -22,7 +31,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 SAFE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
-MAX_BODY = 8 * 1024 * 1024
+MAX_BODY = 32 * 1024 * 1024
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("image/webp", ".webp")
@@ -106,7 +115,78 @@ class Handler(BaseHTTPRequestHandler):
         if not self.static(self.dist, rel, cache):
             self.send_file(self.dist / "index.html", "no-cache")
 
+    # ---- v2 ----
+    def v2_dir(self, *parts):
+        return self.store.joinpath("v2", *parts)
+
+    def v2_matches(self):
+        out = []
+        for f in self.v2_dir("matches").glob("*.json"):
+            try:
+                out.append(json.loads(f.read_text()))
+            except (OSError, ValueError):
+                continue
+        return out
+
+    def v2_get(self, p):
+        q = parse_qs(urlparse(self.path).query)
+        layer = (q.get("layer") or [""])[0]
+        if p == ["health"]:
+            return self.send_json({"ok": True, "version": 2})
+        if p == ["matches"]:
+            out = [{"id": m.get("id"), "name": m.get("name", ""), "layer": m.get("layer", ""), "updated": m.get("updated", 0),
+                    "revision": m.get("revision", 0), "marks": len(m.get("marks", [])), "outcomes": len(m.get("outcomes", []))}
+                   for m in self.v2_matches()]
+            out.sort(key=lambda m: -(m["updated"] or 0))
+            return self.send_json(out)
+        if len(p) == 2 and p[0] == "matches" and SAFE.match(p[1]):
+            f = self.v2_dir("matches", f"{p[1]}.json")
+            return self.send_file(f, "no-store") if f.exists() else self.send_json({"error": "not found"}, 404)
+        if p == ["outcomes"]:
+            out = []
+            for m in self.v2_matches():
+                if layer and m.get("layer") != layer:
+                    continue
+                for o in m.get("outcomes", []):
+                    out.append({"match": m.get("id"), "layer": m.get("layer"), "my_team": m.get("my_team"),
+                                "team1": m.get("team1"), "team2": m.get("team2"), **o})
+            return self.send_json(out)
+        if p == ["weights"]:
+            def load(f):
+                try:
+                    return json.loads(f.read_text())
+                except (OSError, ValueError):
+                    return None
+            glob = load(self.v2_dir("weights", "global.json")) or {}
+            lw = load(self.v2_dir("weights", "layers", f"{layer}.json")) if SAFE.match(layer or "") else None
+            n = sum(len(m.get("outcomes", [])) for m in self.v2_matches() if m.get("layer") == layer) if layer else 0
+            return self.send_json({"global": glob, "layer": lw, "layer_outcomes": n, "k": glob.get("k", 20) if isinstance(glob, dict) else 20})
+        return self.send_json({"error": "not found"}, 404)
+
+    def v2_put(self, p, body):
+        if len(p) == 2 and p[0] == "matches" and SAFE.match(p[1]):
+            if not isinstance(body, dict) or body.get("id") != p[1]:
+                return self.send_json({"error": "id mismatch"}, 400)
+            f = self.v2_dir("matches", f"{p[1]}.json")
+            try:
+                cur = json.loads(f.read_text())
+                if int(cur.get("revision", 0)) > int(body.get("revision", 0)):
+                    return self.send_json({"ok": True, "kept": "newer"})
+            except (OSError, ValueError, TypeError):
+                pass
+            atomic_write(f, json.dumps(body).encode())
+            return self.send_json({"ok": True})
+        if p == ["weights", "global"] and isinstance(body, dict):
+            atomic_write(self.v2_dir("weights", "global.json"), json.dumps(body).encode())
+            return self.send_json({"ok": True})
+        if len(p) == 3 and p[:2] == ["weights", "layer"] and SAFE.match(p[2]) and isinstance(body, dict):
+            atomic_write(self.v2_dir("weights", "layers", f"{p[2]}.json"), json.dumps(body).encode())
+            return self.send_json({"ok": True})
+        return self.send_json({"error": "not found"}, 404)
+
     def api_get(self, p):
+        if p[:1] == ["v2"]:
+            return self.v2_get(p[1:])
         if p == ["health"]:
             return self.send_json({"ok": True})
         if p == ["sessions"]:
@@ -194,6 +274,8 @@ class Handler(BaseHTTPRequestHandler):
             body = self.read_json()
         except ValueError as e:
             return self.send_json({"error": str(e)}, 400)
+        if p[:2] == ["api", "v2"]:
+            return self.v2_put(p[2:], body)
         if len(p) == 3 and p[:2] == ["api", "sessions"] and SAFE.match(p[2]):
             if not isinstance(body, dict) or body.get("id") != p[2]:
                 return self.send_json({"error": "id mismatch"}, 400)

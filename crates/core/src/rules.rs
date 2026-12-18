@@ -1,0 +1,204 @@
+//! Enemy behaviour rules and their weights, plus the fixed model constants.
+//!
+//! The weights are what the model learns from the outcome log (milestone 3). They are kept per
+//! map+layer and globally, and a match uses a smooth blend of the two (spec §11.3).
+
+use serde::{Deserialize, Serialize};
+
+/// Learnable rule weights. Every field is a multiplier or strength with a hand-set default.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rules {
+    /// Push toward active and frontier flags.
+    pub objective: f32,
+    /// Defend own flags next to the front.
+    pub defend: f32,
+    /// Keep to the live or inferred lane between flags (0 = ignore, 1 = only along it).
+    pub lane: f32,
+    /// Follow the heading of a tracked group.
+    pub heading: f32,
+    /// Players leaving the enemy main.
+    pub main_spawn: f32,
+    pub hab_spawn: f32,
+    pub rally_spawn: f32,
+    pub fob_spawn: f32,
+    /// Mean spread speed of an unobserved group (m/s).
+    pub spread_speed: f32,
+    /// Share of a contact that stays as diffuse presence once its detail fades.
+    pub info_floor: f32,
+    /// Extra presence in forest and built-up cells (prefer cover).
+    pub prefer_cover: f32,
+    /// Less presence in open ground (avoid open ground under observation).
+    pub avoid_open: f32,
+    /// Pull toward known friendly positions (flank / engage our squads).
+    pub engage_friendly: f32,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Rules {
+            objective: 1.0,
+            defend: 0.4,
+            lane: 0.6,
+            heading: 1.5,
+            main_spawn: 3.0,
+            hab_spawn: 4.0,
+            rally_spawn: 2.0,
+            fob_spawn: 1.0,
+            spread_speed: 1.6,
+            info_floor: 0.35,
+            prefer_cover: 0.3,
+            avoid_open: 0.1,
+            engage_friendly: 1.0,
+        }
+    }
+}
+
+macro_rules! rule_fields {
+    ($m:ident) => {
+        $m!(objective, defend, lane, heading, main_spawn, hab_spawn, rally_spawn, fob_spawn, spread_speed, info_floor, prefer_cover, avoid_open, engage_friendly)
+    };
+}
+
+impl Rules {
+    /// `w = n/(n+k) * layer + k/(n+k) * global`, where n is the number of logged outcomes on the layer.
+    pub fn blend(layer: &Rules, global: &Rules, n: f32, k: f32) -> Rules {
+        let n = n.max(0.0);
+        let k = k.max(1e-3);
+        let a = n / (n + k);
+        let mut out = *global;
+        macro_rules! mix {
+            ($($f:ident),*) => { $( out.$f = a * layer.$f + (1.0 - a) * global.$f; )* };
+        }
+        rule_fields!(mix);
+        out
+    }
+
+    pub fn as_pairs(&self) -> Vec<(&'static str, f32)> {
+        let mut v = Vec::new();
+        macro_rules! push {
+            ($($f:ident),*) => { $( v.push((stringify!($f), self.$f)); )* };
+        }
+        rule_fields!(push);
+        v
+    }
+}
+
+/// Weights as stored on the homeserver: global, and per layer with the outcome count behind them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WeightSet {
+    #[serde(default)]
+    pub global: Rules,
+    #[serde(default)]
+    pub layer: Option<Rules>,
+    /// Logged outcomes on this layer.
+    #[serde(default)]
+    pub layer_outcomes: f32,
+    /// Blend constant k (default 20).
+    #[serde(default = "default_k")]
+    pub k: f32,
+}
+
+fn default_k() -> f32 {
+    20.0
+}
+
+impl WeightSet {
+    pub fn effective(&self) -> Rules {
+        match &self.layer {
+            Some(l) => Rules::blend(l, &self.global, self.layer_outcomes, self.k),
+            None => self.global,
+        }
+    }
+}
+
+/// Fixed model constants (not learned).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub max_speed: f32,
+    pub sigma_seen: f32,
+    pub sigma_sound: f32,
+    pub ring_min: f32,
+    pub ring_max: f32,
+    pub info_seen: f32,
+    pub info_sound: f32,
+    pub info_death: f32,
+    pub spread_sat: f32,
+    pub spawn_horizon: f32,
+    pub cleared_refill: f32,
+    pub enemy_count: f32,
+    pub slope_limit: f32,
+    pub water_factor: f32,
+    pub forest_factor: f32,
+    pub chain_time: f32,
+    pub chain_speed: f32,
+    pub moving_speed: f32,
+    pub veh_info: f32,
+    pub veh_slope_limit: f32,
+    pub route_sigma: f32,
+    pub sight_open: f32,
+    pub sight_forest: f32,
+    pub sight_urban: f32,
+    /// Largest grid side in cells (cells are at least `min_cell` metres).
+    pub max_cells: usize,
+    pub min_cell: f32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            max_speed: 5.0,
+            sigma_seen: 25.0,
+            sigma_sound: 100.0,
+            ring_min: 50.0,
+            ring_max: 300.0,
+            info_seen: 240.0,
+            info_sound: 180.0,
+            info_death: 200.0,
+            spread_sat: 240.0,
+            spawn_horizon: 300.0,
+            cleared_refill: 90.0,
+            enemy_count: 50.0,
+            slope_limit: 1.0,
+            water_factor: 0.35,
+            forest_factor: 0.85,
+            chain_time: 180.0,
+            chain_speed: 4.0,
+            moving_speed: 2.5,
+            veh_info: 240.0,
+            veh_slope_limit: 0.6,
+            route_sigma: 140.0,
+            sight_open: 150.0,
+            sight_forest: 50.0,
+            sight_urban: 40.0,
+            max_cells: 256,
+            min_cell: 10.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blend_is_smooth() {
+        let g = Rules::default();
+        let mut l = g;
+        l.objective = 3.0;
+        assert_eq!(Rules::blend(&l, &g, 0.0, 20.0).objective, 1.0);
+        assert!((Rules::blend(&l, &g, 20.0, 20.0).objective - 2.0).abs() < 1e-6);
+        let many = Rules::blend(&l, &g, 2000.0, 20.0).objective;
+        assert!(many > 2.95 && many < 3.0);
+    }
+
+    #[test]
+    fn weightset_parses_partial_json() {
+        let w: WeightSet = serde_json::from_str(r#"{"global":{"objective":2.0},"layer_outcomes":4}"#).unwrap();
+        assert_eq!(w.global.objective, 2.0);
+        assert_eq!(w.global.lane, Rules::default().lane);
+        assert_eq!(w.k, 20.0);
+        assert_eq!(w.effective().objective, 2.0);
+    }
+}

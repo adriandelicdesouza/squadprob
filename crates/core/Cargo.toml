@@ -1,0 +1,16 @@
+[package]
+name = "squadprob-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Squad battlefield model: map data, live session, enemy presence field, frame cache"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["webp", "jpeg", "png"] }

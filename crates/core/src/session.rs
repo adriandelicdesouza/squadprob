@@ -1,0 +1,640 @@
+//! A live match session: clock, marks, flag events, the outcome log, and undo/redo.
+//!
+//! Everything that changes over a match is stamped with match time, so the model can be evaluated
+//! at any past or future moment and an edit only invalidates the frames at or after the time it touches.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+
+pub type MarkId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkKind {
+    Seen,
+    Sound,
+    Death,
+    Rally,
+    Hab,
+    Fob,
+    Vehicle,
+    Cleared,
+    Friendly,
+}
+
+impl MarkKind {
+    pub const ALL: [MarkKind; 9] = [
+        MarkKind::Seen,
+        MarkKind::Sound,
+        MarkKind::Death,
+        MarkKind::Rally,
+        MarkKind::Hab,
+        MarkKind::Fob,
+        MarkKind::Vehicle,
+        MarkKind::Cleared,
+        MarkKind::Friendly,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            MarkKind::Seen => "Seen",
+            MarkKind::Sound => "Sound",
+            MarkKind::Death => "Teammate death",
+            MarkKind::Rally => "Rally",
+            MarkKind::Hab => "HAB",
+            MarkKind::Fob => "FOB",
+            MarkKind::Vehicle => "Vehicle",
+            MarkKind::Cleared => "Cleared",
+            MarkKind::Friendly => "Friendly",
+        }
+    }
+    /// Enemy contacts that move and decay (as opposed to spawns, areas and our own units).
+    pub fn is_contact(self) -> bool {
+        matches!(self, MarkKind::Seen | MarkKind::Sound | MarkKind::Death | MarkKind::Vehicle)
+    }
+    pub fn is_spawn(self) -> bool {
+        matches!(self, MarkKind::Rally | MarkKind::Hab | MarkKind::Fob)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FriendlyKind {
+    #[default]
+    Squad,
+    Fireteam,
+    Player,
+    Vehicle,
+    Rally,
+    Hab,
+    Fob,
+}
+
+impl FriendlyKind {
+    pub const ALL: [FriendlyKind; 7] = [
+        FriendlyKind::Squad,
+        FriendlyKind::Fireteam,
+        FriendlyKind::Player,
+        FriendlyKind::Vehicle,
+        FriendlyKind::Rally,
+        FriendlyKind::Hab,
+        FriendlyKind::Fob,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            FriendlyKind::Squad => "Squad",
+            FriendlyKind::Fireteam => "Fireteam",
+            FriendlyKind::Player => "Player",
+            FriendlyKind::Vehicle => "Vehicle",
+            FriendlyKind::Rally => "Rally",
+            FriendlyKind::Hab => "HAB",
+            FriendlyKind::Fob => "FOB",
+        }
+    }
+    /// Units with eyes on the ground: they see (and clear) around themselves.
+    pub fn observes(self) -> bool {
+        matches!(self, FriendlyKind::Squad | FriendlyKind::Fireteam | FriendlyKind::Player | FriendlyKind::Vehicle)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Kill {
+    pub t: f32,
+    pub n: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    pub id: MarkId,
+    pub kind: MarkKind,
+    pub x: f32,
+    pub y: f32,
+    /// Match seconds.
+    pub t: f32,
+    #[serde(default = "one")]
+    pub count: u32,
+    /// Faction-specific kit (role) name, optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kit: Option<String>,
+    /// Vehicle rawType from the roster, optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vehicle: Option<String>,
+    /// Vehicle class (MBT, IFV, APC, ...), optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vclass: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// Manual group: marks sharing a group are one known track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<u32>,
+    /// Never auto-chain this mark.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub solo: bool,
+    /// Cleared circle radius (m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r: Option<f32>,
+    /// Cleared polygon (m); overrides the circle when it has 3+ points.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub poly: Vec<(f32, f32)>,
+    /// Match time a spawn or vehicle was destroyed, or a friendly position was left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<f32>,
+    /// Radians, 0 = east, +pi/2 = south. None = unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<f32>,
+    /// m/s along the heading; 0 = holding position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kills: Vec<Kill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friendly: Option<FriendlyKind>,
+    /// Friendly label, e.g. "SQ2".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+fn one() -> u32 {
+    1
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl Mark {
+    pub fn new(id: MarkId, kind: MarkKind, x: f32, y: f32, t: f32) -> Self {
+        Mark {
+            id,
+            kind,
+            x,
+            y,
+            t,
+            count: 1,
+            kit: None,
+            vehicle: None,
+            vclass: None,
+            note: String::new(),
+            group: None,
+            solo: false,
+            r: if kind == MarkKind::Cleared { Some(75.0) } else { None },
+            poly: Vec::new(),
+            end: None,
+            heading: None,
+            speed: None,
+            kills: Vec::new(),
+            friendly: if kind == MarkKind::Friendly { Some(FriendlyKind::Squad) } else { None },
+            label: String::new(),
+        }
+    }
+    /// Enemies of this mark still alive at time t, after flagged kills.
+    pub fn alive(&self, t: f32) -> u32 {
+        let killed: u32 = self.kills.iter().filter(|k| k.t <= t).map(|k| k.n).sum();
+        self.count.saturating_sub(killed)
+    }
+    pub fn active_at(&self, t: f32) -> bool {
+        self.t <= t && self.end.is_none_or(|e| e > t)
+    }
+    /// Earliest match time this mark influences.
+    pub fn t_min(&self) -> f32 {
+        self.t
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FlagState {
+    /// Nothing known (the default).
+    #[default]
+    Neutral,
+    Active,
+    Ours,
+    Theirs,
+    /// Known to be on this layer but not capped by anyone: rules out the rest of its cluster.
+    ConfirmedNeutral,
+}
+
+impl FlagState {
+    pub const CYCLE: [FlagState; 5] = [
+        FlagState::Neutral,
+        FlagState::Active,
+        FlagState::Ours,
+        FlagState::Theirs,
+        FlagState::ConfirmedNeutral,
+    ];
+    pub fn next(self) -> FlagState {
+        let i = Self::CYCLE.iter().position(|s| *s == self).unwrap_or(0);
+        Self::CYCLE[(i + 1) % Self::CYCLE.len()]
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            FlagState::Neutral => "Unknown",
+            FlagState::Active => "Active",
+            FlagState::Ours => "Ours",
+            FlagState::Theirs => "Theirs",
+            FlagState::ConfirmedNeutral => "Confirmed neutral",
+        }
+    }
+    /// Any state except unknown confirms this point is the live one in its cluster.
+    pub fn confirms(self) -> bool {
+        self != FlagState::Neutral
+    }
+}
+
+/// Identifies one capture point: `<slot id>/<point name>`.
+pub fn point_key(slot_id: &str, point_name: &str) -> String {
+    format!("{slot_id}/{point_name}")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlagEvent {
+    pub t: f32,
+    pub key: String,
+    pub state: FlagState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Mine,
+    Enemy,
+}
+
+impl Side {
+    pub fn label(self) -> &'static str {
+        match self {
+            Side::Mine => "Ours",
+            Side::Enemy => "Enemy",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum OutcomeKind {
+    SquadLost {
+        side: Side,
+        #[serde(default)]
+        label: String,
+    },
+    VehicleLost {
+        side: Side,
+        #[serde(default)]
+        vehicle: Option<String>,
+        #[serde(default)]
+        vclass: Option<String>,
+    },
+    FobLost {
+        side: Side,
+    },
+    MatchResult {
+        winner: Side,
+        #[serde(default)]
+        tickets_left: Option<i32>,
+    },
+}
+
+impl OutcomeKind {
+    pub fn describe(&self) -> String {
+        match self {
+            OutcomeKind::SquadLost { side, label } => {
+                let l = if label.is_empty() { String::new() } else { format!(" ({label})") };
+                format!("{} squad lost{l}", side.label())
+            }
+            OutcomeKind::VehicleLost { side, vehicle, vclass } => {
+                let v = vehicle.clone().or_else(|| vclass.clone()).unwrap_or_default();
+                let v = if v.is_empty() { String::new() } else { format!(" ({v})") };
+                format!("{} vehicle lost{v}", side.label())
+            }
+            OutcomeKind::FobLost { side } => format!("{} FOB lost", side.label()),
+            OutcomeKind::MatchResult { winner, .. } => match winner {
+                Side::Mine => "Match won".into(),
+                Side::Enemy => "Match lost".into(),
+            },
+        }
+    }
+}
+
+/// The state of the match at one moment, stored with each outcome so it can be replayed against the model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Snapshot {
+    pub marks: Vec<Mark>,
+    pub flags: BTreeMap<String, FlagState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Outcome {
+    pub id: u64,
+    pub t: f32,
+    pub kind: OutcomeKind,
+    /// Wall clock (ms since epoch) when it was logged.
+    pub logged_at: i64,
+    pub snapshot: Snapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Clock {
+    /// Wall time (ms) when the clock was last synced; None = not started.
+    pub start_wall_ms: Option<i64>,
+    /// Match seconds at `start_wall_ms` (or the frozen time when not started).
+    pub offset: f32,
+}
+
+impl Clock {
+    pub fn now(&self, wall_ms: i64) -> f32 {
+        match self.start_wall_ms {
+            Some(s) => ((wall_ms - s) as f64 / 1000.0) as f32 + self.offset,
+            None => self.offset,
+        }
+    }
+    pub fn running(&self) -> bool {
+        self.start_wall_ms.is_some()
+    }
+    /// Start (or resync) so that the match clock reads `match_s` at `wall_ms`.
+    pub fn sync(&mut self, wall_ms: i64, match_s: f32) {
+        self.start_wall_ms = Some(wall_ms);
+        self.offset = match_s.max(0.0);
+    }
+    pub fn stop(&mut self, wall_ms: i64) {
+        self.offset = self.now(wall_ms);
+        self.start_wall_ms = None;
+    }
+}
+
+/// Parse "12:34", "1:02:03" or plain seconds into match seconds.
+pub fn parse_clock(s: &str) -> Option<f32> {
+    let parts: Vec<&str> = s.trim().split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut total = 0f32;
+    for p in &parts {
+        let v: f32 = p.trim().parse().ok()?;
+        if v < 0.0 {
+            return None;
+        }
+        total = total * 60.0 + v;
+    }
+    Some(total)
+}
+
+pub fn fmt_clock(t: f32) -> String {
+    let neg = t < 0.0;
+    let s = t.abs().round() as i64;
+    let (h, m, sec) = (s / 3600, (s / 60) % 60, s % 60);
+    let body = if h > 0 { format!("{h}:{m:02}:{sec:02}") } else { format!("{m}:{sec:02}") };
+    if neg {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
+/// The editable part of a session; undo/redo snapshots this.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct EditState {
+    pub marks: Vec<Mark>,
+    pub flag_events: Vec<FlagEvent>,
+    pub outcomes: Vec<Outcome>,
+}
+
+impl EditState {
+    /// Flag states in force at time t: the latest event per point at or before t.
+    pub fn flags_at(&self, t: f32) -> BTreeMap<String, FlagState> {
+        let mut out = BTreeMap::new();
+        let mut evs: Vec<&FlagEvent> = self.flag_events.iter().filter(|e| e.t <= t).collect();
+        evs.sort_by(|a, b| a.t.total_cmp(&b.t));
+        for e in evs {
+            out.insert(e.key.clone(), e.state);
+        }
+        out.retain(|_, s| *s != FlagState::Neutral);
+        out
+    }
+
+    pub fn snapshot_at(&self, t: f32) -> Snapshot {
+        Snapshot {
+            marks: self.marks.iter().filter(|m| m.t <= t).cloned().collect(),
+            flags: self.flags_at(t),
+        }
+    }
+
+    /// Earliest match time where `self` and `other` differ in anything the model reads
+    /// (marks and flags; outcomes don't feed the live field). None = no difference.
+    pub fn dirty_from(&self, other: &EditState) -> Option<f32> {
+        let mut t = f32::INFINITY;
+        let a: HashMap<MarkId, &Mark> = self.marks.iter().map(|m| (m.id, m)).collect();
+        let b: HashMap<MarkId, &Mark> = other.marks.iter().map(|m| (m.id, m)).collect();
+        for (id, m) in &a {
+            match b.get(id) {
+                Some(n) if n == m => {}
+                Some(n) => t = t.min(m.t_min()).min(n.t_min()),
+                None => t = t.min(m.t_min()),
+            }
+        }
+        for (id, n) in &b {
+            if !a.contains_key(id) {
+                t = t.min(n.t_min());
+            }
+        }
+        if self.flag_events != other.flag_events {
+            let n = self.flag_events.len().min(other.flag_events.len());
+            let mut i = 0;
+            while i < n && self.flag_events[i] == other.flag_events[i] {
+                i += 1;
+            }
+            for e in self.flag_events[i..].iter().chain(other.flag_events[i..].iter()) {
+                t = t.min(e.t);
+            }
+        }
+        if t.is_finite() {
+            Some(t.max(0.0))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamPick {
+    /// Unit id from units.json (faction + unit type for that layer).
+    pub unit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub layer: String,
+    pub variant: String,
+    pub my_team: u8,
+    pub team1: TeamPick,
+    pub team2: TeamPick,
+    #[serde(default)]
+    pub clock: Clock,
+    #[serde(flatten)]
+    pub state: EditState,
+    #[serde(default)]
+    pub next_id: u64,
+    pub created: i64,
+    pub updated: i64,
+    /// Bumped on every change; the sync queue uses it to drop stale uploads.
+    #[serde(default)]
+    pub revision: u64,
+}
+
+impl Session {
+    pub fn new(id: String, layer: &str, variant: &str, my_team: u8, units: [Option<String>; 2], wall_ms: i64) -> Self {
+        let [u1, u2] = units;
+        Session {
+            id,
+            name: String::new(),
+            layer: layer.into(),
+            variant: variant.into(),
+            my_team,
+            team1: TeamPick { unit: u1 },
+            team2: TeamPick { unit: u2 },
+            clock: Clock::default(),
+            state: EditState::default(),
+            next_id: 1,
+            created: wall_ms,
+            updated: wall_ms,
+            revision: 0,
+        }
+    }
+    pub fn enemy_team(&self) -> u8 {
+        if self.my_team == 1 {
+            2
+        } else {
+            1
+        }
+    }
+    pub fn unit_of(&self, team: u8) -> Option<&str> {
+        if team == 1 {
+            self.team1.unit.as_deref()
+        } else {
+            self.team2.unit.as_deref()
+        }
+    }
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        id
+    }
+    pub fn mark(&self, id: MarkId) -> Option<&Mark> {
+        self.state.marks.iter().find(|m| m.id == id)
+    }
+    pub fn mark_mut(&mut self, id: MarkId) -> Option<&mut Mark> {
+        self.state.marks.iter_mut().find(|m| m.id == id)
+    }
+}
+
+/// Undo/redo over `EditState` snapshots. Sessions stay small (hundreds of marks), so whole-state
+/// snapshots are cheap and can't drift out of sync the way inverse commands can.
+#[derive(Debug, Default)]
+pub struct History {
+    past: Vec<EditState>,
+    future: Vec<EditState>,
+}
+
+const HISTORY_CAP: usize = 300;
+
+impl History {
+    /// Call before applying an edit, with the state as it was.
+    pub fn record(&mut self, before: EditState) {
+        self.past.push(before);
+        if self.past.len() > HISTORY_CAP {
+            self.past.remove(0);
+        }
+        self.future.clear();
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.past.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.future.is_empty()
+    }
+    pub fn undo(&mut self, current: &EditState) -> Option<EditState> {
+        let prev = self.past.pop()?;
+        self.future.push(current.clone());
+        Some(prev)
+    }
+    pub fn redo(&mut self, current: &EditState) -> Option<EditState> {
+        let next = self.future.pop()?;
+        self.past.push(current.clone());
+        Some(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_parse_and_format() {
+        assert_eq!(parse_clock("12:34"), Some(754.0));
+        assert_eq!(parse_clock("1:02:03"), Some(3723.0));
+        assert_eq!(parse_clock("90"), Some(90.0));
+        assert_eq!(parse_clock("a:b"), None);
+        assert_eq!(fmt_clock(754.0), "12:34");
+        assert_eq!(fmt_clock(3723.0), "1:02:03");
+        let mut c = Clock::default();
+        c.sync(1_000, 60.0);
+        assert!((c.now(31_000) - 90.0).abs() < 1e-3);
+        c.stop(31_000);
+        assert!((c.now(99_000) - 90.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn flags_at_uses_latest_event() {
+        let mut s = EditState::default();
+        s.flag_events.push(FlagEvent { t: 10.0, key: "a/x".into(), state: FlagState::Active });
+        s.flag_events.push(FlagEvent { t: 50.0, key: "a/x".into(), state: FlagState::Theirs });
+        assert_eq!(s.flags_at(5.0).get("a/x"), None);
+        assert_eq!(s.flags_at(20.0).get("a/x"), Some(&FlagState::Active));
+        assert_eq!(s.flags_at(60.0).get("a/x"), Some(&FlagState::Theirs));
+    }
+
+    #[test]
+    fn dirty_from_finds_earliest_change() {
+        let mut a = EditState::default();
+        a.marks.push(Mark::new(1, MarkKind::Seen, 0.0, 0.0, 100.0));
+        a.marks.push(Mark::new(2, MarkKind::Seen, 0.0, 0.0, 200.0));
+        let mut b = a.clone();
+        assert_eq!(a.dirty_from(&b), None);
+        b.marks[1].x = 5.0;
+        assert_eq!(a.dirty_from(&b), Some(200.0));
+        b.marks.push(Mark::new(3, MarkKind::Sound, 0.0, 0.0, 150.0));
+        assert_eq!(a.dirty_from(&b), Some(150.0));
+        b.flag_events.push(FlagEvent { t: 30.0, key: "k".into(), state: FlagState::Ours });
+        assert_eq!(a.dirty_from(&b), Some(30.0));
+    }
+
+    #[test]
+    fn undo_redo_round_trip() {
+        let mut h = History::default();
+        let s0 = EditState::default();
+        let mut s1 = s0.clone();
+        s1.marks.push(Mark::new(1, MarkKind::Seen, 1.0, 2.0, 3.0));
+        h.record(s0.clone());
+        let back = h.undo(&s1).unwrap();
+        assert_eq!(back, s0);
+        let fwd = h.redo(&back).unwrap();
+        assert_eq!(fwd, s1);
+    }
+
+    #[test]
+    fn session_json_round_trip() {
+        let mut s = Session::new("x".into(), "L", "V", 1, [Some("u1".into()), None], 5);
+        let id = s.alloc_id();
+        s.state.marks.push(Mark::new(id, MarkKind::Friendly, 1.0, 2.0, 3.0));
+        s.state.outcomes.push(Outcome {
+            id: 9,
+            t: 3.0,
+            kind: OutcomeKind::SquadLost { side: Side::Mine, label: "SQ1".into() },
+            logged_at: 7,
+            snapshot: s.state.snapshot_at(3.0),
+        });
+        let j = serde_json::to_string(&s).unwrap();
+        let back: Session = serde_json::from_str(&j).unwrap();
+        assert_eq!(back, s);
+    }
+}
