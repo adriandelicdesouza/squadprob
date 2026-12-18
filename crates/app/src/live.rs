@@ -59,7 +59,7 @@ enum Drag {
 #[derive(Debug, Clone)]
 enum ROp {
     Flag { slot: usize, point: usize, state: FlagState },
-    Place { kind: MarkKind, x: f32, y: f32, count: Option<u32>, heading: Option<f32>, radius: Option<f32>, friendly: Option<FriendlyKind> },
+    Place { kind: MarkKind, x: f32, y: f32, count: Option<u32>, heading: Option<f32>, radius: Option<f32>, friendly: Option<FriendlyKind>, veh: Option<(String, String)> },
     Mark { id: MarkId, op: MOp },
 }
 
@@ -79,13 +79,26 @@ enum MOp {
     Solo,
 }
 
-/// Speed a drag-placed contact gets (m/s): infantry on foot, vehicles.
+/// Marks this close to a logged outcome's place belong to its encounter (m).
+const ENCOUNTER_RADIUS: f32 = 300.0;
+
+/// HABs and deployables go within this of a FOB radio (m); v1's fobBuildRadius.
+const FOB_BUILD_RADIUS: f32 = 150.0;
+
+/// Speed a radial or default-placed contact gets (m/s): infantry on foot, vehicles.
 fn default_speed(kind: MarkKind) -> f32 {
     if kind == MarkKind::Vehicle {
         10.0
     } else {
         2.5
     }
+}
+
+/// Speed from how far the drag went, in screen points. Feel-based, not map scale:
+/// a short drag is a slow walk, a long one a run, levelling off at the top speed.
+fn speed_for_drag(kind: MarkKind, px: f32) -> f32 {
+    let (lo, hi, scale) = if kind == MarkKind::Vehicle { (2.0, 25.0, 160.0) } else { (0.5, 6.0, 110.0) };
+    lo + (hi - lo) * (1.0 - (-px.max(0.0) / scale).exp())
 }
 
 struct View {
@@ -135,6 +148,8 @@ pub struct Live {
     time_edit: Option<(MarkId, String)>,
     pub dirty_save: Option<std::time::Instant>,
     outcomes_open: bool,
+    /// An outcome waiting for the map click that says where it happened.
+    pending_outcome: Option<OutcomeKind>,
     hover_world: Option<(f32, f32)>,
     last_frame: std::time::Instant,
     input_latency: Option<(std::time::Instant, f32)>,
@@ -182,6 +197,7 @@ impl Live {
             time_edit: None,
             dirty_save: None,
             outcomes_open: false,
+            pending_outcome: None,
             hover_world: None,
             last_frame: std::time::Instant::now(),
             input_latency: None,
@@ -276,7 +292,7 @@ impl Live {
     }
 
     fn place(&mut self, kind: MarkKind, x: f32, y: f32, heading: Option<(f32, f32)>, radius: Option<f32>) -> MarkId {
-        self.place_spec(kind, x, y, None, heading.map(|h| h.0), heading.map(|h| h.1), radius, None)
+        self.place_spec(kind, x, y, None, heading.map(|h| h.0), heading.map(|h| h.1), radius, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -290,6 +306,7 @@ impl Live {
         speed: Option<f32>,
         radius: Option<f32>,
         friendly: Option<FriendlyKind>,
+        veh: Option<(String, String)>,
     ) -> MarkId {
         let t = self.stamp_t();
         let fk = friendly.unwrap_or(self.friendly_kind);
@@ -319,6 +336,21 @@ impl Live {
             }
             if let Some(c) = count {
                 m.count = c;
+            }
+            if let Some((raw, class)) = veh {
+                m.vehicle = Some(raw);
+                m.vclass = Some(class);
+            }
+            // a HAB is built at a FOB radio: link the nearest one in build range
+            if kind == MarkKind::Hab {
+                m.fob = st
+                    .marks
+                    .iter()
+                    .filter(|f| f.kind == MarkKind::Fob && f.active_at(t))
+                    .map(|f| (((f.x - x).powi(2) + (f.y - y).powi(2)).sqrt(), f.id))
+                    .filter(|(d, _)| *d <= FOB_BUILD_RADIUS)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, id)| id);
             }
             st.marks.push(m);
         });
@@ -368,7 +400,9 @@ impl Live {
                 Action::Cleared => self.arm(MarkKind::Cleared),
                 Action::Friendly => self.arm(MarkKind::Friendly),
                 Action::Select => {
-                    if self.radial.is_some() {
+                    if self.pending_outcome.is_some() {
+                        self.pending_outcome = None;
+                    } else if self.radial.is_some() {
                         self.radial = None;
                     } else if !self.poly.is_empty() {
                         self.poly.clear();
@@ -769,7 +803,7 @@ impl Live {
                         }
                     }
                     None => {
-                        ui.label(RichText::new("No heading (drag while placing, or Shift+drag the mark)").size(11.0).color(style::TEXT_DIM));
+                        ui.label(RichText::new("No heading (drag while placing, or Ctrl+drag the mark: direction and speed)").size(11.0).color(style::TEXT_DIM));
                     }
                 }
             });
@@ -830,6 +864,18 @@ impl Live {
         let layer = self.data.layer.clone();
         let flags = self.session.state.flags_at(self.view_t);
         ui.label(RichText::new("Click a flag on the map to cycle it, right-click for all states.").size(10.5).color(style::TEXT_DIM));
+        // lane weights from the confirmed flags (v1's lane inference)
+        let sit = squadprob_core::flags::situation(&layer, &flags, self.session.my_team, 1.0, 0.4);
+        if !sit.lanes.is_empty() {
+            ui.label(RichText::new("Lanes this match").size(11.0).strong());
+            for (li, w) in &sit.lanes {
+                let name = layer.lanes.get(*li).map(|l| l.name.as_str()).unwrap_or("Line");
+                ui.label(RichText::new(format!("  {name}  {:.0}%", w * 100.0)).size(11.5));
+            }
+            if sit.split {
+                ui.label(RichText::new("Your picks are on different lanes, so each lane gets the weight of the picks it explains.").size(10.5).color(style::ACCENT));
+            }
+        }
         let mut set: Option<(String, FlagState)> = None;
         for slot in layer.slots.iter().filter(|s| s.team.is_none()) {
             let sv = slot_view(slot, &flags);
@@ -924,12 +970,15 @@ impl Live {
             ui.end_row();
         });
         if let Some(kind) = add {
-            let snap = self.session.state.snapshot_at(t);
-            self.edit(|st, next| {
-                let id = *next;
-                *next += 1;
-                st.outcomes.push(Outcome { id, t, kind, logged_at: wall_ms(), snapshot: snap });
-            });
+            // an encounter has a place: wait for the map click that says where it was
+            self.pending_outcome = Some(kind);
+        }
+        if let Some(kind) = self.pending_outcome.clone() {
+            ui.label(RichText::new(format!("{}: click the map where it happened (Esc cancels).", kind.describe())).size(11.0).color(style::ACCENT));
+            if ui.button("Log without a place").clicked() {
+                self.add_outcome(kind, t, None, Vec::new());
+                self.pending_outcome = None;
+            }
         }
         ui.label(RichText::new(format!("Logged at {} (the {}).", fmt_clock(t), if self.follow { "match clock" } else { "scrub cursor" })).size(10.5).color(style::TEXT_DIM));
         let mut del: Option<u64> = None;
@@ -939,7 +988,9 @@ impl Live {
         for o in &outs {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(fmt_clock(o.t)).monospace().size(12.0));
-                ui.label(RichText::new(o.kind.describe()).size(12.0));
+                let place = o.at.map(|(x, y)| format!("  {}", style::grid_ref(x, y))).unwrap_or_default();
+                let who = if o.units.is_empty() { String::new() } else { format!("  ·  {} in encounter", o.units.len()) };
+                ui.label(RichText::new(format!("{}{place}{who}", o.kind.describe())).size(12.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("x").clicked() {
                         del = Some(o.id);
@@ -970,6 +1021,29 @@ impl Live {
             }
             self.after_change(None);
         }
+    }
+
+    /// Adds an outcome with the full map state at time t.
+    fn add_outcome(&mut self, kind: OutcomeKind, t: f32, at: Option<(f32, f32)>, units: Vec<MarkId>) {
+        let snap = self.session.state.snapshot_at(t);
+        self.edit(|st, next| {
+            let id = *next;
+            *next += 1;
+            st.outcomes.push(Outcome { id, t, kind, logged_at: wall_ms(), snapshot: snap, at, units });
+        });
+    }
+
+    /// The marks in an encounter at w (m) at time t: contacts, vehicles and friendlies within ENCOUNTER_RADIUS.
+    fn encounter_units(&self, w: (f32, f32), t: f32) -> Vec<MarkId> {
+        self.session
+            .state
+            .marks
+            .iter()
+            .filter(|m| matches!(m.kind, MarkKind::Seen | MarkKind::Sound | MarkKind::Death | MarkKind::Vehicle | MarkKind::Friendly))
+            .filter(|m| m.active_at(t))
+            .filter(|m| ((m.x - w.0).powi(2) + (m.y - w.1).powi(2)).sqrt() <= ENCOUNTER_RADIUS)
+            .map(|m| m.id)
+            .collect()
     }
 
     // ---------------------------------------------------------------- timeline
@@ -1205,7 +1279,8 @@ impl Live {
             for (pi, p) in s.points.iter().enumerate() {
                 let c = self.to_screen(rect, p.x, p.y);
                 let r = (p.r * self.view.zoom).max(12.0);
-                if c.distance(pos) <= r.min(26.0) {
+                // the icon only: a point's hit area must not swallow the ground around it
+                if c.distance(pos) <= r.min(12.0) {
                     return Some((si, pi));
                 }
             }
@@ -1274,7 +1349,8 @@ impl Live {
 
         // ------------------------------------------------ input
         let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
-        let shift = ui.input(|i| i.modifiers.shift);
+        // Ctrl+drag on a mark sets its direction and speed; a plain drag moves it
+        let aim = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
         if resp.drag_started_by(PointerButton::Primary) {
             if let Some(start) = ui.input(|i| i.pointer.press_origin()) {
                 let w = self.to_world(rect, start);
@@ -1288,8 +1364,8 @@ impl Live {
                         } else if let Some(id) = self.mark_hit(rect, start) {
                             self.selected = Some(id);
                             let m = self.session.mark(id).unwrap();
-                            if shift && m.kind.is_contact() {
-                                Drag::Place { kind: MarkKind::Seen, from: (m.x, m.y), to: w } // re-aim heading
+                            if aim && (m.kind.is_contact() || m.kind == MarkKind::Vehicle) {
+                                Drag::Place { kind: m.kind, from: (m.x, m.y), to: w } // re-aim heading and speed
                             } else {
                                 Drag::Move { id, grab: Vec2::new(w.0 - m.x, w.1 - m.y), to: (m.x, m.y) }
                             }
@@ -1327,12 +1403,13 @@ impl Live {
                     let len = dx.hypot(dy);
                     let moved = len * self.view.zoom > 8.0;
                     if self.tool == Tool::Select {
-                        // Shift+drag re-aims the selected contact
+                        // Ctrl+drag re-aims the selected contact or vehicle
                         if let (Some(id), true) = (self.selected, moved) {
+                            let px = len * self.view.zoom;
                             self.edit(|st, _| {
                                 if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
                                     m.heading = Some(dy.atan2(dx));
-                                    m.speed.get_or_insert(default_speed(m.kind));
+                                    m.speed = Some(speed_for_drag(m.kind, px));
                                 }
                             });
                         }
@@ -1343,7 +1420,7 @@ impl Live {
                             self.poly.push(from);
                         }
                     } else if moved && kind.is_contact() {
-                        self.place(kind, from.0, from.1, Some((dy.atan2(dx), default_speed(kind))), None);
+                        self.place(kind, from.0, from.1, Some((dy.atan2(dx), speed_for_drag(kind, len * self.view.zoom))), None);
                     } else {
                         self.place(kind, from.0, from.1, None, None);
                     }
@@ -1353,7 +1430,13 @@ impl Live {
         }
         if resp.clicked_by(PointerButton::Primary) {
             if let Some(pp) = resp.interact_pointer_pos() {
-                if let Some(mut menu) = self.radial.take() {
+                if let Some(kind) = self.pending_outcome.take() {
+                    // the place for a pending outcome: the encounter is the marks near here now
+                    let w = self.to_world(rect, pp);
+                    let t = self.stamp_t();
+                    let units = self.encounter_units(w, t);
+                    self.add_outcome(kind, t, Some(w), units);
+                } else if let Some(mut menu) = self.radial.take() {
                     match menu.click(pp) {
                         ROut::Stay => self.radial = Some(menu),
                         ROut::Close => {}
@@ -1374,8 +1457,13 @@ impl Live {
                             self.place(kind, w.0, w.1, None, None);
                         }
                         Tool::Select => {
-                            // left click: a flag or empty ground opens its ring (v1); a mark selects
-                            if let Some(id) = self.mark_hit(rect, pp) {
+                            // left click: a flag or empty ground opens its ring (v1); a mark selects.
+                            // Alt+click goes straight through markers and flags to the ground.
+                            let through = ui.input(|i| i.modifiers.alt);
+                            if through {
+                                self.selected = None;
+                                self.radial = Some(Menu::new(pp, self.empty_menu(w)));
+                            } else if let Some(id) = self.mark_hit(rect, pp) {
                                 self.selected = Some(id);
                             } else if let Some((si, pi)) = self.flag_hit(rect, pp) {
                                 self.radial = Some(Menu::new(pp, self.flag_menu(si, pi)));
@@ -1390,7 +1478,10 @@ impl Live {
         }
         if resp.secondary_clicked() {
             if let Some(pp) = resp.interact_pointer_pos() {
-                let ring = if let Some(id) = self.mark_hit(rect, pp) {
+                let through = ui.input(|i| i.modifiers.alt);
+                let ring = if through {
+                    Some(self.empty_menu(self.to_world(rect, pp)))
+                } else if let Some(id) = self.mark_hit(rect, pp) {
                     self.selected = Some(id);
                     self.mark_menu(id)
                 } else if let Some((slot, point)) = self.flag_hit(rect, pp) {
@@ -1429,10 +1520,11 @@ impl Live {
                     }
                     // velocity tooltip: what the drag means, live while held
                     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-                    if kind.is_contact() && dx.hypot(dy) * self.view.zoom > 8.0 {
+                    let px = dx.hypot(dy) * self.view.zoom;
+                    if (kind.is_contact() || *kind == MarkKind::Vehicle) && px > 8.0 {
                         let h = dy.atan2(dx);
                         let bearing = radial::bearing_of_heading(h);
-                        let text = format!("{} {:03.0}° · {:.1} m/s", radial::compass_name(bearing), bearing, default_speed(*kind));
+                        let text = format!("{} {:03.0}° · {:.1} m/s", radial::compass_name(bearing), bearing, speed_for_drag(*kind, px));
                         let p = b + Vec2::new(18.0, -22.0);
                         let w = text.chars().count() as f32 * 7.2 + 14.0;
                         painter.rect_filled(Rect::from_min_size(p - Vec2::new(6.0, 11.0), Vec2::new(w, 22.0)), 6.0, Color32::from_rgba_unmultiplied(20, 23, 28, 240));
@@ -1715,7 +1807,7 @@ impl Live {
 
     fn empty_menu(&self, world: (f32, f32)) -> Ring<ROp> {
         let (x, y) = world;
-        let place = move |kind, count, heading, radius, friendly| ROp::Place { kind, x, y, count, heading, radius, friendly };
+        let place = move |kind, count, heading, radius, friendly| ROp::Place { kind, x, y, count, heading, radius, friendly, veh: None };
         let counts: [u32; 8] = [1, 2, 3, 4, 5, 6, 8, 10];
         // Seen / Heard: how many, then which way they go (or unknown)
         let counted = |kind: MarkKind| {
@@ -1734,11 +1826,29 @@ impl Live {
         };
         let mut items = vec![counted(MarkKind::Seen), counted(MarkKind::Sound)];
         items.push(Node::leaf("Death", style::mark_color(MarkKind::Death), place(MarkKind::Death, None, None, None, None)).titled("Teammate killed here"));
-        items.push(Node::sub(
-            "Vehicle",
-            style::mark_color(MarkKind::Vehicle),
-            radial::heading_ring("Vehicle heading", place(MarkKind::Vehicle, None, None, None, None), move |h| place(MarkKind::Vehicle, None, Some(h), None, None), style::mark_color(MarkKind::Vehicle)),
+        // Vehicle: the enemy team's vehicles for this layer (v1's list), each then a heading
+        let veh_c = style::mark_color(MarkKind::Vehicle);
+        let mut roster: Vec<&Vehicle> = self.enemy_vehicles.values().collect();
+        roster.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut veh_items: Vec<Node<ROp>> = roster
+            .iter()
+            .take(12)
+            .map(|v| {
+                let raw = v.raw_type.clone();
+                let class = v.veh_type.clone();
+                let (r2, c2) = (raw.clone(), class.clone());
+                let vp = move |heading: Option<f32>| ROp::Place { kind: MarkKind::Vehicle, x, y, count: None, heading, radius: None, friendly: None, veh: Some((r2.clone(), c2.clone())) };
+                let vp2 = vp.clone();
+                let heading = radial::heading_ring(&v.name, vp(None), move |h| vp2(Some(h)), veh_c);
+                Node::sub(v.name.clone(), veh_c, heading).titled(format!("{} ({})", v.name, class))
+            })
+            .collect();
+        veh_items.push(Node::sub(
+            "Other",
+            Color32::from_rgb(125, 135, 150),
+            radial::heading_ring("Vehicle heading", place(MarkKind::Vehicle, None, None, None, None), move |h| place(MarkKind::Vehicle, None, Some(h), None, None), veh_c),
         ));
+        items.push(Node::sub("Vehicle", veh_c, Ring::new(if roster.is_empty() { "Vehicle" } else { "Vehicle (enemy list)" }, veh_items)));
         let fob_c = style::mark_color(MarkKind::Fob);
         items.push(Node::sub(
             "FOB",
@@ -1759,7 +1869,7 @@ impl Live {
                     "How many of us",
                     squad_counts
                         .iter()
-                        .map(|&n| Node::leaf(n.to_string(), fr, ROp::Place { kind: MarkKind::Friendly, x, y, count: Some(n), heading: None, radius: None, friendly: Some(FriendlyKind::Squad) }))
+                        .map(|&n| Node::leaf(n.to_string(), fr, ROp::Place { kind: MarkKind::Friendly, x, y, count: Some(n), heading: None, radius: None, friendly: Some(FriendlyKind::Squad), veh: None }))
                         .collect(),
                 ),
             )
@@ -1814,7 +1924,9 @@ impl Live {
             MarkKind::Cleared => {}
             _ => {
                 if m.end.is_none() {
-                    items.push(Node::leaf("Destroyed", red, mk(MOp::SetEnd(true))));
+                    // a rally is burned (its enemies' spawn is gone), not destroyed
+                    let end_label = if m.kind == MarkKind::Rally { "Burned" } else { "Destroyed" };
+                    items.push(Node::leaf(end_label, red, mk(MOp::SetEnd(true))));
                 } else {
                     items.push(Node::leaf("Restore", grey, mk(MOp::SetEnd(false))));
                 }
@@ -1834,9 +1946,9 @@ impl Live {
                 let key = point_key(&s.id, &s.points[point].name);
                 self.set_flag(key, state);
             }
-            ROp::Place { kind, x, y, count, heading, radius, friendly } => {
+            ROp::Place { kind, x, y, count, heading, radius, friendly, veh } => {
                 let speed = heading.map(|_| default_speed(kind));
-                self.place_spec(kind, x, y, count, heading, speed, radius, friendly);
+                self.place_spec(kind, x, y, count, heading, speed, radius, friendly, veh);
             }
             ROp::Mark { id, op } => self.apply_mop(id, op),
         }

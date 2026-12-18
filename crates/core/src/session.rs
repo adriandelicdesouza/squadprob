@@ -151,7 +151,14 @@ pub struct Mark {
     /// Friendly label, e.g. "SQ2".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// For a HAB: the FOB radio it was built at (a FOB mark's id). A faction can have several HABs on one FOB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fob: Option<MarkId>,
 }
+
+/// How long a rally point stays usable if nobody burns it first (s).
+/// Placeholder until confirmed against the game: change here, not in the callers.
+pub const RALLY_LIFE_S: f32 = 900.0;
 
 fn one() -> u32 {
     1
@@ -183,6 +190,7 @@ impl Mark {
             kills: Vec::new(),
             friendly: if kind == MarkKind::Friendly { Some(FriendlyKind::Squad) } else { None },
             label: String::new(),
+            fob: None,
         }
     }
     /// Enemies of this mark still alive at time t, after flagged kills.
@@ -191,7 +199,9 @@ impl Mark {
         self.count.saturating_sub(killed)
     }
     pub fn active_at(&self, t: f32) -> bool {
-        self.t <= t && self.end.is_none_or(|e| e > t)
+        // a rally point expires on its own; anything else lasts until it ends
+        let expires = if self.kind == MarkKind::Rally { self.t + RALLY_LIFE_S } else { f32::INFINITY };
+        self.t <= t && self.end.is_none_or(|e| e > t) && expires > t
     }
     /// Earliest match time this mark influences.
     pub fn t_min(&self) -> f32 {
@@ -328,6 +338,12 @@ pub struct Outcome {
     /// Wall clock (ms since epoch) when it was logged.
     pub logged_at: i64,
     pub snapshot: Snapshot,
+    /// Where it happened (world metres). None when logged without a place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<(f32, f32)>,
+    /// The marks in the encounter: the contacts, vehicles and friendlies near `at` at that time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<MarkId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -632,6 +648,8 @@ mod tests {
             kind: OutcomeKind::SquadLost { side: Side::Mine, label: "SQ1".into() },
             logged_at: 7,
             snapshot: s.state.snapshot_at(3.0),
+            at: Some((1.0, 2.0)),
+            units: vec![id],
         });
         let j = serde_json::to_string(&s).unwrap();
         let back: Session = serde_json::from_str(&j).unwrap();
