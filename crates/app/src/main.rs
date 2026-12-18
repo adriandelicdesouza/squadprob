@@ -10,6 +10,7 @@ mod net;
 mod picker;
 mod store;
 mod style;
+mod widgets;
 
 use assets::{load_catalog, load_match, Catalog, Job, MatchData, Thumbs};
 use keys::Action;
@@ -151,13 +152,15 @@ impl App {
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
-        ui.label("Homeserver");
-        if ui.add(egui::TextEdit::singleline(&mut s.server).desired_width(f32::INFINITY)).lost_focus() {
+        ui.label("Homeserver URL").on_hover_text("Address of your squadprob server, e.g. https://squad.delicsouza.com");
+        if crate::widgets::field(ui, &mut s.server, false, |t| t.desired_width(f32::INFINITY)).lost_focus() {
             self.settings_dirty = true;
         }
         ui.label(egui::RichText::new("Cloudflare Access service token (stored in Windows Credential Manager)").size(11.0).color(style::TEXT_DIM));
-        ui.add(egui::TextEdit::singleline(&mut self.token_edit.client_id).hint_text("Client ID").desired_width(f32::INFINITY));
-        ui.add(egui::TextEdit::singleline(&mut self.token_edit.client_secret).hint_text("Client secret").password(true).desired_width(f32::INFINITY));
+        ui.label(egui::RichText::new("Client ID").size(11.0));
+        crate::widgets::field(ui, &mut self.token_edit.client_id, false, |t| t.hint_text("xxxxxxxx.access").desired_width(f32::INFINITY));
+        ui.label(egui::RichText::new("Client Secret").size(11.0));
+        crate::widgets::field(ui, &mut self.token_edit.client_secret, true, |t| t.hint_text("paste the secret (right-click or Ctrl+V)").password(true).desired_width(f32::INFINITY));
         ui.horizontal(|ui| {
             if ui.button("Save token").clicked() {
                 match store::store_token(&mut self.settings, &self.token_edit) {
@@ -186,11 +189,12 @@ impl App {
         if let Some(m) = &self.health_msg {
             ui.label(egui::RichText::new(m).size(11.5).color(style::ACCENT));
         }
+        token_help(ui);
         ui.separator();
         let s = &mut self.settings;
         let mut local = s.local_data.clone().unwrap_or_default();
         ui.label(egui::RichText::new("Local map data folder (optional, for offline use; leave empty to use the server)").size(11.0).color(style::TEXT_DIM));
-        if ui.add(egui::TextEdit::singleline(&mut local).hint_text("e.g. D:\\squadprob\\data").desired_width(f32::INFINITY)).lost_focus() {
+        if crate::widgets::field(ui, &mut local, false, |t| t.hint_text("e.g. D:\\squadprob\\data").desired_width(f32::INFINITY)).lost_focus() {
             s.local_data = if local.trim().is_empty() { None } else { Some(local.trim().to_string()) };
             self.settings_dirty = true;
         }
@@ -463,4 +467,34 @@ fn main() -> eframe::Result {
         let _ = &mut opts;
     }
     eframe::run_native("squadprob", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, local_data)))))
+}
+
+/// Expandable help under the token fields: how to make a Cloudflare Access
+/// service token and what each Settings field means.
+fn token_help(ui: &mut egui::Ui) {
+    egui::CollapsingHeader::new("How do I get a service token?")
+        .id_salt("token_help")
+        .default_open(false)
+        .show(ui, |ui| {
+            let small = |t: &str| egui::RichText::new(t).size(11.5);
+            ui.label(small("The homeserver sits behind Cloudflare Access. A service token lets this app pass Access without a browser login."));
+            ui.add_space(4.0);
+            ui.label(small("1. Open the Cloudflare Zero Trust dashboard (one.dash.cloudflare.com)."));
+            ui.label(small("2. Go to Access controls > Service credentials > Service Tokens, then Create Service Token."));
+            ui.label(small("3. Give it a name (e.g. squadprob-desktop) and a duration (Non-expiring is fine for personal use)."));
+            ui.label(small("4. Copy the Client ID and Client Secret right away. The secret is shown only once."));
+            ui.label(small("5. Open the Access application for your squadprob host and add a policy with Action \"Service Auth\" that includes this token. Save."));
+            ui.label(small("6. Paste both values above, press Save token, then Test connection."));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("What the fields are").size(11.5).strong());
+            ui.label(small("Homeserver URL: where the server lives, e.g. https://squad.delicsouza.com."));
+            ui.label(small("Client ID: the public half of the token, ends in .access. Sent as the CF-Access-Client-Id header."));
+            ui.label(small("Client Secret: the private half. Sent as CF-Access-Client-Secret and stored in Windows Credential Manager, never in a file."));
+            ui.add_space(2.0);
+            ui.label(small("If Test connection says 403 or redirects to a login page, the Service Auth policy is missing or doesn't include this token."));
+            ui.hyperlink_to(
+                small("Cloudflare docs: service tokens"),
+                "https://developers.cloudflare.com/cloudflare-one/access-controls/service-credentials/service-tokens/",
+            );
+        });
 }

@@ -656,7 +656,7 @@ impl Live {
                     &mut self.time_edit.as_mut().unwrap().1
                 }
             };
-            let r = ui.add(egui::TextEdit::singleline(txt).desired_width(64.0));
+            let r = crate::widgets::field(ui, txt, false, |t| t.desired_width(64.0));
             if r.lost_focus() {
                 if let Some(t) = parse_clock(txt) {
                     e.t = t;
@@ -676,7 +676,7 @@ impl Live {
                             ui.selectable_value(&mut e.friendly, Some(k), k.label());
                         }
                     });
-                    ui.add(egui::TextEdit::singleline(&mut e.label).hint_text("Label e.g. SQ2").desired_width(90.0));
+                    crate::widgets::field(ui, &mut e.label, false, |t| t.hint_text("Label e.g. SQ2").desired_width(90.0));
                 });
                 if e.friendly == Some(FriendlyKind::Vehicle) {
                     vehicle_combo(ui, "fveh", &self.my_vehicles, &mut e.vehicle, &mut e.vclass);
@@ -756,7 +756,7 @@ impl Live {
                 }
             }
         });
-        ui.add(egui::TextEdit::singleline(&mut e.note).hint_text("Note").desired_width(f32::INFINITY));
+        crate::widgets::field(ui, &mut e.note, false, |t| t.hint_text("Note").desired_width(f32::INFINITY));
         if e.id == u64::MAX {
             self.selected = None;
             self.edit(|st, _| st.marks.retain(|x| x.id != id));
@@ -901,7 +901,7 @@ impl Live {
             let mut k = o.kind.clone();
             match &mut k {
                 OutcomeKind::SquadLost { label, .. } => {
-                    ui.add(egui::TextEdit::singleline(label).hint_text("Which squad (optional)").desired_width(f32::INFINITY));
+                    crate::widgets::field(ui, label, false, |t| t.hint_text("Which squad (optional)").desired_width(f32::INFINITY));
                 }
                 OutcomeKind::VehicleLost { side, vehicle, vclass } => {
                     let roster: Vec<Vehicle> = if *side == Side::Mine { self.my_vehicles.clone() } else { self.enemy_vehicles.values().cloned().collect() };
@@ -936,7 +936,7 @@ impl Live {
                 self.session.clock.sync(wall_ms(), self.session.clock.offset);
                 self.after_change(None);
             }
-            let r = ui.add(egui::TextEdit::singleline(&mut self.clock_input).hint_text("mm:ss").desired_width(56.0));
+            let r = crate::widgets::field(ui, &mut self.clock_input, false, |t| t.hint_text("mm:ss").desired_width(56.0));
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if ui.button("Sync").on_hover_text("Set the match clock to the time you typed").clicked() || enter {
                 if let Some(t) = parse_clock(&self.clock_input) {

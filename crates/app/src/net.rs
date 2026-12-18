@@ -25,8 +25,15 @@ fn make_agent() -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(true);
+    // Windows: schannel with the Windows certificate store (ureq's default would replace it with
+    // bundled roots, which schannel rejects as "user-specified roots")
     #[cfg(windows)]
-    let cfg = cfg.tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build());
+    let cfg = cfg.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build(),
+    );
     cfg.build().into()
 }
 

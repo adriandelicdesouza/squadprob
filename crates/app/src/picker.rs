@@ -178,7 +178,7 @@ impl Picker {
 
         match self.step {
             Step::Map => {
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search maps…  (type to filter, arrows and Enter)").desired_width(360.0));
+                let resp = crate::widgets::field(ui, &mut self.search, false, |t| t.hint_text("Search maps…  (type to filter, arrows and Enter)").desired_width(360.0));
                 if self.focus_search {
                     resp.request_focus();
                     self.focus_search = false;
