@@ -1166,6 +1166,11 @@ impl Live {
                     }
                 });
             }
+            // damage radii of the standard mortar (SquadCalc's values, editable later with the other weapons)
+            {
+                let dm = squadprob_core::mortar::STANDARD_MORTAR_DAMAGE;
+                ui.label(RichText::new(format!("Standard mortar, ground: 100 hp to {:.1} m, 25 hp to {:.1} m", dm.distance_for(100.0), dm.distance_for(25.0))).size(11.0));
+            }
             // impact grid: 5×5 cells around the target, sized by the spread for the chosen charge.
             // Each cell shows its range and bearing from the firing point, and the mils to hit it.
             if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {

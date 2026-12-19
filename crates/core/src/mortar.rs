@@ -61,6 +61,36 @@ pub fn spread_horizontal(v: f32, elev: f32) -> f32 {
     moa_rad * len.abs()
 }
 
+/// Damage falloff of a shell: full damage out to `start` m, none beyond `end` m, shaped by `falloff`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Damage {
+    pub max: f32,
+    pub start: f32,
+    pub end: f32,
+    pub falloff: f32,
+}
+
+/// The standard mortar, from SquadCalc's Deducing Damage Radius page.
+pub const STANDARD_MORTAR_DAMAGE: Damage = Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 };
+
+impl Damage {
+    /// Distance (m) at which the shell still does `hp` damage: End − (hp/Max)^(1/Falloff)·(End − Start).
+    pub fn distance_for(&self, hp: f32) -> f32 {
+        if hp <= 0.0 || hp > self.max {
+            return 0.0;
+        }
+        self.end - (hp / self.max).powf(1.0 / self.falloff) * (self.end - self.start)
+    }
+}
+
+/// Ground radius (m) of a damage circle of radius `r` from an airburst at height `h` m, for a
+/// target 1.8 m tall: sqrt(r² − (h − 1.8)²). None when the burst is too high to reach the ground.
+pub fn ground_radius(r: f32, h: f32) -> Option<f32> {
+    let dz = h - 1.8;
+    let q = r * r - dz * dz;
+    if q < 0.0 { None } else { Some(q.sqrt()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +133,19 @@ mod tests {
         let wide = spread_horizontal(110.0, elev);
         assert!((deep - 31.0).abs() < 2.0, "vertical {deep}");
         assert!((wide - 19.9).abs() < 1.0, "horizontal {wide}");
+    }
+
+    #[test]
+    fn damage_radii_match_the_wiki() {
+        let d = STANDARD_MORTAR_DAMAGE;
+        assert!((d.distance_for(100.0) - 6.55).abs() < 0.1);
+        assert!((d.distance_for(25.0) - 12.6).abs() < 0.1);
+    }
+
+    #[test]
+    fn airburst_ground_radius_matches_the_wiki() {
+        // M121 airburst: 10 m kill radius at 10 m height gives about 5.72 m on the ground
+        assert!((ground_radius(10.0, 10.0).unwrap() - 5.72).abs() < 0.05);
+        assert!(ground_radius(5.0, 10.0).is_none());
     }
 }
