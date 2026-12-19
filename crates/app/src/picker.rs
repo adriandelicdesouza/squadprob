@@ -750,27 +750,6 @@ fn search_text(id: &str, u: &squadprob_core::data::Unit) -> String {
     parts.join(" ")
 }
 
-fn searchable_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, current: &mut Option<String>, items: &[(String, String)], hay: &std::collections::HashMap<String, String>, filter: &mut String, cur_label: &str) {
-    egui::ComboBox::from_id_salt(id).width(ui.available_width()).selected_text(cur_label).show_ui(ui, |ui| {
-        // keep the popup at full height whatever the filter leaves (it collapsed when the list shrank, e.g. on backspace)
-        ui.set_min_height(380.0);
-        ui.set_min_width(ui.available_width().max(320.0));
-        // the search box has focus as soon as the list opens, so typing filters straight away
-        let search = ui.add(egui::TextEdit::singleline(filter).hint_text("Type to search").desired_width(f32::INFINITY));
-        search.request_focus();
-        let q = filter.trim().to_string();
-        // a fixed-height list: without the minimum height the popup shrinks to the first rows (search collapse)
-        egui::ScrollArea::vertical().max_height(340.0).min_scrolled_height(340.0).auto_shrink([false, false]).show(ui, |ui| {
-            for (uid, lbl) in items.iter().filter(|(id, l)| q.is_empty() || fuzzy_match(&q, hay.get(id).map(String::as_str).unwrap_or(l))) {
-                if ui.selectable_label(current.as_deref() == Some(uid.as_str()), lbl).clicked() {
-                    *current = Some(uid.clone());
-                    ui.close();
-                }
-            }
-        });
-    });
-}
-
 pub fn unit_label(units: &Units, id: &str) -> String {
     units.get(id).map(|u| u.label()).unwrap_or_else(|| id.to_string())
 }
