@@ -810,6 +810,8 @@ impl Live {
                     ui.checkbox(&mut self.show_3d, "3D view");
                     ui.add_enabled(self.show_3d, egui::Slider::new(&mut self.exag3d, 1.0..=3.0).text("Height ×"));
                 });
+                ui.add_enabled(self.show_3d, egui::Slider::new(&mut settings.ground_brightness, 0.5..=3.0).text("Ground brightness"))
+                    .on_hover_text("1 = as SquadCalc draws it. Some maps' pictures (Manicouagan) are very dark.");
                 ui.horizontal(|ui| {
                     ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_buildings, "Buildings"));
                     ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_trees, "Trees"));

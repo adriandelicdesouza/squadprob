@@ -340,7 +340,9 @@ SQUADCALC_3D_DIRS = {
     "OskilRiver": "oskilriver", "Pacific": "pacific", "Sanxian": "sanxian", "Skorpo": "skorpo", "Sumari": "sumari",
     "Tallil": "tallil", "Yehorivka": "yehorivka",
 }
-SCENERY_FILES = ("props.json", "props.bin", "trees.json", "trees.bin")
+SCENERY_FILES = ("props.json", "props.bin", "trees.json", "trees.bin", "landscape.png")
+# full-size ground pictures for the 3D view (#116), from the map's folder rather than its 3d/ folder
+GROUND_FILES = ("basemap.webp", "terrainmap.webp", "topomap.webp")
 
 
 def scenery_dir(map_id: str) -> str | None:
@@ -388,7 +390,7 @@ class Scenery:
 
     def path(self, map_id: str, name: str) -> Path:
         d = scenery_dir(map_id)
-        if not d or name not in SCENERY_FILES:
+        if not d or name not in SCENERY_FILES + GROUND_FILES:
             raise FeedError("no 3D scenery for this map", 404)
         return self.root / d / name
 
@@ -417,7 +419,8 @@ class Scenery:
                 since = None
             try:
                 self.limiter.wait(max_wait=30.0)
-                body, _ = self.fetch(f"{SQUADCALC}/api/img/maps/{f.parent.name}/3d/{name}", since)
+                sub = "" if name in GROUND_FILES else "3d/"
+                body, _ = self.fetch(f"{SQUADCALC}/api/img/maps/{f.parent.name}/{sub}{name}", since)
             except FeedError as e:
                 if since is not None:
                     return f  # stale beats nothing
@@ -438,8 +441,9 @@ class Scenery:
             gz = f.with_name(f.name + ".gz")
             tmp, tmpgz = f.with_name(f.name + tag), gz.with_name(gz.name + tag)
             tmp.write_bytes(body)
-            tmpgz.write_bytes(gzip.compress(body, 6))
-            os.replace(tmpgz, gz)
+            if name.endswith((".json", ".bin")):  # pictures are compressed already
+                tmpgz.write_bytes(gzip.compress(body, 6))
+                os.replace(tmpgz, gz)
             os.replace(tmp, f)
             return f
 

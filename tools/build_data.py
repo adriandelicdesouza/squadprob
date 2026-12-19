@@ -96,6 +96,45 @@ def decode_rb_height(img: Image.Image, zscale: float):
     return out, w, h
 
 
+# the wiki pipeline names some maps' images differently from their layers' rawNames
+WIKI_ALIASES = {"manicouagan_": "manic_", "lashkar_": "lashkarvalley_"}
+
+
+def wiki_names(raw: str):
+    """Image file names the wiki may use for a layer (rawName first, then known aliases)."""
+    r = raw.lower()
+    yield r + ".jpg"
+    for a, b in WIKI_ALIASES.items():
+        if r.startswith(a):
+            yield b + r[len(a):] + ".jpg"
+
+
+def covers(src, dst, need=0.9):
+    """True when the source rectangle covers at least `need` of the destination's area (a variant that
+    sticks a few metres past the source image, like Manicouagan Seed v1, still gets it)."""
+    ix = min(src[2], dst[2]) - max(src[0], dst[0])
+    iy = min(src[3], dst[3]) - max(src[1], dst[1])
+    area = (dst[2] - dst[0]) * (dst[3] - dst[1])
+    return ix > 0 and iy > 0 and area > 0 and ix * iy >= need * area
+
+
+def padded(im: Image.Image, box, size, resample):
+    """im.resize(size, box=box) where the box may run past the image: the edge pixels are stretched out."""
+    w, h = im.size
+    p = int(max(0.0, -box[0], -box[1], box[2] - w, box[3] - h)) + 2
+    if p > 2:
+        big = Image.new(im.mode, (w + 2 * p, h + 2 * p))
+        big.paste(im, (p, p))
+        big.paste(im.crop((0, 0, w, 1)).resize((w, p)), (p, 0))
+        big.paste(im.crop((0, h - 1, w, h)).resize((w, p)), (p, h + p))
+        big.paste(big.crop((p, 0, p + 1, h + 2 * p)).resize((p, h + 2 * p)), (0, 0))
+        big.paste(big.crop((w + p - 1, 0, w + p, h + 2 * p)).resize((p, h + 2 * p)), (w + p, 0))
+        im, box = big, (box[0] + p, box[1] + p, box[2] + p, box[3] + p)
+    else:
+        box = (max(0.0, box[0]), max(0.0, box[1]), min(float(w), box[2]), min(float(h), box[3]))
+    return im.resize(size, resample, box=box)
+
+
 def resample_height(src_img: Image.Image, zscale: float, src_corners, dst_corners, res=HEIGHT_RES):
     """Crop/resample a heightmap covering src_corners to a res x res grid over dst_corners."""
     sx0, sy0, sx1, sy1 = src_corners
@@ -108,12 +147,11 @@ def resample_height(src_img: Image.Image, zscale: float, src_corners, dst_corner
         (dx1 - sx0) / (sx1 - sx0) * w,
         (dy1 - sy0) / (sy1 - sy0) * h,
     )
-    box = (max(0.0, box[0]), max(0.0, box[1]), min(float(w), box[2]), min(float(h), box[3]))
     # resample R and B channels separately to avoid mixing the encoding
     rgb = src_img.convert("RGB")
     r, _, b = rgb.split()
-    r = r.resize((res, res), Image.BILINEAR, box=box)
-    b = b.resize((res, res), Image.BILINEAR, box=box)
+    r = padded(r, box, (res, res), Image.BILINEAR)
+    b = padded(b, box, (res, res), Image.BILINEAR)
     rb, bb = r.tobytes(), b.tobytes()
     return [(255 + rb[i] - bb[i]) * zscale for i in range(res * res)]
 
@@ -406,6 +444,7 @@ def main():
     hsources = []  # (priority, name_slug, corners, zscale, path, label)
     isources = []  # (name_slug, corners, path)
     fob_excl = {}  # name_slug -> FOB-to-FOB exclusion radius (m), from SquadCalc maps.js
+    sc3d = []  # (name_slug, corners, {corner0, size, heightScale, zOffset}): SquadCalc's 3D terrain frame
     if args.squadcalc_maps and scdir:
         for m in load_js_array(Path(args.squadcalc_maps), "MAPS"):
             if "MODS" in m["mapURL"]:
@@ -415,6 +454,11 @@ def main():
                 fob_excl[slug(m["name"])] = m["radiusExclusion"]
             c0, c1 = m["SDK_data"]["minimap"]["corner0"], m["SDK_data"]["minimap"]["corner1"]
             cc = (min(c0[0], c1[0]), min(c0[1], c1[1]), max(c0[0], c1[0]), max(c0[1], c1[1]))
+            l3 = m["SDK_data"].get("landscape3D") or {}
+            sc3d.append((slug(m["name"]), cc, {
+                "dir": base, "corner0": c0, "size": abs(c1[0] - c0[0]),
+                "heightScale": (l3.get("landscapeScale") or m["SDK_data"]["landscapeScale"])[2],
+                "zOffset": l3.get("zOffset", m["SDK_data"].get("zOffset", 0.0))}))
             p = scdir / "heightmaps" / base / "heightmap.png"
             if p.exists() and p.stat().st_size > 1000:
                 hsources.append((0, slug(m["name"]), cc, m["SDK_data"]["landscapeScale"][2], p, "squadcalc"))
@@ -472,20 +516,19 @@ def main():
         pref = sorted(v["layers"], key=lambda L: {"RAAS": 0, "AAS": 1, "Invasion": 2}.get(L["gamemode"], 3))
         img_src = None
         for L in pref:
-            p = images.get(L["rawName"].lower() + ".jpg")
+            p = next((images[n] for n in wiki_names(L["rawName"]) if n in images), None)
             if p:
                 img_src = p
                 break
         image = None
         ms = slug(v["mapName"]), slug(v["mapId"])
         for nslug, ic, ip in isources:
-            if any(nslug[:5] == s[:5] for s in ms) and ic[0] - 5 <= x0 and ic[1] - 5 <= y0 and ic[2] + 5 >= x1 and ic[3] + 5 >= y1:
+            if any(nslug[:5] == s[:5] for s in ms) and covers(ic, (x0, y0, x1, y1)):
                 im = Image.open(ip).convert("RGB")
                 w, h = im.size
                 box = ((x0 - ic[0]) / (ic[2] - ic[0]) * w, (y0 - ic[1]) / (ic[3] - ic[1]) * h,
                        (x1 - ic[0]) / (ic[2] - ic[0]) * w, (y1 - ic[1]) / (ic[3] - ic[1]) * h)
-                box = (max(0.0, box[0]), max(0.0, box[1]), min(float(w), box[2]), min(float(h), box[3]))
-                im = im.resize((min(IMG_MAX, int(box[2] - box[0])), min(IMG_MAX, int(box[3] - box[1]))), Image.LANCZOS, box=box)
+                im = padded(im, box, (min(IMG_MAX, int(box[2] - box[0])), min(IMG_MAX, int(box[3] - box[1]))), Image.LANCZOS)
                 im.save(vdir / "minimap.webp", "WEBP", quality=82, method=4)
                 image = {"file": "minimap.webp", "source": "squadcalc", "from": ip.name}
                 img_src = None
@@ -504,7 +547,7 @@ def main():
             if not any(nslug[:5] == s[:5] for s in ms):
                 continue
             # destination must lie within source
-            if hc[0] - 5 <= x0 and hc[1] - 5 <= y0 and hc[2] + 5 >= x1 and hc[3] + 5 >= y1:
+            if covers(hc, (x0, y0, x1, y1)):
                 cands.append((pri, hc, z, p, label))
         if cands:
             pri, hc, z, p, label = sorted(cands, key=lambda c: c[0])[0]
@@ -513,9 +556,12 @@ def main():
                 f.write(struct.pack(f"<{len(hs)}f", *hs))
             height = {"file": "height.bin", "w": HEIGHT_RES, "h": HEIGHT_RES, "source": label}
 
+        # SquadCalc's 3D terrain frame, for the app's 3D ground (landscape.png + basemap, #116)
+        frames = [f for n, fc, f in sc3d if any(n[:5] == q[:5] for q in ms) and covers(fc, (x0, y0, x1, y1))]
+        frames.sort(key=lambda f: slug(f["dir"]) != ms[0])
         meta = {"id": vid, "mapId": v["mapId"], "mapName": v["mapName"], "minimapTexture": v["minimapTexture"],
                 "width": round(x1 - x0, 1), "height": round(y1 - y0, 1), "worldCorners": v["corners"],
-                "image": image, "heightmap": height,
+                "image": image, "heightmap": height, "squadcalc3d": frames[0] if frames else None,
                 "fobExclusion": next((r for n, r in fob_excl.items() if any(n[:5] == q[:5] for q in ms)), 400)}
         (vdir / "meta.json").write_text(json.dumps(meta, indent=1))
 
