@@ -74,7 +74,9 @@ class FeedTests(unittest.TestCase):
 
     def test_map_names(self):
         self.assertEqual(feeds.squadcalc_map_name("Al_Basrah"), "AlBasrah")
-        self.assertEqual(feeds.squadcalc_map_name("Narva_F"), "Narva_f")
+        self.assertIsNone(feeds.squadcalc_map_name("Narva_F"))  # removed from SquadCalc, not Narva
+        self.assertIsNone(feeds.squadcalc_map_name("Belaya"))
+        self.assertEqual(feeds.squadcalc_map_name("Oskil_River"), "OskilRiver")
         self.assertEqual(feeds.squadcalc_map_name("Narva"), "Narva")
         self.assertIsNone(feeds.squadcalc_map_name("Nowhere"))
 

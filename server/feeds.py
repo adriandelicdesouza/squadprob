@@ -42,11 +42,15 @@ BATTLEMETRICS_CREDIT = {"source": "BattleMetrics", "url": "https://www.battlemet
 SQUADCALC_SERVERS_CREDIT = {"source": "SquadCalc server browser (BattleMetrics data)", "url": "https://squadcalc.app"}
 STEAM_CREDIT = {"source": "Steam server queries (A2S) and the Steam server list", "url": "https://developer.valvesoftware.com/wiki/Server_queries"}
 
+# SquadCalc's vanilla maps (its src/data/maps.js; Belaya and Narva_f were removed there in 2026, OskilRiver added).
+# The weekly sync reads maps.js itself when it can; this is the fallback and the map-id lookup.
 SQUADCALC_MAPS = [
-    "AlBasrah", "Anvil", "Belaya", "BlackCoast", "Chora", "Fallujah", "FoolsRoad", "GooseBay", "Gorodok",
+    "AlBasrah", "Anvil", "BlackCoast", "Chora", "Fallujah", "FoolsRoad", "GooseBay", "Gorodok",
     "Jensen", "Harju", "Kamdesh", "Kohat", "Kokan", "Lashkar", "Logar", "Manicouagan", "Mestia", "Mutaha",
-    "Narva", "Narva_f", "Pacific", "Sanxian", "Skorpo", "Sumari", "Tallil", "Yehorivka",
+    "Narva", "OskilRiver", "Pacific", "Sanxian", "Skorpo", "Sumari", "Tallil", "Yehorivka",
 ]
+# maps SquadCalc no longer serves: no lookup for them (Narva_f must not fall back to Narva's positions)
+SQUADCALC_REMOVED_MAPS = ["Belaya", "Narva_f"]
 SQUADCALC_WEAPONS = [
     "Mortar", "UB-32", "HellCannon", "Tech.Mortar", "Tech.UB-32", "BM-21Grad", "M1064M121", "Mk19",
     "T62.DUMP.TRUCK", "MTLB_FAB500", "HIMARS", "TOS-1A", "M109", "BTR4-AGS", "M777", "MO120RTF1", "Ural-HellCannon",
@@ -164,8 +168,10 @@ class Feed:
 # ---------------------------------------------------------------- SquadCalc
 
 def squadcalc_map_name(map_id: str) -> str | None:
-    """Our mapId ('AlBasrah', 'Al_Basrah', 'Narva_F') -> SquadCalc's map name."""
+    """Our mapId ('AlBasrah', 'Al_Basrah', 'Oskil_River') -> SquadCalc's map name."""
     s = slug(map_id)
+    if any(slug(m) == s for m in SQUADCALC_REMOVED_MAPS):
+        return None
     for m in SQUADCALC_MAPS:
         if slug(m) == s:
             return m

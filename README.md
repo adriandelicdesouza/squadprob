@@ -51,11 +51,13 @@ middle drag pans, wheel zooms, right click opens the radial menu.
 - `crates/precompute` – `squadprob-precompute`, run on the homeserver after a data build: terrain,
   line-of-sight exposure and travel-from-main grids, so the app downloads them instead of computing.
 - `tools/squadcalc_sync.py` + `deploy/refresh_data.sh` (weekly `squadprob-refresh.timer`) – pull
-  newer layers from SquadCalc after a game update, rebuild the data, precompute.
+  newer layers from SquadCalc after a game update, rebuild the data, precompute. The map list follows
+  SquadCalc's own `maps.js`; maps it no longer serves are skipped and logged.
 - `tools/build_data.py` – builds normalized map data from the Squad Wiki pipeline, SquadCalc and
   squadmc heightmaps.
-- `.github/workflows/windows.yml` – builds Windows ARM64 and x64 on every push; a `v2*` tag
-  publishes both zips as a GitHub release.
+- `.github/workflows/windows.yml` – builds Windows ARM64 and x64 on every push; a `v2*`/`v3*` tag
+  publishes both zips as a GitHub release. The tag must match `[workspace.package] version` in
+  `Cargo.toml` (bump it and `Cargo.lock` first), or the tag build fails before building.
 
 ## Outside data (Intel)
 All of it goes through the homeserver, which caches it and keeps well under each source's limits.
