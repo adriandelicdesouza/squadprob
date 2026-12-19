@@ -40,6 +40,15 @@ const KITS: [&str; 16] = [
     "Ambusher",
 ];
 
+/// A button with several options opens one of these lists (#107) instead of cycling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Picker {
+    MapStyle = 0,
+    Heat = 1,
+    RallyHab = 2,
+    Friendly = 3,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tool {
     Select,
@@ -200,6 +209,9 @@ pub struct Live {
     /// An outcome waiting for the map click that says where it happened.
     pending_outcome: Option<OutcomeKind>,
     mortar_open: bool,
+    /// The open option list, if any, and where each picker's button was drawn last frame.
+    picker: Option<Picker>,
+    picker_anchor: [Rect; 4],
     /// The next map click sets the firing point (true) or the target (false).
     mortar_pick: Option<bool>,
     mortar_from: Option<(f32, f32)>,
@@ -287,6 +299,8 @@ impl Live {
             outcomes_open: false,
             pending_outcome: None,
             mortar_open: false,
+            picker: None,
+            picker_anchor: [Rect::NOTHING; 4],
             mortar_pick: None,
             mortar_missions: Vec::new(),
             mortar_from: None,
@@ -489,16 +503,18 @@ impl Live {
     }
 
     fn arm(&mut self, kind: MarkKind) {
-        self.tool = match (self.tool, kind) {
-            (Tool::Place(MarkKind::Rally), MarkKind::Rally) => Tool::Place(MarkKind::Hab),
-            (Tool::Place(MarkKind::Hab), MarkKind::Rally) => Tool::Place(MarkKind::Rally),
-            (Tool::Place(MarkKind::Friendly), MarkKind::Friendly) => {
-                let i = FriendlyKind::ALL.iter().position(|k| *k == self.friendly_kind).unwrap_or(0);
-                self.friendly_kind = FriendlyKind::ALL[(i + 1) % FriendlyKind::ALL.len()];
-                Tool::Place(MarkKind::Friendly)
-            }
-            _ => Tool::Place(kind),
+        // pressing Rally/HAB or Friendly again opens its option list instead of cycling (#107)
+        let again = match (self.tool, kind) {
+            (Tool::Place(MarkKind::Rally | MarkKind::Hab), MarkKind::Rally) => Some(Picker::RallyHab),
+            (Tool::Place(MarkKind::Friendly), MarkKind::Friendly) => Some(Picker::Friendly),
+            _ => None,
         };
+        if let Some(p) = again {
+            self.toggle_picker(p);
+            return;
+        }
+        self.picker = None;
+        self.tool = Tool::Place(kind);
         self.poly.clear();
     }
 
@@ -515,7 +531,9 @@ impl Live {
                 Action::Cleared => self.arm(MarkKind::Cleared),
                 Action::Friendly => self.arm(MarkKind::Friendly),
                 Action::Select => {
-                    if self.pending_outcome.is_some() {
+                    if self.picker.is_some() {
+                        self.picker = None;
+                    } else if self.pending_outcome.is_some() {
                         self.pending_outcome = None;
                     } else if self.radial.is_some() {
                         self.radial = None;
@@ -579,7 +597,7 @@ impl Live {
 
     /// Count keys 1-9 and +/- act on the selected mark.
     fn count_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() || self.radial.is_some() {
+        if ctx.egui_wants_keyboard_input() || self.radial.is_some() || self.picker.is_some() {
             return;
         }
         let Some(id) = self.selected else { return };
@@ -659,6 +677,7 @@ impl Live {
         if !matches!(e, LiveEvent::None) {
             ev = e;
         }
+        self.picker_ui(&ctx, settings);
 
         // keep the clock, playback and incoming frames moving
         if self.session.clock.running() || self.playing {
@@ -828,8 +847,18 @@ impl Live {
                 style::draw_mark(p, rect.left_center() + Vec2::new(13.0, 0.0), shown, Some(self.friendly_kind), 7.0, 1.0, false);
                 p.text(rect.left_center() + Vec2::new(26.0, 0.0), Align2::LEFT_CENTER, &name, egui::FontId::proportional(12.0), style::TEXT);
                 p.text(rect.right_center() - Vec2::new(5.0, 0.0), Align2::RIGHT_CENTER, keymap.text(*a), egui::FontId::monospace(11.0), style::TEXT_DIM);
+                match k {
+                    MarkKind::Rally => self.picker_anchor[Picker::RallyHab as usize] = rect,
+                    MarkKind::Friendly => self.picker_anchor[Picker::Friendly as usize] = rect,
+                    _ => {}
+                }
                 if resp.clicked() {
-                    self.arm(*k);
+                    match k {
+                        // several options behind this button: list them (#107)
+                        MarkKind::Rally => self.toggle_picker(Picker::RallyHab),
+                        MarkKind::Friendly => self.toggle_picker(Picker::Friendly),
+                        _ => self.arm(*k),
+                    }
                 }
                 if i % 2 == 1 {
                     ui.end_row();
@@ -1029,7 +1058,7 @@ impl Live {
     fn flags_section(&mut self, ui: &mut egui::Ui) {
         let layer = self.data.layer.clone();
         let flags = self.session.state.flags_at(self.view_t);
-        ui.label(RichText::new("Click a flag on the map to cycle it, right-click for all states.").size(10.5).color(style::TEXT_DIM));
+        ui.label(RichText::new("Click a flag on the map to pick its state.").size(10.5).color(style::TEXT_DIM));
         // lane weights from the confirmed flags (v1's lane inference)
         let sit = squadprob_core::flags::situation(&layer, &flags, self.session.my_team, 1.0, 0.4);
         if !sit.lanes.is_empty() {
@@ -2733,34 +2762,24 @@ impl Live {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
                 ui.set_width(30.0);
-                let style_name = if !settings.show_elevation { "Base" } else if settings.elevation_topo { "Topographic" } else { "Terrain" };
-                let next = if !has_heights { "no heightmap for this map" } else { "click for the next" };
-                if style::map_button_enabled(ui, style::ToolIcon::Layers, false, has_heights, &format!("Map style: {style_name} ({next})")).clicked() {
-                    // Base -> Terrain -> Topographic -> Base, SquadCalc's three map styles
-                    match (settings.show_elevation, settings.elevation_topo) {
-                        (false, _) => {
-                            settings.show_elevation = true;
-                            settings.elevation_topo = false;
-                        }
-                        (true, false) => settings.elevation_topo = true,
-                        (true, true) => {
-                            settings.show_elevation = false;
-                            settings.elevation_topo = false;
-                        }
-                    }
+                let style_name = MAP_STYLES[map_style(settings)];
+                let tip = if has_heights { format!("Map style: {style_name}") } else { "Map style: no heightmap for this map".to_string() };
+                let r = style::map_button_enabled(ui, style::ToolIcon::Layers, self.picker == Some(Picker::MapStyle), has_heights, &tip);
+                self.picker_anchor[Picker::MapStyle as usize] = r.rect;
+                if r.clicked() {
+                    self.toggle_picker(Picker::MapStyle);
                 }
                 if style::map_button(ui, style::ToolIcon::Grid, settings.show_grid, "Grid and keypads").clicked() {
                     settings.show_grid = !settings.show_grid;
                 }
                 let (glyph, tip) = match settings.heat_mode {
-                    HeatMode::Relative => ("%", "Heat shows likelihood (click for expected headcount)"),
-                    HeatMode::Headcount => ("#", "Heat shows expected headcount (click for likelihood)"),
+                    HeatMode::Relative => ("%", "Heat shows: likelihood"),
+                    HeatMode::Headcount => ("#", "Heat shows: expected headcount"),
                 };
-                if style::map_button(ui, style::ToolIcon::Text(glyph), false, tip).clicked() {
-                    settings.heat_mode = match settings.heat_mode {
-                        HeatMode::Relative => HeatMode::Headcount,
-                        HeatMode::Headcount => HeatMode::Relative,
-                    };
+                let r = style::map_button(ui, style::ToolIcon::Text(glyph), self.picker == Some(Picker::Heat), tip);
+                self.picker_anchor[Picker::Heat as usize] = r.rect;
+                if r.clicked() {
+                    self.toggle_picker(Picker::Heat);
                 }
                 ui.add_space(12.0);
                 if style::map_button(ui, style::ToolIcon::Crosshair, self.mortar_open, "Mortar calculator").clicked() {
@@ -2788,6 +2807,244 @@ impl Live {
                 }
             });
         ev
+    }
+
+    fn toggle_picker(&mut self, p: Picker) {
+        self.picker = if self.picker == Some(p) {
+            None
+        } else {
+            Some(p)
+        };
+    }
+
+    /// The open option list (#107): beside its button, every option listed with the current one
+    /// highlighted. Click or press its number to pick; Esc or a click elsewhere closes it.
+    fn picker_ui(&mut self, ctx: &egui::Context, settings: &mut Settings) {
+        let Some(p) = self.picker else { return };
+        let anchor = self.picker_anchor[p as usize];
+        if !anchor.is_positive() {
+            self.picker = None;
+            return;
+        }
+        enum Icon {
+            None,
+            Glyph(&'static str),
+            Mark(MarkKind, Option<FriendlyKind>),
+        }
+        let has_heights = self.data.elevation.is_some();
+        // (label, icon, current, enabled)
+        let (title, opts): (&str, Vec<(&str, Icon, bool, bool)>) = match p {
+            Picker::MapStyle => {
+                let cur = map_style(settings);
+                (
+                    "Map style",
+                    MAP_STYLES
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| (*n, Icon::None, i == cur, i == 0 || has_heights))
+                        .collect(),
+                )
+            }
+            Picker::Heat => (
+                "Heat shows",
+                vec![
+                    (
+                        "Likelihood",
+                        Icon::Glyph("%"),
+                        settings.heat_mode == HeatMode::Relative,
+                        true,
+                    ),
+                    (
+                        "Expected headcount",
+                        Icon::Glyph("#"),
+                        settings.heat_mode == HeatMode::Headcount,
+                        true,
+                    ),
+                ],
+            ),
+            Picker::RallyHab => (
+                "Place",
+                vec![
+                    (
+                        "Rally",
+                        Icon::Mark(MarkKind::Rally, None),
+                        self.tool == Tool::Place(MarkKind::Rally),
+                        true,
+                    ),
+                    (
+                        "HAB",
+                        Icon::Mark(MarkKind::Hab, None),
+                        self.tool == Tool::Place(MarkKind::Hab),
+                        true,
+                    ),
+                ],
+            ),
+            Picker::Friendly => {
+                let armed = self.tool == Tool::Place(MarkKind::Friendly);
+                (
+                    "Place friendly",
+                    FriendlyKind::ALL
+                        .iter()
+                        .map(|k| {
+                            (
+                                k.label(),
+                                Icon::Mark(MarkKind::Friendly, Some(*k)),
+                                armed && *k == self.friendly_kind,
+                                true,
+                            )
+                        })
+                        .collect(),
+                )
+            }
+        };
+        // map buttons sit on the right edge, so their list opens to the left; sidebar ones open right
+        let (pos, pivot) = match p {
+            Picker::MapStyle | Picker::Heat => {
+                (anchor.left_top() - Vec2::new(6.0, 0.0), Align2::RIGHT_TOP)
+            }
+            _ => (anchor.right_top() + Vec2::new(6.0, 0.0), Align2::LEFT_TOP),
+        };
+        let mut pick: Option<usize> = None;
+        let area = egui::Area::new(egui::Id::unique("live-picker"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .pivot(pivot)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_premultiplied(17, 17, 17, 245))
+                    .stroke(Stroke::new(1.0, Color32::from_white_alpha(28)))
+                    .corner_radius(3.0)
+                    .inner_margin(4.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                        ui.label(RichText::new(title).size(10.5).color(style::TEXT_DIM));
+                        for (i, (label, icon, cur, enabled)) in opts.iter().enumerate() {
+                            let sense = if *enabled {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            };
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(170.0, 26.0), sense);
+                            let pt = ui.painter();
+                            let fill = if *cur {
+                                style::ACCENT
+                            } else if *enabled && resp.hovered() {
+                                Color32::from_rgb(52, 52, 54)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            pt.rect_filled(rect, 3.0, fill);
+                            let col = if *enabled {
+                                style::TEXT
+                            } else {
+                                Color32::from_gray(90)
+                            };
+                            let ic = rect.left_center() + Vec2::new(13.0, 0.0);
+                            match icon {
+                                Icon::None => {}
+                                Icon::Glyph(g) => {
+                                    pt.text(
+                                        ic,
+                                        Align2::CENTER_CENTER,
+                                        *g,
+                                        egui::FontId::proportional(14.0),
+                                        col,
+                                    );
+                                }
+                                Icon::Mark(k, f) => {
+                                    style::draw_mark(pt, ic, *k, *f, 7.0, 1.0, false)
+                                }
+                            }
+                            let tx = if matches!(icon, Icon::None) {
+                                8.0
+                            } else {
+                                26.0
+                            };
+                            pt.text(
+                                rect.left_center() + Vec2::new(tx, 0.0),
+                                Align2::LEFT_CENTER,
+                                *label,
+                                egui::FontId::proportional(12.5),
+                                col,
+                            );
+                            pt.text(
+                                rect.right_center() - Vec2::new(6.0, 0.0),
+                                Align2::RIGHT_CENTER,
+                                (i + 1).to_string(),
+                                egui::FontId::monospace(11.0),
+                                style::TEXT_DIM,
+                            );
+                            let resp = if *enabled {
+                                resp
+                            } else {
+                                resp.on_hover_text("No heightmap for this map")
+                            };
+                            if resp.clicked() {
+                                pick = Some(i);
+                            }
+                        }
+                    });
+            })
+            .response;
+        if !ctx.egui_wants_keyboard_input() {
+            let keys = [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+                Key::Num9,
+            ];
+            ctx.input(|i| {
+                for (k, key) in keys.iter().enumerate() {
+                    if i.key_pressed(*key) && !i.modifiers.any() && opts.get(k).is_some_and(|o| o.3)
+                    {
+                        pick = Some(k);
+                    }
+                }
+            });
+        }
+        let outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|q| !area.rect.contains(q) && !anchor.contains(q))
+        });
+        if let Some(i) = pick {
+            match p {
+                Picker::MapStyle => {
+                    settings.show_elevation = i > 0;
+                    settings.elevation_topo = i == 2;
+                }
+                Picker::Heat => {
+                    settings.heat_mode = if i == 0 {
+                        HeatMode::Relative
+                    } else {
+                        HeatMode::Headcount
+                    }
+                }
+                Picker::RallyHab => {
+                    self.tool = Tool::Place(if i == 0 {
+                        MarkKind::Rally
+                    } else {
+                        MarkKind::Hab
+                    });
+                    self.poly.clear();
+                }
+                Picker::Friendly => {
+                    self.friendly_kind = FriendlyKind::ALL[i];
+                    self.tool = Tool::Place(MarkKind::Friendly);
+                    self.poly.clear();
+                }
+            }
+            self.picker = None;
+        } else if outside {
+            self.picker = None;
+        }
     }
 
     fn hud(&self, painter: &egui::Painter, rect: Rect, settings: &Settings, keymap: &Keymap) {
@@ -2839,6 +3096,17 @@ impl Live {
         } else if !self.follow {
             style::label(painter, Pos2::new(rect.center().x, rect.top() + 10.0), Align2::CENTER_TOP, &format!("PAST  {}", fmt_clock(self.view_t)), 16.0, style::ACCENT);
         }
+    }
+}
+
+/// SquadCalc's three map styles, in the order the map style list shows them.
+const MAP_STYLES: [&str; 3] = ["Base", "Terrain", "Topographic"];
+
+fn map_style(settings: &Settings) -> usize {
+    match (settings.show_elevation, settings.elevation_topo) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
     }
 }
 

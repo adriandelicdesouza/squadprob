@@ -31,8 +31,8 @@ the `v1.0.0` release, and squad.delicsouza.com now serves only the v2 data endpo
   dropping a `.json` onto the window.
 
 ## Keys (all rebindable in Settings)
-S seen · H sound · D death · R rally (again for HAB) · F FOB · V vehicle · C cleared · G friendly
-(again to switch type) · Esc select / cancel · 1–9 count of the selected mark · Del delete ·
+S seen · H sound · D death · R rally (again to pick rally or HAB) · F FOB · V vehicle · C cleared · G friendly
+(again to pick the kind) · Esc select / cancel · 1–9 count of the selected mark · Del delete ·
 Space play/pause · N now · ←/→ scrub 10 s · M likelihood/headcount · K grid · O outcomes ·
 Ctrl+Z / Ctrl+Y undo/redo · P plan (milestone 2) · L back to live.
 
