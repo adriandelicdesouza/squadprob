@@ -53,14 +53,24 @@ fn flat_range(v: f32, theta: f32) -> f32 {
 /// Vertical size of the impact ellipse (m) for a shell fired at elevation `elev` (rad): the range
 /// spread between the low and high edges of the dispersion cone.
 pub fn spread_vertical(v: f32, elev: f32) -> f32 {
-    let half = (MORTAR_MOA / 60.0).to_radians() / 2.0;
+    spread_vertical_moa(v, elev, MORTAR_MOA)
+}
+
+/// Vertical impact size for a given dispersion in MOA.
+pub fn spread_vertical_moa(v: f32, elev: f32, moa: f32) -> f32 {
+    let half = (moa / 60.0).to_radians() / 2.0;
     (flat_range(v, elev - half) - flat_range(v, elev + half)).abs()
 }
 
 /// Horizontal size of the impact ellipse (m): the dispersion angle times the trajectory length,
 /// L = (v²/g)·(sin θ + cos²θ·atanh(sin θ)), following the SquadCalc wiki's Deducing Spread page.
 pub fn spread_horizontal(v: f32, elev: f32) -> f32 {
-    let moa_rad = (MORTAR_MOA / 60.0).to_radians();
+    spread_horizontal_moa(v, elev, MORTAR_MOA)
+}
+
+/// Horizontal impact size for a given dispersion in MOA.
+pub fn spread_horizontal_moa(v: f32, elev: f32, moa: f32) -> f32 {
+    let moa_rad = (moa / 60.0).to_radians();
     let s = elev.sin();
     let len = (v * v / GRAVITY) * (s + elev.cos().powi(2) * s.atanh());
     moa_rad * len.abs()
@@ -104,18 +114,19 @@ pub struct Weapon {
     pub velocity: f32,
     pub gravity_scale: f32,
     pub min_distance: f32,
+    pub moa: f32,
     pub damage: Damage,
 }
 
 pub const WEAPONS: [Weapon; 8] = [
-    Weapon { name: "Mortar", velocity: 110.0, gravity_scale: 1.0, min_distance: 51.0, damage: Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 } },
-    Weapon { name: "Tech.Mortar", velocity: 110.0, gravity_scale: 1.0, min_distance: 51.0, damage: Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 } },
-    Weapon { name: "M1064 M121 (impact)", velocity: 142.0, gravity_scale: 1.0, min_distance: 340.0, damage: Damage { max: 400.0, start: 0.0, end: 40.0, falloff: 7.0 } },
-    Weapon { name: "Hell Cannon", velocity: 95.0, gravity_scale: 1.0, min_distance: 0.0, damage: Damage { max: 125.0, start: 1.0, end: 50.0, falloff: 1.0 } },
-    Weapon { name: "BM-21 Grad", velocity: 200.0, gravity_scale: 2.0, min_distance: 0.0, damage: Damage { max: 140.0, start: 1.0, end: 35.0, falloff: 1.0 } },
-    Weapon { name: "UB-32", velocity: 300.0, gravity_scale: 2.0, min_distance: 0.0, damage: Damage { max: 115.0, start: 5.0, end: 18.0, falloff: 1.0 } },
-    Weapon { name: "Mk19", velocity: 230.0, gravity_scale: 1.0, min_distance: 10.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 } },
-    Weapon { name: "BTR-4 AGS", velocity: 190.0, gravity_scale: 1.0, min_distance: 0.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 } },
+    Weapon { name: "Mortar", velocity: 110.0, gravity_scale: 1.0, min_distance: 51.0, moa: 50.0, damage: Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 } },
+    Weapon { name: "Tech.Mortar", velocity: 110.0, gravity_scale: 1.0, min_distance: 51.0, moa: 50.0, damage: Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 } },
+    Weapon { name: "M1064 M121 (impact)", velocity: 142.0, gravity_scale: 1.0, min_distance: 340.0, moa: 40.0, damage: Damage { max: 400.0, start: 0.0, end: 40.0, falloff: 7.0 } },
+    Weapon { name: "Hell Cannon", velocity: 95.0, gravity_scale: 1.0, min_distance: 0.0, moa: 100.0, damage: Damage { max: 125.0, start: 1.0, end: 50.0, falloff: 1.0 } },
+    Weapon { name: "BM-21 Grad", velocity: 200.0, gravity_scale: 2.0, min_distance: 0.0, moa: 200.0, damage: Damage { max: 140.0, start: 1.0, end: 35.0, falloff: 1.0 } },
+    Weapon { name: "UB-32", velocity: 300.0, gravity_scale: 2.0, min_distance: 0.0, moa: 300.0, damage: Damage { max: 115.0, start: 5.0, end: 18.0, falloff: 1.0 } },
+    Weapon { name: "Mk19", velocity: 230.0, gravity_scale: 1.0, min_distance: 10.0, moa: 50.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 } },
+    Weapon { name: "BTR-4 AGS", velocity: 190.0, gravity_scale: 1.0, min_distance: 0.0, moa: 15.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 } },
 ];
 
 /// Weapon by its name, falling back to the standard mortar.

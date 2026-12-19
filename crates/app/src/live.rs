@@ -170,6 +170,8 @@ pub struct Live {
     mortar_speed_cache: Vec<f32>,
     /// Gravity scale of the selected mortar weapon (1.0 for the standard mortar).
     mortar_gscale: f32,
+    /// Dispersion of the selected mortar weapon, MOA.
+    mortar_moa: f32,
     hover_world: Option<(f32, f32)>,
     last_frame: std::time::Instant,
     input_latency: Option<(std::time::Instant, f32)>,
@@ -233,6 +235,7 @@ impl Live {
             mortar_charge: 0,
             mortar_speed_cache: vec![110.0],
             mortar_gscale: 1.0,
+            mortar_moa: 50.0,
             hover_world: None,
             last_frame: std::time::Instant::now(),
             input_latency: None,
@@ -1137,7 +1140,9 @@ impl Live {
             settings.mortar_charges = vec![110.0];
         }
         self.mortar_speed_cache = settings.mortar_charges.clone();
-        self.mortar_gscale = squadprob_core::mortar::weapon(&settings.mortar_weapon).gravity_scale;
+        let wpn = squadprob_core::mortar::weapon(&settings.mortar_weapon);
+        self.mortar_gscale = wpn.gravity_scale;
+        self.mortar_moa = wpn.moa;
         if !self.mortar_open {
             return;
         }
@@ -1187,8 +1192,8 @@ impl Live {
                             Some(m) => {
                                 ui.label(RichText::new(format!("{m:.0} mil")).color(style::ACCENT));
                                 let rad = m / squadprob_core::mortar::MILS_PER_RAD;
-                                let deep = squadprob_core::mortar::spread_vertical(*v, rad);
-                                let wide = squadprob_core::mortar::spread_horizontal(*v, rad);
+                                let deep = squadprob_core::mortar::spread_vertical_moa(*v, rad, self.mortar_moa);
+                                let wide = squadprob_core::mortar::spread_horizontal_moa(*v, rad, self.mortar_moa);
                                 ui.label(format!("{deep:.0} × {wide:.0} m"));
                             }
                             None => {
@@ -1202,8 +1207,9 @@ impl Live {
             }
             // damage radii of the standard mortar (SquadCalc's values, editable later with the other weapons)
             {
-                let dm = squadprob_core::mortar::STANDARD_MORTAR_DAMAGE;
-                ui.label(RichText::new(format!("Standard mortar, ground: 100 hp to {:.1} m, 25 hp to {:.1} m", dm.distance_for(100.0), dm.distance_for(25.0))).size(11.0));
+                let wpn = squadprob_core::mortar::weapon(&settings.mortar_weapon);
+                let dm = wpn.damage;
+                ui.label(RichText::new(format!("{} on the ground: 100 hp to {:.1} m, 25 hp to {:.1} m", wpn.name, dm.distance_for(100.0), dm.distance_for(25.0))).size(11.0));
             }
             // impact grid: 5×5 cells around the target, sized by the spread for the chosen charge.
             // Each cell shows its range and bearing from the firing point, and the mils to hit it.
@@ -1212,7 +1218,7 @@ impl Live {
                 let d0 = (b.0 - a.0).hypot(b.1 - a.1);
                 if let Some(m0) = self.mils(v, d0, self.mortar_dh) {
                     let rad = m0 / squadprob_core::mortar::MILS_PER_RAD;
-                    let step = squadprob_core::mortar::spread_horizontal(v, rad).max(5.0);
+                    let step = squadprob_core::mortar::spread_horizontal_moa(v, rad, self.mortar_moa).max(5.0);
                     ui.separator();
                     ui.label(RichText::new(format!("Impact grid, cells {step:.0} m (charge {})", self.mortar_charge + 1)).size(11.0).strong());
                     egui::Grid::new("mortar-impact").num_columns(5).striped(true).show(ui, |ui| {
@@ -1290,7 +1296,7 @@ impl Live {
                     }
                 });
             });
-            ui.label(RichText::new("Speeds and gravity from SquadCalc's weapon data (credited). Spread uses the standard 50 MOA for all weapons for now.").size(10.5).color(style::TEXT_DIM));
+            ui.label(RichText::new("Speeds and gravity from SquadCalc's weapon data (credited). Spread uses each weapon's MOA.").size(10.5).color(style::TEXT_DIM));
             ui.label(RichText::new("Muzzle speed per charge (m/s)").size(11.0).strong());
             ui.label(RichText::new("The standard mortar fires at 110 m/s with no charges (SquadCalc weapons.js and wiki). A weapon picker for the other vanilla weapons is issue #54.").size(10.5).color(style::TEXT_DIM));
             for (i, v) in settings.mortar_charges.iter_mut().enumerate() {
@@ -1658,8 +1664,8 @@ impl Live {
             let d = (b.0 - a.0).hypot(b.1 - a.1);
             if let Some(m) = self.mils(v, d, self.mortar_dh) {
                 let rad = m / squadprob_core::mortar::MILS_PER_RAD;
-                let deep = squadprob_core::mortar::spread_vertical(v, rad) / 2.0;
-                let wide = squadprob_core::mortar::spread_horizontal(v, rad) / 2.0;
+                let deep = squadprob_core::mortar::spread_vertical_moa(v, rad, self.mortar_moa) / 2.0;
+                let wide = squadprob_core::mortar::spread_horizontal_moa(v, rad, self.mortar_moa) / 2.0;
                 if d > 1.0 {
                     let (ux, uy) = ((b.0 - a.0) / d, (b.1 - a.1) / d);
                     let (px, py) = (-uy, ux);
