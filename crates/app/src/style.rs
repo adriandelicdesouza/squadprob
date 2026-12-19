@@ -1,20 +1,25 @@
 //! Look and feel close to Squad's in-game map: dark translucent panels, red enemy markers, blue
 //! friendlies, the lettered grid with keypads, and a warm heat ramp.
+//!
+//! Palette follows SquadCalc (sh4rkman/SquadCalc, MIT): base #111, text #fff, accent firebrick
+//! (#b22222, its $mainColor), friendly #1960b1 and enemy #e63435 from its map styles, green #0fa10f
+//! for cleared. The UI font there is Montserrat and the logo font Oswald; this build uses egui's
+//! default font until those are bundled.
 
 use egui::{Align2, Color32, FontId, Pos2, Shape, Stroke, Vec2};
 use squadprob_core::session::{FlagState, FriendlyKind, MarkKind};
 
-pub const BG: Color32 = Color32::from_rgb(18, 21, 25);
-pub const PANEL: Color32 = Color32::from_rgba_premultiplied(22, 26, 31, 245);
-pub const PANEL_2: Color32 = Color32::from_rgb(32, 37, 44);
-pub const TEXT: Color32 = Color32::from_rgb(222, 226, 230);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(140, 148, 156);
-pub const ACCENT: Color32 = Color32::from_rgb(232, 176, 64);
-pub const ENEMY: Color32 = Color32::from_rgb(222, 52, 44);
+pub const BG: Color32 = Color32::from_rgb(17, 17, 17);
+pub const PANEL: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 235);
+pub const PANEL_2: Color32 = Color32::from_rgb(36, 36, 38);
+pub const TEXT: Color32 = Color32::from_rgb(255, 255, 255);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(197, 197, 197);
+pub const ACCENT: Color32 = Color32::from_rgb(178, 34, 34);
+pub const ENEMY: Color32 = Color32::from_rgb(230, 52, 53);
 pub const ENEMY_DARK: Color32 = Color32::from_rgb(110, 18, 16);
-pub const FRIEND: Color32 = Color32::from_rgb(64, 156, 255);
-pub const FRIEND_DARK: Color32 = Color32::from_rgb(16, 52, 96);
-pub const CLEARED: Color32 = Color32::from_rgb(90, 200, 120);
+pub const FRIEND: Color32 = Color32::from_rgb(25, 96, 177);
+pub const FRIEND_DARK: Color32 = Color32::from_rgb(17, 68, 126);
+pub const CLEARED: Color32 = Color32::from_rgb(15, 161, 15);
 pub const ACTIVE: Color32 = Color32::from_rgb(250, 214, 80);
 pub const NEUTRAL: Color32 = Color32::from_rgb(235, 235, 235);
 pub const FUTURE: Color32 = Color32::from_rgb(70, 54, 110);
