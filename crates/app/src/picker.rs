@@ -451,6 +451,15 @@ impl Picker {
                     self.units = [ld.default_unit(1).map(String::from), ld.default_unit(2).map(String::from)];
                 }
                 ui.add_space(8.0);
+                // matchup banner: Team 1 VS Team 2, with each side's faction
+                ui.horizontal(|ui| {
+                    let f1 = ld.team(1).faction.clone().unwrap_or_else(|| "Team 1".into());
+                    let f2 = ld.team(2).faction.clone().unwrap_or_else(|| "Team 2".into());
+                    ui.add_sized([ui.available_width() * 0.42, 26.0], egui::Label::new(RichText::new(f1).size(17.0).strong().color(style::FRIEND)));
+                    ui.label(RichText::new("VS").size(22.0).strong().color(style::ACCENT));
+                    ui.add_sized([ui.available_width(), 26.0], egui::Label::new(RichText::new(f2).size(17.0).strong().color(style::ENEMY)));
+                });
+                ui.add_space(6.0);
                 ui.columns(2, |cols| {
                     for (k, ui) in cols.iter_mut().enumerate() {
                         let team = (k + 1) as u8;
@@ -499,9 +508,16 @@ impl Picker {
                                 let cur_label = self.units[k].as_deref().map(|id| unit_label(&cat.units, id)).unwrap_or_else(|| "Pick a unit".into());
                                 searchable_combo(ui, ("unit", team), &mut self.units[k], &items, &mut self.unit_filter[k], &cur_label);
                                 if let Some(u) = self.units[k].as_ref().and_then(|u| cat.units.get(u)) {
-                                    let vs: Vec<String> = u.vehicles.iter().map(|v| format!("{}×{}", v.count, v.name)).collect();
-                                    if !vs.is_empty() {
-                                        ui.label(RichText::new(vs.join(", ")).size(11.0).color(style::TEXT_DIM));
+                                    // roster rows: count, vehicle, and its type; the vehicle picture is not in this build
+                                    if !u.vehicles.is_empty() {
+                                        egui::Grid::new(("roster", team)).num_columns(3).striped(true).show(ui, |ui| {
+                                            for v in &u.vehicles {
+                                                ui.label(RichText::new(format!("{}×", v.count)).size(11.0));
+                                                ui.label(RichText::new(&v.name).size(11.0));
+                                                ui.label(RichText::new(&v.raw_type).size(10.5).color(style::TEXT_DIM));
+                                                ui.end_row();
+                                            }
+                                        });
                                     }
                                 }
                             });
