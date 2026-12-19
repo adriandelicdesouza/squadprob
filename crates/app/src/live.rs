@@ -668,11 +668,23 @@ impl Live {
             ui.checkbox(&mut settings.show_grid, "Grid and keypads");
             ui.checkbox(&mut self.mortar_open, "Mortar calculator");
             ui.checkbox(&mut self.show_fob_field, "FOB probability from your FOB marks");
-            ui.add_enabled(self.data.elevation.is_some(), egui::Checkbox::new(&mut settings.show_elevation, "Elevation overlay (heightmap)"));
+            // Map style: Base (minimap only), Terrain (shaded heightmap), Topo (contour lines).
+            let mut style = if !settings.show_elevation { 0 } else if settings.elevation_topo { 2 } else { 1 };
+            let has_heights = self.data.elevation.is_some();
+            ui.add_enabled_ui(has_heights, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Map style");
+                    ui.selectable_value(&mut style, 0, "Base");
+                    ui.selectable_value(&mut style, 1, "Terrain");
+                    ui.selectable_value(&mut style, 2, "Topo");
+                });
+            });
+            if !has_heights { style = 0; }
+            settings.show_elevation = style != 0;
+            settings.elevation_topo = style == 2;
             ui.add(egui::Slider::new(&mut settings.rally_life_s, 300.0..=3600.0).step_by(60.0).text("Rally lifetime (s)"));
-            ui.add_enabled_ui(self.data.elevation.is_some() && settings.show_elevation, |ui| {
-                ui.checkbox(&mut settings.elevation_topo, "Topo contour lines instead of colour");
-                ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Elevation opacity"));
+            ui.add_enabled_ui(settings.show_elevation, |ui| {
+                ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Terrain opacity"));
             });
             ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
             ui.label(RichText::new(format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell,
