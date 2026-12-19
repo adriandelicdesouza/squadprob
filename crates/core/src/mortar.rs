@@ -12,11 +12,16 @@ pub const MILS_PER_RAD: f32 = 6400.0 / (2.0 * PI);
 /// Elevation in mils for a shell leaving at `v` m/s to land `d` metres away on a target `dh`
 /// metres higher (negative: lower). High-angle (mortar) solution. None when out of reach.
 pub fn elevation_mils(v: f32, d: f32, dh: f32) -> Option<f32> {
-    if v <= 0.0 || d <= 0.0 {
+    elevation_mils_g(v, d, dh, 1.0)
+}
+
+/// As `elevation_mils`, with gravity scaled by `gscale` (SquadCalc's per-weapon gravityScale).
+pub fn elevation_mils_g(v: f32, d: f32, dh: f32, gscale: f32) -> Option<f32> {
+    if v <= 0.0 || d <= 0.0 || gscale <= 0.0 {
         return None;
     }
     // y(d) = d·u − g·d²·(1+u²)/(2v²) with u = tan θ, rearranged as a quadratic in u: A·u² − d·u + C = 0
-    let a = GRAVITY * d * d / (2.0 * v * v);
+    let a = GRAVITY * gscale * d * d / (2.0 * v * v);
     let c = dh + a;
     let disc = d * d - 4.0 * a * c;
     if disc < 0.0 {
@@ -91,6 +96,33 @@ pub fn ground_radius(r: f32, h: f32) -> Option<f32> {
     if q < 0.0 { None } else { Some(q.sqrt()) }
 }
 
+/// SquadCalc's vanilla weapon data (src/data/weapons.js, base game): velocity m/s, gravity scale,
+/// and damage at the centre (max, start m, end m, falloff). Credited to sh4rkman/SquadCalc.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Weapon {
+    pub name: &'static str,
+    pub velocity: f32,
+    pub gravity_scale: f32,
+    pub min_distance: f32,
+    pub damage: Damage,
+}
+
+pub const WEAPONS: [Weapon; 8] = [
+    Weapon { name: "Mortar", velocity: 110.0, gravity_scale: 1.0, min_distance: 51.0, damage: Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 } },
+    Weapon { name: "Tech.Mortar", velocity: 110.0, gravity_scale: 1.0, min_distance: 51.0, damage: Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 } },
+    Weapon { name: "M1064 M121 (impact)", velocity: 142.0, gravity_scale: 1.0, min_distance: 340.0, damage: Damage { max: 400.0, start: 0.0, end: 40.0, falloff: 7.0 } },
+    Weapon { name: "Hell Cannon", velocity: 95.0, gravity_scale: 1.0, min_distance: 0.0, damage: Damage { max: 125.0, start: 1.0, end: 50.0, falloff: 1.0 } },
+    Weapon { name: "BM-21 Grad", velocity: 200.0, gravity_scale: 2.0, min_distance: 0.0, damage: Damage { max: 140.0, start: 1.0, end: 35.0, falloff: 1.0 } },
+    Weapon { name: "UB-32", velocity: 300.0, gravity_scale: 2.0, min_distance: 0.0, damage: Damage { max: 115.0, start: 5.0, end: 18.0, falloff: 1.0 } },
+    Weapon { name: "Mk19", velocity: 230.0, gravity_scale: 1.0, min_distance: 10.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 } },
+    Weapon { name: "BTR-4 AGS", velocity: 190.0, gravity_scale: 1.0, min_distance: 0.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 } },
+];
+
+/// Weapon by its name, falling back to the standard mortar.
+pub fn weapon(name: &str) -> Weapon {
+    WEAPONS.iter().copied().find(|w| w.name == name).unwrap_or(WEAPONS[0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +179,16 @@ mod tests {
         // M121 airburst: 10 m kill radius at 10 m height gives about 5.72 m on the ground
         assert!((ground_radius(10.0, 10.0).unwrap() - 5.72).abs() < 0.05);
         assert!(ground_radius(5.0, 10.0).is_none());
+    }
+
+    #[test]
+    fn weapon_table_and_gravity_scale() {
+        assert_eq!(weapon("Mortar").velocity, 110.0);
+        assert_eq!(weapon("nope").name, "Mortar");
+        // a gravity scale of 2 lowers the solution for the same target
+        let a = elevation_mils_g(200.0, 800.0, 0.0, 1.0).unwrap();
+        let b = elevation_mils_g(200.0, 800.0, 0.0, 2.0).unwrap();
+        assert!((b - a).abs() > 1.0);
+        assert!((elevation_mils(110.0, 632.0, 0.0).unwrap() - elevation_mils_g(110.0, 632.0, 0.0, 1.0).unwrap()).abs() < 1e-3);
     }
 }
