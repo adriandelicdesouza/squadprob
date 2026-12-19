@@ -61,6 +61,49 @@ enum ROp {
     Flag { slot: usize, point: usize, state: FlagState },
     Place { kind: MarkKind, x: f32, y: f32, count: Option<u32>, heading: Option<f32>, radius: Option<f32>, friendly: Option<FriendlyKind>, veh: Option<(String, String)> },
     Mark { id: MarkId, op: MOp },
+    /// Log a lost vehicle (#33), picked from that team's roster.
+    Loss(VehicleLoss),
+    /// A vehicle mark was destroyed: end it and log the loss from the enemy roster.
+    LoseMark(MarkId),
+}
+
+/// Rosters this long are split by vehicle class so the ring stays readable.
+const LOSS_RING_FLAT_MAX: usize = 9;
+
+/// One vehicle per name, sorted by class then name.
+fn roster_list(vehicles: impl IntoIterator<Item = Vehicle>) -> Vec<Vehicle> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<Vehicle> = vehicles.into_iter().filter(|v| seen.insert(v.name.clone())).collect();
+    out.sort_by(|a, b| a.veh_type.cmp(&b.veh_type).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// Radial ring of a team's roster; picking a vehicle logs it lost at `t`. Long rosters drill
+/// in by class (MBT, IFV, ...) first.
+fn loss_ring(title: &str, team: u8, roster: &[Vehicle], t: f32, color: Color32) -> Ring<ROp> {
+    let leaf = |v: &Vehicle| {
+        let loss = VehicleLoss::from_roster(team, v, t);
+        let respawn = if loss.respawn_min > 0.0 { format!("respawn {:.0} min", loss.respawn_min) } else { "no respawn".into() };
+        Node::leaf(v.name.clone(), color, ROp::Loss(loss.clone())).titled(format!("{} · −{:.0} tickets · {respawn}", v.name, loss.tickets))
+    };
+    if roster.len() <= LOSS_RING_FLAT_MAX {
+        return Ring::new(title, roster.iter().map(leaf).collect());
+    }
+    let mut classes: Vec<String> = roster.iter().map(|v| v.veh_type.clone()).collect();
+    classes.dedup();
+    let items = classes
+        .iter()
+        .map(|c| {
+            let kids: Vec<Node<ROp>> = roster.iter().filter(|v| &v.veh_type == c).map(leaf).collect();
+            let label = if c.is_empty() { "Other".to_string() } else { c.clone() };
+            if kids.len() == 1 {
+                kids.into_iter().next().unwrap()
+            } else {
+                Node::sub(label.clone(), color, Ring::new(format!("{title}: {label}"), kids))
+            }
+        })
+        .collect();
+    Ring::new(title, items)
 }
 
 #[derive(Debug, Clone)]
@@ -1950,12 +1993,33 @@ impl Live {
             }
         });
         let key = ui.scope_id().with("loss-draft");
-        let mut draft: (u8, String, f32, f32) = ui.data_mut(|d| d.get_temp(key)).unwrap_or((2, String::new(), 5.0, 10.0));
+        let mut draft: (u8, String, f32, f32) = ui.data_mut(|d| d.get_temp(key)).unwrap_or((self.session.enemy_team(), String::new(), DEFAULT_LOSS_TICKETS, 10.0));
+        let (mine, enemy) = (self.session.my_team, self.session.enemy_team());
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut draft.0, 2, "Enemy");
-            ui.selectable_value(&mut draft.0, 1, "Ours");
+            let before = draft.0;
+            ui.selectable_value(&mut draft.0, enemy, "Enemy");
+            ui.selectable_value(&mut draft.0, mine, "Ours");
+            if draft.0 != before {
+                draft.1.clear();
+            }
         });
-        ui.add(egui::TextEdit::singleline(&mut draft.1).hint_text("vehicle, e.g. T-90A").desired_width(f32::INFINITY));
+        // pick from that team's roster (fills tickets and respawn); type a name only when it is missing
+        let roster = self.team_roster(draft.0);
+        if !roster.is_empty() {
+            let shown = if draft.1.is_empty() { "Pick the vehicle…".to_string() } else { draft.1.clone() };
+            egui::ComboBox::from_id_salt("loss-pick").width(ui.available_width().min(260.0)).selected_text(shown).show_ui(ui, |ui| {
+                for v in &roster {
+                    let loss = VehicleLoss::from_roster(draft.0, v, now);
+                    let txt = format!("{} ({}) · −{:.0} · {:.0} min", v.name, v.veh_type, loss.tickets, loss.respawn_min);
+                    if ui.selectable_label(draft.1 == v.name, txt).clicked() {
+                        draft.1 = loss.vehicle;
+                        draft.2 = loss.tickets;
+                        draft.3 = loss.respawn_min;
+                    }
+                }
+            });
+        }
+        ui.add(egui::TextEdit::singleline(&mut draft.1).hint_text(if roster.is_empty() { "vehicle, e.g. T-90A" } else { "or type another" }).desired_width(f32::INFINITY));
         ui.horizontal(|ui| {
             ui.label(RichText::new("tickets").size(11.0));
             ui.add(egui::DragValue::new(&mut draft.2).range(0.0..=100.0).speed(0.5));
@@ -2331,6 +2395,15 @@ impl Live {
         }
     }
 
+    /// The team's vehicles for the loss picker, one per name.
+    fn team_roster(&self, team: u8) -> Vec<Vehicle> {
+        if team == self.session.my_team {
+            roster_list(self.my_vehicles.iter().cloned())
+        } else {
+            roster_list(self.enemy_vehicles.values().cloned())
+        }
+    }
+
     fn flag_menu(&self, slot: usize, point: usize) -> Ring<ROp> {
         let items = FlagState::CYCLE.iter().map(|st| Node::leaf(st.label(), style::flag_color(*st), ROp::Flag { slot, point, state: *st })).collect();
         Ring::new(self.data.layer.slots[slot].points[point].name.clone(), items)
@@ -2390,6 +2463,19 @@ impl Live {
             ),
         ));
         items.push(Node::leaf("Cleared", style::mark_color(MarkKind::Cleared), place(MarkKind::Cleared, None, None, None, None)).titled("We checked here: nobody"));
+        // Vehicle lost (#33): whose, then which one from that team's roster
+        let lost_c = style::ENEMY;
+        let t = self.stamp_t();
+        let (mine, enemy) = (self.session.my_team, self.session.enemy_team());
+        let side = |label: &str, team: u8, c: Color32| {
+            let roster = self.team_roster(team);
+            (!roster.is_empty()).then(|| Node::sub(label, c, loss_ring(&format!("{label} vehicle lost"), team, &roster, t, c)))
+        };
+        let sides: Vec<Node<ROp>> = [side("Enemy", enemy, lost_c), side("Ours", mine, style::FRIEND)].into_iter().flatten().collect();
+        // no roster for either unit: log by hand in the Vehicle losses panel instead
+        if !sides.is_empty() {
+            items.push(Node::sub("Lost", lost_c, Ring::new("Vehicle lost", sides)).titled("Vehicle lost: tickets and respawn timer"));
+        }
         let fr = style::FRIEND;
         let mut ours: Vec<Node<ROp>> = vec![{
             let squad_counts: [u32; 8] = [1, 2, 3, 4, 5, 6, 8, 9];
@@ -2459,6 +2545,9 @@ impl Live {
                     // a rally is burned (its enemies' spawn is gone), not destroyed
                     let end_label = if m.kind == MarkKind::Rally { "Burned" } else { "Destroyed" };
                     items.push(Node::leaf(end_label, red, mk(MOp::SetEnd(true))));
+                    if m.kind == MarkKind::Vehicle && m.vehicle.as_ref().is_some_and(|r| self.enemy_vehicles.contains_key(r)) {
+                        items.push(Node::leaf("Lost", red, ROp::LoseMark(id)).titled("Destroyed: log the vehicle lost (tickets, respawn)"));
+                    }
                 } else {
                     items.push(Node::leaf("Restore", grey, mk(MOp::SetEnd(false))));
                 }
@@ -2483,6 +2572,18 @@ impl Live {
                 self.place_spec(kind, x, y, count, heading, speed, radius, friendly, veh);
             }
             ROp::Mark { id, op } => self.apply_mop(id, op),
+            ROp::Loss(loss) => self.edit(|st, _| st.losses.push(loss)),
+            ROp::LoseMark(id) => {
+                let t = self.stamp_t();
+                let enemy = self.session.enemy_team();
+                let Some(v) = self.session.mark(id).and_then(|m| m.vehicle.as_ref()).and_then(|r| self.enemy_vehicles.get(r)).cloned() else { return };
+                self.edit(|st, _| {
+                    if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
+                        m.end = Some(t.max(m.t));
+                        st.losses.push(VehicleLoss::from_roster(enemy, &v, t.max(m.t)));
+                    }
+                });
+            }
         }
     }
 
@@ -2613,4 +2714,35 @@ fn vehicle_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, 
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn veh(name: &str, class: &str, tickets: f32, respawn: f32) -> Vehicle {
+        serde_json::from_value(serde_json::json!({"type": name, "rawType": format!("BP_{name}"), "vehType": class, "tickets": tickets, "respawn": respawn})).unwrap()
+    }
+
+    #[test]
+    fn short_roster_is_one_ring_of_losses() {
+        let roster = roster_list([veh("M1A2", "MBT", 15.0, 15.0), veh("M2A3", "IFV", 10.0, 10.0), veh("M1A2", "MBT", 15.0, 15.0)]);
+        assert_eq!(roster.len(), 2);
+        let ring = loss_ring("Enemy vehicle lost", 2, &roster, 60.0, Color32::RED);
+        assert_eq!(ring.items.len(), 2);
+        let Some(ROp::Loss(l)) = ring.items.iter().find(|n| n.label == "M1A2").and_then(|n| n.act.clone()) else { panic!("leaf") };
+        assert_eq!((l.team, l.tickets, l.respawn_min, l.t), (2, 15.0, 15.0, 60.0));
+    }
+
+    #[test]
+    fn long_roster_drills_in_by_class() {
+        let mut v: Vec<Vehicle> = (0..8).map(|i| veh(&format!("Truck {i}"), "TRAN", 3.0, 3.0)).collect();
+        v.push(veh("T-90A", "MBT", 15.0, 15.0));
+        v.push(veh("BMP-2", "IFV", 10.0, 10.0));
+        let roster = roster_list(v);
+        let ring = loss_ring("Enemy vehicle lost", 2, &roster, 0.0, Color32::RED);
+        let labels: Vec<&str> = ring.items.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels, ["BMP-2", "T-90A", "TRAN"]);
+        assert_eq!(ring.items[2].kids.as_ref().map(|k| k.items.len()), Some(8));
+    }
 }
