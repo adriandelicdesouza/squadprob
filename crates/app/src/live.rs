@@ -1558,7 +1558,9 @@ impl Live {
             self.hover_world = None;
         }
         // pan with right or middle drag (and left drag on empty map in select mode)
-        if resp.dragged_by(PointerButton::Secondary) || resp.dragged_by(PointerButton::Middle) || matches!(self.drag, Drag::Pan) && resp.dragged_by(PointerButton::Primary) {
+        // a left drag only pans in Select mode: with a placing tool it sets the speed and heading vector (#61)
+        let left_pan = self.tool == Tool::Select && matches!(self.drag, Drag::Pan) && resp.dragged_by(PointerButton::Primary);
+        if resp.dragged_by(PointerButton::Secondary) || resp.dragged_by(PointerButton::Middle) || left_pan {
             let d = resp.drag_delta() / self.view.zoom;
             self.view.center.0 -= d.x;
             self.view.center.1 -= d.y;
