@@ -2,6 +2,7 @@
 //! cache that keeps scrubbing smooth. No UI, no I/O beyond parsing.
 
 pub mod data;
+pub mod factions;
 pub mod field;
 pub mod flags;
 pub mod frames;
