@@ -267,6 +267,16 @@ impl Live {
                 }
             }
         }
+        // no-deploy zones (#30, #123), same colour as the 2D map
+        if self.no_deploy_on {
+            for z in &layer.no_deploy_zones {
+                for ring in z.shapes.iter().flat_map(|s| s.outlines()) {
+                    for run in Self::draped(v3, &ring, true, 2.0) {
+                        painter.add(Shape::line(run, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 200, 40, 170))));
+                    }
+                }
+            }
+        }
         let flags = self.session.state.flags_at(self.view_t);
         let sit = squadprob_core::flags::situation(layer, &flags, self.session.my_team, 1.0, 0.4);
         for (slot_ix, slot) in layer.slots.iter().enumerate() {
