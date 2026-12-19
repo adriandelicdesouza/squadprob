@@ -558,6 +558,11 @@ impl Live {
                     }
                 }
                 Action::Grid => settings.show_grid = !settings.show_grid,
+                Action::View3d => {
+                    if self.gpu.is_some() {
+                        self.show_3d = !self.show_3d;
+                    }
+                }
                 Action::StepBack => {
                     self.view_t = (self.view_t - STEP).max(0.0);
                     self.follow = false;

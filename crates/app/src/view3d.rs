@@ -15,6 +15,8 @@ use wgpu::util::DeviceExt;
 /// Mesh vertices per side at most: the heightmap is resampled to this.
 const MESH_MAX: usize = 512;
 const SAMPLES: u32 = 4;
+/// Depth of the walls under the map edges (m below the lowest point).
+const SKIRT_M: f32 = 40.0;
 const COLOR_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -133,6 +135,24 @@ impl Ground {
                 idx.extend_from_slice(&[a, c, b, b, c, d]);
             }
         }
+        // skirts: walls down from each edge, so the map reads as a solid block from low angles
+        let bottom = -SKIRT_M;
+        let mut wall = |edge: Vec<usize>, v: &mut Vec<Vertex>, idx: &mut Vec<u32>| {
+            let start = v.len() as u32;
+            for &k in &edge {
+                let p = v[k].pos;
+                v.push(Vertex { pos: [p[0], bottom, p[2]], grad: [0.0, 0.0] });
+            }
+            for s in 0..edge.len() - 1 {
+                let (a, b) = (edge[s] as u32, edge[s + 1] as u32);
+                let (c, d) = (start + s as u32, start + s as u32 + 1);
+                idx.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        };
+        wall((0..n).collect(), &mut v, &mut idx);
+        wall((0..n).map(|i| (m - 1) * n + i).collect(), &mut v, &mut idx);
+        wall((0..m).map(|j| j * n).collect(), &mut v, &mut idx);
+        wall((0..m).map(|j| j * n + n - 1).collect(), &mut v, &mut idx);
         (v, idx)
     }
 }

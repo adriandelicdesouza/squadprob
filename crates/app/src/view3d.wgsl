@@ -69,6 +69,10 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         col = col * 0.4;
     }
+    // skirt walls under the map edges: dark earth
+    if (i.world.y < -0.5) {
+        col = mix(vec3<f32>(0.10, 0.09, 0.07), col * 0.5, clamp(1.0 + i.world.y / 40.0, 0.0, 1.0));
+    }
     let d = distance(i.world, u.cam.xyz);
     let f = 1.0 - exp(-d * u.fog.a);
     col = mix(col, u.fog.rgb, clamp(f, 0.0, 0.85));

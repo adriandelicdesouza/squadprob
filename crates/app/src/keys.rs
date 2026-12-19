@@ -27,10 +27,11 @@ pub enum Action {
     StepBack,
     StepForward,
     LogOutcome,
+    View3d,
 }
 
 impl Action {
-    pub const ALL: [Action; 21] = [
+    pub const ALL: [Action; 22] = [
         Action::Seen,
         Action::Sound,
         Action::Death,
@@ -52,6 +53,7 @@ impl Action {
         Action::StepBack,
         Action::StepForward,
         Action::LogOutcome,
+        Action::View3d,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -76,6 +78,7 @@ impl Action {
             Action::StepBack => "Scrub back 10 s",
             Action::StepForward => "Scrub forward 10 s",
             Action::LogOutcome => "Log an outcome",
+            Action::View3d => "Map: 2D / 3D",
         }
     }
 }
@@ -152,6 +155,7 @@ impl Default for Keymap {
             (StepBack, Chord::new(Key::ArrowLeft)),
             (StepForward, Chord::new(Key::ArrowRight)),
             (LogOutcome, Chord::new(Key::O)),
+            (View3d, Chord::new(Key::T)),
         ] {
             b.insert(a, c);
         }
@@ -179,6 +183,14 @@ impl Keymap {
         });
         out
     }
+    /// Give actions added since this keymap was saved their default key, unless that key is taken.
+    pub fn fill_defaults(&mut self) {
+        for (a, c) in Keymap::default().binds {
+            if !self.binds.contains_key(&a) && !self.binds.values().any(|b| b.text() == c.text()) {
+                self.binds.insert(a, c);
+            }
+        }
+    }
     pub fn text(&self, a: Action) -> String {
         self.binds.get(&a).map(|c| c.text()).unwrap_or_default()
     }
@@ -200,5 +212,13 @@ mod tests {
         let back: Keymap = serde_json::from_str(&j).unwrap();
         assert_eq!(back, k);
         assert_eq!(k.text(Action::Undo), "Ctrl+Z");
+    }
+
+    #[test]
+    fn old_keymaps_get_new_actions() {
+        let mut k = Keymap::default();
+        k.binds.remove(&Action::View3d);
+        k.fill_defaults();
+        assert_eq!(k.text(Action::View3d), "T");
     }
 }
