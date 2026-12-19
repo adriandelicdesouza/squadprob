@@ -322,6 +322,14 @@ class SceneryTests(unittest.TestCase):
         self.sc.get("Narva", "props.json")
         self.assertEqual(len(self.calls), 1)
 
+    def test_ground_files(self):
+        self.body = b"RIFFxxxxWEBP"
+        f = self.sc.get("Narva", "basemap.webp")
+        self.sc.get("Narva", "landscape.png")
+        self.assertEqual([c[0] for c in self.calls], ["https://squadcalc.app/api/img/maps/narva/basemap.webp",
+                                                     "https://squadcalc.app/api/img/maps/narva/3d/landscape.png"])
+        self.assertFalse(f.with_name("basemap.webp.gz").exists())
+
     def test_weekly_recheck_and_stale(self):
         import os
         import time

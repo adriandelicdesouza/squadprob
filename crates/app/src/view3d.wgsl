@@ -50,7 +50,7 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
     let uv = vec2<f32>(i.world.x / u.map.x, i.world.z / u.map.y);
     var col = vec3<f32>(0.22, 0.26, 0.20);
     if (u.flags.x > 0.5) {
-        col = textureSample(base_tex, samp, uv).rgb;
+        col = textureSample(base_tex, samp, uv).rgb * u.fog.w;
     }
     if (u.flags.y > 0.5) {
         // premultiplied overlay

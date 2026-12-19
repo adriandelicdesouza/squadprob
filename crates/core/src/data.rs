@@ -68,6 +68,21 @@ pub struct VariantMeta {
     /// game's own frame, for data placed in absolute coordinates such as 3D scenery.
     #[serde(default)]
     pub world_corners: Option<[f32; 4]>,
+    /// SquadCalc's 3D terrain frame for this map (#116): its landscape.png and basemap.webp cover
+    /// `corner0` to `corner0 + size` in game metres.
+    #[serde(default)]
+    pub squadcalc3d: Option<Sc3dFrame>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sc3dFrame {
+    pub corner0: [f32; 2],
+    pub size: f32,
+    /// Metres per landscape.png height unit ((255 + r - b) * height_scale).
+    pub height_scale: f32,
+    #[serde(default)]
+    pub z_offset: f32,
 }
 
 fn default_fob_exclusion() -> f32 {
@@ -125,6 +140,34 @@ impl Shape {
         }
     }
 
+    /// The piece's centre in layer metres.
+    pub fn centre(&self) -> (f32, f32) {
+        match *self {
+            Shape::Circle { x, y, .. } | Shape::Box { x, y, .. } | Shape::Capsule { x, y, .. } => (x, y),
+        }
+    }
+
+    /// One closed outline in layer metres (a capsule is a single stadium), counter-clockwise on screen.
+    pub fn ring(&self) -> Vec<(f32, f32)> {
+        match *self {
+            Shape::Capsule { x, y, r, half, rot } => {
+                let (sn, cs) = rot.to_radians().sin_cos();
+                let k = 24;
+                let mut out = Vec::with_capacity(2 * k + 2);
+                // local frame: end caps centred on (0, +half) and (0, -half)
+                for (cy, a0) in [(half, 0.0f32), (-half, std::f32::consts::PI)] {
+                    for i in 0..=k {
+                        let a = a0 + i as f32 / k as f32 * std::f32::consts::PI;
+                        let (lx, ly) = (r * a.cos(), cy + r * a.sin());
+                        out.push((x + lx * cs - ly * sn, y + lx * sn + ly * cs));
+                    }
+                }
+                out
+            }
+            _ => self.outlines().into_iter().next().unwrap_or_default(),
+        }
+    }
+
     /// Closed outlines in layer metres. A capsule is its rectangle plus two end circles.
     pub fn outlines(&self) -> Vec<Vec<(f32, f32)>> {
         fn circle(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
@@ -156,6 +199,21 @@ impl Shape {
 #[cfg(test)]
 mod shape_tests {
     use super::*;
+
+    #[test]
+    fn capsule_ring_hugs_the_shape() {
+        let k = Shape::Capsule { x: 50.0, y: 50.0, r: 5.0, half: 20.0, rot: 30.0 };
+        let ring = k.ring();
+        assert!(ring.len() > 40);
+        for &(px, py) in &ring {
+            // on the edge: a hair inward is inside, a hair outward is not
+            let (dx, dy) = (px - 50.0, py - 50.0);
+            let l = dx.hypot(dy);
+            assert!(k.contains(px - dx / l * 0.05, py - dy / l * 0.05));
+            assert!(!k.contains(px + dx / l * 0.05, py + dy / l * 0.05));
+        }
+        assert_eq!(Shape::Circle { x: 0.0, y: 0.0, r: 3.0 }.ring().len(), 48);
+    }
 
     #[test]
     fn contains_matches_the_outlines() {

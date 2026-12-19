@@ -638,6 +638,7 @@ pub(crate) mod tests_support {
             heightmap: None,
             fob_exclusion: 400.0,
             world_corners: None,
+            squadcalc3d: None,
         };
         let mut cfg = Config::default();
         cfg.max_cells = 100;

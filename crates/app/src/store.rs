@@ -106,6 +106,8 @@ pub struct Settings {
     /// 3D view: draw buildings and trees (#102).
     pub show_buildings: bool,
     pub show_trees: bool,
+    /// 3D ground picture brightness (1 = as SquadCalc draws it; Manicouagan's picture is very dark).
+    pub ground_brightness: f32,
     /// Tooltip at the cursor with the data for the point under it (#106).
     pub show_coord_tip: bool,
     /// Muzzle speed (m/s) of each mortar charge, for the calculator.
@@ -140,6 +142,7 @@ impl Default for Settings {
             show_no_deploy: false,
             show_buildings: true,
             show_trees: true,
+            ground_brightness: 1.0,
             show_coord_tip: true,
             // placeholder speeds: replace with values checked against the game
             mortar_charges: vec![110.0],
