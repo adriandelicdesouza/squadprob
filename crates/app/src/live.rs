@@ -687,6 +687,13 @@ impl Live {
             settings.show_elevation = style != 0;
             settings.elevation_topo = style == 2;
             ui.checkbox(&mut settings.show_no_deploy, "No-deploy zones (some layers, until a phase)");
+            // match time limit (#33): Squad's layers don't carry one, so 120 min by default
+            let before = self.session.time_limit_min;
+            ui.add(egui::Slider::new(&mut self.session.time_limit_min, 30.0..=240.0).step_by(5.0).text("Match time limit (min)"));
+            if self.session.time_limit_min != before {
+                self.session.revision += 1;
+                self.session.updated = wall_ms();
+            }
             ui.add(egui::Slider::new(&mut settings.rally_life_s, 300.0..=3600.0).step_by(60.0).text("Rally lifetime (s)"));
             ui.add_enabled_ui(settings.show_elevation, |ui| {
                 ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Terrain opacity"));
