@@ -551,7 +551,8 @@ fn searchable_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debu
         let search = ui.add(egui::TextEdit::singleline(filter).hint_text("Type to search").desired_width(f32::INFINITY));
         search.request_focus();
         let q = filter.trim().to_lowercase();
-        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+        // a fixed-height list: without the minimum height the popup shrinks to the first rows (search collapse)
+        egui::ScrollArea::vertical().max_height(340.0).min_scrolled_height(340.0).auto_shrink([false, false]).show(ui, |ui| {
             for (uid, lbl) in items.iter().filter(|(_, l)| q.is_empty() || l.to_lowercase().contains(&q)) {
                 if ui.selectable_label(current.as_deref() == Some(uid.as_str()), lbl).clicked() {
                     *current = Some(uid.clone());
