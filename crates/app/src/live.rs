@@ -231,6 +231,9 @@ pub struct Live {
     /// Show the map in 3D.
     show_3d: bool,
     view3d: Option<crate::view3d::View3d>,
+    /// Buildings and trees for the 3D view (#102): loading, or why they are missing.
+    scenery_job: Option<crate::assets::Job<crate::scenery::Built>>,
+    scenery_note: Option<String>,
     /// Vertical exaggeration of the 3D terrain.
     exag3d: f32,
     /// The right button holds the 3D fly keys (WASD), so hotkeys are paused.
@@ -310,6 +313,8 @@ impl Live {
             gpu: None,
             show_3d: false,
             view3d: None,
+            scenery_job: None,
+            scenery_note: None,
             exag3d: 1.0,
             fly_held: false,
             heat_dims: (0, 0),
@@ -778,6 +783,13 @@ impl Live {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.show_3d, "3D view");
                     ui.add_enabled(self.show_3d, egui::Slider::new(&mut self.exag3d, 1.0..=3.0).text("Height ×"));
+                });
+                ui.horizontal(|ui| {
+                    ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_buildings, "Buildings"));
+                    ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_trees, "Trees"));
+                    if let Some(n) = &self.scenery_note {
+                        ui.label(RichText::new(n).small().color(style::TEXT_DIM));
+                    }
                 });
             });
             ui.checkbox(&mut settings.show_no_deploy, "No-deploy zones (some layers, until a phase)");

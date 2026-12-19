@@ -103,6 +103,9 @@ pub struct Settings {
     /// Draw the no-deploy zones (#30). Off by default: they may only apply until a phase starts.
     #[serde(default)]
     pub show_no_deploy: bool,
+    /// 3D view: draw buildings and trees (#102).
+    pub show_buildings: bool,
+    pub show_trees: bool,
     /// How long a rally point lasts if not burned first (s).
     pub rally_life_s: f32,
     /// Muzzle speed (m/s) of each mortar charge, for the calculator.
@@ -135,6 +138,8 @@ impl Default for Settings {
             elevation_topo: false,
             elevation_opacity: 0.6,
             show_no_deploy: false,
+            show_buildings: true,
+            show_trees: true,
             rally_life_s: 900.0,
             // placeholder speeds: replace with values checked against the game
             mortar_charges: vec![110.0],

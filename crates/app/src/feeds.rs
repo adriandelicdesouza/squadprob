@@ -258,6 +258,11 @@ impl Default for Intel {
 
 impl Intel {
     /// Start the background fetches for this match.
+    /// The server connection the feeds were started with.
+    pub fn remote(&self) -> Option<&Remote> {
+        self.remote.as_ref()
+    }
+
     pub fn start(&mut self, ctx: &egui::Context, remote: Remote, layer: &str, enemy_team: u8, exposure: Option<(Vec<u8>, usize)>, settings: &Settings) {
         self.layer = layer.to_string();
         self.addr_edit = settings.game_server.clone();

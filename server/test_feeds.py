@@ -289,6 +289,63 @@ class A2STests(unittest.TestCase):
             self.real_parse("192.168.1.2:27165")
 
 
+class SceneryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.calls = []
+        self.body = b'{"parts": []}'
+
+        def fetch(url, since):
+            self.calls.append((url, since))
+            if self.body is None:
+                return None, None
+            if isinstance(self.body, Exception):
+                raise self.body
+            return self.body, "application/json"
+        self.sc = feeds.Scenery(Path(self.tmp.name), feeds.RateLimiter(0.0, 1000), fetch=fetch)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_map_dirs(self):
+        self.assertEqual(feeds.scenery_dir("Narva"), "narva")
+        self.assertEqual(feeds.scenery_dir("Al_Basrah"), "albasrah")
+        self.assertEqual(feeds.scenery_dir("Narva_F"), "narva")
+        self.assertEqual(feeds.scenery_dir("OskilRiver"), "oskilriver")
+        self.assertIsNone(feeds.scenery_dir("Bespin"))
+
+    def test_fetch_once_then_cached(self):
+        f = self.sc.get("Narva", "props.json")
+        self.assertEqual(f.read_bytes(), self.body)
+        self.assertTrue(f.with_name("props.json.gz").is_file())
+        self.assertEqual(self.calls, [("https://squadcalc.app/api/img/maps/narva/3d/props.json", None)])
+        self.sc.get("Narva", "props.json")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_weekly_recheck_and_stale(self):
+        import os
+        import time
+        f = self.sc.get("Narva", "trees.json")
+        old = time.time() - 8 * 24 * 3600
+        os.utime(f, (old, old))
+        self.body = None  # 304 Not Modified
+        self.sc.get("Narva", "trees.json")
+        self.assertAlmostEqual(self.calls[-1][1], old, delta=1)
+        self.assertGreater(f.stat().st_mtime, old + 3600)
+        os.utime(f, (old, old))
+        self.body = feeds.FeedError("down")
+        self.assertEqual(self.sc.get("Narva", "trees.json"), f)  # stale beats nothing
+
+    def test_refused(self):
+        with self.assertRaises(feeds.FeedError):
+            self.sc.get("Narva", "../secret")
+        with self.assertRaises(feeds.FeedError):
+            self.sc.get("Bespin", "props.json")
+        self.body = b"<html>"
+        with self.assertRaises(feeds.FeedError):
+            self.sc.get("Narva", "props.json")
+
+
 class RouteTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -330,6 +387,19 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(body["variant_manifest"], {"version": 1})
         self.assertIsNone(body["layer_manifest"])
         self.assertIn("squadcalc", self.get("/api/v2/credits")[1])
+        self.assertEqual(self.get("/api/v2/scenery/Bespin/props.json")[0], 404)
+        self.assertEqual(self.get("/api/v2/scenery/Narva/hosts")[0], 404)
+
+    def test_scenery_gzip(self):
+        import gzip
+        from urllib.request import Request
+        server.Handler.feeds.scenery.fetch = lambda url, since: (b"\x01\x02" * 100, "application/octet-stream")
+        with urlopen(Request(self.base + "/api/v2/scenery/Narva/props.bin", headers={"Accept-Encoding": "gzip"})) as r:
+            self.assertEqual(r.headers["content-encoding"], "gzip")
+            self.assertEqual(gzip.decompress(r.read()), b"\x01\x02" * 100)
+        with urlopen(self.base + "/api/v2/scenery/Narva/props.bin") as r:
+            self.assertIsNone(r.headers["content-encoding"])
+            self.assertEqual(r.read(), b"\x01\x02" * 100)
 
     def test_history(self):
         root = server.Handler.data

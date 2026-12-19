@@ -110,3 +110,70 @@ fn fs_sky(i: SOut) -> @location(0) vec4<f32> {
     let top = vec3<f32>(0.20, 0.34, 0.55);
     return vec4<f32>(mix(u.fog.rgb, top, pow(t, 0.8)), 1.0);
 }
+
+// ---- scenery (#102): buildings and trees, flat shaded from screen-space derivatives
+
+struct SIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) anchor: f32,
+    @location(2) color: vec4<f32>,
+};
+
+struct IIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) r0: vec4<f32>,
+    @location(3) r1: vec4<f32>,
+    @location(4) r2: vec4<f32>,
+    @location(5) anchor: f32,
+    @location(6) tint: vec4<f32>,
+};
+
+struct OOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) color: vec3<f32>,
+};
+
+// the files' sRGB bytes to linear (the target is sRGB)
+fn lin(c: vec3<f32>) -> vec3<f32> {
+    return pow(c, vec3<f32>(2.2));
+}
+
+@vertex
+fn vs_solid(v: SIn) -> OOut {
+    var o: OOut;
+    // lift with the terrain's exaggeration, keep the object's own height
+    let w = vec3<f32>(v.pos.x, v.pos.y + v.anchor * (u.cam.w - 1.0), v.pos.z);
+    o.clip = u.view_proj * vec4<f32>(w, 1.0);
+    o.world = w;
+    o.color = lin(v.color.rgb);
+    return o;
+}
+
+@vertex
+fn vs_inst(v: IIn) -> OOut {
+    var o: OOut;
+    let p = vec4<f32>(v.pos, 1.0);
+    var w = vec3<f32>(dot(v.r0, p), dot(v.r1, p), dot(v.r2, p));
+    w.y = w.y + v.anchor * (u.cam.w - 1.0);
+    o.clip = u.view_proj * vec4<f32>(w, 1.0);
+    o.world = w;
+    o.color = lin(v.color.rgb * v.tint.rgb);
+    return o;
+}
+
+@fragment
+fn fs_obj(i: OOut) -> @location(0) vec4<f32> {
+    var n = normalize(cross(dpdx(i.world), dpdy(i.world)));
+    if (dot(n, u.cam.xyz - i.world) < 0.0) {
+        n = -n;
+    }
+    let diffuse = max(dot(n, normalize(u.sun.xyz)), 0.0);
+    let sky = 0.5 + 0.5 * n.y;
+    var col = i.color * (0.42 + 0.18 * sky + 0.6 * diffuse);
+    let d = distance(i.world, u.cam.xyz);
+    let f = 1.0 - exp(-d * u.fog.a);
+    col = mix(col, u.fog.rgb, clamp(f, 0.0, 0.85));
+    return vec4<f32>(col, 1.0);
+}

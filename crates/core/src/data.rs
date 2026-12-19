@@ -64,6 +64,10 @@ pub struct VariantMeta {
     pub heightmap: Option<HeightRef>,
     #[serde(default = "default_fob_exclusion")]
     pub fob_exclusion: f32,
+    /// The map's corners in game metres (min x, min y, max x, max y): where map (0, 0) sits in the
+    /// game's own frame, for data placed in absolute coordinates such as 3D scenery.
+    #[serde(default)]
+    pub world_corners: Option<[f32; 4]>,
 }
 
 fn default_fob_exclusion() -> f32 {
