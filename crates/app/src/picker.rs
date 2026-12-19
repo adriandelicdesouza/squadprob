@@ -38,6 +38,8 @@ pub struct Picker {
     units: [Option<String>; 2],
     /// Search text for each team's unit list.
     unit_filter: [String; 2],
+    /// "Which one am I?": a vehicle seen at main narrows the unit list to units that field it (#unit-picker).
+    vehicle_hint: [String; 2],
     /// Linked game server (ip:query port), kept in step with Settings by the app.
     pub server_addr: String,
     server_job: Option<Job<crate::feeds::ServerInfo>>,
@@ -74,6 +76,7 @@ impl Picker {
             my_team: 1,
             units: [None, None],
             unit_filter: [String::new(), String::new()],
+            vehicle_hint: [String::new(), String::new()],
             server_addr: String::new(),
             server_job: None,
             server_msg: None,
@@ -482,7 +485,21 @@ impl Picker {
                                 ui.label(RichText::new(ti.faction.clone().unwrap_or_default()).color(style::TEXT_DIM));
                                 // every unit in the catalogue, the layer's own default marked and listed first
                                 let default = ld.default_unit(team).map(String::from);
-                                let mut items: Vec<(String, String)> = cat.units.iter().map(|(id, u)| (id.clone(), u.label())).collect();
+                                // only the units this layer allows for the team (other layers' defaults are hidden), when the layer lists them
+                                let allowed = ld.allowed_units(team);
+                                let mut items: Vec<(String, String)> = cat
+                                    .units
+                                    .iter()
+                                    .filter(|(id, _)| allowed.is_empty() || allowed.iter().any(|a| a == *id) || default.as_deref() == Some(id.as_str()))
+                                    .map(|(id, u)| (id.clone(), u.label()))
+                                    .collect();
+                                // "which one am I?": keep units that field the vehicle the user sees at main
+                                let hint = self.vehicle_hint[k].trim().to_lowercase();
+                                if !hint.is_empty() {
+                                    items.retain(|(id, _)| {
+                                        cat.units.get(id).map(|u| u.vehicles.iter().any(|v| v.name.to_lowercase().contains(&hint))).unwrap_or(false)
+                                    });
+                                }
                                 // units that share a label get their id and vehicle list appended, so they can be told apart
                                 let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
                                 for (_, l) in &items {
@@ -507,6 +524,10 @@ impl Picker {
                                 }
                                 let cur_label = self.units[k].as_deref().map(|id| unit_label(&cat.units, id)).unwrap_or_else(|| "Pick a unit".into());
                                 searchable_combo(ui, ("unit", team), &mut self.units[k], &items, &mut self.unit_filter[k], &cur_label);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Which one am I? Vehicle at main:").size(11.0).color(style::TEXT_DIM));
+                                    ui.add(egui::TextEdit::singleline(&mut self.vehicle_hint[k]).desired_width(120.0).hint_text("e.g. LAV"));
+                                });
                                 if let Some(u) = self.units[k].as_ref().and_then(|u| cat.units.get(u)) {
                                     // roster rows: count, vehicle, and its type; the vehicle picture is not in this build
                                     if !u.vehicles.is_empty() {
