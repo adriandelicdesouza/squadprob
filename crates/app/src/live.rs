@@ -1972,7 +1972,9 @@ impl Live {
             let (va, vb) = (slot_view(sa, &flags), slot_view(sb, &flags));
             painter.line_segment([self.to_screen(rect, va.x, va.y), self.to_screen(rect, vb.x, vb.y)], Stroke::new(1.0, Color32::from_white_alpha(40)));
         }
+        let set_of = squadprob_core::flags::flag_sets(&layer);
         for slot in order {
+            let slot_ix = layer.slots.iter().position(|s| s.id == slot.id).unwrap_or(0);
             if let Some(t) = slot.team {
                 let p = self.to_screen(rect, slot.x, slot.y);
                 let c = if t == self.session.my_team { style::FRIEND } else { style::ENEMY };
@@ -2001,6 +2003,11 @@ impl Live {
                     let badge = Rect::from_center_size(p, Vec2::splat(18.0));
                     painter.rect_filled(badge, CornerRadius::same(3), Color32::from_black_alpha((200.0 * alpha) as u8));
                     painter.text(p, Align2::CENTER_CENTER, &tag, egui::FontId::proportional(12.0), col.gamma_multiply(alpha));
+                }
+                if pi == 0 && self.view.zoom > 0.2 {
+                    if let Some(Some(n)) = set_of.get(slot_ix) {
+                        style::label(painter, p + Vec2::new(0.0, -r - 2.0), Align2::CENTER_BOTTOM, &format!("Set {n}"), 11.0, style::ACCENT);
+                    }
                 }
                 let show_name = self.view.zoom > 0.35 || (sv.live == Some(pi) && st != FlagState::Neutral);
                 if show_name && !out {

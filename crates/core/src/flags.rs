@@ -249,6 +249,55 @@ pub fn snap(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> 
     out
 }
 
+/// Which set each capture point belongs to: a set is a group of capture points joined by the layer's
+/// edges (main bases excluded). Sets are numbered from 1 in the order of their lowest slot order.
+/// Main bases and slots with no edges get `None`.
+pub fn flag_sets(layer: &Layer) -> Vec<Option<usize>> {
+    let n = layer.slots.len();
+    let idx: BTreeMap<&str, usize> = layer.slots.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut Vec<usize>, x: usize) -> usize {
+        let mut x = x;
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut linked = vec![false; n];
+    for (a, b) in &layer.edges {
+        let (Some(&ia), Some(&ib)) = (idx.get(a.as_str()), idx.get(b.as_str())) else { continue };
+        if layer.slots[ia].team.is_some() || layer.slots[ib].team.is_some() {
+            continue;
+        }
+        linked[ia] = true;
+        linked[ib] = true;
+        let (ra, rb) = (find(&mut parent, ia), find(&mut parent, ib));
+        parent[ra] = rb;
+    }
+    // number the groups by their lowest order
+    let mut groups: BTreeMap<usize, i32> = BTreeMap::new();
+    for i in 0..n {
+        if linked[i] && layer.slots[i].team.is_none() {
+            let r = find(&mut parent, i);
+            let o = layer.slots[i].order;
+            groups.entry(r).and_modify(|m| *m = (*m).min(o)).or_insert(o);
+        }
+    }
+    let mut ranked: Vec<(i32, usize)> = groups.iter().map(|(&r, &o)| (o, r)).collect();
+    ranked.sort();
+    let num: BTreeMap<usize, usize> = ranked.iter().enumerate().map(|(k, &(_, r))| (r, k + 1)).collect();
+    (0..n)
+        .map(|i| {
+            if !linked[i] || layer.slots[i].team.is_some() {
+                None
+            } else {
+                num.get(&find(&mut parent, i)).copied()
+            }
+        })
+        .collect()
+}
+
 /// Flags on the lane that come before slot `slot` when counting from our main (in pick order):
 /// the ones that must also be ours if `slot` is ours. Empty when the slot is on no lane.
 pub fn chain_before(layer: &Layer, slot: usize, my_team: u8) -> Vec<usize> {
