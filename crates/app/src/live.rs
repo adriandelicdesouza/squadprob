@@ -199,8 +199,6 @@ pub struct Live {
     outcomes_open: bool,
     /// An outcome waiting for the map click that says where it happened.
     pending_outcome: Option<OutcomeKind>,
-    /// Seconds a rally point lasts if not burned (from settings).
-    rally_life: f32,
     mortar_open: bool,
     /// The next map click sets the firing point (true) or the target (false).
     mortar_pick: Option<bool>,
@@ -288,7 +286,6 @@ impl Live {
             dirty_save: None,
             outcomes_open: false,
             pending_outcome: None,
-            rally_life: squadprob_core::session::RALLY_LIFE_S,
             mortar_open: false,
             mortar_pick: None,
             mortar_missions: Vec::new(),
@@ -404,6 +401,11 @@ impl Live {
         self.now().max(60.0)
     }
 
+    /// Where the timeline ends: the forecast past now, but never past Squad's match limit (#108).
+    fn timeline_span(&self, future_span: f32) -> f32 {
+        (self.timeline_end() + future_span).min(MATCH_LIMIT_S.max(self.timeline_end()))
+    }
+
     fn place(&mut self, kind: MarkKind, x: f32, y: f32, heading: Option<(f32, f32)>, radius: Option<f32>) -> MarkId {
         self.place_spec(kind, x, y, None, heading.map(|h| h.0), heading.map(|h| h.1), radius, None, None)
     }
@@ -422,7 +424,6 @@ impl Live {
         veh: Option<(String, String)>,
     ) -> MarkId {
         let t = self.stamp_t();
-        let rally_life = self.rally_life;
         let fk = friendly.unwrap_or(self.friendly_kind);
         let n_friendly = self.session.state.marks.iter().filter(|m| m.kind == MarkKind::Friendly).count();
         let mut new_id = 0;
@@ -431,10 +432,6 @@ impl Live {
             *next += 1;
             new_id = id;
             let mut m = Mark::new(id, kind, x, y, t);
-            if kind == MarkKind::Rally {
-                // a rally expires on its own unless burned first
-                m.end = Some(t + rally_life);
-            }
             if let Some(hd) = heading {
                 m.heading = Some(hd);
                 m.speed = speed;
@@ -618,7 +615,6 @@ impl Live {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus, settings_ui: &mut dyn FnMut(&mut egui::Ui)) -> LiveEvent {
         self.no_deploy_on = settings.show_no_deploy;
-        self.rally_life = settings.rally_life_s;
         self.mortar_panel(ui.ctx(), settings);
         let ctx = ui.ctx().clone();
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.25);
@@ -637,7 +633,7 @@ impl Live {
                 self.playing = false;
             }
         }
-        let end = self.timeline_end() + settings.future_span;
+        let end = self.timeline_span(settings.future_span);
         self.view_t = self.view_t.clamp(0.0, end);
         self.cache.set_focus(self.view_t, now, end);
 
@@ -781,14 +777,6 @@ impl Live {
                 });
             });
             ui.checkbox(&mut settings.show_no_deploy, "No-deploy zones (some layers, until a phase)");
-            // match time limit (#33): Squad's layers don't carry one, so 120 min by default
-            let before = self.session.time_limit_min;
-            ui.add(egui::Slider::new(&mut self.session.time_limit_min, 30.0..=240.0).step_by(5.0).text("Match time limit (min)"));
-            if self.session.time_limit_min != before {
-                self.session.revision += 1;
-                self.session.updated = wall_ms();
-            }
-            ui.add(egui::Slider::new(&mut settings.rally_life_s, 300.0..=3600.0).step_by(60.0).text("Rally lifetime (s)"));
             ui.add_enabled_ui(settings.show_elevation, |ui| {
                 ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Terrain opacity"));
             });
@@ -1465,7 +1453,7 @@ impl Live {
 
     fn timeline(&mut self, ui: &mut egui::Ui, settings: &Settings) {
         let now = self.now();
-        let end = self.timeline_end() + settings.future_span;
+        let end = self.timeline_span(settings.future_span);
         ui.horizontal(|ui| {
             ui.label(RichText::new(fmt_clock(now)).size(26.0).monospace().strong().color(if self.session.clock.running() { style::TEXT } else { style::TEXT_DIM }));
             let running = self.session.clock.running();
@@ -2054,7 +2042,7 @@ impl Live {
     }
 
     /// Log a lost vehicle (#33): tickets come off that team's count and the vehicle respawns after
-    /// its timer. Starting tickets are the layer's; the match limit is in the View section.
+    /// its timer. Starting tickets are the layer's; the match limit is Squad's two hours (#108).
     fn losses_section(&mut self, ui: &mut egui::Ui) {
         let now = self.now();
         let l = &self.data.layer;
