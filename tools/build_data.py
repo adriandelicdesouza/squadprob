@@ -304,6 +304,15 @@ def team_info(t, tc=None):
     }
 
 
+def round_timer(L):
+    """Layer timer fields. No source (wiki pipeline or SquadCalc) carries a base match time limit, so
+    timeLimit stays null. Destruction layers add roundTimerIncrease seconds of round time per phase."""
+    do = (L.get("capturePoints") or {}).get("destructionObject") or {}
+    inc = do.get("roundTimerIncrease")
+    return {"timeLimit": None,
+            "roundTimerIncrease": int(inc) if isinstance(inc, (int, float)) and do.get("timerIncreasePerPhaseActive", True) else None}
+
+
 def norm_vehicle(x):
     return {
         "type": x.get("type"), "rawType": x.get("rawType"), "icon": x.get("icon"),
@@ -519,7 +528,7 @@ def main():
             lay = {"units": allowed, "defaultUnits": defaults, "rawName": L["rawName"], "name": L["Name"], "gamemode": L["gamemode"], "version": L.get("layerVersion"),
                    "variant": vid, "team1": team_info(L.get("team1"), (L.get("teamConfigs") or {}).get("team1")),
                    "team2": team_info(L.get("team2"), (L.get("teamConfigs") or {}).get("team2")),
-                   "slots": slots, "edges": edges, "lanes": lanes, "protectionZones": pzs, "noDeployZones": no_deploy_zones(L, x0, y0),
+                   "slots": slots, "edges": edges, "lanes": lanes, "protectionZones": pzs, "noDeployZones": no_deploy_zones(L, x0, y0), **round_timer(L),
                    "border": [[round(b["location_x"] / 100 - x0, 1), round(b["location_y"] / 100 - y0, 1)]
                               for b in (L.get("border") or []) if "location_x" in b]}
             (out / "layers" / f"{L['rawName']}.json").write_text(json.dumps(lay))

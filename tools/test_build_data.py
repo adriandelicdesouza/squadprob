@@ -56,6 +56,11 @@ class Zones(unittest.TestCase):
         self.assertEqual(z, [{"name": "BP_NoDeployZone_X_29", "shapes": [{"kind": "box", "x": 29.6, "y": 421.9, "hx": 265.8, "hy": 628.2, "rot": 0.0}]}])
         self.assertEqual(build_data.no_deploy_zones({}, 0, 0), [])
 
+    def test_round_timer(self):
+        L = {"capturePoints": {"destructionObject": {"roundTimerIncrease": 1980, "timerIncreasePerPhaseActive": True}}}
+        self.assertEqual(build_data.round_timer(L), {"timeLimit": None, "roundTimerIncrease": 1980})
+        self.assertEqual(build_data.round_timer({"capturePoints": {}}), {"timeLimit": None, "roundTimerIncrease": None})
+
 
 if __name__ == "__main__":
     unittest.main()

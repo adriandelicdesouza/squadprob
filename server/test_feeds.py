@@ -350,6 +350,29 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(max(range(256), key=lambda i: g[i]), 4 * 16 + 4)
         self.assertEqual(self.get("/api/v2/history?layer=Narva_RAAS_v1")[0], 400)
 
+    def test_impacts(self):
+        root = server.Handler.data
+        (root / "variants" / "narvamain").mkdir(parents=True, exist_ok=True)
+        (root / "variants" / "narvamain" / "meta.json").write_text('{"width": 2000, "height": 2000}')
+        md = server.Handler.store / "v2" / "matches"
+        md.mkdir(parents=True, exist_ok=True)
+        marks = [{"kind": "impact", "x": 500, "y": 600, "t": 90, "weapon": "Mortar"},
+                 {"kind": "weapon", "x": 900, "y": 900, "t": 60, "weapon": "Mortar", "count": 2},
+                 {"kind": "impact", "x": 700, "y": 700, "t": 95, "weapon": "Hell Cannon"},
+                 {"kind": "seen", "x": 1, "y": 1}]
+        (md / "c.json").write_text(json.dumps({"id": "c", "layer": "Narva_RAAS_v1", "my_team": 1, "marks": marks}))
+        (md / "d.json").write_text(json.dumps({"id": "d", "layer": "Other_Layer", "my_team": 1, "marks": marks}))
+        code, body = self.get("/api/v2/history/impacts?layer=Narva_RAAS_v1")
+        self.assertEqual(code, 200)
+        self.assertEqual((body["matches"], body["count"]), (1, 3))
+        self.assertEqual(body["records"][0], {"match": "c", "layer": "Narva_RAAS_v1", "variant": "narvamain", "kind": "impact",
+                                              "x": 500.0, "y": 600.0, "t": 90, "weapon": "Mortar", "count": 1, "my_team": 1})
+        code, body = self.get("/api/v2/history/impacts?layer=Narva_RAAS_v1&kind=impact&weapon=mortar&res=16")
+        self.assertEqual(body["count"], 1)
+        self.assertEqual(len(body["grid"]), 256)
+        self.assertEqual(self.get("/api/v2/history/impacts")[0], 400)
+        self.assertEqual(self.get("/api/v2/history/impacts?layer=Narva_RAAS_v1&kind=bogus")[0], 400)
+
 
 if __name__ == "__main__":
     unittest.main()
