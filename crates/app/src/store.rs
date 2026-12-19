@@ -131,7 +131,7 @@ impl Default for Settings {
             elevation_opacity: 0.6,
             rally_life_s: 900.0,
             // placeholder speeds: replace with values checked against the game
-            mortar_charges: vec![70.0, 110.0, 150.0, 190.0, 240.0],
+            mortar_charges: vec![110.0],
             future_span: 600.0,
             game_server: String::new(),
             server_headcount: true,

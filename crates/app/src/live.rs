@@ -226,7 +226,7 @@ impl Live {
             mortar_dh: 0.0,
             mortar_auto: true,
             mortar_charge: 0,
-            mortar_speed_cache: vec![70.0, 110.0, 150.0, 190.0, 240.0],
+            mortar_speed_cache: vec![110.0],
             hover_world: None,
             last_frame: std::time::Instant::now(),
             input_latency: None,
@@ -1103,6 +1103,10 @@ impl Live {
     /// Mortar calculator: firing point and target from the map, the height difference, and the
     /// elevation in mils for each charge.
     fn mortar_panel(&mut self, ctx: &egui::Context, settings: &mut Settings) {
+        // older settings files hold the placeholder charges; the standard mortar has one speed
+        if settings.mortar_charges == [70.0, 110.0, 150.0, 190.0, 240.0] {
+            settings.mortar_charges = vec![110.0];
+        }
         self.mortar_speed_cache = settings.mortar_charges.clone();
         if !self.mortar_open {
             return;
@@ -1243,7 +1247,7 @@ impl Live {
             }
             ui.separator();
             ui.label(RichText::new("Muzzle speed per charge (m/s)").size(11.0).strong());
-            ui.label(RichText::new("Placeholder speeds. Check them against the game before you fire on them.").size(10.5).color(style::TEXT_DIM));
+            ui.label(RichText::new("The standard mortar fires at 110 m/s with no charges (SquadCalc weapons.js and wiki). A weapon picker for the other vanilla weapons is issue #54.").size(10.5).color(style::TEXT_DIM));
             for (i, v) in settings.mortar_charges.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(format!("Charge {}", i + 1));
