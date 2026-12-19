@@ -662,6 +662,7 @@ pub(crate) mod tests_support {
             edges: vec![],
             lanes: vec![],
             protection_zones: vec![],
+            no_deploy_zones: vec![],
             border: vec![],
             units: Default::default(),
             default_units: Default::default(),

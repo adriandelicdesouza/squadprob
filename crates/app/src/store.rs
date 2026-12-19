@@ -100,6 +100,9 @@ pub struct Settings {
     pub elevation_topo: bool,
     /// Opacity of the elevation overlay, 0..1.
     pub elevation_opacity: f32,
+    /// Draw the no-deploy zones (#30). Off by default: they may only apply until a phase starts.
+    #[serde(default)]
+    pub show_no_deploy: bool,
     /// How long a rally point lasts if not burned first (s).
     pub rally_life_s: f32,
     /// Muzzle speed (m/s) of each mortar charge, for the calculator.
@@ -131,6 +134,7 @@ impl Default for Settings {
             show_elevation: false,
             elevation_topo: false,
             elevation_opacity: 0.6,
+            show_no_deploy: false,
             rally_life_s: 900.0,
             // placeholder speeds: replace with values checked against the game
             mortar_charges: vec![110.0],
