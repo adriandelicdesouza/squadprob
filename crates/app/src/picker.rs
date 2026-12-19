@@ -568,6 +568,9 @@ impl Picker {
 /// A dropdown with a type-to-search box above the list.
 fn searchable_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, current: &mut Option<String>, items: &[(String, String)], filter: &mut String, cur_label: &str) {
     egui::ComboBox::from_id_salt(id).width(ui.available_width()).selected_text(cur_label).show_ui(ui, |ui| {
+        // keep the popup at full height whatever the filter leaves (it collapsed when the list shrank, e.g. on backspace)
+        ui.set_min_height(380.0);
+        ui.set_min_width(ui.available_width().max(320.0));
         // the search box has focus as soon as the list opens, so typing filters straight away
         let search = ui.add(egui::TextEdit::singleline(filter).hint_text("Type to search").desired_width(f32::INFINITY));
         search.request_focus();
