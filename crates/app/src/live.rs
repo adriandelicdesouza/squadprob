@@ -1949,7 +1949,7 @@ impl Live {
                 ui.label(RichText::new(txt).size(11.0).color(style::TEXT_DIM));
             }
         });
-        let key = egui::Id::new("loss-draft");
+        let key = ui.scope_id().with("loss-draft");
         let mut draft: (u8, String, f32, f32) = ui.data_mut(|d| d.get_temp(key)).unwrap_or((2, String::new(), 5.0, 10.0));
         ui.horizontal(|ui| {
             ui.selectable_value(&mut draft.0, 2, "Enemy");
