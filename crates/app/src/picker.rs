@@ -261,6 +261,108 @@ impl Picker {
         self.step = Step::Teams;
     }
 
+    /// One team's faction tiles, setup cards and the "which one am I?" hint, under the matchup header.
+    fn team_setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cat: &Catalog, remote: &Arc<RwLock<Remote>>, ld: &Layer, k: usize) {
+        let team = (k + 1) as u8;
+        let default = ld.default_unit(team).map(String::from);
+        // only the units this layer allows for the team, plus the layer default
+        let allowed = ld.allowed_units(team);
+        let mut factions: Vec<(String, String)> = Vec::new();
+        for id in allowed.iter().map(|s| s.as_str()).chain(default.as_deref()) {
+            if let Some(u) = cat.units.get(id) {
+                let code = u.faction.clone().unwrap_or_else(|| "?".into());
+                if !factions.iter().any(|(c, _)| *c == code) {
+                    factions.push((code, u.faction_name.clone().unwrap_or_default()));
+                }
+            }
+        }
+        factions.sort();
+        if self.faction_pick[k].is_none() {
+            self.faction_pick[k] = self.units[k]
+                .as_ref()
+                .and_then(|id| cat.units.get(id))
+                .and_then(|u| u.faction.clone())
+                .or_else(|| factions.first().map(|(c, _)| c.clone()));
+        }
+        egui::Frame::new().fill(style::PANEL_2).corner_radius(2.0).inner_margin(10.0).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("FACTION").size(10.5).color(style::TEXT_DIM));
+            ui.horizontal_wrapped(|ui| {
+                for (code, name) in &factions {
+                    let on = self.faction_pick[k].as_deref() == Some(code.as_str());
+                    let flag = self.art_icon(ctx, remote, "flag", code);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(70.0, 52.0), Sense::click());
+                    let p = ui.painter();
+                    p.rect_filled(r, 2.0, if on { style::ACCENT } else if resp.hovered() { Color32::from_rgb(52, 52, 54) } else { Color32::from_rgb(24, 24, 24) });
+                    let fr = egui::Rect::from_center_size(r.center_top() + Vec2::new(0.0, 18.0), Vec2::new(42.0, 25.0));
+                    match flag {
+                        Some(id) => {
+                            p.image(id, fr, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        }
+                        None => {
+                            p.rect_filled(fr, 1.0, Color32::from_rgb(40, 40, 42));
+                        }
+                    }
+                    p.text(r.center_bottom() - Vec2::new(0.0, 8.0), egui::Align2::CENTER_CENTER, code, egui::FontId::proportional(11.0), style::TEXT);
+                    if resp.on_hover_text(name.as_str()).clicked() {
+                        self.faction_pick[k] = Some(code.clone());
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("SETUP").size(10.5).color(style::TEXT_DIM));
+                ui.add(egui::TextEdit::singleline(&mut self.unit_filter[k]).desired_width(120.0).hint_text("filter"));
+                ui.add(egui::TextEdit::singleline(&mut self.vehicle_hint[k]).desired_width(120.0).hint_text("vehicle at main"))
+                    .on_hover_text("Which one am I? Type a vehicle you see at main to keep only the setups that field it");
+            });
+            let query = self.unit_filter[k].trim().to_string();
+            let hint = self.vehicle_hint[k].trim().to_lowercase();
+            let pick_code = self.faction_pick[k].clone().unwrap_or_default();
+            let mut ids: Vec<&str> = allowed.iter().map(|s| s.as_str()).collect();
+            if let Some(d) = default.as_deref() {
+                if !ids.contains(&d) {
+                    ids.push(d);
+                }
+            }
+            egui::ScrollArea::vertical().id_salt(("setups", team)).max_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for id in ids {
+                    let Some(u) = cat.units.get(id) else { continue };
+                    if u.faction.clone().unwrap_or_else(|| "?".into()) != pick_code {
+                        continue;
+                    }
+                    if !query.is_empty() && !fuzzy_match(&query, &search_text(id, u)) {
+                        continue;
+                    }
+                    if !hint.is_empty() && !u.vehicles.iter().any(|v| v.name.to_lowercase().contains(&hint)) {
+                        continue;
+                    }
+                    let on = self.units[k].as_deref() == Some(id);
+                    let is_default = default.as_deref() == Some(id);
+                    let resp = egui::Frame::new()
+                        .corner_radius(2.0)
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .fill(if on { style::ACCENT } else { Color32::from_rgb(24, 24, 24) })
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let title = u.name.clone().unwrap_or_else(|| id.to_string());
+                            let kind = u.kind.clone().unwrap_or_default();
+                            let mark = if is_default { "  (layer default)" } else { "" };
+                            ui.label(RichText::new(format!("{title}{mark}")).size(12.0).strong());
+                            let n: u32 = u.vehicles.iter().map(|v| v.count).sum();
+                            ui.label(RichText::new(format!("{kind}  ·  {n} vehicles  ·  {id}")).size(10.0).color(if on { style::TEXT } else { style::TEXT_DIM }));
+                        })
+                        .response
+                        .interact(Sense::click());
+                    if resp.clicked() {
+                        self.units[k] = Some(id.to_string());
+                    }
+                }
+            });
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
@@ -531,188 +633,103 @@ impl Picker {
                 if self.units == [None, None] {
                     self.units = [ld.default_unit(1).map(String::from), ld.default_unit(2).map(String::from)];
                 }
-                ui.add_space(8.0);
-                // matchup banner: Team 1 VS Team 2, with each side's faction
-                ui.horizontal(|ui| {
-                    let f1 = ld.team(1).faction.clone().unwrap_or_else(|| "Team 1".into());
-                    let f2 = ld.team(2).faction.clone().unwrap_or_else(|| "Team 2".into());
-                    ui.add_sized([ui.available_width() * 0.42, 26.0], egui::Label::new(RichText::new(f1).size(17.0).strong().color(style::FRIEND)));
-                    ui.label(RichText::new("VS").size(22.0).strong().color(style::ACCENT));
-                    ui.add_sized([ui.available_width(), 26.0], egui::Label::new(RichText::new(f2).size(17.0).strong().color(style::ENEMY)));
-                });
-                ui.add_space(6.0);
-                ui.columns(2, |cols| {
-                    for (k, ui) in cols.iter_mut().enumerate() {
+                // The matchup screen, laid out like SquadCalc's factions view (github.com/sh4rkman/SquadCalc):
+                // a TEAM 1 VS TEAM 2 header with flags and a pill under each side, then each team's
+                // vehicle roster as mirrored rows (stats outside, name, count and icon towards the middle).
+                let mut start_clicked = false;
+                egui::ScrollArea::vertical().id_salt("teams-scroll").auto_shrink(false).show(ui, |ui| ui.vertical_centered(|ui| {
+                    ui.add_space(6.0);
+                    let width = ui.available_width().min(1180.0);
+                    let (band, _) = ui.allocate_exact_size(Vec2::new(width, 150.0), Sense::hover());
+                    team_band(ui.painter(), band);
+                    let halves = [
+                        egui::Rect::from_min_max(band.min, egui::pos2(band.center().x - 70.0, band.max.y)),
+                        egui::Rect::from_min_max(egui::pos2(band.center().x + 70.0, band.min.y), band.max),
+                    ];
+                    for k in 0..2 {
                         let team = (k + 1) as u8;
-                        let ti = ld.team(team);
                         let mine = self.my_team == team;
-                        egui::Frame::new()
-                            .fill(if mine { style::FRIEND_DARK } else { style::PANEL_2 })
-                            .corner_radius(6.0)
-                            .inner_margin(12.0)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(format!("Team {team}")).size(18.0).strong());
-                                    if let Some(t) = ti.tickets {
-                                        ui.label(RichText::new(format!("{t:.0} tickets")).color(style::TEXT_DIM));
+                        let unit = self.units[k].as_ref().and_then(|u| cat.units.get(u)).cloned();
+                        let code = self.faction_pick[k].clone().or_else(|| unit.as_ref().and_then(|u| u.faction.clone()));
+                        let flag = code.as_deref().and_then(|c| self.art_icon(&ctx, remote, "flag", c));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(halves[k].shrink(10.0)).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            ui.label(RichText::new(format!("TEAM {team}")).font(style::logo_font(30.0)).color(style::TEXT));
+                            ui.horizontal(|ui| {
+                                // centre the flag and the unit-type box under the title
+                                let w = 56.0 + 6.0 + 34.0;
+                                ui.add_space(((ui.available_width() - w) * 0.5).max(0.0));
+                                match flag {
+                                    Some(id) => {
+                                        ui.add(egui::Image::new(egui::load::SizedTexture::new(id, Vec2::new(56.0, 34.0))));
                                     }
-                                });
-                                if ui.radio(mine, "I'm on this team").clicked() {
-                                    self.my_team = team;
-                                }
-                                ui.label(RichText::new(ti.faction.clone().unwrap_or_default()).color(style::TEXT_DIM));
-                                // every unit in the catalogue, the layer's own default marked and listed first
-                                let default = ld.default_unit(team).map(String::from);
-                                // only the units this layer allows for the team (other layers' defaults are hidden), when the layer lists them
-                                let allowed = ld.allowed_units(team);
-                                let mut items: Vec<(String, String)> = cat
-                                    .units
-                                    .iter()
-                                    .filter(|(id, _)| allowed.is_empty() || allowed.iter().any(|a| a == *id) || default.as_deref() == Some(id.as_str()))
-                                    .map(|(id, u)| (id.clone(), u.label()))
-                                    .collect();
-                                // "which one am I?": keep units that field the vehicle the user sees at main
-                                let hint = self.vehicle_hint[k].trim().to_lowercase();
-                                if !hint.is_empty() {
-                                    items.retain(|(id, _)| {
-                                        cat.units.get(id).map(|u| u.vehicles.iter().any(|v| v.name.to_lowercase().contains(&hint))).unwrap_or(false)
-                                    });
-                                }
-                                // units that share a label get their id and vehicle list appended, so they can be told apart
-                                let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-                                for (_, l) in &items {
-                                    *counts.entry(l.clone()).or_default() += 1;
-                                }
-                                for (id, l) in items.iter_mut() {
-                                    if counts.get(l.as_str()).copied().unwrap_or(0) > 1 {
-                                        let u = &cat.units[id.as_str()];
-                                        let mut veh: Vec<String> = u.vehicles.iter().map(|v| v.name.clone()).collect();
-                                        veh.sort();
-                                        veh.dedup();
-                                        let tail = if veh.is_empty() { id.clone() } else { format!("{id} · {}", veh.join(", ")) };
-                                        *l = format!("{l}  [{tail}]");
+                                    None => {
+                                        let (r, _) = ui.allocate_exact_size(Vec2::new(56.0, 34.0), Sense::hover());
+                                        ui.painter().rect_filled(r, 2.0, style::PANEL_2);
+                                        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, code.clone().unwrap_or_else(|| "?".into()), egui::FontId::proportional(13.0), style::TEXT);
                                     }
                                 }
-                                items.sort_by(|a, b| a.1.cmp(&b.1));
-                                if let Some(d) = &default {
-                                    if let Some(pos) = items.iter().position(|(id, _)| id == d) {
-                                        let it = items.remove(pos);
-                                        items.insert(0, (it.0, format!("{} (layer default)", it.1)));
-                                    }
-                                }
-                                // step 1: pick a faction (a tile per faction the layer allows for this team)
-                                let mut factions: Vec<(String, String)> = Vec::new();
-                                for id in allowed.iter().map(|s| s.as_str()).chain(default.as_deref()) {
-                                    if let Some(u) = cat.units.get(id) {
-                                        let code = u.faction.clone().unwrap_or_else(|| "?".into());
-                                        if !factions.iter().any(|(c, _)| *c == code) {
-                                            factions.push((code, u.faction_name.clone().unwrap_or_default()));
-                                        }
-                                    }
-                                }
-                                factions.sort();
-                                if self.faction_pick[k].is_none() {
-                                    self.faction_pick[k] = self.units[k]
-                                        .as_ref()
-                                        .and_then(|id| cat.units.get(id))
-                                        .and_then(|u| u.faction.clone())
-                                        .or_else(|| factions.first().map(|(c, _)| c.clone()));
-                                }
-                                ui.label(RichText::new("1. Faction").size(11.0).strong());
-                                ui.horizontal_wrapped(|ui| {
-                                    for (code, name) in &factions {
-                                        let on = self.faction_pick[k].as_deref() == Some(code.as_str());
-                                        let fill = if on { style::FRIEND_DARK } else { style::PANEL_2 };
-                                        let btn = egui::Button::new(RichText::new(format!("{code}\n{name}")).size(11.0)).fill(fill).min_size(Vec2::new(120.0, 38.0));
-                                        let flag = self.art_icon(&ctx, remote, "flag", code);
-                                        ui.vertical(|ui| {
-                                            if let Some(id) = flag {
-                                                ui.add(egui::Image::new(egui::load::SizedTexture::new(id, Vec2::new(40.0, 24.0))));
-                                            }
-                                            if ui.add(btn).clicked() {
-                                                self.faction_pick[k] = Some(code.clone());
-                                            }
-                                        });
-                                    }
-                                });
-                                // step 2: pick that faction's unit setup, as cards (type, name, vehicles)
-                                ui.label(RichText::new("2. Setup").size(11.0).strong());
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Filter (optional)").size(10.5).color(style::TEXT_DIM));
-                                    ui.add(egui::TextEdit::singleline(&mut self.unit_filter[k]).desired_width(150.0).hint_text("any words"));
-                                });
-                                let query = self.unit_filter[k].trim().to_string();
-                                let pick_code = self.faction_pick[k].clone().unwrap_or_default();
-                                egui::ScrollArea::vertical().id_salt(("setups", team)).max_height(260.0).min_scrolled_height(260.0).auto_shrink([false, false]).show(ui, |ui| {
-                                    for id in allowed.iter().map(|s| s.as_str()).chain(default.as_deref()) {
-                                        let Some(u) = cat.units.get(id) else { continue };
-                                        if u.faction.clone().unwrap_or_else(|| "?".into()) != pick_code {
-                                            continue;
-                                        }
-                                        if !query.is_empty() && !fuzzy_match(&query, &search_text(id, u)) {
-                                            continue;
-                                        }
-                                        let on = self.units[k].as_deref() == Some(id);
-                                        let is_default = default.as_deref() == Some(id);
-                                        let mut frame = egui::Frame::new().corner_radius(4.0).inner_margin(6.0);
-                                        frame = frame.fill(if on { style::FRIEND_DARK } else { style::PANEL_2 });
-                                        let resp = frame
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(ui.available_width());
-                                                let title = u.name.clone().unwrap_or_else(|| id.to_string());
-                                                let kind = u.kind.clone().unwrap_or_default();
-                                                let mark = if is_default { "  (layer default)" } else { "" };
-                                                ui.label(RichText::new(format!("{title}{mark}")).size(12.5).strong());
-                                                ui.label(RichText::new(format!("{kind}  ·  {id}")).size(10.5).color(style::TEXT_DIM));
-                                                let vs: Vec<String> = u.vehicles.iter().map(|v| format!("{}×{}", v.count, v.name)).collect();
-                                                ui.label(RichText::new(vs.join(", ")).size(10.5));
-                                            })
-                                            .response
-                                            .interact(egui::Sense::click());
-                                        if resp.clicked() {
-                                            self.units[k] = Some(id.to_string());
-                                        }
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Which one am I? Vehicle at main:").size(11.0).color(style::TEXT_DIM));
-                                    ui.add(egui::TextEdit::singleline(&mut self.vehicle_hint[k]).desired_width(120.0).hint_text("e.g. LAV"));
-                                });
-                                if let Some(u) = self.units[k].as_ref().and_then(|u| cat.units.get(u)) {
-                                    // roster rows: count, picture, name, tickets, respawn and delay (minutes, from SquadCalc)
-                                    if !u.vehicles.is_empty() {
-                                        let rows: Vec<(u32, String, String, Option<f32>, f32, f32)> = u
-                                            .vehicles
-                                            .iter()
-                                            .map(|v| (v.count, v.name.clone(), v.raw_type.clone(), v.tickets, v.respawn, v.delay))
-                                            .collect();
-                                        egui::Grid::new(("roster", team)).num_columns(6).striped(true).show(ui, |ui| {
-                                            for (count, name, raw, tickets, respawn, delay) in &rows {
-                                                ui.label(RichText::new(format!("{count}×")).size(11.0));
-                                                match self.art_icon(&ctx, remote, "vehicle", name) {
-                                                    Some(id) => {
-                                                        ui.add(egui::Image::new(egui::load::SizedTexture::new(id, Vec2::new(48.0, 28.0))));
-                                                    }
-                                                    None => {
-                                                        ui.allocate_exact_size(Vec2::new(48.0, 28.0), Sense::hover());
-                                                    }
-                                                }
-                                                ui.label(RichText::new(name).size(11.0)).on_hover_text(raw.as_str());
-                                                let t = tickets.map(|t| format!("{t:.0} tickets")).unwrap_or_else(|| "–".into());
-                                                ui.label(RichText::new(t).size(10.5).color(style::TEXT_DIM));
-                                                ui.label(RichText::new(if *respawn > 0.0 { format!("respawn {respawn:.0} min") } else { "–".into() }).size(10.5).color(style::TEXT_DIM));
-                                                ui.label(RichText::new(if *delay > 0.0 { format!("in {delay:.0} min") } else { "at start".into() }).size(10.5).color(style::TEXT_DIM));
-                                                ui.end_row();
-                                            }
-                                        });
-                                    }
+                                let kind = unit.as_ref().and_then(|u| u.kind.clone()).unwrap_or_default();
+                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                                ui.painter().rect_filled(r, 2.0, Color32::from_rgba_premultiplied(10, 10, 10, 220));
+                                ui.painter().rect_stroke(r, 2.0, egui::Stroke::new(1.0, Color32::from_white_alpha(40)), egui::StrokeKind::Inside);
+                                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, unit_type_abbrev(&kind), egui::FontId::proportional(11.0), style::TEXT);
+                                if !kind.is_empty() {
+                                    resp.on_hover_text(kind);
                                 }
                             });
+                            // the white pill under each side, where SquadCalc has "Pin to map"
+                            let (txt, fill, fg) = if mine { ("YOUR TEAM", style::ACCENT, style::TEXT) } else { ("I'm on this team", Color32::WHITE, Color32::from_rgb(17, 17, 17)) };
+                            let pill = egui::Button::new(RichText::new(txt).size(11.0).color(fg)).fill(fill).corner_radius(2.0).min_size(Vec2::new(150.0, 20.0));
+                            if ui.add(pill).clicked() {
+                                self.my_team = team;
+                            }
+                            let name = unit.as_ref().map(|u| u.name.clone().unwrap_or_else(|| u.id.clone())).or_else(|| ld.team(team).faction.clone()).unwrap_or_default();
+                            let tickets = ld.team(team).tickets.map(|t| format!("  ·  {t:.0} tickets")).unwrap_or_default();
+                            ui.label(RichText::new(format!("{name}{tickets}")).size(11.0).color(style::TEXT_DIM));
+                        });
                     }
-                });
-                ui.add_space(12.0);
-                let start = ui.add(egui::Button::new(RichText::new("  Start  ").size(20.0).strong()).fill(Color32::from_rgb(150, 105, 25)));
-                if start.clicked() || enter {
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(egui::Rect::from_center_size(band.center(), Vec2::new(130.0, band.height() - 16.0)))
+                            .layout(egui::Layout::top_down(egui::Align::Center)),
+                        |ui| {
+                            ui.add_space(30.0);
+                            ui.label(RichText::new("VS").font(style::logo_font(46.0)).color(style::TEXT));
+                            let b = egui::Button::new(RichText::new("START").font(style::logo_font(16.0)).color(style::TEXT)).fill(style::ACCENT).corner_radius(2.0).min_size(Vec2::new(96.0, 26.0));
+                            if ui.add(b).on_hover_text("Start the match (Enter)").clicked() {
+                                start_clicked = true;
+                            }
+                        },
+                    );
+                    ui.add_space(8.0);
+
+                    // per team: faction tiles, setup cards and the "which one am I?" hint
+                                        ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
+                        ui.columns(2, |cols| {
+                            for (k, ui) in cols.iter_mut().enumerate() {
+                                self.team_setup(ui, &ctx, cat, remote, &ld, k);
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    // the rosters, mirrored like SquadCalc's
+                                        ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
+                        ui.columns(2, |cols| {
+                            for (k, ui) in cols.iter_mut().enumerate() {
+                                let Some(u) = self.units[k].as_ref().and_then(|u| cat.units.get(u)).cloned() else { continue };
+                                if u.vehicles.is_empty() {
+                                    ui.label(RichText::new("No vehicles in this setup").size(11.0).color(style::TEXT_DIM));
+                                }
+                                for v in &u.vehicles {
+                                    let icon = self.art_icon(&ctx, remote, "vehicle", &v.name);
+                                    roster_row(ui, v, icon, k == 1);
+                                }
+                            }
+                        });
+                    });
+                }));
+                if start_clicked || enter {
                     out = Some(PickerOutcome::Start(Recent {
                         layer: l.raw_name.clone(),
                         layer_name: l.name.clone(),
@@ -729,6 +746,101 @@ impl Picker {
         }
         out
     }
+}
+
+/// The matchup header's backdrop: near-black with a faint team tint at each end (SquadCalc paints
+/// soldier art there; that art is OWI's and is not used).
+fn team_band(p: &egui::Painter, r: egui::Rect) {
+    let mut mesh = egui::Mesh::default();
+    let dark = Color32::from_rgb(20, 20, 20);
+    let blue = Color32::from_rgb(22, 40, 64);
+    let red = Color32::from_rgb(62, 20, 20);
+    let xs = [(r.left(), blue), (r.left() + r.width() * 0.35, dark), (r.right() - r.width() * 0.35, dark), (r.right(), red)];
+    for (x, c) in xs {
+        mesh.colored_vertex(egui::pos2(x, r.top()), c);
+        mesh.colored_vertex(egui::pos2(x, r.bottom()), c);
+    }
+    for i in 0..3u32 {
+        let b = i * 2;
+        mesh.add_triangle(b, b + 1, b + 2);
+        mesh.add_triangle(b + 1, b + 3, b + 2);
+    }
+    p.add(egui::Shape::mesh(mesh));
+    p.line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(2.0, style::ACCENT));
+}
+
+/// Two or three letters for a unit type, for the box beside the flag.
+fn unit_type_abbrev(kind: &str) -> String {
+    let k = kind.to_lowercase();
+    let known = [
+        ("combined", "CA"),
+        ("armored", "ARM"),
+        ("armoured", "ARM"),
+        ("mechanized", "MEC"),
+        ("motorized", "MOT"),
+        ("air assault", "AIR"),
+        ("light infantry", "INF"),
+        ("support", "SUP"),
+        ("amphibious", "AMP"),
+    ];
+    for (w, a) in known {
+        if k.contains(w) {
+            return a.to_string();
+        }
+    }
+    kind.split_whitespace().filter_map(|w| w.chars().next()).take(3).collect::<String>().to_uppercase()
+}
+
+/// One vehicle row of the roster, as SquadCalc draws it: tickets, respawn and delay on the outer
+/// side, then the name, the count box and the icon box towards the middle. `mirror` is Team 2's side.
+fn roster_row(ui: &mut egui::Ui, v: &squadprob_core::data::Vehicle, icon: Option<egui::TextureId>, mirror: bool) {
+    use egui::{Align2, FontId, Rect, Stroke, StrokeKind};
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(r, 1.0, if resp.hovered() { Color32::from_rgb(40, 40, 42) } else { Color32::from_rgb(30, 30, 30) });
+    p.rect_stroke(r, 1.0, Stroke::new(1.0, Color32::from_rgb(52, 52, 52)), StrokeKind::Inside);
+    let inner = r.shrink2(Vec2::new(8.0, 4.0));
+    // stats, on the outer edge
+    let mut lines: Vec<(String, Color32)> = vec![
+        (v.tickets.map(|t| format!("Value : {t:.0} Ticket{}", if t == 1.0 { "" } else { "s" })).unwrap_or_else(|| "Value : –".into()), style::TEXT_DIM),
+        (if v.respawn > 0.0 { format!("Respawn: {:.0} min", v.respawn) } else { "No respawn".into() }, style::TEXT_DIM),
+    ];
+    if v.delay > 0.0 {
+        lines.push((format!("Delayed : {:.0} min", v.delay), style::ENEMY));
+    }
+    let (sx, sa) = if mirror { (inner.right(), Align2::RIGHT_CENTER) } else { (inner.left(), Align2::LEFT_CENTER) };
+    let top = r.center().y - (lines.len() as f32 - 1.0) * 5.5;
+    for (i, (t, c)) in lines.iter().enumerate() {
+        p.text(egui::pos2(sx, top + i as f32 * 11.0), sa, t, FontId::proportional(9.5), *c);
+    }
+    // icon box, count box and name, towards the middle
+    let bs = 28.0;
+    let (icon_r, count_r, name_x, name_a) = if mirror {
+        let icon_r = Rect::from_min_size(egui::pos2(inner.left(), r.center().y - bs / 2.0), Vec2::splat(bs));
+        let count_r = Rect::from_min_size(egui::pos2(icon_r.right() + 6.0, icon_r.top()), Vec2::splat(bs));
+        (icon_r, count_r, count_r.right() + 10.0, Align2::LEFT_CENTER)
+    } else {
+        let icon_r = Rect::from_min_size(egui::pos2(inner.right() - bs, r.center().y - bs / 2.0), Vec2::splat(bs));
+        let count_r = Rect::from_min_size(egui::pos2(icon_r.left() - 6.0 - bs, icon_r.top()), Vec2::splat(bs));
+        (icon_r, count_r, count_r.left() - 10.0, Align2::RIGHT_CENTER)
+    };
+    for b in [icon_r, count_r] {
+        p.rect_filled(b, 2.0, Color32::from_rgb(20, 20, 20));
+    }
+    match icon {
+        Some(id) => {
+            p.image(id, icon_r.shrink(2.0), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {
+            let words: Vec<&str> = v.veh_type.split_whitespace().collect();
+            let a = if words.len() == 1 { words[0].chars().take(4).collect::<String>() } else { words.iter().filter_map(|w| w.chars().next()).take(3).collect() }.to_uppercase();
+            p.text(icon_r.center(), Align2::CENTER_CENTER, a, FontId::proportional(8.5), style::TEXT_DIM);
+        }
+    }
+    p.text(count_r.center(), Align2::CENTER_CENTER, format!("×{}", v.count), FontId::proportional(12.0), style::TEXT);
+    p.text(egui::pos2(name_x, r.center().y), name_a, &v.name, FontId::proportional(12.0), style::TEXT);
+    let tip = if v.veh_type.is_empty() { v.raw_type.clone() } else { format!("{} · {}", v.veh_type, v.raw_type) };
+    resp.on_hover_text(tip);
 }
 
 /// A dropdown with a type-to-search box above the list.
