@@ -648,7 +648,7 @@ pub(crate) mod tests_support {
             name: id.into(),
             x,
             y,
-            points: vec![Point { name: id.into(), x, y, r: 50.0 }],
+            points: vec![Point { name: id.into(), x, y, r: 50.0, shapes: vec![] }],
         };
         let layer = Layer {
             raw_name: "L".into(),
