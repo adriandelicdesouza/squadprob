@@ -142,6 +142,18 @@ struct PriorsResp {
     weapons: GridPart,
     targets: GridPart,
 }
+/// Reply of /api/v2/history/impacts: a peak-normalised grid of impact marks (#36). `grid` is null
+/// when there are no records.
+#[derive(Deserialize)]
+struct ImpactHistory {
+    #[serde(default)]
+    count: u32,
+    #[serde(default)]
+    res: usize,
+    #[serde(default)]
+    grid: Option<Vec<f32>>,
+}
+
 
 #[derive(Debug, Clone, Deserialize)]
 struct HistoryResp {
@@ -197,6 +209,8 @@ pub struct Intel {
     started: bool,
     priors: Option<Job<PriorsResp>>,
     history: Option<Job<HistoryResp>>,
+    /// Where rounds landed in saved matches on this map (#36), from /api/v2/history/impacts.
+    impacts: Option<Job<ImpactHistory>>,
     server_job: Option<Job<ServerInfo>>,
     pub overlays: Vec<Overlay>,
     pub opacity: f32,
@@ -212,6 +226,7 @@ const IDX_TARGETS: usize = 1;
 const IDX_SPAWNS: usize = 2;
 const IDX_CONTACTS: usize = 3;
 const IDX_EXPOSURE: usize = 4;
+const IDX_IMPACTS: usize = 5;
 const POLL: Duration = Duration::from_secs(30);
 
 impl Default for Intel {
@@ -221,6 +236,7 @@ impl Default for Intel {
             started: false,
             priors: None,
             history: None,
+            impacts: None,
             server_job: None,
             overlays: vec![
                 Overlay::new("Enemy mortar/emplacement spots (SquadCalc)", [70, 235, 120]),
@@ -228,6 +244,7 @@ impl Default for Intel {
                 Overlay::new("Past enemy HAB/FOB/rally spots (your matches)", [190, 90, 255]),
                 Overlay::new("Past enemy contacts (your matches)", [255, 220, 60]),
                 Overlay::new("Exposure: how visible a spot is", [80, 210, 255]),
+                Overlay::new("Where rounds landed (your matches)", [255, 120, 40]),
             ],
             opacity: 0.6,
             server: None,
@@ -254,6 +271,12 @@ impl Intel {
             let b = r.api_get(&format!("history?layer={l}&enemy_team={enemy_team}&res=64"))?;
             serde_json::from_slice(&b).map_err(|e| e.to_string())
         }));
+        // where rounds landed in every saved match on this map variant (#36); empty until matches record impacts
+        let (r, l) = (remote.clone(), layer.to_string());
+        self.impacts = Some(Job::spawn("impacts", ctx, move || {
+            let b = r.api_get(&format!("history/impacts?layer={l}&res=64&all_variant=1"))?;
+            serde_json::from_slice(&b).map_err(|e| e.to_string())
+        }));
         match exposure {
             Some((e, res)) => {
                 // stretch to the map's own most exposed spot (real maps top out well below 255)
@@ -268,6 +291,16 @@ impl Intel {
     }
 
     fn poll_jobs(&mut self) {
+        if let Some(r) = self.impacts.as_mut().and_then(|j| j.take()) {
+            self.impacts = None;
+            match r {
+                Ok(h) => {
+                    let n = h.count;
+                    self.overlays[IDX_IMPACTS].set(h.grid, h.res, format!("{n} impact marks from your saved matches"));
+                }
+                Err(e) => self.overlays[IDX_IMPACTS].set(None, 0, format!("unavailable: {e}")),
+            }
+        }
         if let Some(r) = self.priors.as_mut().and_then(|j| j.take()) {
             self.priors = None;
             match r {
