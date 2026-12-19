@@ -189,6 +189,42 @@ def shapes_of(objs, x0, y0):
     return out
 
 
+def protection_zones(L, x0, y0):
+    """Main protection zones: one entry per object, keeping the old circle (r = bounding radius) and adding
+    the real shape and the zone's deployable lock distance (m, deployableLockDistance / 100)."""
+    out = []
+    for z in (L.get("mapAssets") or {}).get("protectionZones") or []:
+        lock = z.get("deployableLockDistance")
+        for o in z.get("objects") or []:
+            e = {"team": int(_f(z.get("teamid"), 0)), "x": round(_f(o.get("location_x")) / 100 - x0, 1),
+                 "y": round(_f(o.get("location_y")) / 100 - y0, 1), "r": round(_f(o.get("sphereRadius"), 15000) / 100, 1),
+                 "shapes": shapes_of([o], x0, y0)}
+            if lock is not None:
+                e["lockDistance"] = round(_f(lock) / 100, 1)
+            out.append(e)
+    return out
+
+
+def no_deploy_zones(L, x0, y0):
+    """Explicit no-deploy zones (only Destruction layers carry them, under capturePoints.destructionObject).
+    Their objects have no shape flags: boxExtent.location_x/y are half extents (cm), unrotated. Objects under
+    5 m are markers (or unscaled, as in the old wiki data) and are skipped."""
+    out = []
+    dobj = (L.get("capturePoints") or {}).get("destructionObject") or {}
+    for z in dobj.get("noDeployZones") or []:
+        shapes = []
+        for o in z.get("objects") or []:
+            be = o.get("boxExtent") or {}
+            hx, hy = abs(_f(be.get("location_x"))) / 100, abs(_f(be.get("location_y"))) / 100
+            if hx < 5 or hy < 5:
+                continue
+            shapes.append({"kind": "box", "x": round(_f(o.get("location_x")) / 100 - x0, 1), "y": round(_f(o.get("location_y")) / 100 - y0, 1),
+                           "hx": round(hx, 1), "hy": round(hy, 1), "rot": 0.0})
+        if shapes:
+            out.append({"name": z.get("name") or z.get("type") or "", "shapes": shapes})
+    return out
+
+
 def point_of(p, x0, y0):
     r = 50.0
     objs = p.get("objects") or []
@@ -478,16 +514,12 @@ def main():
         for L in v["layers"]:
             slots = parse_objectives(L, (x0, y0))
             edges, lanes = parse_graph(L, slots)
-            pzs = []
-            for z in (L.get("mapAssets") or {}).get("protectionZones") or []:
-                for o in z.get("objects") or []:
-                    pzs.append({"team": int(z.get("teamid", 0) or 0), "x": round(o["location_x"] / 100 - x0, 1),
-                                "y": round(o["location_y"] / 100 - y0, 1), "r": round(float(o.get("sphereRadius", 15000)) / 100, 1)})
+            pzs = protection_zones(L, x0, y0)
             allowed, defaults = layer_units(L, all_units)
             lay = {"units": allowed, "defaultUnits": defaults, "rawName": L["rawName"], "name": L["Name"], "gamemode": L["gamemode"], "version": L.get("layerVersion"),
                    "variant": vid, "team1": team_info(L.get("team1"), (L.get("teamConfigs") or {}).get("team1")),
                    "team2": team_info(L.get("team2"), (L.get("teamConfigs") or {}).get("team2")),
-                   "slots": slots, "edges": edges, "lanes": lanes, "protectionZones": pzs,
+                   "slots": slots, "edges": edges, "lanes": lanes, "protectionZones": pzs, "noDeployZones": no_deploy_zones(L, x0, y0),
                    "border": [[round(b["location_x"] / 100 - x0, 1), round(b["location_y"] / 100 - y0, 1)]
                               for b in (L.get("border") or []) if "location_x" in b]}
             (out / "layers" / f"{L['rawName']}.json").write_text(json.dumps(lay))
