@@ -247,6 +247,88 @@ impl Live {
         }).filter(|p| p.0 >= 0.0 && p.1 >= 0.0 && p.0 <= v3.ground.w && p.1 <= v3.ground.h).collect()
     }
 
+    /// One closed ground outline per piece of a capture point's zone (a circle of `r` without shapes).
+    fn zone_rings(v3: &View3d, pt: &squadprob_core::data::Point) -> Vec<Vec<(f32, f32)>> {
+        if pt.shapes.is_empty() {
+            vec![Self::ground_ring(v3, (pt.x, pt.y), pt.r.max(10.0))]
+        } else {
+            pt.shapes.iter().map(|s| s.ring()).collect()
+        }
+    }
+
+    /// A zone piece as a mesh: its inside draped on the terrain in `fill`, and a wall `height` m
+    /// tall standing on the outline, `wall` at the foot fading to clear at the top. The ring must
+    /// be star-shaped around `c` (every zone piece is convex).
+    fn zone_mesh(v3: &View3d, ring: &[(f32, f32)], c: (f32, f32), fill: Color32, wall: Color32, height: f32) -> egui::Mesh {
+        let mut mesh = egui::Mesh::default();
+        if ring.len() < 3 {
+            return mesh;
+        }
+        // resample the outline so long box edges follow the ground
+        let step = (v3.ground.w.max(v3.ground.h) / 400.0).max(4.0);
+        let mut edge: Vec<(f32, f32)> = Vec::new();
+        for i in 0..ring.len() {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            let k = ((a.0 - b.0).hypot(a.1 - b.1) / step).ceil().clamp(1.0, 64.0) as usize;
+            for s in 0..k {
+                let f = s as f32 / k as f32;
+                edge.push((a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f));
+            }
+        }
+        let n = edge.len();
+        let size = edge.iter().map(|p| (p.0 - c.0).hypot(p.1 - c.1)).fold(0.0f32, f32::max);
+        let levels = ((size / 12.0).ceil() as usize).clamp(2, 12);
+        // vertex index per (level, i); u32::MAX where the point is behind the camera
+        let mut idx = vec![u32::MAX; (levels + 1) * n];
+        let add = |mesh: &mut egui::Mesh, p: glam::Vec3, col: Color32| -> u32 {
+            match v3.project(p) {
+                Some(s) => {
+                    mesh.colored_vertex(s, col);
+                    mesh.vertices.len() as u32 - 1
+                }
+                None => u32::MAX,
+            }
+        };
+        for l in 0..=levels {
+            // level 0 is the outline, level `levels` the centre
+            let f = 1.0 - l as f32 / levels as f32;
+            for i in 0..n {
+                if l == levels && i > 0 {
+                    idx[l * n + i] = idx[l * n];
+                    continue;
+                }
+                let (x, y) = (c.0 + (edge[i].0 - c.0) * f, c.1 + (edge[i].1 - c.1) * f);
+                idx[l * n + i] = add(&mut mesh, v3.on_ground(x, y, 0.8), fill);
+            }
+        }
+        let tri = |mesh: &mut egui::Mesh, a: u32, b: u32, c: u32| {
+            if a != u32::MAX && b != u32::MAX && c != u32::MAX && a != b && b != c && a != c {
+                mesh.add_triangle(a, b, c);
+            }
+        };
+        for l in 0..levels {
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let (a, b, cc, d) = (idx[l * n + i], idx[l * n + j], idx[(l + 1) * n + j], idx[(l + 1) * n + i]);
+                tri(&mut mesh, a, b, cc);
+                tri(&mut mesh, a, cc, d);
+            }
+        }
+        // the wall
+        let mut foot = Vec::with_capacity(n);
+        let mut top = Vec::with_capacity(n);
+        for &(x, y) in &edge {
+            foot.push(add(&mut mesh, v3.on_ground(x, y, 0.8), wall));
+            top.push(add(&mut mesh, v3.on_ground(x, y, height), Color32::TRANSPARENT));
+        }
+        for i in 0..n {
+            let j = (i + 1) % n;
+            tri(&mut mesh, foot[i], foot[j], top[j]);
+            tri(&mut mesh, foot[i], top[j], top[i]);
+        }
+        mesh
+    }
+
     fn draw3d_layer(&self, v3: &View3d, painter: &egui::Painter) {
         let layer = &self.data.layer;
         if layer.border.len() >= 3 {
@@ -269,6 +351,31 @@ impl Live {
         }
         let flags = self.session.state.flags_at(self.view_t);
         let sit = squadprob_core::flags::situation(layer, &flags, self.session.my_team, 1.0, 0.4);
+        // capture zones as volumes (#119): translucent fill on the ground and a wall fading upward,
+        // all drawn before any outline, pole or name so those stay on top
+        for (slot_ix, slot) in layer.slots.iter().enumerate() {
+            if slot.team.is_some() || !sit.candidates.get(slot_ix).copied().unwrap_or(true) {
+                continue;
+            }
+            for (pi, pt) in slot.points.iter().enumerate() {
+                if point_ruled_out(slot, pi, &flags) {
+                    continue;
+                }
+                let st = flags.get(&point_key(&slot.id, &pt.name)).copied().unwrap_or_default();
+                let col = style::flag_color(st);
+                let active = st == FlagState::Active;
+                let fill = col.gamma_multiply(if active { 0.30 } else { 0.16 });
+                let wall = col.gamma_multiply(if active { 0.45 } else { 0.25 });
+                let centres: Vec<(f32, f32)> = if pt.shapes.is_empty() {
+                    vec![(pt.x, pt.y)]
+                } else {
+                    pt.shapes.iter().map(|s| s.centre()).collect()
+                };
+                for (ring, c) in Self::zone_rings(v3, pt).iter().zip(centres) {
+                    painter.add(Self::zone_mesh(v3, ring, c, fill, wall, if active { 22.0 } else { 15.0 }));
+                }
+            }
+        }
         for (slot_ix, slot) in layer.slots.iter().enumerate() {
             if !sit.candidates.get(slot_ix).copied().unwrap_or(true) {
                 continue;
@@ -280,12 +387,7 @@ impl Live {
                 let st = flags.get(&point_key(&slot.id, &pt.name)).copied().unwrap_or_default();
                 let col = style::flag_color(st);
                 let width = if st == FlagState::Active { 3.5 } else { 2.0 };
-                let rings: Vec<Vec<(f32, f32)>> = if pt.shapes.is_empty() {
-                    vec![Self::ground_ring(v3, (pt.x, pt.y), pt.r.max(10.0))]
-                } else {
-                    pt.shapes.iter().flat_map(|s| s.outlines()).collect()
-                };
-                for ring in rings {
+                for ring in Self::zone_rings(v3, pt) {
                     for run in Self::draped(v3, &ring, true, 1.5) {
                         painter.add(Shape::line(run, Stroke::new(width, col)));
                     }
