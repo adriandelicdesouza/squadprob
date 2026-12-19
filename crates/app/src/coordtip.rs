@@ -84,10 +84,14 @@ impl Live {
         let layer = &self.data.layer;
         let mut zones: Vec<(String, Color32)> = Vec::new();
         let flags = self.session.state.flags_at(self.view_t);
-        for s in &layer.slots {
+        let sn = squadprob_core::flags::snap(layer, &flags, self.session.my_team);
+        for (si, s) in layer.slots.iter().enumerate() {
             if s.team.is_some() {
                 continue;
             }
+            // its number in the capture sequence from our main, as on the map (#118)
+            let num = sn.numbers[si].map(|n| format!("{n}. ")).unwrap_or_default();
+            let implied = sn.implied.get(&si).copied();
             for p in &s.points {
                 let inside = if p.shapes.is_empty() { (x - p.x).hypot(y - p.y) <= p.r } else { p.shapes.iter().any(|sh| sh.contains(x, y)) };
                 if inside {
@@ -98,9 +102,10 @@ impl Live {
                         FlagState::Active => style::ACTIVE,
                         _ => style::TEXT,
                     };
-                    let text = match st {
-                        FlagState::Neutral => format!("{} capzone", p.name),
-                        _ => format!("{} capzone  ·  {}", p.name, st.label().to_lowercase()),
+                    let text = match (st, implied) {
+                        (FlagState::Neutral, Some(imp)) => format!("{num}{} capzone  ·  implied {}", p.name, imp.label().to_lowercase()),
+                        (FlagState::Neutral, None) => format!("{num}{} capzone", p.name),
+                        _ => format!("{num}{} capzone  ·  {}", p.name, st.label().to_lowercase()),
                     };
                     // the same point can sit in several lanes' slots: list it once
                     if !zones.iter().any(|z| z.0 == text) {
