@@ -157,10 +157,13 @@ pub struct Live {
     /// The next map click sets the firing point (true) or the target (false).
     mortar_pick: Option<bool>,
     mortar_from: Option<(f32, f32)>,
+    /// Ordered fire missions: firing point, target, charge index (0-based), height difference.
+    mortar_missions: Vec<((f32, f32), (f32, f32), usize, f32)>,
     mortar_to: Option<(f32, f32)>,
     mortar_dh: f32,
     /// Take the height difference from the heightmap at the two points (SquadCalc's method).
     mortar_auto: bool,
+    mortar_charge: usize,
     hover_world: Option<(f32, f32)>,
     last_frame: std::time::Instant,
     input_latency: Option<(std::time::Instant, f32)>,
@@ -213,10 +216,12 @@ impl Live {
             rally_life: squadprob_core::session::RALLY_LIFE_S,
             mortar_open: false,
             mortar_pick: None,
+            mortar_missions: Vec::new(),
             mortar_from: None,
             mortar_to: None,
             mortar_dh: 0.0,
             mortar_auto: true,
+            mortar_charge: 0,
             hover_world: None,
             last_frame: std::time::Instant::now(),
             input_latency: None,
@@ -1146,6 +1151,38 @@ impl Live {
                         ui.end_row();
                     }
                 });
+            }
+            // shot sequencing: the current firing point and target, with a chosen charge, added in order
+            ui.separator();
+            ui.label(RichText::new("Fire missions (in order)").size(11.0).strong());
+            ui.horizontal(|ui| {
+                let can = self.mortar_from.is_some() && self.mortar_to.is_some();
+                if ui.add_enabled(can, egui::Button::new("Add mission")).clicked() {
+                    if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
+                        self.mortar_missions.push((a, b, self.mortar_charge, self.mortar_dh));
+                    }
+                }
+                if ui.button("Clear").clicked() {
+                    self.mortar_missions.clear();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Charge for next mission");
+                let cur = self.mortar_charge;
+                egui::ComboBox::from_id_salt("mortar-charge").selected_text(format!("{}", cur + 1)).show_ui(ui, |ui| {
+                    for i in 0..settings.mortar_charges.len() {
+                        ui.selectable_value(&mut self.mortar_charge, i, format!("{}", i + 1));
+                    }
+                });
+            });
+            for (k, (a, b, ci, dh)) in self.mortar_missions.clone().iter().enumerate() {
+                let v = settings.mortar_charges.get(*ci).copied().unwrap_or(0.0);
+                let d = (b.0 - a.0).hypot(b.1 - a.1);
+                let text = match squadprob_core::mortar::elevation_mils(v, d, *dh) {
+                    Some(m) => format!("{:>2}. {} → {}  charge {}  {:.0} mil ({:.1}°)  {:.0} m", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1, m, squadprob_core::mortar::mils_to_degrees(m), d),
+                    None => format!("{:>2}. {} → {}  charge {}  out of range", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1),
+                };
+                ui.label(RichText::new(text).size(11.0));
             }
             ui.separator();
             ui.label(RichText::new("Muzzle speed per charge (m/s)").size(11.0).strong());
