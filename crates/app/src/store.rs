@@ -103,6 +103,8 @@ pub struct Settings {
     /// Draw the no-deploy zones (#30). Off by default: they may only apply until a phase starts.
     #[serde(default)]
     pub show_no_deploy: bool,
+    /// Tooltip at the cursor with the data for the point under it (#106).
+    pub show_coord_tip: bool,
     /// How long a rally point lasts if not burned first (s).
     pub rally_life_s: f32,
     /// Muzzle speed (m/s) of each mortar charge, for the calculator.
@@ -135,6 +137,7 @@ impl Default for Settings {
             elevation_topo: false,
             elevation_opacity: 0.6,
             show_no_deploy: false,
+            show_coord_tip: true,
             rally_life_s: 900.0,
             // placeholder speeds: replace with values checked against the game
             mortar_charges: vec![110.0],
