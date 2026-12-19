@@ -288,28 +288,94 @@ fn elevation_image(h: &[f32], w: usize, hh: usize) -> egui::ColorImage {
 
 /// Contour lines every `step` metres: a pixel is on a line where its height band differs from its right or lower neighbour.
 fn contour_image(h: &[f32], w: usize, hh: usize) -> egui::ColorImage {
-    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    // Marching squares on a lightly smoothed copy, with the crossings interpolated along each cell edge,
+    // so the lines are smooth rather than stepped. Index lines every 5th level are darker and heavier.
+    let mut lo = f32::MAX;
+    let mut hi = f32::MIN;
     for &v in h.iter().take(w * hh) {
         if v.is_finite() {
             lo = lo.min(v);
             hi = hi.max(v);
         }
     }
-    // about 14 lines across the height range, on a round interval
-    let raw = ((hi - lo).max(1.0) / 14.0).max(1.0);
-    let step = [1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0].into_iter().find(|s| *s >= raw).unwrap_or(100.0);
-    let band = |v: f32| ((v - lo) / step).floor() as i64;
-    let at = |x: usize, y: usize| h[y * w + x];
     let mut px = vec![0u8; w * hh * 4];
+    if w < 2 || hh < 2 || !lo.is_finite() || hi <= lo {
+        return egui::ColorImage::from_rgba_premultiplied([w, hh], &px);
+    }
+    // smoothing: one 3x3 box blur
+    let mut sm = vec![0f32; w * hh];
     for y in 0..hh {
         for x in 0..w {
-            let b = band(at(x, y));
-            let right = x + 1 < w && band(at(x + 1, y)) != b;
-            let down = y + 1 < hh && band(at(x, y + 1)) != b;
-            if right || down {
-                let i = (y * w + x) * 4;
-                // premultiplied: alpha 200 of a pale line
-                px[i..i + 4].copy_from_slice(&[200, 190, 150, 200]);
+            let (mut acc, mut n) = (0f32, 0f32);
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let (xx, yy) = (x as i32 + dx, y as i32 + dy);
+                    if xx >= 0 && yy >= 0 && (xx as usize) < w && (yy as usize) < hh {
+                        acc += h[yy as usize * w + xx as usize];
+                        n += 1.0;
+                    }
+                }
+            }
+            sm[y * w + x] = acc / n;
+        }
+    }
+    // about 14 lines across the range, on a round interval
+    let raw = ((hi - lo) / 14.0).max(1.0);
+    let step = [1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0].into_iter().find(|s| *s >= raw).unwrap_or(100.0);
+    let first = (lo / step).ceil() as i64;
+    let last = (hi / step).floor() as i64;
+    let draw = |px: &mut [u8], x: f32, y: f32, col: [u8; 4]| {
+        let (xi, yi) = (x.round() as i64, y.round() as i64);
+        if xi >= 0 && yi >= 0 && (xi as usize) < w && (yi as usize) < hh {
+            let i = (yi as usize * w + xi as usize) * 4;
+            // premultiplied colour
+            let a = col[3] as u16;
+            for k in 0..3 {
+                px[i + k] = ((col[k] as u16 * a) / 255) as u8;
+            }
+            px[i + 3] = col[3];
+        }
+    };
+    for lvl in first..=last {
+        let v = lvl as f32 * step;
+        let index = lvl.rem_euclid(5) == 0;
+        let col = if index { [120, 92, 52, 235] } else { [170, 140, 96, 150] };
+        for y in 0..hh - 1 {
+            for x in 0..w - 1 {
+                // corners: a top-left, b top-right, c bottom-right, d bottom-left
+                let a = sm[y * w + x];
+                let b = sm[y * w + x + 1];
+                let c = sm[(y + 1) * w + x + 1];
+                let d = sm[(y + 1) * w + x];
+                let code = ((a >= v) as u8) | (((b >= v) as u8) << 1) | (((c >= v) as u8) << 2) | (((d >= v) as u8) << 3);
+                if code == 0 || code == 15 {
+                    continue;
+                }
+                let (fx, fy) = (x as f32, y as f32);
+                // crossing points on the four edges, interpolated
+                let t = |p: f32, q: f32| if (q - p).abs() < 1e-6 { 0.5 } else { ((v - p) / (q - p)).clamp(0.0, 1.0) };
+                let top = (fx + t(a, b), fy);
+                let right = (fx + 1.0, fy + t(b, c));
+                let bottom = (fx + t(d, c), fy + 1.0);
+                let left = (fx, fy + t(a, d));
+                let segs: &[((f32, f32), (f32, f32))] = match code {
+                    1 | 14 => &[(left, top)],
+                    2 | 13 => &[(top, right)],
+                    3 | 12 => &[(left, right)],
+                    4 | 11 => &[(right, bottom)],
+                    6 | 9 => &[(top, bottom)],
+                    7 | 8 => &[(bottom, left)],
+                    5 => &[(left, top), (right, bottom)],
+                    10 => &[(top, right), (bottom, left)],
+                    _ => &[],
+                };
+                for &((x0, y0), (x1, y1)) in segs {
+                    let n = ((x1 - x0).abs().max((y1 - y0).abs()).ceil() as usize).max(1);
+                    for k in 0..=n {
+                        let f = k as f32 / n as f32;
+                        draw(&mut px, x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, col);
+                    }
+                }
             }
         }
     }
