@@ -3,7 +3,7 @@
 //!
 //! Palette follows SquadCalc (sh4rkman/SquadCalc, MIT): base #111, text #fff, accent firebrick
 //! (#b22222, its $mainColor), friendly #1960b1 and enemy #e63435 from its map styles, green #0fa10f
-//! for cleared. The UI font there is Montserrat (bundled here, OFL); the logo font Oswald is not bundled yet.
+//! for cleared. The UI font there is Montserrat and the logo font Oswald (both bundled here, OFL).
 
 use egui::{Align2, Color32, FontId, Pos2, Shape, Stroke, Vec2};
 use squadprob_core::session::{FlagState, FriendlyKind, MarkKind};
@@ -209,6 +209,114 @@ pub fn draw_mark(painter: &egui::Painter, p: Pos2, kind: MarkKind, friendly: Opt
                 // recolour the enemy-shaped icon blue
                 painter.circle_stroke(p, s * 1.25, Stroke::new(2.0, FRIEND));
             }
+        }
+    }
+}
+
+/// Glyphs for the map's right-hand tool column. Drawn as vector shapes (SquadCalc's own icon
+/// files are not used or bundled), in the spirit of SquadCalc's map button bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolIcon {
+    Layers,
+    Grid,
+    Crosshair,
+    FobRadius,
+    Fit,
+    Undo,
+    Redo,
+    Save,
+    Text(&'static str),
+}
+
+/// The SquadCalc-style square map button: dark tile, white glyph, firebrick when on.
+pub fn map_button(ui: &mut egui::Ui, icon: ToolIcon, on: bool, tip: &str) -> egui::Response {
+    map_button_enabled(ui, icon, on, true, tip)
+}
+
+pub fn map_button_enabled(ui: &mut egui::Ui, icon: ToolIcon, on: bool, enabled: bool, tip: &str) -> egui::Response {
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), sense);
+    let fill = if on {
+        ACCENT
+    } else if enabled && resp.hovered() {
+        Color32::from_rgb(52, 52, 54)
+    } else {
+        Color32::from_rgba_premultiplied(17, 17, 17, 235)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, fill);
+    p.rect_stroke(rect, 3.0, Stroke::new(1.0, Color32::from_white_alpha(18)), egui::StrokeKind::Inside);
+    let col = if enabled { TEXT } else { Color32::from_gray(90) };
+    draw_tool_icon(p, rect.shrink(8.0), icon, col);
+    resp.on_hover_text(tip)
+}
+
+pub fn draw_tool_icon(p: &egui::Painter, r: egui::Rect, icon: ToolIcon, col: Color32) {
+    let st = Stroke::new(1.6, col);
+    let c = r.center();
+    let (w, h) = (r.width(), r.height());
+    match icon {
+        ToolIcon::Layers => {
+            // three stacked sheets
+            for (k, dy) in [(0, 0.28f32), (1, 0.0), (2, -0.28)] {
+                let cy = c.y + dy * h;
+                let pts = vec![Pos2::new(c.x, cy - h * 0.22), Pos2::new(c.x + w * 0.5, cy), Pos2::new(c.x, cy + h * 0.22), Pos2::new(c.x - w * 0.5, cy)];
+                let fill = if k == 2 { col } else { Color32::TRANSPARENT };
+                p.add(Shape::convex_polygon(pts, fill, st));
+            }
+        }
+        ToolIcon::Grid => {
+            p.rect_stroke(r, 1.0, st, egui::StrokeKind::Middle);
+            for f in [1.0 / 3.0, 2.0 / 3.0] {
+                p.line_segment([Pos2::new(r.left() + w * f, r.top()), Pos2::new(r.left() + w * f, r.bottom())], st);
+                p.line_segment([Pos2::new(r.left(), r.top() + h * f), Pos2::new(r.right(), r.top() + h * f)], st);
+            }
+        }
+        ToolIcon::Crosshair => {
+            p.circle_stroke(c, w * 0.34, st);
+            for d in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
+                p.line_segment([c + d * w * 0.18, c + d * w * 0.52], st);
+            }
+            p.circle_filled(c, 1.4, col);
+        }
+        ToolIcon::FobRadius => {
+            // a radius ring with the FOB triangle inside
+            p.circle_stroke(c, w * 0.5, Stroke::new(1.2, col));
+            let s = w * 0.24;
+            let pts = vec![c + Vec2::new(0.0, -s), c + Vec2::new(s, s * 0.8), c + Vec2::new(-s, s * 0.8)];
+            p.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+        }
+        ToolIcon::Fit => {
+            let l = w * 0.32;
+            for (corner, dx, dy) in [(r.left_top(), 1.0, 1.0), (r.right_top(), -1.0, 1.0), (r.left_bottom(), 1.0, -1.0), (r.right_bottom(), -1.0, -1.0)] {
+                p.line_segment([corner, corner + Vec2::new(dx * l, 0.0)], st);
+                p.line_segment([corner, corner + Vec2::new(0.0, dy * l)], st);
+            }
+        }
+        ToolIcon::Undo | ToolIcon::Redo => {
+            let flip = if icon == ToolIcon::Redo { -1.0 } else { 1.0 };
+            let rad = w * 0.36;
+            let cc = c + Vec2::new(0.0, h * 0.08);
+            // an open arc from the top round to the bottom, arrowhead at its start
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|k| {
+                    let a = -std::f32::consts::FRAC_PI_2 + k as f32 / 16.0 * std::f32::consts::PI * 1.25;
+                    Pos2::new(cc.x + flip * rad * a.cos(), cc.y + rad * a.sin())
+                })
+                .collect();
+            let tip = pts[0];
+            p.add(Shape::line(pts, st));
+            let a = vec![tip + Vec2::new(-flip * w * 0.26, 0.0), tip + Vec2::new(0.0, -h * 0.2), tip + Vec2::new(0.0, h * 0.2)];
+            p.add(Shape::convex_polygon(a, col, Stroke::NONE));
+        }
+        ToolIcon::Save => {
+            p.line_segment([Pos2::new(c.x, r.top()), Pos2::new(c.x, r.bottom() - h * 0.3)], st);
+            let a = vec![Pos2::new(c.x - w * 0.26, r.bottom() - h * 0.5), Pos2::new(c.x + w * 0.26, r.bottom() - h * 0.5), Pos2::new(c.x, r.bottom() - h * 0.18)];
+            p.add(Shape::convex_polygon(a, col, Stroke::NONE));
+            p.line_segment([Pos2::new(r.left(), r.bottom()), Pos2::new(r.right(), r.bottom())], st);
+        }
+        ToolIcon::Text(t) => {
+            p.text(c, Align2::CENTER_CENTER, t, FontId::proportional(12.5), col);
         }
     }
 }

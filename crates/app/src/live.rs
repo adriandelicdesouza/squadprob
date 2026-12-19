@@ -240,6 +240,8 @@ pub struct Live {
     heat_rev: u64,
     /// Copy of Settings.mortar_weapon for the 3D damage rings.
     mortar_weapon_name: String,
+    /// Where the map was drawn last frame, for the tool column over it.
+    map_rect: Rect,
 }
 
 impl Live {
@@ -295,6 +297,7 @@ impl Live {
             mortar_dh: 0.0,
             mortar_auto: true,
             show_fob_field: false,
+            map_rect: Rect::NOTHING,
             mortar_charge: 0,
             mortar_speed_cache: vec![110.0],
             mortar_gscale: 1.0,
@@ -656,6 +659,10 @@ impl Live {
             }
             self.view_switch(ui);
         });
+        let e = self.map_tools(&ctx, settings, keymap);
+        if !matches!(e, LiveEvent::None) {
+            ev = e;
+        }
 
         // keep the clock, playback and incoming frames moving
         if self.session.clock.running() || self.playing {
@@ -1582,14 +1589,14 @@ impl Live {
     // ---------------------------------------------------------------- map
 
     /// Mortar solution for the selected weapon's gravity scale.
-    /// 2D / 3D switch over the bottom right of the map (above the 3D minimap inset).
+    /// 2D / 3D switch over the bottom right of the map, left of the tool column (above the 3D minimap inset).
     fn view_switch(&mut self, ui: &mut egui::Ui) {
         if self.gpu.is_none() {
             return;
         }
         let r = ui.max_rect();
         let inset = if self.show_3d { (r.width().min(r.height()) * 0.22).clamp(110.0, 220.0) + 20.0 } else { 0.0 };
-        let at = Rect::from_min_size(Pos2::new(r.right() - 104.0, r.bottom() - 40.0 - inset), Vec2::new(92.0, 28.0));
+        let at = Rect::from_min_size(Pos2::new(r.right() - 150.0, r.bottom() - 40.0 - inset), Vec2::new(92.0, 28.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.show_3d, false, RichText::new(" 2D ").strong());
@@ -1723,6 +1730,7 @@ impl Live {
     fn map(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap) {
         let ctx = ui.ctx().clone();
         let rect = ui.available_rect_before_wrap();
+        self.map_rect = rect;
         let resp = ui.interact(rect, ui.scope_id().with("map"), Sense::click_and_drag());
         let (mw, mh) = (self.data.meta.width, self.data.meta.height);
         if !self.view.fitted && rect.width() > 10.0 {
@@ -2687,6 +2695,80 @@ impl Live {
         });
     }
 
+    /// The right-hand column of square map buttons, laid out like SquadCalc's map bar
+    /// (github.com/sh4rkman/SquadCalc): map style, grid and heat; tools; view and history; save.
+    fn map_tools(&mut self, ctx: &egui::Context, settings: &mut Settings, keymap: &Keymap) -> LiveEvent {
+        let mut ev = LiveEvent::None;
+        let rect = self.map_rect;
+        if !rect.is_positive() {
+            return ev;
+        }
+        let has_heights = self.data.elevation.is_some();
+        let groups_h = 30.0 * 10.0 + 2.0 * 6.0 + 12.0 * 3.0;
+        let top = (rect.center().y - groups_h * 0.5).max(rect.top() + 84.0);
+        egui::Area::new(egui::Id::unique("map-tools"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(rect.right() - 30.0 - 12.0, top))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                ui.set_width(30.0);
+                let style_name = if !settings.show_elevation { "Base" } else if settings.elevation_topo { "Topographic" } else { "Terrain" };
+                let next = if !has_heights { "no heightmap for this map" } else { "click for the next" };
+                if style::map_button_enabled(ui, style::ToolIcon::Layers, false, has_heights, &format!("Map style: {style_name} ({next})")).clicked() {
+                    // Base -> Terrain -> Topographic -> Base, SquadCalc's three map styles
+                    match (settings.show_elevation, settings.elevation_topo) {
+                        (false, _) => {
+                            settings.show_elevation = true;
+                            settings.elevation_topo = false;
+                        }
+                        (true, false) => settings.elevation_topo = true,
+                        (true, true) => {
+                            settings.show_elevation = false;
+                            settings.elevation_topo = false;
+                        }
+                    }
+                }
+                if style::map_button(ui, style::ToolIcon::Grid, settings.show_grid, "Grid and keypads").clicked() {
+                    settings.show_grid = !settings.show_grid;
+                }
+                let (glyph, tip) = match settings.heat_mode {
+                    HeatMode::Relative => ("%", "Heat shows likelihood (click for expected headcount)"),
+                    HeatMode::Headcount => ("#", "Heat shows expected headcount (click for likelihood)"),
+                };
+                if style::map_button(ui, style::ToolIcon::Text(glyph), false, tip).clicked() {
+                    settings.heat_mode = match settings.heat_mode {
+                        HeatMode::Relative => HeatMode::Headcount,
+                        HeatMode::Headcount => HeatMode::Relative,
+                    };
+                }
+                ui.add_space(12.0);
+                if style::map_button(ui, style::ToolIcon::Crosshair, self.mortar_open, "Mortar calculator").clicked() {
+                    self.mortar_open = !self.mortar_open;
+                }
+                if style::map_button(ui, style::ToolIcon::FobRadius, self.show_fob_field, "FOB probability from your FOB marks").clicked() {
+                    self.show_fob_field = !self.show_fob_field;
+                }
+                if style::map_button(ui, style::ToolIcon::Text("V"), settings.show_vehicles, "Include enemy vehicles in the heat").clicked() {
+                    settings.show_vehicles = !settings.show_vehicles;
+                }
+                ui.add_space(12.0);
+                if style::map_button(ui, style::ToolIcon::Fit, false, "Fit the map to the window").clicked() {
+                    self.view.fitted = false;
+                }
+                if style::map_button_enabled(ui, style::ToolIcon::Undo, false, self.history.can_undo(), &format!("Undo ({})", keymap.text(Action::Undo))).clicked() {
+                    self.undo();
+                }
+                if style::map_button_enabled(ui, style::ToolIcon::Redo, false, self.history.can_redo(), &format!("Redo ({})", keymap.text(Action::Redo))).clicked() {
+                    self.redo();
+                }
+                ui.add_space(12.0);
+                if style::map_button(ui, style::ToolIcon::Save, false, "Save this match as a .json file").clicked() {
+                    ev = LiveEvent::Export;
+                }
+            });
+        ev
+    }
+
     fn hud(&self, painter: &egui::Painter, rect: Rect, settings: &Settings, keymap: &Keymap) {
         // top-left: tool and cursor grid ref
         let tool = match self.tool {
@@ -2709,9 +2791,14 @@ impl Live {
         if let Some((x, y)) = self.hover_world {
             style::label(painter, rect.min + Vec2::new(10.0, 26.0), Align2::LEFT_TOP, &style::grid_ref(x, y), 13.0, style::ACCENT);
         }
-        // top-right: heat legend
+        // top-right: the layer in capitals, as SquadCalc titles its map, then the heat legend
+        let title = self.data.layer.name.to_uppercase();
+        for d in [Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0), Vec2::new(1.0, -1.0), Vec2::new(-1.0, -1.0)] {
+            painter.text(Pos2::new(rect.right() - 12.0, rect.top() + 8.0) + d, Align2::RIGHT_TOP, &title, style::logo_font(17.0), Color32::from_black_alpha(200));
+        }
+        painter.text(Pos2::new(rect.right() - 12.0, rect.top() + 8.0), Align2::RIGHT_TOP, &title, style::logo_font(17.0), style::TEXT);
         let w = 180.0;
-        let lr = Rect::from_min_size(Pos2::new(rect.right() - w - 12.0, rect.top() + 10.0), Vec2::new(w, 12.0));
+        let lr = Rect::from_min_size(Pos2::new(rect.right() - w - 12.0, rect.top() + 36.0), Vec2::new(w, 12.0));
         for k in 0..60 {
             let v = k as f32 / 59.0;
             let [r, g, b, a] = style::heat(v, 1.0);

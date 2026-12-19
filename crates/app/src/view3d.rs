@@ -137,7 +137,7 @@ impl Ground {
         }
         // skirts: walls down from each edge, so the map reads as a solid block from low angles
         let bottom = -SKIRT_M;
-        let mut wall = |edge: Vec<usize>, v: &mut Vec<Vertex>, idx: &mut Vec<u32>| {
+        let wall = |edge: Vec<usize>, v: &mut Vec<Vertex>, idx: &mut Vec<u32>| {
             let start = v.len() as u32;
             for &k in &edge {
                 let p = v[k].pos;

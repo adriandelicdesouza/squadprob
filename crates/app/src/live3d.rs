@@ -9,6 +9,7 @@ impl Live {
     pub(super) fn map3d(&mut self, ui: &mut egui::Ui, settings: &mut Settings, rs: &eframe::egui_wgpu::RenderState) {
         let ctx = ui.ctx().clone();
         let rect = ui.available_rect_before_wrap();
+        self.map_rect = rect;
         let resp = ui.interact(rect, ui.scope_id().with("map3d"), Sense::click_and_drag());
         let mut v3 = match self.view3d.take() {
             Some(v) => v,

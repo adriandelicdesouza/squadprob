@@ -64,6 +64,9 @@ In Live mode the **Intel** sidebar section shows it; the picker has a **Game ser
   layer data (capture zones, lanes, factions, vehicles) and crowdsourced mortar/emplacement and
   target positions, shown as overlays. squadprob is personal and non-commercial; SquadCalc is
   credited in the app and in every API response. Game data © Offworld Industries.
+  The look follows SquadCalc too: its palette, Montserrat and Oswald fonts, the right-hand map
+  button column and the TEAM 1 VS TEAM 2 matchup screen, redrawn natively (no SquadCalc or OWI
+  images are bundled).
 - **Game server**: link a server by its `ip:query port` and the app shows its current and next
   layer, teams, players and queue, flags a map change, and (optionally) uses half the player count
   as the enemy headcount. This uses Steam's public server query (A2S) against the game server;
