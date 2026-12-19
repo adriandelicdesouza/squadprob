@@ -38,6 +38,11 @@ pub struct Picker {
     units: [Option<String>; 2],
     /// Search text for each team's unit list.
     unit_filter: [String; 2],
+    /// Linked game server (ip:query port), kept in step with Settings by the app.
+    pub server_addr: String,
+    server_job: Option<Job<crate::feeds::ServerInfo>>,
+    server_msg: Option<String>,
+    server_next: bool,
 }
 
 fn mode_rank(m: &str) -> u8 {
@@ -69,7 +74,75 @@ impl Picker {
             my_team: 1,
             units: [None, None],
             unit_filter: [String::new(), String::new()],
+            server_addr: String::new(),
+            server_job: None,
+            server_msg: None,
+            server_next: false,
         }
+    }
+
+    /// "Fill from server": jump to the layer the linked game server is on (or will be on next), with
+    /// its factions when the server names units this catalogue knows.
+    fn server_row(&mut self, ui: &mut egui::Ui, cat: &Catalog, remote: &Arc<RwLock<Remote>>) {
+        let ctx = ui.ctx().clone();
+        let mut fetch = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Game server").color(style::TEXT_DIM));
+            crate::widgets::field(ui, &mut self.server_addr, false, |t| t.hint_text("ip:query port").desired_width(170.0));
+            let busy = self.server_job.is_some();
+            if ui.add_enabled(!busy && !self.server_addr.trim().is_empty(), egui::Button::new("Current layer")).clicked() {
+                fetch = Some(false);
+            }
+            if ui.add_enabled(!busy && !self.server_addr.trim().is_empty(), egui::Button::new("Next layer")).clicked() {
+                fetch = Some(true);
+            }
+            if busy {
+                ui.spinner();
+            }
+            if let Some(m) = &self.server_msg {
+                ui.label(RichText::new(m).size(12.0).color(style::TEXT_DIM));
+            }
+        });
+        if let Some(next) = fetch {
+            let (r, a) = (remote.read().clone(), self.server_addr.trim().to_string());
+            self.server_msg = None;
+            self.server_next = next;
+            self.server_job = Some(Job::spawn("server", &ctx, move || crate::feeds::fetch_server(&r, &a)));
+        }
+        let Some(res) = self.server_job.as_mut().and_then(|j| j.take()) else { return };
+        let next = self.server_next;
+        self.server_job = None;
+        let s = match res {
+            Ok(s) => s,
+            Err(e) => {
+                self.server_msg = Some(e);
+                return;
+            }
+        };
+        let (want, name) = if next { (s.next_layer_match.clone(), s.next_layer.clone()) } else { (s.layer_match.clone(), s.layer.clone()) };
+        let Some(m) = want else {
+            self.server_msg = Some(format!("{}: layer {} isn't in the map data", s.name, name.unwrap_or_else(|| "?".into())));
+            return;
+        };
+        for e in &cat.maps {
+            for v in &e.variants {
+                if let Some(l) = v.layers.iter().find(|l| l.raw_name == m.raw_name) {
+                    self.map = Some(e.clone());
+                    self.layer_pick = Some((v.clone(), l.clone()));
+                    // the server names teams by unit (e.g. USA_LO_CombinedArms); use them when known
+                    let pick = |t: &Option<String>| t.as_ref().filter(|u| cat.units.contains_key(u.as_str())).cloned();
+                    self.units = [pick(&s.team1), pick(&s.team2)];
+                    if next {
+                        self.units = [None, None];
+                    }
+                    self.step = Step::Teams;
+                    self.server_msg = Some(format!("{} · {} players", s.name, s.players));
+                    let _ = self.layer(&ctx, remote, &m.raw_name);
+                    return;
+                }
+            }
+        }
+        self.server_msg = Some(format!("layer {} isn't in the map data", m.raw_name));
     }
 
     fn filtered<'a>(&self, cat: &'a Catalog) -> Vec<&'a IndexEntry> {
@@ -179,6 +252,9 @@ impl Picker {
             ui.separator();
         }
 
+        if self.step == Step::Map {
+            self.server_row(ui, cat, remote);
+        }
         match self.step {
             Step::Map => {
                 let resp = crate::widgets::field(ui, &mut self.search, false, |t| t.hint_text("Search maps…  (type to filter, arrows and Enter)").desired_width(360.0));
@@ -363,6 +439,14 @@ impl Picker {
                     ui.spinner();
                     return None;
                 };
+                if self.units[0].is_none() || self.units[1].is_none() {
+                    let d = [ld.default_unit(1).map(String::from), ld.default_unit(2).map(String::from)];
+                    for k in 0..2 {
+                        if self.units[k].is_none() {
+                            self.units[k] = d[k].clone();
+                        }
+                    }
+                }
                 if self.units == [None, None] {
                     self.units = [ld.default_unit(1).map(String::from), ld.default_unit(2).map(String::from)];
                 }

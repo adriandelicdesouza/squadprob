@@ -186,6 +186,17 @@ impl Grid {
         d
     }
 
+    /// Put a distance field computed elsewhere (the homeserver's precomputed travel grids) into the
+    /// cache, so [`Grid::geodesic`] from that spot doesn't recompute it. Ignored if the size is wrong.
+    pub fn seed_geodesic(&self, x: f32, y: f32, mode: Mobility, d: Vec<f32>) -> bool {
+        if d.len() != self.w * self.h {
+            return false;
+        }
+        let s = self.cell_of(x, y);
+        self.geo_cache.lock().insert((mode, s), Arc::new(d));
+        true
+    }
+
     fn dijkstra(&self, s: usize, mode: Mobility) -> Vec<f32> {
         #[derive(PartialEq)]
         struct Item(f32, usize);

@@ -106,6 +106,10 @@ pub struct Settings {
     pub mortar_charges: Vec<f32>,
     /// Seconds of future shown past "now" on the timeline.
     pub future_span: f32,
+    /// Linked game server (ip:query port) for live layer and player counts. Empty = none.
+    pub game_server: String,
+    /// Take the enemy headcount from the linked server's player count.
+    pub server_headcount: bool,
     /// Fallback token storage on platforms without a credential store (development only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_token: Option<(String, String)>,
@@ -129,6 +133,8 @@ impl Default for Settings {
             // placeholder speeds: replace with values checked against the game
             mortar_charges: vec![70.0, 110.0, 150.0, 190.0, 240.0],
             future_span: 600.0,
+            game_server: String::new(),
+            server_headcount: true,
             dev_token: None,
         }
     }

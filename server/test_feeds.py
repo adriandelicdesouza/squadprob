@@ -1,0 +1,305 @@
+"""Tests for feeds.py and the /api/v2/feeds routes, with the outside APIs faked. Run: python3 -m unittest server/test_feeds.py"""
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from urllib.request import urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import a2s  # noqa: E402
+import feeds  # noqa: E402
+import importlib.util  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("squadprob_server", Path(__file__).resolve().parent / "server.py")
+server = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(server)
+
+INDEX = [{"mapId": "Narva", "mapName": "Narva", "variants": [{"id": "narvamain", "layers": [
+    {"rawName": "Narva_RAAS_v1", "name": "Narva RAAS v1", "gamemode": "RAAS"},
+    {"rawName": "Narva_AAS_v2", "name": "Narva AAS v2", "gamemode": "AAS"}]}]},
+    {"mapId": "AlBasrah", "mapName": "Al Basrah", "variants": [{"id": "albasrahmain", "layers": [
+        {"rawName": "AlBasrah_Invasion_v1", "name": "Al Basrah Invasion v1", "gamemode": "Invasion"}]}]}]
+
+BM_SERVER = {"data": {"type": "server", "id": "1234", "attributes": {
+    "id": "1234", "name": "[TEST] Squad", "players": 87, "maxPlayers": 100, "status": "online", "country": "DE",
+    "details": {"map": "Narva_RAAS_v1", "gameMode": "RAAS", "squad_nextLayer": "AlBasrah_Invasion_v1",
+                "squad_publicQueue": 3, "squad_teamOne": "RGF_LO_CombinedArms", "squad_teamTwo": "USA_LO_CombinedArms"}}}}
+
+
+class FakeAPI:
+    def __init__(self):
+        self.calls = []
+        self.down = False
+        self.layer = "Narva_RAAS_v1"
+
+    def __call__(self, url, headers):
+        self.calls.append(url)
+        if self.down:
+            raise feeds.FeedError("down")
+        if "/api/get/layers" in url:
+            return [{"rawName": "Narva_RAAS_v1", "shortName": "RAAS v1"}]
+        if "/api/get/layer?" in url:
+            return {"rawName": "Narva_RAAS_v1", "capturePoints": {}}
+        if "/api/get/weapons" in url:
+            return [[-128.0, 128.0, 0.35], [-10.0, 10.0, 0.35], [50.0, 300.0, 1.0]]  # last one is off the map
+        if "/api/get/targets" in url:
+            return [[-200.0, 60.0, 0.35]]
+        if url.endswith("/servers/1234"):
+            d = json.loads(json.dumps(BM_SERVER))
+            d["data"]["attributes"]["details"]["map"] = self.layer
+            return d
+        if "/servers?" in url:
+            return {"data": [BM_SERVER["data"]]}
+        raise feeds.FeedError("HTTP 404", 404)
+
+
+class FeedTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "data").mkdir()
+        (root / "data" / "index.json").write_text(json.dumps(INDEX))
+        self.api = FakeAPI()
+        self.f = feeds.Feeds(root / "store", root / "data", fetch=self.api, bm_token="t")
+        for feed in (self.f.squadcalc, self.f.battlemetrics):
+            feed.limiter = feeds.RateLimiter(0, 1000)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_map_names(self):
+        self.assertEqual(feeds.squadcalc_map_name("Al_Basrah"), "AlBasrah")
+        self.assertEqual(feeds.squadcalc_map_name("Narva_F"), "Narva_f")
+        self.assertEqual(feeds.squadcalc_map_name("Narva"), "Narva")
+        self.assertIsNone(feeds.squadcalc_map_name("Nowhere"))
+
+    def test_sc_coords(self):
+        self.assertEqual(feeds.sc_to_uv(-128, 128), (0.5, 0.5))
+        self.assertEqual(feeds.sc_to_uv(0, 0), (0.0, 0.0))
+        self.assertIsNone(feeds.sc_to_uv(50, 300))
+
+    def test_cache_and_stale(self):
+        a = self.f.sc_layers("Narva")
+        self.assertFalse(a["cached"])
+        b = self.f.sc_layers("Narva")
+        self.assertTrue(b["cached"])
+        self.assertEqual(len(self.api.calls), 1)
+        # expired + upstream down -> stale copy
+        p = next((Path(self.tmp.name) / "store" / "feeds" / "squadcalc").glob("*.json"))
+        e = json.loads(p.read_text())
+        e["fetched"] -= 10 ** 6
+        p.write_text(json.dumps(e))
+        self.api.down = True
+        c = self.f.sc_layers("Narva")
+        self.assertTrue(c["stale"])
+        self.assertEqual(c["layers"][0]["rawName"], "Narva_RAAS_v1")
+
+    def test_priors(self):
+        p = self.f.sc_priors("Narva_RAAS_v1", "mortar", res=32)
+        self.assertEqual(p["map"], "Narva")
+        self.assertEqual(p["weapon"], "Mortar")
+        self.assertEqual(p["variant"], "narvamain")
+        self.assertEqual(p["weapons"]["count"], 2)
+        g = p["weapons"]["grid"]
+        self.assertEqual(len(g), 32 * 32)
+        self.assertAlmostEqual(max(g), 1.0)
+        # the peak sits where a point is
+        self.assertGreater(g[16 * 32 + 16], 0.9)
+        self.assertEqual(p["targets"]["count"], 1)
+        self.assertIn("SquadCalc", p["credit"]["source"])
+        with self.assertRaises(feeds.FeedError):
+            self.f.sc_priors("Narva_RAAS_v1", "laser")
+
+    def test_bm(self):
+        s = self.f.servers_search("test")["servers"][0]
+        self.assertEqual(s["layer_match"]["raw_name"], "Narva_RAAS_v1")
+        r = self.f.server("1234")["server"]
+        self.assertEqual(r["players"], 87)
+        self.assertEqual(r["enemy_headcount"], 44)
+        self.assertEqual(r["next_layer_match"]["variant"], "albasrahmain")
+        self.assertEqual(r["team1"], "RGF_LO_CombinedArms")
+        self.assertFalse(r["map_change"]["changed"])
+        with self.assertRaises(feeds.FeedError):
+            self.f.server("12; rm")
+        self.f.bm_token = None
+        with self.assertRaises(feeds.FeedError):
+            self.f.server("1234")  # BattleMetrics needs a token now
+
+    def test_map_change(self):
+        t = self.f.changes
+        self.assertFalse(t.observe("9", "A", now=lambda: 1)["changed"])
+        self.assertFalse(t.observe("9", "A", now=lambda: 2)["changed"])
+        c = t.observe("9", "B", now=lambda: 3)
+        self.assertTrue(c["changed"])
+        self.assertEqual(c["previous"], "A")
+        self.assertEqual(c["since"], 3)
+
+    def test_headcount(self):
+        self.assertEqual(feeds.enemy_headcount(0), 0)
+        self.assertEqual(feeds.enemy_headcount(1), 1)
+        self.assertEqual(feeds.enemy_headcount(100), 50)
+        self.assertEqual(feeds.enemy_headcount(120), 50)
+
+    def test_rate_limit(self):
+        clock = [0.0]
+        slept = []
+        rl = feeds.RateLimiter(1.0, 3)
+        now = lambda: clock[0]
+        def sleep(d):
+            slept.append(d)
+            clock[0] += d
+        for _ in range(3):
+            rl.wait(now, sleep)
+        self.assertEqual(slept, [1.0, 1.0])
+        with self.assertRaises(feeds.FeedError):
+            rl.wait(now, sleep, max_wait=5)  # 4th in a minute would wait ~58 s
+
+
+def a2s_str(s):
+    return s.encode() + b"\x00"
+
+
+class FakeSquadServer:
+    """Answers A2S_INFO directly and A2S_RULES after a challenge, like a Squad server."""
+
+    def __init__(self, layer="Narva_RAAS_v1"):
+        import socket
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.addr = self.sock.getsockname()
+        self.layer = layer
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        import struct
+        while True:
+            try:
+                pkt, peer = self.sock.recvfrom(2048)
+            except OSError:
+                return
+            body = pkt[4:]
+            if body[:1] == b"T":
+                if not body.endswith(b"\x01\x02\x03\x04"):
+                    self.sock.sendto(a2s.HEADER + b"A\x01\x02\x03\x04", peer)
+                    continue
+                info = (b"I\x11" + a2s_str("[TEST] Squad") + a2s_str(self.layer) + a2s_str("squad") + a2s_str("Squad")
+                        + struct.pack("<h", 0) + bytes([80, 100, 0]) + b"dl" + b"\x00\x01" + a2s_str("v10.7")
+                        + b"\x80" + struct.pack("<h", 7787))
+                self.sock.sendto(a2s.HEADER + info, peer)
+            elif body[:1] == b"V":
+                if body[1:5] != b"\x01\x02\x03\x04":
+                    self.sock.sendto(a2s.HEADER + b"A\x01\x02\x03\x04", peer)
+                    continue
+                rules = {"MapName_s": self.layer, "GameMode_s": "RAAS", "TeamOne_s": "RGF_LO_CombinedArms",
+                         "TeamTwo_s": "USA_LO_CombinedArms", "PlayerCount_I": "87", "PublicQueue_I": "3",
+                         "NextLayer_s": "AlBasrah_Invasion_v1"}
+                out = b"E" + struct.pack("<h", len(rules)) + b"".join(a2s_str(k) + a2s_str(v) for k, v in rules.items())
+                self.sock.sendto(a2s.HEADER + out, peer)
+
+    def close(self):
+        self.sock.close()
+
+
+class A2STests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "data").mkdir()
+        (root / "data" / "index.json").write_text(json.dumps(INDEX))
+        self.f = feeds.Feeds(root / "store", root / "data", fetch=FakeAPI())
+        self.srv = FakeSquadServer()
+        self.real_parse = a2s.parse_addr
+        a2s.parse_addr = lambda s, default_port=27165: (self.srv.addr[0], int(s.rsplit(":", 1)[1]))
+
+    def tearDown(self):
+        a2s.parse_addr = self.real_parse
+        self.srv.close()
+        self.tmp.cleanup()
+
+    def test_query(self):
+        r = self.f.server(f"x:{self.srv.addr[1]}")["server"]
+        self.assertEqual(r["name"], "[TEST] Squad")
+        self.assertEqual(r["layer_match"]["raw_name"], "Narva_RAAS_v1")
+        self.assertEqual(r["next_layer_match"]["raw_name"], "AlBasrah_Invasion_v1")
+        self.assertEqual(r["players"], 87)
+        self.assertEqual(r["enemy_headcount"], 44)
+        self.assertEqual(r["team2"], "USA_LO_CombinedArms")
+        self.assertEqual(r["queue"], 3)
+        self.assertEqual(r["game_port"], 7787)
+        # cached for a few seconds
+        self.assertTrue(self.f.server(f"x:{self.srv.addr[1]}")["cached"])
+
+    def test_private_refused(self):
+        with self.assertRaises(a2s.A2SError):
+            self.real_parse("127.0.0.1:27165")
+        with self.assertRaises(a2s.A2SError):
+            self.real_parse("192.168.1.2:27165")
+
+
+class RouteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        (root / "data" / "precomputed" / "variants" / "narvamain").mkdir(parents=True)
+        (root / "data" / "index.json").write_text(json.dumps(INDEX))
+        (root / "data" / "precomputed" / "variants" / "narvamain" / "manifest.json").write_text('{"version": 1}')
+        api = FakeAPI()
+        server.Handler.data = root / "data"
+        server.Handler.store = root / "store"
+        server.Handler.feeds = feeds.Feeds(root / "store", root / "data", fetch=api, bm_token="t")
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_port}"
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
+
+    def get(self, path):
+        try:
+            with urlopen(self.base + path) as r:
+                return r.status, json.loads(r.read())
+        except Exception as e:  # HTTPError
+            return e.code, json.loads(e.read())
+
+    def test_routes(self):
+        self.assertEqual(self.get("/api/v2/health")[1]["feeds"], True)
+        code, body = self.get("/api/v2/feeds/servers/1234")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["server"]["enemy_headcount"], 44)
+        code, body = self.get("/api/v2/feeds/priors?layer=Narva_RAAS_v1&res=16")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(body["weapons"]["grid"]), 256)
+        self.assertEqual(self.get("/api/v2/feeds/servers/abc")[0], 400)
+        self.assertEqual(self.get("/api/v2/feeds/priors?layer=Nowhere_x")[0], 404)
+        code, body = self.get("/api/v2/precomputed?layer=Narva_RAAS_v1")
+        self.assertEqual(body["variant_manifest"], {"version": 1})
+        self.assertIsNone(body["layer_manifest"])
+        self.assertIn("squadcalc", self.get("/api/v2/credits")[1])
+
+    def test_history(self):
+        root = server.Handler.data
+        (root / "variants" / "narvamain").mkdir(parents=True)
+        (root / "variants" / "narvamain" / "meta.json").write_text('{"width": 2000, "height": 2000}')
+        md = server.Handler.store / "v2" / "matches"
+        md.mkdir(parents=True)
+        marks = [{"kind": "hab", "x": 500, "y": 500, "count": 1}, {"kind": "seen", "x": 1500, "y": 1500, "count": 3},
+                 {"kind": "friendly", "x": 100, "y": 100}, {"kind": "fob", "x": 99999, "y": 0}]
+        (md / "a.json").write_text(json.dumps({"id": "a", "layer": "Narva_RAAS_v1", "my_team": 1, "marks": marks}))
+        (md / "b.json").write_text(json.dumps({"id": "b", "layer": "Narva_RAAS_v1", "my_team": 2, "marks": marks}))
+        code, body = self.get("/api/v2/history?layer=Narva_RAAS_v1&enemy_team=2&res=16")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["matches"], 1)
+        self.assertEqual(body["spawns"]["count"], 1)
+        self.assertEqual(body["contacts"]["count"], 1)
+        g = body["spawns"]["grid"]
+        self.assertEqual(max(range(256), key=lambda i: g[i]), 4 * 16 + 4)
+        self.assertEqual(self.get("/api/v2/history?layer=Narva_RAAS_v1")[0], 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

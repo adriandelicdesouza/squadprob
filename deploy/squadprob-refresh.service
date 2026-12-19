@@ -1,0 +1,8 @@
+[Unit]
+Description=squadprob weekly data refresh (SquadCalc layers, map data rebuild, precomputed grids)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/squadprob
+ExecStart=/bin/bash %h/squadprob/deploy/refresh_data.sh
+Nice=10

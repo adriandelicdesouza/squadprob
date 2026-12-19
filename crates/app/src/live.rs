@@ -168,6 +168,8 @@ pub struct Live {
     last_frame: std::time::Instant,
     input_latency: Option<(std::time::Instant, f32)>,
     last_latency_ms: Option<f32>,
+    /// Outside data: SquadCalc priors, match history, exposure, linked game server.
+    pub intel: crate::feeds::Intel,
 }
 
 impl Live {
@@ -226,6 +228,7 @@ impl Live {
             last_frame: std::time::Instant::now(),
             input_latency: None,
             last_latency_ms: None,
+            intel: crate::feeds::Intel::default(),
             session,
             data,
         };
@@ -635,6 +638,13 @@ impl Live {
         egui::CollapsingHeader::new(RichText::new("Scenario").strong().color(style::TEXT_DIM)).id_salt("sec-scenario").show(ui, |ui| {
             ui.label(RichText::new("The scenario builder arrives in milestone 2.").color(style::TEXT_DIM));
         });
+        let mut intel_changed = false;
+        egui::CollapsingHeader::new(RichText::new("Intel").strong()).id_salt("sec-intel").show(ui, |ui| {
+            intel_changed = self.intel.ui(ui, settings, &mut self.cfg);
+        });
+        if intel_changed {
+            self.push_input(None);
+        }
         egui::CollapsingHeader::new(RichText::new("View").strong()).id_salt("sec-view").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Heat");
@@ -654,7 +664,7 @@ impl Live {
             ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
             ui.label(RichText::new(format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell,
                 if self.data.has_heights { "" } else { " · no heightmap for this map" })).size(11.0).color(style::TEXT_DIM));
-            ui.label(RichText::new(format!("Map prepared in {} ms", self.data.prep_ms)).size(11.0).color(style::TEXT_DIM));
+            ui.label(RichText::new(format!("Map prepared in {} ms{}", self.data.prep_ms, if self.data.precomputed { " (precomputed on the homeserver)" } else { "" })).size(11.0).color(style::TEXT_DIM));
             if let Some(ms) = self.last_latency_ms {
                 ui.label(RichText::new(format!("Last update shown {ms:.0} ms after the edit")).size(11.0).color(style::TEXT_DIM));
             }
@@ -1520,6 +1530,7 @@ impl Live {
             let hr = Rect::from_min_max(self.to_screen(rect, 0.0, 0.0), self.to_screen(rect, g.w as f32 * g.cell, g.h as f32 * g.cell));
             painter.image(t.id(), hr, uv, Color32::WHITE);
         }
+        self.intel.draw(ui.ctx(), &painter, map_rect);
         if settings.show_grid {
             self.draw_grid(&painter, rect, map_rect);
         }
