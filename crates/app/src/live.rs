@@ -159,6 +159,8 @@ pub struct Live {
     mortar_from: Option<(f32, f32)>,
     mortar_to: Option<(f32, f32)>,
     mortar_dh: f32,
+    /// Take the height difference from the heightmap at the two points (SquadCalc's method).
+    mortar_auto: bool,
     hover_world: Option<(f32, f32)>,
     last_frame: std::time::Instant,
     input_latency: Option<(std::time::Instant, f32)>,
@@ -214,6 +216,7 @@ impl Live {
             mortar_from: None,
             mortar_to: None,
             mortar_dh: 0.0,
+            mortar_auto: true,
             hover_world: None,
             last_frame: std::time::Instant::now(),
             input_latency: None,
@@ -1087,7 +1090,7 @@ impl Live {
         }
         let mut open = true;
         egui::Window::new("Mortar calculator").open(&mut open).default_width(330.0).show(ctx, |ui| {
-            ui.label(RichText::new("Set both points by clicking the map. The solution is the high-angle (mortar) elevation.").size(11.0).color(style::TEXT_DIM));
+            ui.label(RichText::new("Set both points by clicking the map. The solution is the high-angle (mortar) elevation. Ballistics reimplemented from SquadCalc's documented method (Deducing Altitude), credited to sh4rkman/SquadCalc.").size(11.0).color(style::TEXT_DIM));
             ui.horizontal(|ui| {
                 let f = if self.mortar_pick == Some(true) { "Click the firing point…" } else { "Set firing point" };
                 if ui.button(f).clicked() {
@@ -1102,8 +1105,19 @@ impl Live {
             ui.label(format!("Firing point {}   ·   Target {}", grid(self.mortar_from), grid(self.mortar_to)));
             ui.horizontal(|ui| {
                 ui.label("Target height vs firing point (m)");
-                ui.add(egui::DragValue::new(&mut self.mortar_dh).speed(1.0).range(-300.0..=300.0));
+                let auto_ok = self.data.heights.is_some();
+                ui.add_enabled(auto_ok, egui::Checkbox::new(&mut self.mortar_auto, "From heightmap"));
             });
+            if self.mortar_auto && self.data.heights.is_some() {
+                if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
+                    if let (Some(ha), Some(hb)) = (self.data.height_at(a.0, a.1), self.data.height_at(b.0, b.1)) {
+                        self.mortar_dh = hb - ha;
+                    }
+                }
+                ui.label(RichText::new(format!("Height difference {:+.0} m from the heightmap", self.mortar_dh)).size(11.0));
+            } else {
+                ui.add(egui::DragValue::new(&mut self.mortar_dh).speed(1.0).range(-300.0..=300.0));
+            }
             if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
                 let d = (b.0 - a.0).hypot(b.1 - a.1);
                 ui.label(RichText::new(format!("Distance {d:.0} m")).strong());

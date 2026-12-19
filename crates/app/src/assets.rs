@@ -175,7 +175,19 @@ pub struct MatchData {
     pub elevation: Option<egui::ColorImage>,
     /// Topographic contour lines from the same heightmap.
     pub contours: Option<egui::ColorImage>,
+    /// Heights in metres, row-major, with the heightmap's pixel size.
+    pub heights: Option<(Vec<f32>, usize, usize)>,
     pub prep_ms: u128,
+}
+
+impl MatchData {
+    /// Ground height (m) at a map point, sampled from the heightmap. None without one.
+    pub fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+        let (v, w, h) = self.heights.as_ref()?;
+        let px = ((x / self.meta.width) * *w as f32).clamp(0.0, (*w - 1) as f32) as usize;
+        let py = ((y / self.meta.height) * *h as f32).clamp(0.0, (*h - 1) as f32) as usize;
+        v.get(py * w + px).copied()
+    }
 }
 
 pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<MatchData, String> {
@@ -218,6 +230,7 @@ pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<Matc
         elevation: heights.as_ref().map(|(v, w, h)| elevation_image(v, *w, *h)),
         contours: heights.as_ref().map(|(v, w, h)| contour_image(v, *w, *h)),
         has_heights: heights.is_some(),
+        heights: heights.clone(),
         prep_ms: t0.elapsed().as_millis(),
     })
 }

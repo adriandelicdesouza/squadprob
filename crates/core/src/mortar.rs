@@ -4,7 +4,8 @@
 
 use std::f32::consts::PI;
 
-pub const GRAVITY: f32 = 9.81;
+/// 9.78 m/s²: the value SquadCalc's author found closer in testing than the SDK's 9.8.
+pub const GRAVITY: f32 = 9.78;
 /// NATO mils: 6400 per full circle.
 pub const MILS_PER_RAD: f32 = 6400.0 / (2.0 * PI);
 
