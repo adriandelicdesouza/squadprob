@@ -36,10 +36,13 @@ impl Live {
         };
         let g = &self.data.grid;
         let heat = (self.heat_dims.0 > 0).then(|| (self.rgba.as_slice(), self.heat_dims.0, self.heat_dims.1, self.heat_rev, (g.w as f32 * g.cell, g.h as f32 * g.cell)));
-        let scene = Scene { minimap: self.data.minimap.as_ref(), overlay, heat };
+        let scene = Scene { minimap: self.data.minimap.as_ref(), overlay, heat, grid: settings.show_grid };
         v3.paint(ui, rect, rs, &scene);
 
         let painter = ui.painter_at(rect);
+        if settings.show_grid {
+            Self::draw3d_grid_labels(&v3, &painter);
+        }
         self.draw3d_layer(&v3, &painter);
         self.draw3d_marks(&v3, &painter);
         self.draw3d_mortar(&v3, &painter);
@@ -77,10 +80,43 @@ impl Live {
             }
         }
         self.hud3d(&v3, &painter, rect);
+        // side view of the current shot
+        if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
+            let at = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.top() + 48.0), Vec2::new(150.0, 24.0));
+            if ui.put(at, egui::Button::new("Side view of shot")).on_hover_text("Look across the line of fire so the whole arc is in view").clicked() {
+                let v = self.settings_mortar_speed();
+                let (ha, hb) = (v3.ground.at(a.0, a.1), v3.ground.at(b.0, b.1));
+                let d = (b.0 - a.0).hypot(b.1 - a.1);
+                let apex = self
+                    .mils(v, d, hb - ha)
+                    .map(|m| trajectory((a.0, a.1, ha), (b.0, b.1, hb), v, m, self.mortar_gscale, 64).0.iter().map(|p| p.2).fold(0.0, f32::max) - ha)
+                    .unwrap_or(100.0);
+                v3.frame_shot(a, b, apex);
+            }
+        }
         if self.fly_held {
             ctx.request_repaint();
         }
         self.view3d = Some(v3);
+    }
+
+    /// Grid letters along the top edge and numbers down the left edge, on the ground.
+    fn draw3d_grid_labels(v3: &View3d, painter: &egui::Painter) {
+        let (w, h) = (v3.ground.w, v3.ground.h);
+        let mut i = 0usize;
+        while (i as f32) * 300.0 + 150.0 <= w + 150.0 {
+            if let Some(p) = v3.project(v3.on_ground(i as f32 * 300.0 + 150.0, 20.0, 4.0)) {
+                style::label(painter, p, Align2::CENTER_CENTER, &style::grid_letter(i), 13.0, style::TEXT);
+            }
+            i += 1;
+        }
+        let mut j = 0usize;
+        while (j as f32) * 300.0 + 150.0 <= h + 150.0 {
+            if let Some(p) = v3.project(v3.on_ground(20.0, j as f32 * 300.0 + 150.0, 4.0)) {
+                style::label(painter, p, Align2::CENTER_CENTER, &(j + 1).to_string(), 13.0, style::TEXT);
+            }
+            j += 1;
+        }
     }
 
     /// A polyline that follows the ground, `up` metres above it, split every `step` metres.
@@ -263,6 +299,8 @@ impl Live {
             }
             if let Some(p) = v3.project(v3.on_ground(a.0, a.1, 0.0)) {
                 painter.circle(p, 6.0, style::FRIEND, Stroke::new(1.5, Color32::BLACK));
+                let h = v3.ground.at(a.0, a.1) + v3.ground.base;
+                style::label(painter, p + Vec2::new(0.0, 10.0), Align2::CENTER_TOP, &format!("{}  ·  {h:.0} m", style::grid_ref(a.0, a.1)), 12.0, style::TEXT);
             }
         }
         let Some(b) = self.mortar_to else { return };
@@ -314,6 +352,8 @@ impl Live {
         }
         if let Some(p) = tp {
             painter.circle(p, 6.0, style::ENEMY, Stroke::new(1.5, Color32::BLACK));
+            let h = v3.ground.at(b.0, b.1) + v3.ground.base;
+            style::label(painter, p + Vec2::new(0.0, 10.0), Align2::CENTER_TOP, &format!("{}  ·  {h:.0} m", style::grid_ref(b.0, b.1)), 12.0, style::TEXT);
         }
     }
 
