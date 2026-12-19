@@ -38,6 +38,7 @@ SQUADCALC_CREDIT = {
 }
 BATTLEMETRICS = "https://api.battlemetrics.com"
 BATTLEMETRICS_CREDIT = {"source": "BattleMetrics", "url": "https://www.battlemetrics.com"}
+SQUADCALC_SERVERS_CREDIT = {"source": "SquadCalc server browser (BattleMetrics data)", "url": "https://squadcalc.app"}
 STEAM_CREDIT = {"source": "Steam server queries (A2S) and the Steam server list", "url": "https://developer.valvesoftware.com/wiki/Server_queries"}
 
 SQUADCALC_MAPS = [
@@ -248,6 +249,85 @@ def priors_from(weapons, targets, res: int):
     }
 
 
+# ---------------------------------------------------------------- game art (cached, never in git)
+
+ASSET_KINDS = {
+    # kind: (path template on squadcalc.app, extension)
+    "vehicle": ("/img/vehicles/{mod}/{name}.webp", "webp"),
+    "flag": ("/img/flags/{mod}/{name}.webp", "webp"),
+    "unit": ("/img/units/{name}.webp", "webp"),
+    "vehicle-icon": ("/img/icons/default/vehicles/{name}.svg", "svg"),
+}
+ASSET_MODS = {"vanilla", "supermod", "steeldivision", "galacticcontention", "warzone"}
+ASSET_NAME = re.compile(r"^[A-Za-z0-9 _.()+'-]{1,80}$")
+
+
+class Assets:
+    """Vehicle pictures, faction flags and unit icons from SquadCalc's site, fetched on first use and
+    kept under <store>/assets. Game art (c) Offworld Industries; served to squadprob only."""
+
+    MISS_TTL = 24 * 3600
+
+    def __init__(self, root: Path, limiter: RateLimiter, fetch_bytes=None):
+        self.root, self.limiter = root, limiter
+        self.fetch_bytes = fetch_bytes or self._http_bytes
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def _http_bytes(url: str) -> bytes:
+        from urllib.parse import quote
+        scheme, rest = url.split("://", 1)
+        host, path = rest.split("/", 1)
+        req = Request(f"{scheme}://{host}/{quote(path)}", headers={"User-Agent": USER_AGENT})
+        try:
+            with urlopen(req, timeout=20) as r:
+                return r.read(8 * 1024 * 1024)
+        except HTTPError as e:
+            raise FeedError(f"HTTP {e.code}", 404 if e.code in (403, 404) else 502)
+        except (URLError, TimeoutError, OSError) as e:
+            raise FeedError(str(getattr(e, "reason", e)))
+
+    def get(self, kind: str, name: str, mod: str = "vanilla") -> tuple[bytes, str]:
+        if kind not in ASSET_KINDS:
+            raise FeedError("unknown asset kind", 404)
+        tmpl, ext = ASSET_KINDS[kind]
+        if name.endswith("." + ext):
+            name = name[: -len(ext) - 1]
+        mod = (mod or "vanilla").lower()
+        if not ASSET_NAME.match(name) or ".." in name or mod not in ASSET_MODS:
+            raise FeedError("bad asset name", 400)
+        f = self.root / kind / mod / f"{name}.{ext}"
+        miss = f.with_suffix(f".{ext}.missing")
+        if f.is_file():
+            return f.read_bytes(), ext
+        try:
+            if time.time() - miss.stat().st_mtime < self.MISS_TTL:
+                raise FeedError("not available", 404)
+        except OSError:
+            pass
+        with self.lock:
+            if f.is_file():
+                return f.read_bytes(), ext
+            self.limiter.wait()
+            try:
+                body = self.fetch_bytes(SQUADCALC + tmpl.format(mod=mod, name=name))
+            except FeedError as e:
+                if e.code == 404:
+                    miss.parent.mkdir(parents=True, exist_ok=True)
+                    miss.write_text(str(e))
+                raise
+            ok = body[:4] == b"RIFF" and body[8:12] == b"WEBP" if ext == "webp" else b"<svg" in body[:400]
+            if not ok:  # an HTML error page, not the picture
+                miss.parent.mkdir(parents=True, exist_ok=True)
+                miss.write_text("not an image")
+                raise FeedError("not available", 404)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_suffix(f".tmp{threading.get_ident()}")
+            tmp.write_bytes(body)
+            os.replace(tmp, f)
+            return body, ext
+
+
 # ---------------------------------------------------------------- BattleMetrics
 
 def _first(d: dict, *keys):
@@ -381,6 +461,7 @@ class Feeds:
         # BattleMetrics allows 60/min unauthenticated; stay well under
         self.battlemetrics = Feed("battlemetrics", BATTLEMETRICS, cache, RateLimiter(0.5, 40), headers=bm_headers, fetch=fetch)
         self.layers = LayerIndex(data_dir)
+        self.assets = Assets(store / "assets", self.squadcalc.limiter)
         self.changes = MapChangeTracker(store / "feeds" / "battlemetrics-layers.json")
 
     # SquadCalc
@@ -426,9 +507,16 @@ class Feeds:
             data, meta = self.battlemetrics.get("/servers", params, self.TTL_BM_SEARCH)
             servers = [bm_server_summary(d) for d in (data.get("data") or [])]
             credit = BATTLEMETRICS_CREDIT
-        else:
+        elif self.steam_key:
             servers, meta = self._steam_search(search, limit)
             credit = STEAM_CREDIT
+        else:
+            servers, meta = self._squadcalc_servers()
+            q = slug(search)
+            if q:
+                servers = [x for x in servers if q in slug(x["name"]) or q in slug(x.get("layer") or "")]
+            servers = sorted(servers, key=lambda x: -(x["players"] or 0))[:limit]
+            credit = SQUADCALC_SERVERS_CREDIT
         for s in servers:
             s["layer_match"] = self.layers.match(s.get("layer"))
         return {"servers": servers, **meta, "credit": credit}
@@ -455,15 +543,27 @@ class Feeds:
         self.mem[key] = (t, servers)
         return servers, {"fetched": t, "cached": False, "stale": False}
 
+    def _squadcalc_servers(self):
+        """SquadCalc's own server browser feed (BattleMetrics-shaped, no key needed)."""
+        data, meta = self.squadcalc.get("/api/get/servers", None, self.TTL_BM_SEARCH)
+        rows = data.get("data") if isinstance(data, dict) else data
+        return [bm_server_summary(d) for d in (rows or []) if isinstance(d, dict)], meta
+
     def server(self, server_id: str):
         """server_id: a BattleMetrics id (digits) or a query address 'ip:port'."""
         server_id = (server_id or "").strip()
         if re.fullmatch(r"\d{1,12}", server_id):
-            if not self.bm_token:
-                raise FeedError("BattleMetrics needs an API token (set BATTLEMETRICS_TOKEN); use the server's ip:query-port", 400)
-            data, meta = self.battlemetrics.get(f"/servers/{server_id}", None, self.TTL_BM_SERVER)
-            s = bm_server_summary(data.get("data") or {})
-            credit = BATTLEMETRICS_CREDIT
+            if self.bm_token:
+                data, meta = self.battlemetrics.get(f"/servers/{server_id}", None, self.TTL_BM_SERVER)
+                s = bm_server_summary(data.get("data") or {})
+                credit = BATTLEMETRICS_CREDIT
+            else:
+                servers, meta = self._squadcalc_servers()
+                found = [x for x in servers if x["id"] == server_id]
+                if not found:
+                    raise FeedError("server not in SquadCalc's server list; use its ip:query port", 404)
+                s = found[0]
+                credit = SQUADCALC_SERVERS_CREDIT
         else:
             try:
                 addr = a2s.parse_addr(server_id)

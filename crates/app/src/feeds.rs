@@ -122,7 +122,7 @@ pub fn valid_addr(a: &str) -> bool {
 
 pub fn fetch_server(remote: &Remote, addr: &str) -> Result<ServerInfo, String> {
     if !valid_addr(addr) {
-        return Err("enter the server's address as ip:query-port".into());
+        return Err("enter the server as ip:query-port or its BattleMetrics id".into());
     }
     let b = remote.api_get(&format!("feeds/servers/{addr}"))?;
     serde_json::from_slice::<ServerResp>(&b).map(|r| r.server).map_err(|e| format!("server info: {e}"))
@@ -341,7 +341,7 @@ impl Intel {
 
         ui.label(RichText::new("Game server").strong());
         ui.horizontal(|ui| {
-            let r = crate::widgets::field(ui, &mut self.addr_edit, false, |t| t.hint_text("ip:query port, e.g. 1.2.3.4:27165").desired_width(170.0));
+            let r = crate::widgets::field(ui, &mut self.addr_edit, false, |t| t.hint_text("ip:query port or BattleMetrics id").desired_width(170.0));
             let go = ui.button(if settings.game_server.is_empty() { "Link" } else { "Update" }).clicked()
                 || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
             if go {

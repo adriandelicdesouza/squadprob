@@ -69,8 +69,11 @@ In Live mode the **Intel** sidebar section shows it; the picker has a **Game ser
   as the enemy headcount. This uses Steam's public server query (A2S) against the game server;
   nothing touches the game client. The picker can jump straight to the server's current or next
   layer. BattleMetrics' API now needs a subscription; set `BATTLEMETRICS_TOKEN` in the service to
-  use it instead. Server search by name needs a free Steam Web API key (`STEAM_API_KEY`); linking by
-address works without one.
+  use it instead. Without either key, server search and BattleMetrics ids go through SquadCalc's
+own server browser feed (BattleMetrics data, cached 60 s); `STEAM_API_KEY` switches search to Steam.
+- **Game art** (`/api/v2/assets/...`): vehicle pictures, faction flags and unit icons are fetched
+  from SquadCalc's site on first use and cached on the homeserver, never committed (© Offworld
+  Industries).
 - **Your past matches**: where the enemy put HABs, FOBs and rallies, and where you saw them, on
   this layer in matches where they held the same side.
 - **Exposure**: precomputed line of sight from the ground around each spot within 800 m, thinned by
