@@ -40,6 +40,8 @@ pub struct Picker {
     unit_filter: [String; 2],
     /// "Which one am I?": a vehicle seen at main narrows the unit list to units that field it (#unit-picker).
     vehicle_hint: [String; 2],
+    /// Faction tile picked for each team in the Teams step (faction code).
+    faction_pick: [Option<String>; 2],
     /// Linked game server (ip:query port), kept in step with Settings by the app.
     pub server_addr: String,
     server_job: Option<Job<crate::feeds::ServerInfo>>,
@@ -77,6 +79,7 @@ impl Picker {
             units: [None, None],
             unit_filter: [String::new(), String::new()],
             vehicle_hint: [String::new(), String::new()],
+            faction_pick: [None, None],
             server_addr: String::new(),
             server_job: None,
             server_msg: None,
@@ -522,8 +525,74 @@ impl Picker {
                                         items.insert(0, (it.0, format!("{} (layer default)", it.1)));
                                     }
                                 }
-                                let cur_label = self.units[k].as_deref().map(|id| unit_label(&cat.units, id)).unwrap_or_else(|| "Pick a unit".into());
-                                searchable_combo(ui, ("unit", team), &mut self.units[k], &items, &mut self.unit_filter[k], &cur_label);
+                                // step 1: pick a faction (a tile per faction the layer allows for this team)
+                                let mut factions: Vec<(String, String)> = Vec::new();
+                                for id in allowed.iter().map(|s| s.as_str()).chain(default.as_deref()) {
+                                    if let Some(u) = cat.units.get(id) {
+                                        let code = u.faction.clone().unwrap_or_else(|| "?".into());
+                                        if !factions.iter().any(|(c, _)| *c == code) {
+                                            factions.push((code, u.faction_name.clone().unwrap_or_default()));
+                                        }
+                                    }
+                                }
+                                factions.sort();
+                                if self.faction_pick[k].is_none() {
+                                    self.faction_pick[k] = self.units[k]
+                                        .as_ref()
+                                        .and_then(|id| cat.units.get(id))
+                                        .and_then(|u| u.faction.clone())
+                                        .or_else(|| factions.first().map(|(c, _)| c.clone()));
+                                }
+                                ui.label(RichText::new("1. Faction").size(11.0).strong());
+                                ui.horizontal_wrapped(|ui| {
+                                    for (code, name) in &factions {
+                                        let on = self.faction_pick[k].as_deref() == Some(code.as_str());
+                                        let fill = if on { style::FRIEND_DARK } else { style::PANEL_2 };
+                                        let btn = egui::Button::new(RichText::new(format!("{code}\n{name}")).size(11.0)).fill(fill).min_size(Vec2::new(120.0, 38.0));
+                                        if ui.add(btn).clicked() {
+                                            self.faction_pick[k] = Some(code.clone());
+                                        }
+                                    }
+                                });
+                                // step 2: pick that faction's unit setup, as cards (type, name, vehicles)
+                                ui.label(RichText::new("2. Setup").size(11.0).strong());
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Filter (optional)").size(10.5).color(style::TEXT_DIM));
+                                    ui.add(egui::TextEdit::singleline(&mut self.unit_filter[k]).desired_width(150.0).hint_text("any words"));
+                                });
+                                let query = self.unit_filter[k].trim().to_string();
+                                let pick_code = self.faction_pick[k].clone().unwrap_or_default();
+                                egui::ScrollArea::vertical().id_salt(("setups", team)).max_height(260.0).min_scrolled_height(260.0).auto_shrink([false, false]).show(ui, |ui| {
+                                    for id in allowed.iter().map(|s| s.as_str()).chain(default.as_deref()) {
+                                        let Some(u) = cat.units.get(id) else { continue };
+                                        if u.faction.clone().unwrap_or_else(|| "?".into()) != pick_code {
+                                            continue;
+                                        }
+                                        if !query.is_empty() && !fuzzy_match(&query, &search_text(id, u)) {
+                                            continue;
+                                        }
+                                        let on = self.units[k].as_deref() == Some(id);
+                                        let is_default = default.as_deref() == Some(id);
+                                        let mut frame = egui::Frame::new().corner_radius(4.0).inner_margin(6.0);
+                                        frame = frame.fill(if on { style::FRIEND_DARK } else { style::PANEL_2 });
+                                        let resp = frame
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                let title = u.name.clone().unwrap_or_else(|| id.to_string());
+                                                let kind = u.kind.clone().unwrap_or_default();
+                                                let mark = if is_default { "  (layer default)" } else { "" };
+                                                ui.label(RichText::new(format!("{title}{mark}")).size(12.5).strong());
+                                                ui.label(RichText::new(format!("{kind}  ·  {id}")).size(10.5).color(style::TEXT_DIM));
+                                                let vs: Vec<String> = u.vehicles.iter().map(|v| format!("{}×{}", v.count, v.name)).collect();
+                                                ui.label(RichText::new(vs.join(", ")).size(10.5));
+                                            })
+                                            .response
+                                            .interact(egui::Sense::click());
+                                        if resp.clicked() {
+                                            self.units[k] = Some(id.to_string());
+                                        }
+                                    }
+                                });
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Which one am I? Vehicle at main:").size(11.0).color(style::TEXT_DIM));
                                     ui.add(egui::TextEdit::singleline(&mut self.vehicle_hint[k]).desired_width(120.0).hint_text("e.g. LAV"));
@@ -566,15 +635,36 @@ impl Picker {
 }
 
 /// A dropdown with a type-to-search box above the list.
-fn searchable_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, current: &mut Option<String>, items: &[(String, String)], filter: &mut String, cur_label: &str) {
+/// Lower-case the text and turn punctuation into spaces, so "USA-LO" and "usa lo" match alike.
+fn norm(text: &str) -> String {
+    text.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect()
+}
+
+/// Fuzzy match: every word of the query must appear somewhere in the item's text, in any order.
+fn fuzzy_match(query: &str, text: &str) -> bool {
+    let hay = norm(text);
+    norm(query).split_whitespace().all(|w| hay.contains(w))
+}
+
+/// Text an item can be found by: id, faction, unit name and type, and every vehicle.
+fn search_text(id: &str, u: &squadprob_core::data::Unit) -> String {
+    let mut parts = vec![id.to_string(), u.faction.clone().unwrap_or_default(), u.faction_name.clone().unwrap_or_default(), u.name.clone().unwrap_or_default(), u.kind.clone().unwrap_or_default()];
+    parts.extend(u.vehicles.iter().map(|v| v.name.clone()));
+    parts.join(" ")
+}
+
+fn searchable_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, current: &mut Option<String>, items: &[(String, String)], hay: &std::collections::HashMap<String, String>, filter: &mut String, cur_label: &str) {
     egui::ComboBox::from_id_salt(id).width(ui.available_width()).selected_text(cur_label).show_ui(ui, |ui| {
+        // keep the popup at full height whatever the filter leaves (it collapsed when the list shrank, e.g. on backspace)
+        ui.set_min_height(380.0);
+        ui.set_min_width(ui.available_width().max(320.0));
         // the search box has focus as soon as the list opens, so typing filters straight away
         let search = ui.add(egui::TextEdit::singleline(filter).hint_text("Type to search").desired_width(f32::INFINITY));
         search.request_focus();
-        let q = filter.trim().to_lowercase();
+        let q = filter.trim().to_string();
         // a fixed-height list: without the minimum height the popup shrinks to the first rows (search collapse)
         egui::ScrollArea::vertical().max_height(340.0).min_scrolled_height(340.0).auto_shrink([false, false]).show(ui, |ui| {
-            for (uid, lbl) in items.iter().filter(|(_, l)| q.is_empty() || l.to_lowercase().contains(&q)) {
+            for (uid, lbl) in items.iter().filter(|(id, l)| q.is_empty() || fuzzy_match(&q, hay.get(id).map(String::as_str).unwrap_or(l))) {
                 if ui.selectable_label(current.as_deref() == Some(uid.as_str()), lbl).clicked() {
                     *current = Some(uid.clone());
                     ui.close();
