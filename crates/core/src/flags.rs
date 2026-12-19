@@ -87,7 +87,11 @@ fn lane_seqs(layer: &Layer, enemy_team: u8) -> Vec<Vec<usize>> {
         .filter(|s: &Vec<usize>| s.len() >= 2)
         .collect();
     if seqs.is_empty() {
-        // no lane data: all flags in order
+        // no lane list (RAAS graph and Invasion layers): every main-to-main path through the links
+        seqs = graph_lanes(layer);
+    }
+    if seqs.is_empty() {
+        // no lane data at all: all flags in order
         let mut all: Vec<usize> = (0..layer.slots.len()).collect();
         all.sort_by_key(|&i| (layer.slots[i].team.map(|t| if t == 1 { -1 } else { 1 }).unwrap_or(0), layer.slots[i].order));
         seqs.push(all);
@@ -111,6 +115,85 @@ fn lane_seqs(layer: &Layer, enemy_team: u8) -> Vec<Vec<usize>> {
         }
     }
     seqs
+}
+
+/// Most lanes read from a layer's link graph; more paths than this are cut off.
+const MAX_GRAPH_LANES: usize = 256;
+
+/// Lanes for a layer that only has links between flags (no lane list): every path from Team 1's
+/// main to Team 2's that moves one link further from Team 1's main at each step. In Squad a team
+/// captures flags in order along its lane, so each such path is one lane the layer can roll.
+fn graph_lanes(layer: &Layer) -> Vec<Vec<usize>> {
+    let n = layer.slots.len();
+    let idx: BTreeMap<&str, usize> = layer.slots.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (a, b) in &layer.edges {
+        let (Some(&ia), Some(&ib)) = (idx.get(a.as_str()), idx.get(b.as_str())) else { continue };
+        if ia != ib {
+            adj[ia].push(ib);
+            adj[ib].push(ia);
+        }
+    }
+    let (Some(m1), Some(m2)) = (
+        layer.slots.iter().position(|s| s.team == Some(1)),
+        layer.slots.iter().position(|s| s.team == Some(2)),
+    ) else {
+        return Vec::new();
+    };
+    let depth = hops_from(&adj, m1);
+    if depth[m2].is_none() {
+        return Vec::new();
+    }
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut path = vec![m1];
+    fn walk(adj: &[Vec<usize>], depth: &[Option<usize>], m2: usize, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+        if out.len() >= MAX_GRAPH_LANES {
+            return;
+        }
+        let at = *path.last().unwrap();
+        if at == m2 {
+            out.push(path.clone());
+            return;
+        }
+        let d = depth[at].unwrap_or(0);
+        let mut next: Vec<usize> = adj[at].iter().copied().filter(|&q| depth[q] == Some(d + 1)).collect();
+        next.sort_unstable();
+        next.dedup();
+        for q in next {
+            path.push(q);
+            walk(adj, depth, m2, path, out);
+            path.pop();
+        }
+    }
+    walk(&adj, &depth, m2, &mut path, &mut out);
+    // a path must not run through the other main on the way (mains are ends, not steps)
+    out.retain(|p| p.len() >= 3 && p[1..p.len() - 1].iter().all(|&i| layer.slots[i].team.is_none()));
+    out
+}
+
+/// Links from `from` to every slot (breadth first), None where unreachable.
+fn hops_from(adj: &[Vec<usize>], from: usize) -> Vec<Option<usize>> {
+    let mut depth = vec![None; adj.len()];
+    depth[from] = Some(0);
+    let mut q = std::collections::VecDeque::from([from]);
+    while let Some(a) = q.pop_front() {
+        let d = depth[a].unwrap();
+        for &b in &adj[a] {
+            if depth[b].is_none() {
+                depth[b] = Some(d + 1);
+                q.push_back(b);
+            }
+        }
+    }
+    depth
+}
+
+/// The team that attacks on an Invasion layer, None on other modes. Invasion attackers capture the
+/// flags in order from their main; the defenders hold every flag at the start and can't retake one
+/// once it falls. Squad's Invasion layers put the attackers in Team 1 (their main is where the flag
+/// order starts).
+pub fn invasion_attacker(layer: &Layer) -> Option<u8> {
+    layer.gamemode.to_lowercase().contains("invasion").then_some(1)
 }
 
 pub fn situation(
@@ -201,58 +284,126 @@ pub fn situation(
     Situation { slots, lanes, split, targets, routes, candidates }
 }
 
-/// The lane the picks point to, read from our main outward: flags confirmed on it imply the
-/// states of the flags behind (Ours, Active) or beyond (Theirs) them, and the next flag to pick.
+/// The lanes the picks point to, read from our main outward: flags confirmed on a lane imply the
+/// states of the other flags on it, every flag gets its number in the capture sequence, and the
+/// next flag to pick is the lowest-numbered one nothing has decided.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snap {
-    /// The lane index, when one lane carries the picks (not split between lanes).
+    /// The lane index, when one lane carries the picks.
     pub lane: Option<usize>,
-    /// Slot index -> state implied by the picks, for slots the user hasn't set.
+    /// How many lanes are still possible.
+    pub lanes: usize,
+    /// Slot index -> state implied by the picks, for slots the user hasn't set. Where several lanes
+    /// are still possible, only states every one of them agrees on.
     pub implied: BTreeMap<usize, FlagState>,
-    /// The first flag on the lane from our main that nothing has decided yet.
+    /// The first flag in the sequence from our main that nothing has decided yet.
     pub next: Option<usize>,
-    /// The lane's flags in pick order, from our main outward (slot indices).
+    /// The possible lanes' flags in capture order from our main (slot indices), by number.
     pub order: Vec<usize>,
+    /// Per slot: its number in the capture sequence, 1 for the first flag out from our main. Flags
+    /// that are alternatives for the same step (a cluster's other branches) share a number. None for
+    /// mains and flags on no lane.
+    pub numbers: Vec<Option<usize>>,
 }
 
-pub fn snap(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> Snap {
-    let enemy_team = if my_team == 1 { 2 } else { 1 };
-    let sit = situation(layer, flags, my_team, 1.0, 0.4);
-    let mut out = Snap::default();
-    if sit.split || sit.lanes.is_empty() {
+/// What the picks on one lane (flags from our main outward) imply for the lane's other flags.
+fn lane_implied(
+    lane: &[usize],
+    state: impl Fn(usize) -> Option<FlagState>,
+    my_team: u8,
+    attacker: Option<u8>,
+) -> BTreeMap<usize, FlagState> {
+    let mut out = BTreeMap::new();
+    if let Some(att) = attacker {
+        // Invasion: the attackers hold an unbroken run from their main up to the furthest flag they
+        // took; every other flag is still the defenders'
+        let (att_state, def_state) = if att == my_team { (FlagState::Ours, FlagState::Theirs) } else { (FlagState::Theirs, FlagState::Ours) };
+        let from_att: Vec<usize> = if att == my_team { lane.to_vec() } else { lane.iter().rev().copied().collect() };
+        let front = from_att.iter().rposition(|&q| state(q) == Some(att_state));
+        for (p, &q) in from_att.iter().enumerate() {
+            if state(q).is_none() {
+                out.insert(q, if front.is_some_and(|f| p < f) { att_state } else { def_state });
+            }
+        }
         return out;
     }
-    let best = sit.lanes.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(l, _)| l);
-    let Some(lane) = best else { return out };
-    let seqs = lane_seqs(layer, enemy_team);
-    let Some(enemy_first) = seqs.get(lane) else { return out };
-    // lane_seqs runs from the enemy main; our order runs from ours
-    let ours_first: Vec<usize> = enemy_first.iter().rev().copied().filter(|&i| layer.slots[i].team.is_none()).collect();
-    out.lane = Some(lane);
-    out.order = ours_first.clone();
-    let decided = |i: usize| flags_of(layer, flags, i).is_some();
-    for (p, &si) in ours_first.iter().enumerate() {
-        match slot_view(&layer.slots[si], flags).state {
-            FlagState::Ours | FlagState::Active => {
-                // we hold this flag: the ones behind it (toward our main) are ours too
-                for &q in &ours_first[..p] {
-                    if !decided(q) {
-                        out.implied.insert(q, FlagState::Ours);
+    // AAS / RAAS: each team captures in order from its own main, so a team's flags are an unbroken
+    // run from its main. A flag we hold makes the ones behind it ours; one they hold makes the ones
+    // beyond it (toward their main) theirs.
+    for (p, &si) in lane.iter().enumerate() {
+        match state(si) {
+            Some(FlagState::Ours) | Some(FlagState::Active) => {
+                for &q in &lane[..p] {
+                    if state(q).is_none() {
+                        out.insert(q, FlagState::Ours);
                     }
                 }
             }
-            FlagState::Theirs => {
-                // they hold this flag: the ones beyond it (toward their main) are theirs
-                for &q in &ours_first[p + 1..] {
-                    if !decided(q) {
-                        out.implied.insert(q, FlagState::Theirs);
+            Some(FlagState::Theirs) => {
+                for &q in &lane[p + 1..] {
+                    if state(q).is_none() {
+                        out.insert(q, FlagState::Theirs);
                     }
                 }
             }
             _ => {}
         }
     }
-    out.next = ours_first.iter().copied().find(|&q| !decided(q) && !out.implied.contains_key(&q));
+    out
+}
+
+pub fn snap(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> Snap {
+    let enemy_team = if my_team == 1 { 2 } else { 1 };
+    let sit = situation(layer, flags, my_team, 1.0, 0.4);
+    let seqs = lane_seqs(layer, enemy_team);
+    let ours_first = |l: usize| -> Vec<usize> {
+        seqs.get(l).map(|q| q.iter().rev().copied().filter(|&i| layer.slots[i].team.is_none()).collect()).unwrap_or_default()
+    };
+    let live: Vec<usize> = sit.lanes.iter().map(|(l, _)| *l).filter(|&l| l < seqs.len()).collect();
+    let mut out = Snap { numbers: vec![None; layer.slots.len()], lanes: live.len(), ..Default::default() };
+    if live.len() == 1 {
+        out.lane = Some(live[0]);
+    }
+    // numbers: the slot's step on the lanes still possible; a slot on none of them (an eliminated
+    // lane) takes its step on any lane
+    let all: Vec<usize> = (0..seqs.len()).collect();
+    for pool in [&live, &all] {
+        let mut found: Vec<Option<usize>> = vec![None; layer.slots.len()];
+        for &l in pool {
+            for (p, &si) in ours_first(l).iter().enumerate() {
+                if found[si].is_none_or(|n| p + 1 < n) {
+                    found[si] = Some(p + 1);
+                }
+            }
+        }
+        for (n, f) in out.numbers.iter_mut().zip(found) {
+            if n.is_none() {
+                *n = f;
+            }
+        }
+    }
+    let state = |i: usize| flags_of(layer, flags, i);
+    let attacker = invasion_attacker(layer);
+    // implied states: what every live lane through the slot agrees on
+    let mut votes: BTreeMap<usize, Option<FlagState>> = BTreeMap::new();
+    for &l in &live {
+        let lane = ours_first(l);
+        let imp = lane_implied(&lane, &state, my_team, attacker);
+        for &q in &lane {
+            if state(q).is_some() {
+                continue;
+            }
+            let v = imp.get(&q).copied();
+            votes.entry(q).and_modify(|e| if *e != v { *e = None }).or_insert(v);
+        }
+    }
+    out.implied = votes.into_iter().filter_map(|(q, v)| v.map(|s| (q, s))).collect();
+    let mut order: Vec<usize> = live.iter().flat_map(|&l| ours_first(l)).collect();
+    order.sort_unstable();
+    order.dedup();
+    order.sort_by_key(|&i| (out.numbers[i].unwrap_or(usize::MAX), i));
+    out.next = order.iter().copied().find(|&q| state(q).is_none() && !out.implied.contains_key(&q));
+    out.order = order;
     out
 }
 
@@ -305,17 +456,21 @@ pub fn flag_sets(layer: &Layer) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// Flags on the lane that come before slot `slot` when counting from our main (in pick order):
-/// the ones that must also be ours if `slot` is ours. Empty when the slot is on no lane.
-pub fn chain_before(layer: &Layer, slot: usize, my_team: u8) -> Vec<usize> {
+/// The flags to mark ours along with point `key` when the user sets it ours: the undecided flags
+/// behind it that every lane still possible runs through. Branches that only some lanes take
+/// (alternatives for one step) are left implied, not marked, since only one of them is in play.
+pub fn chain_before(layer: &Layer, flags: &BTreeMap<String, FlagState>, key: &str, my_team: u8) -> Vec<usize> {
     let enemy_team = if my_team == 1 { 2 } else { 1 };
+    let mut f = flags.clone();
+    f.insert(key.to_string(), FlagState::Ours);
     let seqs = lane_seqs(layer, enemy_team);
-    let Some(enemy_first) = seqs.iter().find(|q| q.contains(&slot)) else { return Vec::new() };
-    let ours_first: Vec<usize> = enemy_first.iter().rev().copied().filter(|&i| layer.slots[i].team.is_none()).collect();
-    match ours_first.iter().position(|&i| i == slot) {
-        Some(p) => ours_first[..p].to_vec(),
-        None => Vec::new(),
-    }
+    let live: Vec<usize> = situation(layer, &f, my_team, 1.0, 0.4).lanes.iter().map(|(l, _)| *l).filter(|&l| l < seqs.len()).collect();
+    snap(layer, &f, my_team)
+        .implied
+        .into_iter()
+        .filter(|&(q, s)| s == FlagState::Ours && live.iter().all(|&l| seqs[l].contains(&q)))
+        .map(|(q, _)| q)
+        .collect()
 }
 
 /// The state a slot's own flags give it, if the user set one.
@@ -441,5 +596,89 @@ mod tests {
         let s = situation(&l, &f, 1, 1.0, 0.4);
         assert_eq!(s.targets.len(), 1);
         assert_eq!(s.targets[0].x, 2000.0);
+    }
+
+    /// A RAAS graph layer with no lane list: M1 - A - (B1 | B2) - C - (D1 | D2) - M2.
+    fn graph_layer(mode: &str) -> Layer {
+        let mut l = layer();
+        l.gamemode = mode.into();
+        l.lanes = vec![];
+        l.slots = vec![
+            slot("00-M1", Some(1), 0.0, &[("Main", 0.0)]),
+            slot("A", None, 1000.0, &[("A", 1000.0)]),
+            slot("B1", None, 2000.0, &[("B1", 2000.0)]),
+            slot("B2", None, 2000.0, &[("B2", 2000.0)]),
+            slot("C", None, 3000.0, &[("C", 3000.0)]),
+            slot("D1", None, 4000.0, &[("D1", 4000.0)]),
+            slot("D2", None, 4000.0, &[("D2", 4000.0)]),
+            slot("100-M2", Some(2), 5000.0, &[("Main", 5000.0)]),
+        ];
+        let e = |a: &str, b: &str| (a.to_string(), b.to_string());
+        l.edges = vec![
+            e("00-M1", "A"), e("A", "B1"), e("A", "B2"), e("B1", "C"), e("B2", "C"),
+            e("C", "D1"), e("C", "D2"), e("D1", "100-M2"), e("D2", "100-M2"),
+        ];
+        l
+    }
+
+    #[test]
+    fn graph_layers_get_one_lane_per_path_and_numbers_by_step() {
+        let l = graph_layer("RAAS");
+        assert_eq!(graph_lanes(&l).len(), 4);
+        let sn = snap(&l, &BTreeMap::new(), 1);
+        assert_eq!(sn.lanes, 4);
+        // A=1, B1/B2 share 2, C=3, D1/D2 share 4; mains have none
+        assert_eq!(sn.numbers, vec![None, Some(1), Some(2), Some(2), Some(3), Some(4), Some(4), None]);
+        assert_eq!(sn.next, Some(1));
+        // from Team 2's side the count starts at their first flag
+        let sn = snap(&l, &BTreeMap::new(), 2);
+        assert_eq!(sn.numbers, vec![None, Some(4), Some(3), Some(3), Some(2), Some(1), Some(1), None]);
+    }
+
+    #[test]
+    fn theirs_on_a_skipped_flag_snaps_the_lane_and_implies_the_rest() {
+        let l = graph_layer("RAAS");
+        let mut f = BTreeMap::new();
+        // we're Team 1; they hold B1 though nobody set C or D: those sit between B1 and their
+        // main on every lane through B1, so they're theirs, and B2 is off the lane
+        f.insert(point_key("B1", "B1"), FlagState::Theirs);
+        let sn = snap(&l, &f, 1);
+        assert_eq!(sn.lanes, 2);
+        assert_eq!(sn.implied.get(&4), Some(&FlagState::Theirs));
+        assert_eq!(sn.implied.get(&5), Some(&FlagState::Theirs));
+        assert_eq!(sn.implied.get(&6), Some(&FlagState::Theirs));
+        assert_eq!(sn.implied.get(&1), None);
+        assert!(!sn.order.contains(&3));
+        assert_eq!(sn.next, Some(1));
+        assert!(!situation(&l, &f, 1, 1.0, 0.4).candidates[3]);
+        f.insert(point_key("A", "A"), FlagState::Ours);
+        assert_eq!(snap(&l, &f, 1).next, None);
+        // setting C ours from scratch marks A, which every lane runs through; B1 and B2 are both
+        // implied ours but stay unmarked, since only one of them is in play
+        let sn = snap(&l, &BTreeMap::from([(point_key("C", "C"), FlagState::Ours)]), 1);
+        assert_eq!(sn.implied.get(&2), Some(&FlagState::Ours));
+        let only_c = chain_before(&l, &BTreeMap::new(), &point_key("C", "C"), 1);
+        assert_eq!(only_c, vec![1]);
+    }
+
+    #[test]
+    fn invasion_defenders_hold_every_flag_the_attackers_have_not_taken() {
+        let l = graph_layer("Invasion");
+        // we defend (Team 2): with no picks, every flag is ours
+        let sn = snap(&l, &BTreeMap::new(), 2);
+        assert!((1..=6).all(|i| sn.implied.get(&i) == Some(&FlagState::Ours)));
+        // the attackers took B1: A behind it is theirs, C and D are still ours
+        let mut f = BTreeMap::new();
+        f.insert(point_key("B1", "B1"), FlagState::Theirs);
+        let sn = snap(&l, &f, 2);
+        assert_eq!(sn.implied.get(&1), Some(&FlagState::Theirs));
+        assert_eq!(sn.implied.get(&4), Some(&FlagState::Ours));
+        assert_eq!(sn.implied.get(&5), Some(&FlagState::Ours));
+        // we attack (Team 1): flags past our furthest capture are theirs
+        let mut f = BTreeMap::new();
+        f.insert(point_key("C", "C"), FlagState::Ours);
+        let sn = snap(&l, &f, 1);
+        assert_eq!(sn.implied.get(&1), Some(&FlagState::Ours));
+        assert_eq!(sn.implied.get(&5), Some(&FlagState::Theirs));
     }
 }

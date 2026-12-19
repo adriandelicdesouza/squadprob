@@ -279,16 +279,22 @@ impl Live {
         }
         let flags = self.session.state.flags_at(self.view_t);
         let sit = squadprob_core::flags::situation(layer, &flags, self.session.my_team, 1.0, 0.4);
+        let sn = squadprob_core::flags::snap(layer, &flags, self.session.my_team);
         for (slot_ix, slot) in layer.slots.iter().enumerate() {
             if !sit.candidates.get(slot_ix).copied().unwrap_or(true) {
                 continue;
             }
+            let decided = squadprob_core::flags::slot_view(slot, &flags).live.is_some();
+            let implied = sn.implied.get(&slot_ix).copied().filter(|_| !decided);
             for (pi, pt) in slot.points.iter().enumerate() {
                 if point_ruled_out(slot, pi, &flags) {
                     continue;
                 }
                 let st = flags.get(&point_key(&slot.id, &pt.name)).copied().unwrap_or_default();
-                let col = style::flag_color(st);
+                let col = match implied {
+                    Some(imp) => style::flag_color(imp).gamma_multiply(0.7),
+                    None => style::flag_color(st),
+                };
                 let width = if st == FlagState::Active { 3.5 } else { 2.0 };
                 let rings: Vec<Vec<(f32, f32)>> = if pt.shapes.is_empty() {
                     vec![Self::ground_ring(v3, (pt.x, pt.y), pt.r.max(10.0))]
@@ -305,7 +311,12 @@ impl Live {
                 let top = foot + glam::Vec3::new(0.0, 40.0, 0.0);
                 if let (Some(a), Some(b)) = (v3.project(foot), v3.project(top)) {
                     painter.line_segment([a, b], Stroke::new(2.0, col));
-                    style::label(painter, b + Vec2::new(0.0, -2.0), Align2::CENTER_BOTTOM, &pt.name, 12.0, style::TEXT);
+                    // the flag's number in the capture sequence from our main, as on the 2D map (#118)
+                    let name = match sn.numbers.get(slot_ix).copied().flatten() {
+                        Some(n) => format!("{n}  {}", pt.name),
+                        None => pt.name.clone(),
+                    };
+                    style::label(painter, b + Vec2::new(0.0, -2.0), Align2::CENTER_BOTTOM, &name, 12.0, style::TEXT);
                 }
             }
         }

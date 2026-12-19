@@ -1101,15 +1101,20 @@ impl Live {
         }
         // the lane the picks point to: implied flags and the next flag to pick
         let sn = squadprob_core::flags::snap(&layer, &flags, self.session.my_team);
-        if let Some(li) = sn.lane {
-            let name = layer.lanes.get(li).map(|l| l.name.clone()).unwrap_or_else(|| "Line".into());
-            ui.label(RichText::new(format!("Snapped to lane {name}")).size(11.5).color(style::FRIEND));
+        if !sn.order.is_empty() {
+            if let Some(li) = sn.lane {
+                let name = layer.lanes.get(li).map(|l| l.name.clone()).unwrap_or_else(|| "Line".into());
+                ui.label(RichText::new(format!("Snapped to lane {name}")).size(11.5).color(style::FRIEND));
+            } else {
+                ui.label(RichText::new(format!("{} lanes still possible", sn.lanes)).size(11.5).color(style::TEXT_DIM));
+            }
             if let Some(n) = sn.next {
                 ui.label(RichText::new(format!("Next flag to pick: {}", layer.slots[n].name)).size(11.5));
             }
-            // the lane's flags in order from our main, numbered, so the picks run in sequence
-            ui.label(RichText::new("Pick order from our main").size(11.0).strong());
-            for (k, &si) in sn.order.iter().enumerate() {
+            // the flags in capture order from our main, numbered as on the map; alternatives for
+            // the same step share a number
+            ui.label(RichText::new("Capture order from our main").size(11.0).strong());
+            for &si in &sn.order {
                 let slot = &layer.slots[si];
                 let sv = slot_view(slot, &flags);
                 let (txt, col) = if let Some(imp) = sn.implied.get(&si).filter(|_| sv.state == FlagState::Neutral) {
@@ -1118,7 +1123,8 @@ impl Live {
                     (sv.state.label().to_string(), style::flag_color(sv.state))
                 };
                 let mark = if Some(si) == sn.next { "  <- next" } else { "" };
-                ui.label(RichText::new(format!("{:>2}. {}  {}{}", k + 1, slot.name, txt, mark)).size(11.5).color(col));
+                let k = sn.numbers[si].unwrap_or(0);
+                ui.label(RichText::new(format!("{k:>2}. {}  {}{}", slot.name, txt, mark)).size(11.5).color(col));
             }
         }
         let mut set: Option<(String, FlagState)> = None;
@@ -1163,8 +1169,8 @@ impl Live {
             let slot_id = key.split('/').next().unwrap_or("").to_string();
             let layer = self.data.layer.clone();
             let flags = self.session.state.flags_at(self.view_t);
-            if let Some(si) = layer.slots.iter().position(|s| s.id == slot_id) {
-                for q in squadprob_core::flags::chain_before(&layer, si, self.session.my_team) {
+            if layer.slots.iter().any(|s| s.id == slot_id) {
+                for q in squadprob_core::flags::chain_before(&layer, &flags, &key, self.session.my_team) {
                     let qs = &layer.slots[q];
                     if squadprob_core::flags::flags_of_slot(&layer, &flags, q).is_some() {
                         continue;
@@ -2370,6 +2376,7 @@ impl Live {
             painter.line_segment([self.to_screen(rect, va.x, va.y), self.to_screen(rect, vb.x, vb.y)], Stroke::new(1.0, Color32::from_white_alpha(40)));
         }
         let set_of = squadprob_core::flags::flag_sets(&layer);
+        let sn = squadprob_core::flags::snap(&layer, &flags, self.session.my_team);
         for slot in order {
             let slot_ix = layer.slots.iter().position(|s| s.id == slot.id).unwrap_or(0);
             if let Some(t) = slot.team {
@@ -2384,7 +2391,10 @@ impl Live {
                 continue;
             }
             let sv = slot_view(slot, &flags);
-            let tag = if slot.order > 0 && slot.order < 100 { slot.order.to_string() } else { String::new() };
+            // the flag's number in the capture sequence from our main (#118)
+            let tag = sn.numbers[slot_ix].map(|n| n.to_string()).unwrap_or_default();
+            // a flag the picks decide (one they hold beyond a flag of theirs, say) shows that state
+            let implied = sn.implied.get(&slot_ix).copied().filter(|_| sv.live.is_none());
             for (pi, pt) in slot.points.iter().enumerate() {
                 let key = point_key(&slot.id, &pt.name);
                 let st = flags.get(&key).copied().unwrap_or_default();
@@ -2395,8 +2405,8 @@ impl Live {
                 }
                 let p = self.to_screen(rect, pt.x, pt.y);
                 let r = (pt.r * self.view.zoom).clamp(9.0, 60.0);
-                let col = if out { Color32::from_gray(110) } else { style::flag_color(st) };
-                let alpha = if out { 0.35 } else { 1.0 };
+                let col = if out { Color32::from_gray(110) } else { style::flag_color(implied.unwrap_or(st)) };
+                let alpha = if out { 0.35 } else if implied.is_some() { 0.7 } else { 1.0 };
                 let fill = if st == FlagState::Active { 0.35 } else { 0.18 };
                 if pt.shapes.is_empty() {
                     painter.circle_filled(p, r, col.gamma_multiply(fill * alpha));
