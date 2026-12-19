@@ -1,0 +1,102 @@
+// 3D terrain view (#6): the heightmap as a mesh, draped with the minimap, the Terrain or Topo
+// overlay and the enemy heat, lit by a low sun and faded into haze with distance.
+
+struct U {
+    view_proj: mat4x4<f32>,
+    // xyz: camera position, w: vertical exaggeration
+    cam: vec4<f32>,
+    // xyz: direction towards the sun, w: overlay opacity
+    sun: vec4<f32>,
+    // rgb: haze colour, a: haze density per metre
+    fog: vec4<f32>,
+    // map width and height (m), heat grid extent width and height (m)
+    map: vec4<f32>,
+    // has base texture, has overlay, has heat, unused
+    flags: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var base_tex: texture_2d<f32>;
+@group(0) @binding(3) var overlay_tex: texture_2d<f32>;
+@group(0) @binding(4) var heat_tex: texture_2d<f32>;
+
+struct VIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) grad: vec2<f32>,
+};
+
+struct VOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) grad: vec2<f32>,
+};
+
+@vertex
+fn vs_terrain(v: VIn) -> VOut {
+    var o: VOut;
+    let w = vec3<f32>(v.pos.x, v.pos.y * u.cam.w, v.pos.z);
+    o.clip = u.view_proj * vec4<f32>(w, 1.0);
+    o.world = w;
+    o.grad = v.grad;
+    return o;
+}
+
+@fragment
+fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
+    let uv = vec2<f32>(i.world.x / u.map.x, i.world.z / u.map.y);
+    var col = vec3<f32>(0.22, 0.26, 0.20);
+    if (u.flags.x > 0.5) {
+        col = textureSample(base_tex, samp, uv).rgb;
+    }
+    if (u.flags.y > 0.5) {
+        // premultiplied overlay
+        let ov = textureSample(overlay_tex, samp, uv) * u.sun.w;
+        col = col * (1.0 - ov.a) + ov.rgb;
+    }
+    if (u.flags.z > 0.5) {
+        let huv = vec2<f32>(i.world.x / u.map.z, i.world.z / u.map.w);
+        if (huv.x >= 0.0 && huv.x <= 1.0 && huv.y >= 0.0 && huv.y <= 1.0) {
+            let h = textureSample(heat_tex, samp, huv);
+            col = mix(col, h.rgb, h.a);
+        }
+    }
+    // slope normal from the height gradient, scaled by the exaggeration
+    let n = normalize(vec3<f32>(-i.grad.x * u.cam.w, 1.0, -i.grad.y * u.cam.w));
+    let diffuse = max(dot(n, normalize(u.sun.xyz)), 0.0);
+    col = col * (0.62 + 0.55 * diffuse);
+    // outside the map: darken
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        col = col * 0.4;
+    }
+    // skirt walls under the map edges: dark earth
+    if (i.world.y < -0.5) {
+        col = mix(vec3<f32>(0.10, 0.09, 0.07), col * 0.5, clamp(1.0 + i.world.y / 40.0, 0.0, 1.0));
+    }
+    let d = distance(i.world, u.cam.xyz);
+    let f = 1.0 - exp(-d * u.fog.a);
+    col = mix(col, u.fog.rgb, clamp(f, 0.0, 0.85));
+    return vec4<f32>(col, 1.0);
+}
+
+// sky: one triangle over the whole target, a vertical gradient
+struct SOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) y: f32,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) vi: u32) -> SOut {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var o: SOut;
+    o.clip = vec4<f32>(p[vi], 0.0, 1.0);
+    o.y = p[vi].y;
+    return o;
+}
+
+@fragment
+fn fs_sky(i: SOut) -> @location(0) vec4<f32> {
+    let t = clamp(i.y * 0.5 + 0.5, 0.0, 1.0);
+    let top = vec3<f32>(0.20, 0.34, 0.55);
+    return vec4<f32>(mix(u.fog.rgb, top, pow(t, 0.8)), 1.0);
+}

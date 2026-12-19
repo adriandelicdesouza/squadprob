@@ -17,6 +17,9 @@ use squadprob_core::session::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[path = "live3d.rs"]
+mod live3d;
+
 /// Generic Squad roles for the optional kit field (faction-specific kit lists aren't in the data yet).
 const KITS: [&str; 16] = [
     "Squad Leader",
@@ -223,6 +226,20 @@ pub struct Live {
     last_latency_ms: Option<f32>,
     /// Outside data: SquadCalc priors, match history, exposure, linked game server.
     pub intel: crate::feeds::Intel,
+    /// The app's wgpu state, for the 3D view (#6). Set by the app each frame.
+    pub gpu: Option<eframe::egui_wgpu::RenderState>,
+    /// Show the map in 3D.
+    show_3d: bool,
+    view3d: Option<crate::view3d::View3d>,
+    /// Vertical exaggeration of the 3D terrain.
+    exag3d: f32,
+    /// The right button holds the 3D fly keys (WASD), so hotkeys are paused.
+    fly_held: bool,
+    /// Size of the heat image in `rgba` and a counter that moves when it changes.
+    heat_dims: (usize, usize),
+    heat_rev: u64,
+    /// Copy of Settings.mortar_weapon for the 3D damage rings.
+    mortar_weapon_name: String,
     /// Where the map was drawn last frame, for the tool column over it.
     map_rect: Rect,
 }
@@ -290,6 +307,14 @@ impl Live {
             input_latency: None,
             last_latency_ms: None,
             intel: crate::feeds::Intel::default(),
+            gpu: None,
+            show_3d: false,
+            view3d: None,
+            exag3d: 1.0,
+            fly_held: false,
+            heat_dims: (0, 0),
+            heat_rev: 0,
+            mortar_weapon_name: String::new(),
             session,
             data,
         };
@@ -536,6 +561,11 @@ impl Live {
                     }
                 }
                 Action::Grid => settings.show_grid = !settings.show_grid,
+                Action::View3d => {
+                    if self.gpu.is_some() {
+                        self.show_3d = !self.show_3d;
+                    }
+                }
                 Action::StepBack => {
                     self.view_t = (self.view_t - STEP).max(0.0);
                     self.follow = false;
@@ -593,7 +623,8 @@ impl Live {
         let ctx = ui.ctx().clone();
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.25);
         self.last_frame = std::time::Instant::now();
-        let mut ev = self.handle_actions(&keymap.pressed(&ctx), settings);
+        // while the right button flies the 3D camera, WASD are movement keys, not mark hotkeys
+        let mut ev = if self.show_3d && self.fly_held { LiveEvent::None } else { self.handle_actions(&keymap.pressed(&ctx), settings) };
         self.count_keys(&ctx);
 
         let now = self.now();
@@ -622,7 +653,11 @@ impl Live {
             self.timeline(ui, settings);
         });
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            self.map(ui, settings, keymap);
+            match self.gpu.clone() {
+                Some(rs) if self.show_3d => self.map3d(ui, settings, &rs),
+                _ => self.map(ui, settings, keymap),
+            }
+            self.view_switch(ui);
         });
         let e = self.map_tools(&ctx, settings, keymap);
         if !matches!(e, LiveEvent::None) {
@@ -739,6 +774,12 @@ impl Live {
             if !has_heights { style = 0; }
             settings.show_elevation = style != 0;
             settings.elevation_topo = style == 2;
+            ui.add_enabled_ui(self.gpu.is_some(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.show_3d, "3D view");
+                    ui.add_enabled(self.show_3d, egui::Slider::new(&mut self.exag3d, 1.0..=3.0).text("Height ×"));
+                });
+            });
             ui.checkbox(&mut settings.show_no_deploy, "No-deploy zones (some layers, until a phase)");
             // match time limit (#33): Squad's layers don't carry one, so 120 min by default
             let before = self.session.time_limit_min;
@@ -1220,6 +1261,7 @@ impl Live {
         let wpn = squadprob_core::mortar::weapon(&settings.mortar_weapon);
         self.mortar_gscale = wpn.gravity_scale;
         self.mortar_moa = wpn.moa;
+        self.mortar_weapon_name = settings.mortar_weapon.clone();
         if !self.mortar_open {
             return;
         }
@@ -1547,6 +1589,25 @@ impl Live {
     // ---------------------------------------------------------------- map
 
     /// Mortar solution for the selected weapon's gravity scale.
+    /// 2D / 3D switch over the bottom right of the map, left of the tool column (above the 3D minimap inset).
+    fn view_switch(&mut self, ui: &mut egui::Ui) {
+        if self.gpu.is_none() {
+            return;
+        }
+        let r = ui.max_rect();
+        let inset = if self.show_3d { (r.width().min(r.height()) * 0.22).clamp(110.0, 220.0) + 20.0 } else { 0.0 };
+        let at = Rect::from_min_size(Pos2::new(r.right() - 150.0, r.bottom() - 40.0 - inset), Vec2::new(92.0, 28.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.show_3d, false, RichText::new(" 2D ").strong());
+                ui.selectable_value(&mut self.show_3d, true, RichText::new(" 3D ").strong());
+            });
+        });
+        if !self.show_3d {
+            self.fly_held = false;
+        }
+    }
+
     fn mils(&self, v: f32, d: f32, dh: f32) -> Option<f32> {
         squadprob_core::mortar::elevation_mils_g(v, d, dh, self.mortar_gscale)
     }
@@ -1613,6 +1674,8 @@ impl Live {
             let px = style::heat((self.exp_buf[c] * inv).sqrt(), settings.heat_opacity);
             self.rgba[c * 4..c * 4 + 4].copy_from_slice(&px);
         }
+        self.heat_dims = (a.w, a.h);
+        self.heat_rev = self.heat_rev.wrapping_add(1);
         let img = egui::ColorImage::from_rgba_unmultiplied([a.w, a.h], &self.rgba);
         match &mut self.heat_tex {
             Some(t) => t.set(img, egui::TextureOptions::LINEAR),

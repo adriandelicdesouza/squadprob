@@ -149,7 +149,9 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(p: &Paths) -> Settings {
-        std::fs::read(p.settings()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let mut s: Settings = std::fs::read(p.settings()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        s.keymap.fill_defaults();
+        s
     }
     pub fn save(&self, p: &Paths) {
         if let Ok(b) = serde_json::to_vec_pretty(self) {
