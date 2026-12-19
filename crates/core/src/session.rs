@@ -20,10 +20,14 @@ pub enum MarkKind {
     Vehicle,
     Cleared,
     Friendly,
+    /// Where a round landed (#36). Recorded to build the impact history.
+    Impact,
+    /// Where a mortar, rocket or other emplacement was seen (#36).
+    Weapon,
 }
 
 impl MarkKind {
-    pub const ALL: [MarkKind; 9] = [
+    pub const ALL: [MarkKind; 11] = [
         MarkKind::Seen,
         MarkKind::Sound,
         MarkKind::Death,
@@ -33,6 +37,8 @@ impl MarkKind {
         MarkKind::Vehicle,
         MarkKind::Cleared,
         MarkKind::Friendly,
+        MarkKind::Impact,
+        MarkKind::Weapon,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -45,6 +51,8 @@ impl MarkKind {
             MarkKind::Vehicle => "Vehicle",
             MarkKind::Cleared => "Cleared",
             MarkKind::Friendly => "Friendly",
+            MarkKind::Impact => "Impact",
+            MarkKind::Weapon => "Weapon",
         }
     }
     /// Enemy contacts that move and decay (as opposed to spawns, areas and our own units).

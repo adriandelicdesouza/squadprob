@@ -174,6 +174,16 @@ pub fn draw_mark(painter: &egui::Painter, p: Pos2, kind: MarkKind, friendly: Opt
             painter.line_segment([p + Vec2::new(-s * 0.5, 0.0), p + Vec2::new(-s * 0.1, s * 0.45)], st);
             painter.line_segment([p + Vec2::new(-s * 0.1, s * 0.45), p + Vec2::new(s * 0.55, -s * 0.4)], st);
         }
+        MarkKind::Impact => {
+            // where a round landed: a burst (#36)
+            painter.circle_stroke(p, s * 0.9, Stroke::new(2.0, col));
+            painter.circle_filled(p, s * 0.35, col);
+        }
+        MarkKind::Weapon => {
+            // a fired weapon's emplacement: a square with a barrel (#36)
+            painter.rect_filled(egui::Rect::from_center_size(p, Vec2::splat(s * 1.4)), 2.0, col);
+            painter.line_segment([p, p + Vec2::new(s * 1.1, -s * 1.1)], Stroke::new(3.0, col));
+        }
         MarkKind::Friendly => {
             let fk = friendly.unwrap_or_default();
             match fk {
