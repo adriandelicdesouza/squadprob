@@ -10,6 +10,8 @@ mod live;
 mod net;
 mod picker;
 mod radial;
+mod scenery;
+mod scshapes;
 mod store;
 mod style;
 mod view3d;
@@ -325,9 +327,11 @@ impl eframe::App for App {
             // the live UI owns the view options; the settings panel owns the rest
             let s = &mut self.settings;
             // every view option the live UI edits must come back here, or the next frame's clone resets it
-            if (s.heat_mode, s.heat_opacity, s.show_grid, s.show_vehicles, s.show_elevation, s.future_span, s.elevation_topo, s.elevation_opacity)
-                != (view.heat_mode, view.heat_opacity, view.show_grid, view.show_vehicles, view.show_elevation, view.future_span, view.elevation_topo, view.elevation_opacity)
+            if (s.heat_mode, s.heat_opacity, s.show_grid, s.show_vehicles, s.show_elevation, s.future_span, s.elevation_topo, s.elevation_opacity, s.show_buildings, s.show_trees)
+                != (view.heat_mode, view.heat_opacity, view.show_grid, view.show_vehicles, view.show_elevation, view.future_span, view.elevation_topo, view.elevation_opacity, view.show_buildings, view.show_trees)
             {
+                s.show_buildings = view.show_buildings;
+                s.show_trees = view.show_trees;
                 s.heat_mode = view.heat_mode;
                 s.heat_opacity = view.heat_opacity;
                 s.show_grid = view.show_grid;

@@ -24,6 +24,7 @@ impl Live {
             }
         };
         v3.exag = self.exag3d;
+        self.poll_scenery(&ctx, &mut v3);
         self.update_heat(&ctx, settings);
         // WASD always fly the camera here, unless a text field or an open radial menu has the keys
         let keys = !ctx.egui_wants_keyboard_input() && self.radial.is_none();
@@ -38,7 +39,7 @@ impl Live {
         };
         let g = &self.data.grid;
         let heat = (self.heat_dims.0 > 0).then(|| (self.rgba.as_slice(), self.heat_dims.0, self.heat_dims.1, self.heat_rev, (g.w as f32 * g.cell, g.h as f32 * g.cell)));
-        let scene = Scene { minimap: self.data.minimap.as_ref(), overlay, heat, grid: settings.show_grid };
+        let scene = Scene { minimap: self.data.minimap.as_ref(), overlay, heat, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees };
         v3.paint(ui, rect, rs, &scene);
 
         let painter = ui.painter_at(rect);
@@ -125,7 +126,7 @@ impl Live {
         self.hud3d(&v3, &painter, rect, !settings.show_coord_tip);
         // the data for the point under the cursor (#106)
         if let (Some(h), Some((x, y))) = (resp.hover_pos(), self.hover_world) {
-            if !self.fly_held && self.coord_tip_allowed(ui, settings) {
+            if !flying && self.coord_tip_allowed(ui, settings) {
                 let height = self.data.heights.is_some().then(|| v3.ground.at(x, y) + v3.ground.base);
                 let rows = self.coord_rows(x, y, height, settings);
                 Self::draw_coord_tip(&painter, h, rect, &rows);
@@ -159,6 +160,35 @@ impl Live {
             ctx.request_repaint();
         }
         self.view3d = Some(v3);
+    }
+
+    /// Start loading the map's buildings and trees the first time the 3D view opens, and hand them
+    /// to the view when they arrive.
+    fn poll_scenery(&mut self, ctx: &egui::Context, v3: &mut View3d) {
+        if v3.has_scenery() {
+            return;
+        }
+        if self.scenery_job.is_none() && self.scenery_note.is_none() {
+            let meta = &self.data.meta;
+            let (Some(corners), Some(remote)) = (meta.world_corners, self.intel.remote().cloned()) else {
+                self.scenery_note = Some("no buildings or trees for this map".into());
+                return;
+            };
+            let (map, w, h) = (meta.map_id.clone(), meta.width, meta.height);
+            let hs = self.data.heights.clone();
+            self.scenery_note = Some("loading buildings and trees…".into());
+            self.scenery_job = Some(crate::assets::Job::spawn("scenery", ctx, move || crate::scenery::load(&remote, &map, w, h, corners, hs)));
+        }
+        if let Some(r) = self.scenery_job.as_mut().and_then(|j| j.take()) {
+            self.scenery_job = None;
+            match r {
+                Ok(b) => {
+                    self.scenery_note = Some(format!("{} buildings, {} trees", b.buildings, b.trees));
+                    v3.set_scenery(b);
+                }
+                Err(e) => self.scenery_note = Some(format!("no buildings or trees: {e}")),
+            }
+        }
     }
 
     /// Grid letters along the top edge and numbers down the left edge, on the ground.

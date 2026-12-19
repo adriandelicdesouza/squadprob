@@ -25,6 +25,8 @@ Outside data, fetched by this server only, cached under <store>/feeds and rate l
                                                        every recorded weapon impact / emplacement mark, all matches
   GET  /api/v2/assets/<vehicle|flag|unit|vehicle-icon>/<name>[?mod=vanilla]
                                                        game art cached from SquadCalc's site (never in git)
+  GET  /api/v2/scenery/<mapId>/<props|trees>.<json|bin>
+                                                       3D buildings and trees from SquadCalc's 3D mode (never in git)
   GET  /api/v2/credits                                 where outside data comes from
 """
 from __future__ import annotations
@@ -157,6 +159,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != "HEAD":
                 self.wfile.write(body)
             return
+        if len(p) == 3 and p[0] == "scenery":
+            return self.v2_scenery(p[1], p[2])
         if p[:1] == ["feeds"]:
             return self.v2_feeds(p[1:], q)
         if p == ["precomputed"]:
@@ -167,7 +171,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.v2_history(layer, (q.get("enemy_team") or [""])[0], (q.get("res") or ["64"])[0])
         if p == ["credits"]:
             return self.send_json({"squadcalc": SQUADCALC_CREDIT, "battlemetrics": BATTLEMETRICS_CREDIT, "steam": STEAM_CREDIT,
-                                   "map_data": "Squad Wiki map pipeline, SquadCalc, squadmc; game data (c) Offworld Industries"})
+                                   "map_data": "Squad Wiki map pipeline, SquadCalc, squadmc; game data (c) Offworld Industries",
+                                   "scenery": "3D buildings and trees from SquadCalc's 3D mode (sh4rkman/SquadCalc); geometry from the Squad SDK, (c) Offworld Industries"})
         if p == ["matches"]:
             out = [{"id": m.get("id"), "name": m.get("name", ""), "layer": m.get("layer", ""), "updated": m.get("updated", 0),
                     "revision": m.get("revision", 0), "marks": len(m.get("marks", [])), "outcomes": len(m.get("outcomes", []))}
@@ -197,6 +202,31 @@ class Handler(BaseHTTPRequestHandler):
             n = sum(len(m.get("outcomes", [])) for m in self.v2_matches() if m.get("layer") == layer) if layer else 0
             return self.send_json({"global": glob, "layer": lw, "layer_outcomes": n, "k": glob.get("k", 20) if isinstance(glob, dict) else 20})
         return self.send_json({"error": "not found"}, 404)
+
+    def v2_scenery(self, map_id, name):
+        """A map's 3D buildings and trees (feeds.Scenery), gzip-encoded when the client takes it."""
+        if not SAFE.match(map_id):
+            return self.send_json({"error": "bad map"}, 400)
+        try:
+            f = self.feeds.scenery.get(map_id, name)
+        except FeedError as e:
+            return self.send_json({"error": str(e)}, e.code)
+        gz = f.with_name(f.name + ".gz")
+        use_gz = "gzip" in (self.headers.get("accept-encoding") or "") and gz.is_file()
+        try:
+            body = (gz if use_gz else f).read_bytes()
+        except OSError:
+            return self.send_json({"error": "not available"}, 404)
+        self.send_response(200)
+        self.send_header("content-type", "application/json" if name.endswith(".json") else "application/octet-stream")
+        if use_gz:
+            self.send_header("content-encoding", "gzip")
+        self.send_header("content-length", str(len(body)))
+        self.send_header("last-modified", self.date_time_string(int(f.stat().st_mtime)))
+        self.send_header("cache-control", "public, max-age=86400")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def v2_feeds(self, p, q):
         arg = lambda k: (q.get(k) or [""])[0]

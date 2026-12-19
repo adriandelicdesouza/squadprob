@@ -12,6 +12,7 @@ Standard library only.
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
@@ -328,6 +329,121 @@ class Assets:
             return body, ext
 
 
+# ---------------------------------------------------------------- 3D scenery (cached, never in git)
+
+# SquadCalc map name -> its map folder, which holds 3d/props.* (building meshes) and 3d/trees.* (vegetation)
+SQUADCALC_3D_DIRS = {
+    "AlBasrah": "albasrah", "Anvil": "anvil", "BlackCoast": "blackcoast", "Chora": "chora", "Fallujah": "fallujah",
+    "FoolsRoad": "foolsroad", "GooseBay": "goosebay", "Gorodok": "gorodok", "Harju": "harju", "Jensen": "jensen",
+    "Kamdesh": "kamdesh", "Kohat": "kohat", "Kokan": "kokan", "Lashkar": "lashkar", "Logar": "logar",
+    "Manicouagan": "manicouagan", "Mestia": "mestia", "Mutaha": "mutaha", "Narva": "narva", "Narva_f": "narva",
+    "OskilRiver": "oskilriver", "Pacific": "pacific", "Sanxian": "sanxian", "Skorpo": "skorpo", "Sumari": "sumari",
+    "Tallil": "tallil", "Yehorivka": "yehorivka",
+}
+SCENERY_FILES = ("props.json", "props.bin", "trees.json", "trees.bin")
+
+
+def scenery_dir(map_id: str) -> str | None:
+    """Our mapId ('Narva', 'Al_Basrah', 'OskilRiver') -> SquadCalc's map folder."""
+    s = slug(map_id)
+    for name, d in sorted(SQUADCALC_3D_DIRS.items(), key=lambda kv: -len(kv[0])):
+        if s == slug(name) or s.startswith(slug(name)):
+            return d
+    return None
+
+
+class Scenery:
+    """Buildings, walls, bridges and trees of a map from SquadCalc's 3D mode (sh4rkman/SquadCalc, MIT
+    Non-Commercial; geometry from the Squad SDK, (c) Offworld Industries). Fetched on first use, kept
+    under <store>/scenery/<map>/ with a gzip copy, rechecked weekly. Served to squadprob only."""
+
+    MAX_AGE = 7 * 24 * 3600
+    MISS_TTL = 24 * 3600
+
+    def __init__(self, root: Path, limiter: RateLimiter, fetch=None):
+        self.root, self.limiter = root, limiter
+        self.fetch = fetch or self._http
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def _http(url: str, since: float | None):
+        """(body, last-modified) or (None, None) when unchanged since `since`."""
+        from email.utils import formatdate
+        headers = {"User-Agent": USER_AGENT}
+        if since:
+            headers["If-Modified-Since"] = formatdate(since, usegmt=True)
+        try:
+            with urlopen(Request(url, headers=headers), timeout=120) as r:
+                ctype = r.headers.get("content-type") or ""
+                body = r.read(256 * 1024 * 1024)
+        except HTTPError as e:
+            if e.code == 304:
+                return None, None
+            raise FeedError(f"HTTP {e.code}", 404 if e.code in (403, 404) else 502)
+        except (URLError, TimeoutError, OSError) as e:
+            raise FeedError(str(getattr(e, "reason", e)))
+        if "html" in ctype:  # the site's page, not the file
+            raise FeedError("not available", 404)
+        return body, ctype
+
+    def path(self, map_id: str, name: str) -> Path:
+        d = scenery_dir(map_id)
+        if not d or name not in SCENERY_FILES:
+            raise FeedError("no 3D scenery for this map", 404)
+        return self.root / d / name
+
+    def get(self, map_id: str, name: str, now=time.time) -> Path:
+        """Path of the cached file (its gzip copy is the same path + '.gz'), fetching it when missing or old."""
+        f = self.path(map_id, name)
+        miss = f.with_name(f.name + ".missing")
+        try:
+            age = now() - f.stat().st_mtime
+        except OSError:
+            age = None
+        if age is not None and age < self.MAX_AGE:
+            return f
+        try:
+            if age is None and now() - miss.stat().st_mtime < self.MISS_TTL:
+                raise FeedError("not available", 404)
+        except OSError:
+            pass
+        with self.lock:
+            try:
+                age = now() - f.stat().st_mtime
+                if age < self.MAX_AGE:
+                    return f
+                since = f.stat().st_mtime
+            except OSError:
+                since = None
+            try:
+                self.limiter.wait(max_wait=30.0)
+                body, _ = self.fetch(f"{SQUADCALC}/api/img/maps/{f.parent.name}/3d/{name}", since)
+            except FeedError as e:
+                if since is not None:
+                    return f  # stale beats nothing
+                if e.code == 404:
+                    miss.parent.mkdir(parents=True, exist_ok=True)
+                    miss.write_text(str(e))
+                raise
+            if body is None:  # unchanged: start the week again
+                os.utime(f)
+                return f
+            if name.endswith(".json"):
+                try:
+                    json.loads(body)
+                except ValueError:
+                    raise FeedError("not JSON", 502)
+            f.parent.mkdir(parents=True, exist_ok=True)
+            tag = f".tmp{threading.get_ident()}"
+            gz = f.with_name(f.name + ".gz")
+            tmp, tmpgz = f.with_name(f.name + tag), gz.with_name(gz.name + tag)
+            tmp.write_bytes(body)
+            tmpgz.write_bytes(gzip.compress(body, 6))
+            os.replace(tmpgz, gz)
+            os.replace(tmp, f)
+            return f
+
+
 # ---------------------------------------------------------------- BattleMetrics
 
 def _first(d: dict, *keys):
@@ -462,6 +578,7 @@ class Feeds:
         self.battlemetrics = Feed("battlemetrics", BATTLEMETRICS, cache, RateLimiter(0.5, 40), headers=bm_headers, fetch=fetch)
         self.layers = LayerIndex(data_dir)
         self.assets = Assets(store / "assets", self.squadcalc.limiter)
+        self.scenery = Scenery(store / "scenery", RateLimiter(2.0, 20))
         self.changes = MapChangeTracker(store / "feeds" / "battlemetrics-layers.json")
 
     # SquadCalc

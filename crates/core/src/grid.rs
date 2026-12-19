@@ -265,6 +265,7 @@ mod tests {
             image: None,
             heightmap: None,
             fob_exclusion: 400.0,
+            world_corners: None,
         }
     }
 

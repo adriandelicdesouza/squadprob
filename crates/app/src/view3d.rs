@@ -11,6 +11,7 @@ use eframe::wgpu;
 use egui::{Pos2, Rect, Response};
 use glam::{Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
+use crate::scenery::{Built, IVertex, Inst, SVertex};
 
 /// Mesh vertices per side at most: the heightmap is resampled to this.
 const MESH_MAX: usize = 512;
@@ -188,6 +189,24 @@ struct Gpu {
     bind: wgpu::BindGroup,
     target: Option<Target>,
     rs: RenderState,
+    solid_pipe: wgpu::RenderPipeline,
+    inst_pipe: wgpu::RenderPipeline,
+    scenery: Option<SceneryGpu>,
+}
+
+/// Buildings and trees on the GPU (#102).
+struct SceneryGpu {
+    solid: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    groups: Vec<GroupGpu>,
+}
+
+/// One instanced stand-in: its triangles and where it stands.
+struct GroupGpu {
+    verts: wgpu::Buffer,
+    n_verts: u32,
+    inst: wgpu::Buffer,
+    n_inst: u32,
+    building: bool,
 }
 
 struct Target {
@@ -210,6 +229,9 @@ pub struct Scene<'a> {
     pub heat: Option<HeatImage<'a>>,
     /// Draw the 300 m grid and 100 m keypads on the ground.
     pub grid: bool,
+    /// Draw the buildings and the trees (#102), when the scenery is loaded.
+    pub buildings: bool,
+    pub trees: bool,
 }
 
 pub struct View3d {
@@ -225,6 +247,9 @@ pub struct View3d {
     pub hover: Option<(f32, f32)>,
     /// The camera was set by `frame_shot`: keep its raised target until the user moves it.
     framed: bool,
+    /// Buildings and trees (#102), and whether they still need uploading.
+    scenery: Option<Built>,
+    scenery_new: bool,
 }
 
 /// Keys that move the 3D camera (WASD, Q/E zoom). In 3D they are not mark hotkeys.
@@ -246,7 +271,19 @@ impl View3d {
             rect: Rect::NOTHING,
             hover: None,
             framed: false,
+            scenery: None,
+            scenery_new: false,
         }
+    }
+
+    /// Buildings and trees to draw from the next frame on.
+    pub fn set_scenery(&mut self, b: Built) {
+        self.scenery = Some(b);
+        self.scenery_new = true;
+    }
+
+    pub fn has_scenery(&self) -> bool {
+        self.scenery.is_some()
     }
 
     /// World point on the ground (scaled by the exaggeration), lifted by `up` metres.
@@ -448,6 +485,10 @@ impl View3d {
             flags: [scene.minimap.is_some() as u32 as f32, scene.overlay.is_some() as u32 as f32, scene.heat.is_some() as u32 as f32, scene.grid as u32 as f32],
         };
         rs.queue.write_buffer(&gpu.ubuf, 0, bytemuck::bytes_of(&u));
+        if self.scenery_new {
+            gpu.scenery = self.scenery.as_ref().map(|b| SceneryGpu::new(rs, b));
+            self.scenery_new = false;
+        }
         gpu.ensure_target(rs, size);
         let t = gpu.target.as_ref().unwrap();
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d") });
@@ -476,6 +517,24 @@ impl View3d {
             pass.set_vertex_buffer(0, gpu.vbuf.slice(..));
             pass.set_index_buffer(gpu.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..gpu.n_idx, 0, 0..1);
+            if let Some(sg) = &gpu.scenery {
+                if scene.buildings {
+                    if let Some((vb, ib, n)) = &sg.solid {
+                        pass.set_pipeline(&gpu.solid_pipe);
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..*n, 0, 0..1);
+                    }
+                }
+                pass.set_pipeline(&gpu.inst_pipe);
+                for g in &sg.groups {
+                    if (g.building && scene.buildings) || (!g.building && scene.trees) {
+                        pass.set_vertex_buffer(0, g.verts.slice(..));
+                        pass.set_vertex_buffer(1, g.inst.slice(..));
+                        pass.draw(0..g.n_verts, 0..g.n_inst);
+                    }
+                }
+            }
         }
         rs.queue.submit([enc.finish()]);
         ui.painter_at(rect).image(t.id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
@@ -565,6 +624,62 @@ impl Gpu {
             multiview_mask: None,
             cache: None,
         });
+        let depth = || {
+            Some(wgpu::DepthStencilState {
+                format: DEPTH_FMT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            })
+        };
+        let solid_pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("view3d buildings"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_solid"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<SVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Unorm8x4],
+                })],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: depth(),
+            multisample: ms,
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_obj"), compilation_options: Default::default(), targets: &target }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let inst_pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("view3d trees"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_inst"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<IVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Inst>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32, 6 => Float32x3],
+                    }),
+                ],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: depth(),
+            multisample: ms,
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_obj"), compilation_options: Default::default(), targets: &target }),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = dev.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("view3d"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -591,7 +706,7 @@ impl Gpu {
         let overlay = blank(rs);
         let heat = blank(rs);
         let bind = make_bind(rs, &layout, &sampler, &ubuf, &base, &overlay, &heat);
-        Gpu { pipeline, sky, layout, sampler, ubuf, vbuf, ibuf, n_idx: idx.len() as u32, base, overlay, heat, bind, target: None, rs: rs.clone() }
+        Gpu { pipeline, sky, layout, sampler, ubuf, vbuf, ibuf, n_idx: idx.len() as u32, base, overlay, heat, bind, target: None, rs: rs.clone(), solid_pipe, inst_pipe, scenery: None }
     }
 
     fn rebind(&mut self, rs: &RenderState) {
@@ -628,6 +743,32 @@ impl Gpu {
             None => r.register_native_texture(dev, &resolve, wgpu::FilterMode::Linear),
         };
         self.target = Some(Target { size, msaa, resolve, depth, id });
+    }
+}
+
+impl SceneryGpu {
+    fn new(rs: &RenderState, b: &Built) -> SceneryGpu {
+        let dev = &rs.device;
+        let buf = |label: &str, data: &[u8], usage: wgpu::BufferUsages| dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage });
+        let solid = (!b.solid_idx.is_empty()).then(|| {
+            (
+                buf("buildings verts", bytemuck::cast_slice(&b.solid), wgpu::BufferUsages::VERTEX),
+                buf("buildings idx", bytemuck::cast_slice(&b.solid_idx), wgpu::BufferUsages::INDEX),
+                b.solid_idx.len() as u32,
+            )
+        });
+        let groups = b
+            .groups
+            .iter()
+            .map(|g| GroupGpu {
+                verts: buf(g.name, bytemuck::cast_slice::<IVertex, u8>(&g.verts), wgpu::BufferUsages::VERTEX),
+                n_verts: g.verts.len() as u32,
+                inst: buf(g.name, bytemuck::cast_slice::<Inst, u8>(&g.inst), wgpu::BufferUsages::VERTEX),
+                n_inst: g.inst.len() as u32,
+                building: g.building,
+            })
+            .collect();
+        SceneryGpu { solid, groups }
     }
 }
 

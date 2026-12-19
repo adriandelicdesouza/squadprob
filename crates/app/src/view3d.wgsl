@@ -71,10 +71,9 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
         let lk = (1.0 - clamp(min(minor.x, minor.y) - 0.3, 0.0, 1.0)) * fade;
         col = mix(col, vec3<f32>(0.0), max(lm * 0.55, lk * 0.25));
     }
-    // slope normal from the height gradient, scaled by the exaggeration
+    // slope normal from the height gradient, scaled by the exaggeration; lit as SquadCalc lights it
     let n = normalize(vec3<f32>(-i.grad.x * u.cam.w, 1.0, -i.grad.y * u.cam.w));
-    let diffuse = max(dot(n, normalize(u.sun.xyz)), 0.0);
-    col = col * (0.62 + 0.55 * diffuse);
+    col = sc_shade(col, n);
     // outside the map: darken
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         col = col * 0.4;
@@ -83,9 +82,6 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
     if (i.world.y < -0.5) {
         col = mix(vec3<f32>(0.10, 0.09, 0.07), col * 0.5, clamp(1.0 + i.world.y / 40.0, 0.0, 1.0));
     }
-    let d = distance(i.world, u.cam.xyz);
-    let f = 1.0 - exp(-d * u.fog.a);
-    col = mix(col, u.fog.rgb, clamp(f, 0.0, 0.85));
     return vec4<f32>(col, 1.0);
 }
 
@@ -109,4 +105,122 @@ fn fs_sky(i: SOut) -> @location(0) vec4<f32> {
     let t = clamp(i.y * 0.5 + 0.5, 0.0, 1.0);
     let top = vec3<f32>(0.20, 0.34, 0.55);
     return vec4<f32>(mix(u.fog.rgb, top, pow(t, 0.8)), 1.0);
+}
+
+// ---- lighting as in SquadCalc's 3D mode (three.js MeshStandardMaterial, roughness 1): an ambient
+// light (0.5), a sun (1.6) at 35 degrees elevation and 130 degrees azimuth, and the Poly Haven
+// "Kloofendal 43d Clear (Pure Sky)" sky (CC0) as image-based light at 0.5, then NeutralToneMapping
+// at exposure 0.85. The sky's diffuse light is its irradiance as 9 spherical-harmonic terms
+// (irradiance / pi, linear RGB), computed from the HDR.
+
+const SC_SUN: vec3<f32> = vec3<f32>(0.62755, 0.57358, -0.52657);
+const SC_SH: array<vec3<f32>, 9> = array<vec3<f32>, 9>(
+    vec3<f32>(2.88252, 3.07437, 3.43113),
+    vec3<f32>(1.60925, 1.58878, 1.58567),
+    vec3<f32>(1.25975, 1.24678, 1.21301),
+    vec3<f32>(1.70747, 1.69035, 1.64842),
+    vec3<f32>(0.76851, 0.73949, 0.69725),
+    vec3<f32>(0.56214, 0.54107, 0.51039),
+    vec3<f32>(0.09398, 0.06624, 0.02999),
+    vec3<f32>(0.58526, 0.57551, 0.55582),
+    vec3<f32>(0.18260, 0.17859, 0.17093),
+);
+
+fn sky_irradiance(n: vec3<f32>) -> vec3<f32> {
+    var e = SC_SH[0] * 0.282095;
+    e += SC_SH[1] * (0.488603 * n.y);
+    e += SC_SH[2] * (0.488603 * n.z);
+    e += SC_SH[3] * (0.488603 * n.x);
+    e += SC_SH[4] * (1.092548 * n.x * n.y);
+    e += SC_SH[5] * (1.092548 * n.y * n.z);
+    e += SC_SH[6] * (0.315392 * (3.0 * n.y * n.y - 1.0));
+    e += SC_SH[7] * (1.092548 * n.x * n.z);
+    e += SC_SH[8] * (0.546274 * (n.x * n.x - n.z * n.z));
+    return max(e, vec3<f32>(0.0));
+}
+
+// Khronos PBR Neutral, as three.js's NeutralToneMapping
+fn neutral(c_in: vec3<f32>) -> vec3<f32> {
+    let start = 0.8 - 0.04;
+    let desat = 0.15;
+    var c = c_in * 0.85;
+    let x = min(c.r, min(c.g, c.b));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    c -= offset;
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak < start) {
+        return c;
+    }
+    let d = 1.0 - start;
+    let new_peak = 1.0 - d * d / (peak + d - start);
+    c *= new_peak / peak;
+    let g = 1.0 - 1.0 / (desat * (peak - new_peak) + 1.0);
+    return mix(c, vec3<f32>(new_peak), g);
+}
+
+// a lit, tone-mapped colour from a linear albedo and a world normal
+fn sc_shade(albedo: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let direct = (0.5 + 1.6 * max(dot(n, SC_SUN), 0.0)) * 0.3183099;
+    return neutral(albedo * (direct + 0.5 * sky_irradiance(n)));
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return select(pow(c * 0.9478672986 + vec3<f32>(0.0521327014), vec3<f32>(2.4)), c * 0.0773993808, c < vec3<f32>(0.04045));
+}
+
+// ---- scenery (#102): buildings and trees, flat shaded like SquadCalc's flatShading materials
+
+struct SIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) anchor: f32,
+    @location(2) color: vec4<f32>,
+};
+
+struct IIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) color: vec3<f32>,
+    @location(2) r0: vec4<f32>,
+    @location(3) r1: vec4<f32>,
+    @location(4) r2: vec4<f32>,
+    @location(5) anchor: f32,
+    @location(6) tint: vec3<f32>,
+};
+
+struct OOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) color: vec3<f32>,
+};
+
+@vertex
+fn vs_solid(v: SIn) -> OOut {
+    var o: OOut;
+    // lift with the terrain's exaggeration, keep the object's own height
+    let w = vec3<f32>(v.pos.x, v.pos.y + v.anchor * (u.cam.w - 1.0), v.pos.z);
+    o.clip = u.view_proj * vec4<f32>(w, 1.0);
+    o.world = w;
+    o.color = srgb_to_linear(v.color.rgb);
+    return o;
+}
+
+@vertex
+fn vs_inst(v: IIn) -> OOut {
+    var o: OOut;
+    let p = vec4<f32>(v.pos, 1.0);
+    var w = vec3<f32>(dot(v.r0, p), dot(v.r1, p), dot(v.r2, p));
+    w.y = w.y + v.anchor * (u.cam.w - 1.0);
+    o.clip = u.view_proj * vec4<f32>(w, 1.0);
+    o.world = w;
+    o.color = v.color * v.tint;
+    return o;
+}
+
+@fragment
+fn fs_obj(i: OOut) -> @location(0) vec4<f32> {
+    // flat face normal, turned towards the camera (double-sided)
+    var n = normalize(cross(dpdx(i.world), dpdy(i.world)));
+    if (dot(n, u.cam.xyz - i.world) < 0.0) {
+        n = -n;
+    }
+    return vec4<f32>(sc_shade(i.color, n), 1.0);
 }

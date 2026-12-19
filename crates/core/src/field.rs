@@ -637,6 +637,7 @@ pub(crate) mod tests_support {
             image: None,
             heightmap: None,
             fob_exclusion: 400.0,
+            world_corners: None,
         };
         let mut cfg = Config::default();
         cfg.max_cells = 100;
