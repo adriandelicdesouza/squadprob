@@ -122,7 +122,15 @@ impl Live {
                 self.radial = ring.map(|r| Menu::new(p, r).turned(turn));
             }
         }
-        self.hud3d(&v3, &painter, rect);
+        self.hud3d(&v3, &painter, rect, !settings.show_coord_tip);
+        // the data for the point under the cursor (#106)
+        if let (Some(h), Some((x, y))) = (resp.hover_pos(), self.hover_world) {
+            if !self.fly_held && self.coord_tip_allowed(ui, settings) {
+                let height = self.data.heights.is_some().then(|| v3.ground.at(x, y) + v3.ground.base);
+                let rows = self.coord_rows(x, y, height, settings);
+                Self::draw_coord_tip(&painter, h, rect, &rows);
+            }
+        }
         // side view of the current shot
         if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
             let at = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.top() + 48.0), Vec2::new(150.0, 24.0));
@@ -440,7 +448,7 @@ impl Live {
         }
     }
 
-    fn hud3d(&self, v3: &View3d, painter: &egui::Painter, rect: Rect) {
+    fn hud3d(&self, v3: &View3d, painter: &egui::Painter, rect: Rect, corner_readout: bool) {
         let mut y = rect.top() + 8.0;
         let mode = match self.tool {
             Tool::Place(MarkKind::Friendly) => format!("3D  ·  click to place: Friendly {}", self.friendly_kind.label()),
@@ -450,7 +458,7 @@ impl Live {
         };
         style::label(painter, Pos2::new(rect.left() + 10.0, y), Align2::LEFT_TOP, &mode, 13.0, style::TEXT);
         y += 18.0;
-        if let Some((x, yy)) = self.hover_world {
+        if let (Some((x, yy)), true) = (self.hover_world, corner_readout) {
             let h = v3.ground.at(x, yy) + v3.ground.base;
             style::label(painter, Pos2::new(rect.left() + 10.0, y), Align2::LEFT_TOP, &format!("{}  ·  {h:.0} m", style::grid_ref(x, yy)), 13.0, style::ACCENT);
         }

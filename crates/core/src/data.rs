@@ -98,6 +98,29 @@ pub enum Shape {
 }
 
 impl Shape {
+    /// Whether a map point lies inside this piece.
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        // into the shape's own frame: undo the clockwise rotation about its centre
+        fn local(px: f32, py: f32, x: f32, y: f32, rot: f32) -> (f32, f32) {
+            let (sn, cs) = rot.to_radians().sin_cos();
+            let (dx, dy) = (px - x, py - y);
+            (dx * cs + dy * sn, -dx * sn + dy * cs)
+        }
+        match *self {
+            Shape::Circle { x, y, r } => (px - x).hypot(py - y) <= r,
+            Shape::Box { x, y, hx, hy, rot } => {
+                let (lx, ly) = local(px, py, x, y, rot);
+                lx.abs() <= hx && ly.abs() <= hy
+            }
+            Shape::Capsule { x, y, r, half, rot } => {
+                let (lx, ly) = local(px, py, x, y, rot);
+                // distance to the axis segment from (0, -half) to (0, half)
+                let cy = ly.clamp(-half, half);
+                lx.hypot(ly - cy) <= r
+            }
+        }
+    }
+
     /// Closed outlines in layer metres. A capsule is its rectangle plus two end circles.
     pub fn outlines(&self) -> Vec<Vec<(f32, f32)>> {
         fn circle(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
@@ -129,6 +152,27 @@ impl Shape {
 #[cfg(test)]
 mod shape_tests {
     use super::*;
+
+    #[test]
+    fn contains_matches_the_outlines() {
+        let c = Shape::Circle { x: 0.0, y: 0.0, r: 10.0 };
+        assert!(c.contains(6.0, 6.0) && !c.contains(8.0, 8.0));
+        // a 20x4 box turned 90 degrees stands upright
+        let b = Shape::Box { x: 100.0, y: 100.0, hx: 10.0, hy: 2.0, rot: 90.0 };
+        assert!(b.contains(100.0, 108.0) && !b.contains(108.0, 100.0));
+        // every outline vertex nudged toward the centre is inside
+        for sh in [b.clone(), Shape::Capsule { x: 50.0, y: 50.0, r: 5.0, half: 20.0, rot: 30.0 }] {
+            for ring in sh.outlines() {
+                let (cx, cy) = ring.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
+                let (cx, cy) = (cx / ring.len() as f32, cy / ring.len() as f32);
+                for &(x, y) in &ring {
+                    assert!(sh.contains(x + (cx - x) * 0.02, y + (cy - y) * 0.02), "{sh:?} at {x},{y}");
+                }
+            }
+        }
+        let cap = Shape::Capsule { x: 0.0, y: 0.0, r: 5.0, half: 20.0, rot: 0.0 };
+        assert!(cap.contains(0.0, 24.0) && !cap.contains(0.0, 26.0) && !cap.contains(6.0, 0.0));
+    }
 
     #[test]
     fn parses_sample_shapes_and_rotates_boxes() {

@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 #[path = "live3d.rs"]
 mod live3d;
+#[path = "coordtip.rs"]
+mod coordtip;
 
 /// Generic Squad roles for the optional kit field (faction-specific kit lists aren't in the data yet).
 const KITS: [&str; 16] = [
@@ -806,6 +808,7 @@ impl Live {
                 });
             });
             ui.checkbox(&mut settings.show_no_deploy, "No-deploy zones (some layers, until a phase)");
+            ui.checkbox(&mut settings.show_coord_tip, "Cursor tooltip (grid, height, heat, zone, mortar)");
             ui.add_enabled_ui(settings.show_elevation, |ui| {
                 ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Terrain opacity"));
             });
@@ -2075,6 +2078,13 @@ impl Live {
             }
         }
         self.hud(&painter, rect, settings, keymap);
+        // the data for the point under the cursor (#106)
+        if let (Some(h), Some((x, y))) = (resp.hover_pos(), self.hover_world) {
+            if self.coord_tip_allowed(ui, settings) {
+                let rows = self.coord_rows(x, y, self.data.height_at(x, y), settings);
+                Self::draw_coord_tip(&painter, h, rect, &rows);
+            }
+        }
     }
 
     /// Log a lost vehicle (#33): tickets come off that team's count and the vehicle respawns after
@@ -3073,7 +3083,7 @@ impl Live {
         };
         let stamp = if self.follow || self.view_t > self.now() { String::new() } else { format!("  ·  new marks at {}", fmt_clock(self.view_t)) };
         style::label(painter, rect.min + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, &format!("{tool}{stamp}"), 13.0, style::TEXT);
-        if let Some((x, y)) = self.hover_world {
+        if let (Some((x, y)), false) = (self.hover_world, settings.show_coord_tip) {
             style::label(painter, rect.min + Vec2::new(10.0, 26.0), Align2::LEFT_TOP, &style::grid_ref(x, y), 13.0, style::ACCENT);
         }
         // top-right: the layer in capitals, as SquadCalc titles its map, then the heat legend
