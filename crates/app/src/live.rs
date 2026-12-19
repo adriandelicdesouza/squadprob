@@ -1328,6 +1328,24 @@ impl Live {
             });
             let grid = |p: Option<(f32, f32)>| p.map(|(x, y)| style::grid_ref(x, y)).unwrap_or_else(|| "not set".into());
             ui.label(format!("Firing point {}   ·   Target {}", grid(self.mortar_from), grid(self.mortar_to)));
+            // clear the markers and the work (#124)
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.mortar_from.is_some(), egui::Button::new("Clear firing point")).clicked() {
+                    self.mortar_from = None;
+                    self.mortar_pick = None;
+                }
+                if ui.add_enabled(self.mortar_to.is_some(), egui::Button::new("Clear target")).clicked() {
+                    self.mortar_to = None;
+                    self.mortar_pick = None;
+                }
+                let any = self.mortar_from.is_some() || self.mortar_to.is_some() || !self.mortar_missions.is_empty();
+                if ui.add_enabled(any, egui::Button::new("Clear all")).on_hover_text("Remove both markers and every fire mission").clicked() {
+                    self.mortar_from = None;
+                    self.mortar_to = None;
+                    self.mortar_pick = None;
+                    self.mortar_missions.clear();
+                }
+            });
             ui.horizontal(|ui| {
                 ui.label("Target height vs firing point (m)");
                 let auto_ok = self.data.heights.is_some();
@@ -1426,7 +1444,7 @@ impl Live {
                         self.mortar_missions.push((a, b, self.mortar_charge, self.mortar_dh));
                     }
                 }
-                if ui.button("Clear").clicked() {
+                if ui.add_enabled(!self.mortar_missions.is_empty(), egui::Button::new("Clear missions")).clicked() {
                     self.mortar_missions.clear();
                 }
             });
@@ -1439,6 +1457,7 @@ impl Live {
                     }
                 });
             });
+            let mut remove = None;
             for (k, (a, b, ci, dh)) in self.mortar_missions.clone().iter().enumerate() {
                 let v = settings.mortar_charges.get(*ci).copied().unwrap_or(0.0);
                 let d = (b.0 - a.0).hypot(b.1 - a.1);
@@ -1446,7 +1465,15 @@ impl Live {
                     Some(m) => format!("{:>2}. {} → {}  charge {}  {:.0} mil ({:.1}°)  {:.0} m", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1, m, squadprob_core::mortar::mils_to_degrees(m), d),
                     None => format!("{:>2}. {} → {}  charge {}  out of range", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1),
                 };
-                ui.label(RichText::new(text).size(11.0));
+                ui.horizontal(|ui| {
+                    if ui.small_button("✖").on_hover_text("Remove this mission").clicked() {
+                        remove = Some(k);
+                    }
+                    ui.label(RichText::new(text).size(11.0));
+                });
+            }
+            if let Some(k) = remove {
+                self.mortar_missions.remove(k);
             }
             ui.separator();
             // weapon picker: the speeds and gravity below follow the chosen weapon
@@ -1465,7 +1492,7 @@ impl Live {
             });
             ui.label(RichText::new("Speeds and gravity from SquadCalc's weapon data (credited). Spread uses each weapon's MOA.").size(10.5).color(style::TEXT_DIM));
             ui.label(RichText::new("Muzzle speed per charge (m/s)").size(11.0).strong());
-            ui.label(RichText::new("The standard mortar fires at 110 m/s with no charges (SquadCalc weapons.js and wiki). A weapon picker for the other vanilla weapons is issue #54.").size(10.5).color(style::TEXT_DIM));
+            ui.label(RichText::new("The standard mortar fires at 110 m/s with no charges (SquadCalc weapons.js and wiki).").size(10.5).color(style::TEXT_DIM));
             for (i, v) in settings.mortar_charges.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(format!("Charge {}", i + 1));
