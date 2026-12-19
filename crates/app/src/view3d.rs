@@ -197,18 +197,16 @@ struct Gpu {
 /// Buildings and trees on the GPU (#102).
 struct SceneryGpu {
     solid: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
-    species: Vec<SpeciesGpu>,
-    /// Camera ground position of the last near/far split.
-    split_at: Option<(f32, f32)>,
+    groups: Vec<GroupGpu>,
 }
 
-struct SpeciesGpu {
-    near: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
-    far: (wgpu::Buffer, wgpu::Buffer, u32),
-    near_inst: wgpu::Buffer,
-    far_inst: wgpu::Buffer,
-    n_near: u32,
-    n_far: u32,
+/// One instanced stand-in: its triangles and where it stands.
+struct GroupGpu {
+    verts: wgpu::Buffer,
+    n_verts: u32,
+    inst: wgpu::Buffer,
+    n_inst: u32,
+    building: bool,
 }
 
 struct Target {
@@ -483,11 +481,6 @@ impl View3d {
             gpu.scenery = self.scenery.as_ref().map(|b| SceneryGpu::new(rs, b));
             self.scenery_new = false;
         }
-        if let (Some(sg), Some(b)) = (gpu.scenery.as_mut(), self.scenery.as_ref()) {
-            if scene.trees {
-                sg.resplit(rs, b, (eye.x, eye.z));
-            }
-        }
         gpu.ensure_target(rs, size);
         let t = gpu.target.as_ref().unwrap();
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d") });
@@ -525,22 +518,12 @@ impl View3d {
                         pass.draw_indexed(0..*n, 0, 0..1);
                     }
                 }
-                if scene.trees {
-                    pass.set_pipeline(&gpu.inst_pipe);
-                    for sp in &sg.species {
-                        let mut draw = |mesh: &(wgpu::Buffer, wgpu::Buffer, u32), inst: &wgpu::Buffer, n: u32| {
-                            if n == 0 {
-                                return;
-                            }
-                            pass.set_vertex_buffer(0, mesh.0.slice(..));
-                            pass.set_vertex_buffer(1, inst.slice(..));
-                            pass.set_index_buffer(mesh.1.slice(..), wgpu::IndexFormat::Uint32);
-                            pass.draw_indexed(0..mesh.2, 0, 0..n);
-                        };
-                        if let Some(m) = &sp.near {
-                            draw(m, &sp.near_inst, sp.n_near);
-                        }
-                        draw(&sp.far, &sp.far_inst, sp.n_far);
+                pass.set_pipeline(&gpu.inst_pipe);
+                for g in &sg.groups {
+                    if (g.building && scene.buildings) || (!g.building && scene.trees) {
+                        pass.set_vertex_buffer(0, g.verts.slice(..));
+                        pass.set_vertex_buffer(1, g.inst.slice(..));
+                        pass.draw(0..g.n_verts, 0..g.n_inst);
                     }
                 }
             }
@@ -673,12 +656,12 @@ impl Gpu {
                     Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<IVertex>() as u64,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
                     }),
                     Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Inst>() as u64,
                         step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32, 6 => Unorm8x4],
+                        attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32, 6 => Float32x3],
                     }),
                 ],
             },
@@ -759,9 +742,6 @@ impl SceneryGpu {
     fn new(rs: &RenderState, b: &Built) -> SceneryGpu {
         let dev = &rs.device;
         let buf = |label: &str, data: &[u8], usage: wgpu::BufferUsages| dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage });
-        let mesh = |verts: &[IVertex], idx: &[u32]| {
-            (buf("tree verts", bytemuck::cast_slice(verts), wgpu::BufferUsages::VERTEX), buf("tree idx", bytemuck::cast_slice(idx), wgpu::BufferUsages::INDEX), idx.len() as u32)
-        };
         let solid = (!b.solid_idx.is_empty()).then(|| {
             (
                 buf("buildings verts", bytemuck::cast_slice(&b.solid), wgpu::BufferUsages::VERTEX),
@@ -769,46 +749,18 @@ impl SceneryGpu {
                 b.solid_idx.len() as u32,
             )
         });
-        let inst_buf = |n: usize| {
-            dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("tree instances"),
-                size: (n.max(1) * std::mem::size_of::<Inst>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let species = b
-            .species
+        let groups = b
+            .groups
             .iter()
-            .map(|s| SpeciesGpu {
-                near: s.near.as_ref().map(|m| mesh(&m.verts, &m.idx)),
-                far: mesh(&s.far.verts, &s.far.idx),
-                near_inst: inst_buf(if s.near.is_some() { s.inst.len() } else { 0 }),
-                far_inst: inst_buf(s.inst.len()),
-                n_near: 0,
-                n_far: 0,
+            .map(|g| GroupGpu {
+                verts: buf(g.name, bytemuck::cast_slice::<IVertex, u8>(&g.verts), wgpu::BufferUsages::VERTEX),
+                n_verts: g.verts.len() as u32,
+                inst: buf(g.name, bytemuck::cast_slice::<Inst, u8>(&g.inst), wgpu::BufferUsages::VERTEX),
+                n_inst: g.inst.len() as u32,
+                building: g.building,
             })
             .collect();
-        SceneryGpu { solid, species, split_at: None }
-    }
-
-    /// Re-pick which trees get their real mesh once the camera has moved far enough.
-    fn resplit(&mut self, rs: &RenderState, b: &Built, eye: (f32, f32)) {
-        if self.split_at.is_some_and(|(x, z)| (x - eye.0).hypot(z - eye.1) < 40.0) {
-            return;
-        }
-        self.split_at = Some(eye);
-        let sp = b.split(eye.0, eye.1, crate::scenery::NEAR_M, crate::scenery::NEAR_BUDGET);
-        for (i, g) in self.species.iter_mut().enumerate() {
-            g.n_near = sp.near[i].len() as u32;
-            g.n_far = sp.far[i].len() as u32;
-            if g.n_near > 0 {
-                rs.queue.write_buffer(&g.near_inst, 0, bytemuck::cast_slice(&sp.near[i]));
-            }
-            if g.n_far > 0 {
-                rs.queue.write_buffer(&g.far_inst, 0, bytemuck::cast_slice(&sp.far[i]));
-            }
-        }
+        SceneryGpu { solid, groups }
     }
 }
 

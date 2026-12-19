@@ -11,6 +11,7 @@ mod net;
 mod picker;
 mod radial;
 mod scenery;
+mod scshapes;
 mod store;
 mod style;
 mod view3d;

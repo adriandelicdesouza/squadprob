@@ -80,8 +80,8 @@ own server browser feed (BattleMetrics data, cached 60 s); `STEAM_API_KEY` switc
 - **3D buildings and trees** (`/api/v2/scenery/<map>/...`): the 3D view draws every map's real
   building, wall and bridge meshes and its trees from the files SquadCalc's 3D mode uses
   (sh4rkman/SquadCalc). The homeserver fetches them on first use, rechecks weekly and serves them
-  gzipped; the app keeps a copy in its cache. Trees near the camera use their real mesh, the rest a
-  fitted low-poly shape. Never committed (geometry © Offworld Industries).
+  gzipped; the app keeps a copy in its cache. Trees and small props use the same stand-in
+  shapes, colours and lighting as SquadCalc (ported to Rust from its 3D code). Never committed (geometry © Offworld Industries).
 - **Your past matches**: where the enemy put HABs, FOBs and rallies, and where you saw them, on
   this layer in matches where they held the same side.
 - **Exposure**: precomputed line of sight from the ground around each spot within 800 m, thinned by
