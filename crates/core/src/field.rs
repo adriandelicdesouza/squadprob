@@ -423,7 +423,7 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
     for m in &marks {
         let age = t - m.t;
         match m.kind {
-            MarkKind::Cleared | MarkKind::Friendly => continue,
+            MarkKind::Cleared | MarkKind::Friendly | MarkKind::Impact | MarkKind::Weapon => continue,
             MarkKind::Rally | MarkKind::Hab | MarkKind::Fob => {
                 let weight = match m.kind {
                     MarkKind::Hab => rules.hab_spawn,
