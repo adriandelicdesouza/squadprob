@@ -28,9 +28,11 @@ regex = "1"
 [target.'cfg(windows)'.dependencies]
 ureq = { version = "3", default-features = false, features = ["native-tls", "gzip", "json"] }
 keyring = { version = "3", features = ["windows-native"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(not(windows))'.dependencies]
 ureq = { version = "3", features = ["json"] }
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "persistence", "clipboard", "links", "accesskit", "x11", "wayland"] }
 
 [build-dependencies]
+winresource = "0.1"

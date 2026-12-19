@@ -9,6 +9,8 @@ on:
 
 permissions:
   contents: write
+  # OIDC login to Azure for code signing (only used when signing is configured)
+  id-token: write
 
 jobs:
   build:
@@ -36,6 +38,35 @@ jobs:
         run: cargo test --workspace --release
       - name: Build
         run: cargo build --release --target ${{ matrix.target }} -p squadprob
+      # Authenticode signing with Azure Artifact Signing (#135). Off until the repository variable
+      # AZURE_SIGNING_ENDPOINT is set; see docs/CODE-SIGNING.md for the one-time setup.
+      - name: Azure login (signing)
+        if: vars.AZURE_SIGNING_ENDPOINT != '' && github.event_name != 'pull_request'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign squadprob.exe
+        if: vars.AZURE_SIGNING_ENDPOINT != '' && github.event_name != 'pull_request'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\target\${{ matrix.target }}\release\squadprob.exe
+          description: squadprob
+          description-url: https://github.com/adriandelicdesouza/squadprob
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Check version info is embedded
+        shell: pwsh
+        run: |
+          $v = (Get-Item target/${{ matrix.target }}/release/squadprob.exe).VersionInfo
+          $v | Format-List ProductName, FileDescription, CompanyName, FileVersion, OriginalFilename
+          if ($v.ProductName -ne "squadprob" -or -not $v.FileVersion) { throw "version info missing from squadprob.exe" }
+          Get-AuthenticodeSignature target/${{ matrix.target }}/release/squadprob.exe | Format-List Status, SignerCertificate
       - name: Package
         shell: pwsh
         run: |
@@ -44,11 +75,16 @@ jobs:
           Copy-Item target/${{ matrix.target }}/release/squadprob.exe dist/
           Copy-Item README.md dist/
           Compress-Archive -Path dist/* -DestinationPath "squadprob-windows-$arch.zip" -Force
+          # checksums so a download can be checked against the release page
+          (Get-FileHash dist/squadprob.exe -Algorithm SHA256).Hash.ToLower() + "  squadprob.exe" | Out-File -Encoding ascii "squadprob-windows-$arch.exe.sha256"
+          (Get-FileHash "squadprob-windows-$arch.zip" -Algorithm SHA256).Hash.ToLower() + "  squadprob-windows-$arch.zip" | Out-File -Encoding ascii "squadprob-windows-$arch.zip.sha256"
           "ARCH=$arch" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: actions/upload-artifact@v4
         with:
           name: squadprob-windows-${{ env.ARCH }}
-          path: squadprob-windows-${{ env.ARCH }}.zip
+          path: |
+            squadprob-windows-${{ env.ARCH }}.zip
+            squadprob-windows-${{ env.ARCH }}*.sha256
 
   release:
     if: startsWith(github.ref, 'refs/tags/v2') || startsWith(github.ref, 'refs/tags/v3')
@@ -68,4 +104,4 @@ jobs:
             *-*) PRE="--prerelease" ;;
             *) PRE="" ;;
           esac
-          gh release create "${GITHUB_REF_NAME}" out/*.zip --repo "$GITHUB_REPOSITORY" --title "${GITHUB_REF_NAME}" --notes "squadprob ${GITHUB_REF_NAME}: Windows ARM64 and x64 builds." $PRE
+          gh release create "${GITHUB_REF_NAME}" out/*.zip out/*.sha256 --repo "$GITHUB_REPOSITORY" --title "${GITHUB_REF_NAME}" --notes "squadprob ${GITHUB_REF_NAME}: Windows ARM64 and x64 builds." $PRE

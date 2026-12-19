@@ -266,10 +266,26 @@ impl App {
     }
 }
 
+/// Show a folder in the file manager. On Windows this asks the shell to open it (ShellExecuteW)
+/// rather than spawning explorer.exe as a child process, which Defender's behaviour model counts
+/// against an unsigned app (#135).
 fn open_folder(p: &std::path::Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        std::process::Command::new("explorer").arg(p).spawn().map(|_| ())
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let verb = wide("open".as_ref());
+        let path = wide(p.as_os_str());
+        // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; the other pointers are null.
+        let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), path.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+        // ShellExecuteW returns a value above 32 on success
+        if r as isize > 32 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("couldn't open {} (shell error {})", p.display(), r as isize)))
+        }
     }
     #[cfg(not(windows))]
     {
