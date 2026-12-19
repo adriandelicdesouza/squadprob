@@ -2081,6 +2081,31 @@ impl Live {
             let mut pts: Vec<Pos2> = layer.border.iter().map(|(x, y)| self.to_screen(rect, *x, *y)).collect();
             pts.push(pts[0]);
             painter.add(Shape::line(pts, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 80, 60, 140))));
+            // shade the ground outside a rectangular playable area (#31). Only when every edge is
+            // axis-aligned: for any other outline a bounding box would shade the wrong ground.
+            let n = layer.border.len();
+            let aligned = (0..n).all(|i| {
+                let (a, b) = (layer.border[i], layer.border[(i + 1) % n]);
+                (a.0 - b.0).abs() < 0.5 || (a.1 - b.1).abs() < 0.5
+            });
+            if aligned {
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for (x, y) in &layer.border {
+                    x0 = x0.min(*x);
+                    y0 = y0.min(*y);
+                    x1 = x1.max(*x);
+                    y1 = y1.max(*y);
+                }
+                let (mw, mh) = (self.data.grid.w as f32 * self.data.grid.cell, self.data.grid.h as f32 * self.data.grid.cell);
+                let shade = Color32::from_black_alpha(150);
+                let strips = [(0.0, 0.0, mw, y0), (0.0, y1, mw, mh), (0.0, y0, x0, y1), (x1, y0, mw, y1)];
+                for (a, b, c, d) in strips {
+                    if c > a && d > b {
+                        let r = Rect::from_min_max(self.to_screen(rect, a, b), self.to_screen(rect, c, d));
+                        painter.rect_filled(r.intersect(rect), 0.0, shade);
+                    }
+                }
+            }
         }
         if self.no_deploy_on {
             for z in &layer.no_deploy_zones {
