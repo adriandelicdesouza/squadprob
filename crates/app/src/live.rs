@@ -913,6 +913,19 @@ impl Live {
             if let Some(n) = sn.next {
                 ui.label(RichText::new(format!("Next flag to pick: {}", layer.slots[n].name)).size(11.5));
             }
+            // the lane's flags in order from our main, numbered, so the picks run in sequence
+            ui.label(RichText::new("Pick order from our main").size(11.0).strong());
+            for (k, &si) in sn.order.iter().enumerate() {
+                let slot = &layer.slots[si];
+                let sv = slot_view(slot, &flags);
+                let (txt, col) = if let Some(imp) = sn.implied.get(&si).filter(|_| sv.state == FlagState::Neutral) {
+                    (format!("implied {}", imp.label()), style::flag_color(*imp))
+                } else {
+                    (sv.state.label().to_string(), style::flag_color(sv.state))
+                };
+                let mark = if Some(si) == sn.next { "  <- next" } else { "" };
+                ui.label(RichText::new(format!("{:>2}. {}  {}{}", k + 1, slot.name, txt, mark)).size(11.5).color(col));
+            }
         }
         let mut set: Option<(String, FlagState)> = None;
         for (si, slot) in layer.slots.iter().enumerate().filter(|(_, s)| s.team.is_none()) {
