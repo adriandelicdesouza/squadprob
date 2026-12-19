@@ -500,6 +500,14 @@ pub struct Session {
     /// Bumped on every change; the sync queue uses it to drop stale uploads.
     #[serde(default)]
     pub revision: u64,
+    /// Match time limit in minutes (#33). Squad's layers don't carry one, so the default is 120,
+    /// editable in the match.
+    #[serde(default = "default_time_limit_min")]
+    pub time_limit_min: f32,
+}
+
+pub fn default_time_limit_min() -> f32 {
+    120.0
 }
 
 impl Session {
@@ -519,6 +527,7 @@ impl Session {
             created: wall_ms,
             updated: wall_ms,
             revision: 0,
+            time_limit_min: default_time_limit_min(),
         }
     }
     pub fn enemy_team(&self) -> u8 {
