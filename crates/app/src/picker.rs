@@ -278,7 +278,7 @@ impl Picker {
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("squadprob").size(22.0).strong().color(style::ACCENT));
+            ui.label(RichText::new("squadprob").font(style::logo_font(26.0)).color(style::ACCENT));
             ui.label(RichText::new("v2 · Live").size(14.0).color(style::TEXT_DIM));
             ui.add_space(16.0);
             let crumbs = match self.step {

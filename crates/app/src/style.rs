@@ -13,6 +13,11 @@ pub const PANEL: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 235);
 pub const PANEL_2: Color32 = Color32::from_rgb(36, 36, 38);
 pub const TEXT: Color32 = Color32::from_rgb(255, 255, 255);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(197, 197, 197);
+/// The wordmark font (Oswald), as SquadCalc's logo uses.
+pub fn logo_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name("oswald".into()))
+}
+
 pub const ACCENT: Color32 = Color32::from_rgb(178, 34, 34);
 pub const ENEMY: Color32 = Color32::from_rgb(230, 52, 53);
 pub const ENEMY_DARK: Color32 = Color32::from_rgb(110, 18, 16);
@@ -33,6 +38,12 @@ pub fn apply(ctx: &egui::Context) {
     for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         fonts.families.entry(fam).or_default().insert(0, "montserrat".to_owned());
     }
+    // Oswald, SquadCalc's logo font (OFL, see assets/fonts/OFL-Oswald.txt), for the wordmark
+    fonts.font_data.insert(
+        "oswald".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Oswald-Variable.ttf"))),
+    );
+    fonts.families.insert(egui::FontFamily::Name("oswald".into()), vec!["oswald".to_owned()]);
     ctx.set_fonts(fonts);
     let mut v = egui::Visuals::dark();
     v.panel_fill = PANEL;
