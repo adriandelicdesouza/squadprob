@@ -593,7 +593,7 @@ impl Live {
         let mut ev = LiveEvent::None;
         let layer = self.data.layer.clone();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("squadprob").strong().color(style::ACCENT));
+            ui.label(RichText::new("squadprob").font(style::logo_font(20.0)).color(style::ACCENT));
             ui.label(RichText::new("LIVE").strong().color(style::ENEMY));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (dot, tip) = match (sync.online, sync.pending) {
