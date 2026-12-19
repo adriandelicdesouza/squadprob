@@ -11,7 +11,7 @@ struct U {
     fog: vec4<f32>,
     // map width and height (m), heat grid extent width and height (m)
     map: vec4<f32>,
-    // has base texture, has overlay, has heat, unused
+    // has base texture, has overlay, has heat, grid lines
     flags: vec4<f32>,
 };
 
@@ -60,6 +60,16 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
             let h = textureSample(heat_tex, samp, huv);
             col = mix(col, h.rgb, h.a);
         }
+    }
+    // Squad grid: 300 m squares, 100 m keypads (fade the keypads out with distance)
+    if (u.flags.w > 0.5) {
+        let p = i.world.xz;
+        let major = abs(fract(p / 300.0 + 0.5) - 0.5) * 300.0 / fwidth(p);
+        let minor = abs(fract(p / 100.0 + 0.5) - 0.5) * 100.0 / fwidth(p);
+        let lm = 1.0 - clamp(min(major.x, major.y) - 0.5, 0.0, 1.0);
+        let fade = clamp(1.0 - fwidth(p.x) / 4.0, 0.0, 1.0);
+        let lk = (1.0 - clamp(min(minor.x, minor.y) - 0.3, 0.0, 1.0)) * fade;
+        col = mix(col, vec3<f32>(0.0), max(lm * 0.55, lk * 0.25));
     }
     // slope normal from the height gradient, scaled by the exaggeration
     let n = normalize(vec3<f32>(-i.grad.x * u.cam.w, 1.0, -i.grad.y * u.cam.w));

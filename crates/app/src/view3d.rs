@@ -208,6 +208,8 @@ pub struct Scene<'a> {
     /// Terrain or Topo overlay (premultiplied), its key (changes when the style changes) and opacity.
     pub overlay: Option<(&'a egui::ColorImage, u8, f32)>,
     pub heat: Option<HeatImage<'a>>,
+    /// Draw the 300 m grid and 100 m keypads on the ground.
+    pub grid: bool,
 }
 
 pub struct View3d {
@@ -221,6 +223,8 @@ pub struct View3d {
     rect: Rect,
     /// Ground point under the pointer (map x, y), if any.
     pub hover: Option<(f32, f32)>,
+    /// The camera was set by `frame_shot`: keep its raised target until the user moves it.
+    framed: bool,
 }
 
 impl View3d {
@@ -238,6 +242,7 @@ impl View3d {
             view_proj: Mat4::IDENTITY,
             rect: Rect::NOTHING,
             hover: None,
+            framed: false,
         }
     }
 
@@ -290,6 +295,21 @@ impl View3d {
             prev = q;
         }
         None
+    }
+
+    /// Side view of a shot: look across the line from `a` to `b` so the whole arc is in frame.
+    pub fn frame_shot(&mut self, a: (f32, f32), b: (f32, f32), apex: f32) {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let d = dx.hypot(dy).max(50.0);
+        let mid = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+        self.cam.target = self.on_ground(mid.0, mid.1, 0.0);
+        self.cam.target.y += apex * 0.45 * self.exag;
+        // eye off to the side of the line of fire: yaw points the eye along (sin, cos)
+        let (px, py) = (-dy / d, dx / d);
+        self.cam.yaw = px.atan2(py);
+        self.cam.pitch = 0.22;
+        self.cam.dist = (d.max(apex * 1.6) * 1.25).clamp(80.0, self.ground.w.max(self.ground.h) * 2.5);
+        self.framed = true;
     }
 
     /// Point the camera at a ground point from `dist` metres.
@@ -355,10 +375,15 @@ impl View3d {
                 ui.ctx().request_repaint();
             }
         }
-        // keep the target on the map and on the ground
+        // keep the target on the map and on the ground (a framed shot keeps its raised target until moved)
+        if resp.dragged() || resp.hovered() && ui.input(|i| i.smooth_scroll_delta.y != 0.0) || fly {
+            self.framed = false;
+        }
         self.cam.target.x = self.cam.target.x.clamp(0.0, self.ground.w);
         self.cam.target.z = self.cam.target.z.clamp(0.0, self.ground.h);
-        self.cam.target.y = self.ground.at(self.cam.target.x, self.cam.target.z) * self.exag;
+        if !self.framed {
+            self.cam.target.y = self.ground.at(self.cam.target.x, self.cam.target.z) * self.exag;
+        }
         self.hover = resp.hover_pos().and_then(|p| self.pick(p));
         fly
     }
@@ -412,7 +437,7 @@ impl View3d {
             sun: [-0.45, 0.75, 0.35, scene.overlay.map(|o| o.2).unwrap_or(0.0)],
             fog: [0.55, 0.62, 0.70, 0.35 / span.max(1.0)],
             map: [self.ground.w, self.ground.h, heat_ext.0, heat_ext.1],
-            flags: [scene.minimap.is_some() as u32 as f32, scene.overlay.is_some() as u32 as f32, scene.heat.is_some() as u32 as f32, 0.0],
+            flags: [scene.minimap.is_some() as u32 as f32, scene.overlay.is_some() as u32 as f32, scene.heat.is_some() as u32 as f32, scene.grid as u32 as f32],
         };
         rs.queue.write_buffer(&gpu.ubuf, 0, bytemuck::bytes_of(&u));
         gpu.ensure_target(rs, size);
