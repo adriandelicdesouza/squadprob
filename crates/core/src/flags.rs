@@ -346,7 +346,7 @@ mod tests {
             name: id.into(),
             x,
             y: 0.0,
-            points: pts.iter().map(|(n, px)| Point { name: (*n).into(), x: *px, y: 0.0, r: 50.0 }).collect(),
+            points: pts.iter().map(|(n, px)| Point { name: (*n).into(), x: *px, y: 0.0, r: 50.0, shapes: vec![] }).collect(),
         }
     }
 

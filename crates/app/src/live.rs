@@ -2056,8 +2056,19 @@ impl Live {
                 let col = if out { Color32::from_gray(110) } else { style::flag_color(st) };
                 let alpha = if out { 0.35 } else { 1.0 };
                 let fill = if st == FlagState::Active { 0.35 } else { 0.18 };
-                painter.circle_filled(p, r, col.gamma_multiply(fill * alpha));
-                painter.circle_stroke(p, r, Stroke::new(if st == FlagState::Active { 4.0 } else { 2.0 }, col.gamma_multiply(alpha)));
+                if pt.shapes.is_empty() {
+                    painter.circle_filled(p, r, col.gamma_multiply(fill * alpha));
+                    painter.circle_stroke(p, r, Stroke::new(if st == FlagState::Active { 4.0 } else { 2.0 }, col.gamma_multiply(alpha)));
+                } else {
+                    // real capture-zone outline from SquadCalc's layer data (#29)
+                    let stroke = Stroke::new(if st == FlagState::Active { 4.0 } else { 2.0 }, col.gamma_multiply(alpha));
+                    for sh in &pt.shapes {
+                        for ring in sh.outlines() {
+                            let pts: Vec<egui::Pos2> = ring.iter().map(|&(x, y)| self.to_screen(rect, x, y)).collect();
+                            painter.add(egui::epaint::PathShape::convex_polygon(pts, col.gamma_multiply(fill * alpha), stroke));
+                        }
+                    }
+                }
                 if st == FlagState::ConfirmedNeutral {
                     painter.circle_stroke(p, r + 3.0, Stroke::new(1.0, col));
                 }

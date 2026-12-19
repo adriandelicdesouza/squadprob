@@ -77,10 +77,82 @@ pub struct Point {
     pub y: f32,
     #[serde(default = "default_point_r")]
     pub r: f32,
+    /// Real capture-zone outline (#29), in layer metres. Empty when the layer has no shape data:
+    /// draw the circle of radius `r` then.
+    #[serde(default)]
+    pub shapes: Vec<Shape>,
 }
 
 fn default_point_r() -> f32 {
     50.0
+}
+
+/// One piece of a capture zone, as built from SquadCalc's layer data (sphere, box, capsule).
+/// `rot` is degrees clockwise on screen (y down).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Shape {
+    Circle { x: f32, y: f32, r: f32 },
+    Box { x: f32, y: f32, hx: f32, hy: f32, #[serde(default)] rot: f32 },
+    Capsule { x: f32, y: f32, r: f32, half: f32, #[serde(default)] rot: f32 },
+}
+
+impl Shape {
+    /// Closed outlines in layer metres. A capsule is its rectangle plus two end circles.
+    pub fn outlines(&self) -> Vec<Vec<(f32, f32)>> {
+        fn circle(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
+            (0..48).map(|i| {
+                let a = i as f32 / 48.0 * std::f32::consts::TAU;
+                (cx + r * a.cos(), cy + r * a.sin())
+            }).collect()
+        }
+        fn rect(x: f32, y: f32, hx: f32, hy: f32, rot: f32) -> Vec<(f32, f32)> {
+            let (sn, cs) = rot.to_radians().sin_cos();
+            [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
+                .iter()
+                .map(|&(dx, dy)| (x + dx * cs - dy * sn, y + dx * sn + dy * cs))
+                .collect()
+        }
+        match *self {
+            Shape::Circle { x, y, r } => vec![circle(x, y, r)],
+            Shape::Box { x, y, hx, hy, rot } => vec![rect(x, y, hx, hy, rot)],
+            Shape::Capsule { x, y, r, half, rot } => {
+                let (sn, cs) = rot.to_radians().sin_cos();
+                let (ax, ay) = (x - half * sn, y + half * cs);
+                let (bx, by) = (x + half * sn, y - half * cs);
+                vec![rect(x, y, r, half, rot), circle(ax, ay, r), circle(bx, by, r)]
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    #[test]
+    fn parses_sample_shapes_and_rotates_boxes() {
+        let p: Point = serde_json::from_str(
+            r#"{"name":"A","x":10,"y":20,"r":30,"shapes":[
+                {"kind":"circle","x":1,"y":2,"r":3},
+                {"kind":"box","x":0,"y":0,"hx":10,"hy":4,"rot":90},
+                {"kind":"capsule","x":0,"y":0,"r":2,"half":5,"rot":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.shapes.len(), 3);
+        let Shape::Box { .. } = p.shapes[1] else { panic!("expected box") };
+        // corner (hx, -hy) = (10, -4) turned 90° clockwise on screen lands on (4, 10)
+        let corner = p.shapes[1].outlines()[0][1];
+        assert!((corner.0 - 4.0).abs() < 1e-3 && (corner.1 - 10.0).abs() < 1e-3, "{corner:?}");
+        assert_eq!(p.shapes[2].outlines().len(), 3);
+    }
+
+    #[test]
+    fn points_without_shapes_still_parse() {
+        let p: Point = serde_json::from_str(r#"{"name":"A","x":1,"y":2}"#).unwrap();
+        assert!(p.shapes.is_empty());
+        assert_eq!(p.r, 50.0);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
