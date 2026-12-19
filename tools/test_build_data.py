@@ -26,6 +26,13 @@ class Shapes(unittest.TestCase):
         # box half extents, not the 88 m bounding radius
         self.assertEqual((k["kind"], k["r"], k["half"], k["rot"]), ("capsule", 17.0, 33.0, 140.0))
 
+    def test_heights(self):
+        # the 3D view gets each piece's centre height (abs game m) and a box's half height (#119)
+        c, b, k = build_data.shapes_of([dict(SPHERE, location_z=-4209.4), dict(BOX, location_z=1250.0), CAPSULE], 0.0, 0.0)
+        self.assertEqual(c["z"], -42.1)
+        self.assertEqual((b["z"], b["hz"]), (12.5, 30.0))
+        self.assertNotIn("z", k)
+
     def test_side_capsule_rotation(self):
         o = dict(CAPSULE, boxExtent=dict(CAPSULE["boxExtent"], rotation_x=10.0, rotation_y=90.0, rotation_z=30.0))
         self.assertEqual(build_data.shapes_of([o], 0, 0)[0]["rot"], -70.0)
@@ -46,7 +53,7 @@ class Zones(unittest.TestCase):
                                                        "rotation_z": 9.999999046325684}, "isCapsule": False}]}]}}
         z = build_data.protection_zones(L, -1990.0, -1999.0)[0]
         self.assertEqual((z["team"], z["r"], z["lockDistance"]), (1, 355.8, 150.0))
-        self.assertEqual(z["shapes"], [{"kind": "box", "x": 645.5, "y": 485.3, "hx": 250.0, "hy": 250.0, "rot": 10.0}])
+        self.assertEqual(z["shapes"], [{"kind": "box", "x": 645.5, "y": 485.3, "hx": 250.0, "hy": 250.0, "rot": 10.0, "hz": 40.0}])
 
     def test_no_deploy(self):
         L = {"capturePoints": {"destructionObject": {"noDeployZones": [{"name": "BP_NoDeployZone_X_29", "objects": [

@@ -43,7 +43,8 @@ impl Live {
         let heat = (self.heat_dims.0 > 0).then(|| (self.rgba.as_slice(), self.heat_dims.0, self.heat_dims.1, self.heat_rev, (g.w as f32 * g.cell, g.h as f32 * g.cell)));
         let e = &self.exposure;
         let exposure = e.has_image().then(|| (e.img.as_slice(), e.img_w, e.img_h, e.rev, e.img_rect));
-        let scene = Scene { minimap: self.data.minimap.as_ref(), overlay, heat, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees };
+        let zones = self.zone_volumes(&v3);
+        let scene = Scene { minimap: self.data.minimap.as_ref(), overlay, heat, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, zones: &zones };
         v3.paint(ui, rect, rs, &scene);
 
         let painter = ui.painter_at(rect);
@@ -296,77 +297,44 @@ impl Live {
         }
     }
 
-    /// A zone piece as a mesh: its inside draped on the terrain in `fill`, and a wall `height` m
-    /// tall standing on the outline, `wall` at the foot fading to clear at the top. The ring must
-    /// be star-shaped around `c` (every zone piece is convex).
-    fn zone_mesh(v3: &View3d, ring: &[(f32, f32)], c: (f32, f32), fill: Color32, wall: Color32, height: f32) -> egui::Mesh {
-        let mut mesh = egui::Mesh::default();
-        if ring.len() < 3 {
-            return mesh;
-        }
-        // resample the outline so long box edges follow the ground
-        let step = (v3.ground.w.max(v3.ground.h) / 400.0).max(4.0);
-        let mut edge: Vec<(f32, f32)> = Vec::new();
-        for i in 0..ring.len() {
-            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-            let k = ((a.0 - b.0).hypot(a.1 - b.1) / step).ceil().clamp(1.0, 64.0) as usize;
-            for s in 0..k {
-                let f = s as f32 / k as f32;
-                edge.push((a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f));
+    /// Capture zone volumes for the GPU (#119): every piece of each point still in play, as the
+    /// game's shape at its real height, coloured by flag state like the outlines.
+    fn zone_volumes(&self, v3: &View3d) -> Vec<crate::scenery::SVertex> {
+        let layer = &self.data.layer;
+        let flags = self.session.state.flags_at(self.view_t);
+        let sit = squadprob_core::flags::situation(layer, &flags, self.session.my_team, 1.0, 0.4);
+        let sn = squadprob_core::flags::snap(layer, &flags, self.session.my_team);
+        // one datum for the whole layer, from every capture point's pieces
+        let all: Vec<&squadprob_core::data::Shape> = layer.slots.iter().filter(|s| s.team.is_none()).flat_map(|s| s.points.iter().flat_map(|p| p.shapes.iter())).collect();
+        let datum = crate::zones3d::datum(&v3.ground, &all);
+        let mut out = Vec::new();
+        for (slot_ix, slot) in layer.slots.iter().enumerate() {
+            if slot.team.is_some() || !sit.candidates.get(slot_ix).copied().unwrap_or(true) {
+                continue;
             }
-        }
-        let n = edge.len();
-        let size = edge.iter().map(|p| (p.0 - c.0).hypot(p.1 - c.1)).fold(0.0f32, f32::max);
-        let levels = ((size / 12.0).ceil() as usize).clamp(2, 12);
-        // vertex index per (level, i); u32::MAX where the point is behind the camera
-        let mut idx = vec![u32::MAX; (levels + 1) * n];
-        let add = |mesh: &mut egui::Mesh, p: glam::Vec3, col: Color32| -> u32 {
-            match v3.project(p) {
-                Some(s) => {
-                    mesh.colored_vertex(s, col);
-                    mesh.vertices.len() as u32 - 1
-                }
-                None => u32::MAX,
-            }
-        };
-        for l in 0..=levels {
-            // level 0 is the outline, level `levels` the centre
-            let f = 1.0 - l as f32 / levels as f32;
-            for i in 0..n {
-                if l == levels && i > 0 {
-                    idx[l * n + i] = idx[l * n];
+            let decided = squadprob_core::flags::slot_view(slot, &flags).live.is_some();
+            let implied = sn.implied.get(&slot_ix).copied().filter(|_| !decided);
+            for (pi, pt) in slot.points.iter().enumerate() {
+                if point_ruled_out(slot, pi, &flags) {
                     continue;
                 }
-                let (x, y) = (c.0 + (edge[i].0 - c.0) * f, c.1 + (edge[i].1 - c.1) * f);
-                idx[l * n + i] = add(&mut mesh, v3.on_ground(x, y, 0.8), fill);
+                let st = flags.get(&point_key(&slot.id, &pt.name)).copied().unwrap_or_default();
+                let (col, alpha) = match implied {
+                    Some(imp) => (style::flag_color(imp), 0.12),
+                    None if st == FlagState::Active => (style::flag_color(st), 0.30),
+                    None => (style::flag_color(st), 0.18),
+                };
+                let color = [col.r(), col.g(), col.b(), (alpha * 255.0) as u8];
+                if pt.shapes.is_empty() {
+                    let s = squadprob_core::data::Shape::Circle { x: pt.x, y: pt.y, r: pt.r.max(10.0), z: None };
+                    crate::zones3d::piece(&v3.ground, &s, datum, color, &mut out);
+                }
+                for s in &pt.shapes {
+                    crate::zones3d::piece(&v3.ground, s, datum, color, &mut out);
+                }
             }
         }
-        let tri = |mesh: &mut egui::Mesh, a: u32, b: u32, c: u32| {
-            if a != u32::MAX && b != u32::MAX && c != u32::MAX && a != b && b != c && a != c {
-                mesh.add_triangle(a, b, c);
-            }
-        };
-        for l in 0..levels {
-            for i in 0..n {
-                let j = (i + 1) % n;
-                let (a, b, cc, d) = (idx[l * n + i], idx[l * n + j], idx[(l + 1) * n + j], idx[(l + 1) * n + i]);
-                tri(&mut mesh, a, b, cc);
-                tri(&mut mesh, a, cc, d);
-            }
-        }
-        // the wall
-        let mut foot = Vec::with_capacity(n);
-        let mut top = Vec::with_capacity(n);
-        for &(x, y) in &edge {
-            foot.push(add(&mut mesh, v3.on_ground(x, y, 0.8), wall));
-            top.push(add(&mut mesh, v3.on_ground(x, y, height), Color32::TRANSPARENT));
-        }
-        for i in 0..n {
-            let j = (i + 1) % n;
-            tri(&mut mesh, foot[i], foot[j], top[j]);
-            tri(&mut mesh, foot[i], top[j], top[i]);
-        }
-        mesh
+        out
     }
 
     fn draw3d_layer(&self, v3: &View3d, painter: &egui::Painter) {
@@ -402,36 +370,6 @@ impl Live {
         let flags = self.session.state.flags_at(self.view_t);
         let sit = squadprob_core::flags::situation(layer, &flags, self.session.my_team, 1.0, 0.4);
         let sn = squadprob_core::flags::snap(layer, &flags, self.session.my_team);
-        // capture zones as volumes (#119): translucent fill on the ground and a wall fading upward,
-        // all drawn before any outline, pole or name so those stay on top
-        for (slot_ix, slot) in layer.slots.iter().enumerate() {
-            if slot.team.is_some() || !sit.candidates.get(slot_ix).copied().unwrap_or(true) {
-                continue;
-            }
-            let decided = squadprob_core::flags::slot_view(slot, &flags).live.is_some();
-            let implied = sn.implied.get(&slot_ix).copied().filter(|_| !decided);
-            for (pi, pt) in slot.points.iter().enumerate() {
-                if point_ruled_out(slot, pi, &flags) {
-                    continue;
-                }
-                let st = flags.get(&point_key(&slot.id, &pt.name)).copied().unwrap_or_default();
-                let col = match implied {
-                    Some(imp) => style::flag_color(imp).gamma_multiply(0.7),
-                    None => style::flag_color(st),
-                };
-                let active = st == FlagState::Active;
-                let fill = col.gamma_multiply(if active { 0.30 } else { 0.16 });
-                let wall = col.gamma_multiply(if active { 0.45 } else { 0.25 });
-                let centres: Vec<(f32, f32)> = if pt.shapes.is_empty() {
-                    vec![(pt.x, pt.y)]
-                } else {
-                    pt.shapes.iter().map(|s| s.centre()).collect()
-                };
-                for (ring, c) in Self::zone_rings(v3, pt).iter().zip(centres) {
-                    painter.add(Self::zone_mesh(v3, ring, c, fill, wall, if active { 22.0 } else { 15.0 }));
-                }
-            }
-        }
         for (slot_ix, slot) in layer.slots.iter().enumerate() {
             if !sit.candidates.get(slot_ix).copied().unwrap_or(true) {
                 continue;

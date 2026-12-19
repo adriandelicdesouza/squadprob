@@ -16,6 +16,7 @@ mod store;
 mod style;
 mod view3d;
 mod widgets;
+mod zones3d;
 
 use assets::{load_catalog, load_match, Catalog, Job, MatchData, Thumbs};
 use keys::Action;
