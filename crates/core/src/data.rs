@@ -107,13 +107,17 @@ fn default_point_r() -> f32 {
 }
 
 /// One piece of a capture zone, as built from SquadCalc's layer data (sphere, box, capsule).
-/// `rot` is degrees clockwise on screen (y down).
+/// `rot` is degrees clockwise on screen (y down). `z` is the centre height in absolute game metres,
+/// when the data has it (the 3D view's volumes, #119).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Shape {
-    Circle { x: f32, y: f32, r: f32 },
-    Box { x: f32, y: f32, hx: f32, hy: f32, #[serde(default)] rot: f32 },
-    Capsule { x: f32, y: f32, r: f32, half: f32, #[serde(default)] rot: f32 },
+    /// A sphere in the game, drawn as its circle in 2D.
+    Circle { x: f32, y: f32, r: f32, #[serde(default, skip_serializing_if = "Option::is_none")] z: Option<f32> },
+    /// `hz` is the half height.
+    Box { x: f32, y: f32, hx: f32, hy: f32, #[serde(default)] rot: f32, #[serde(default, skip_serializing_if = "Option::is_none")] z: Option<f32>, #[serde(default, skip_serializing_if = "Option::is_none")] hz: Option<f32> },
+    /// Lying flat: its axis runs along the unrotated y.
+    Capsule { x: f32, y: f32, r: f32, half: f32, #[serde(default)] rot: f32, #[serde(default, skip_serializing_if = "Option::is_none")] z: Option<f32> },
 }
 
 impl Shape {
@@ -126,17 +130,24 @@ impl Shape {
             (dx * cs + dy * sn, -dx * sn + dy * cs)
         }
         match *self {
-            Shape::Circle { x, y, r } => (px - x).hypot(py - y) <= r,
-            Shape::Box { x, y, hx, hy, rot } => {
+            Shape::Circle { x, y, r, .. } => (px - x).hypot(py - y) <= r,
+            Shape::Box { x, y, hx, hy, rot, .. } => {
                 let (lx, ly) = local(px, py, x, y, rot);
                 lx.abs() <= hx && ly.abs() <= hy
             }
-            Shape::Capsule { x, y, r, half, rot } => {
+            Shape::Capsule { x, y, r, half, rot, .. } => {
                 let (lx, ly) = local(px, py, x, y, rot);
                 // distance to the axis segment from (0, -half) to (0, half)
                 let cy = ly.clamp(-half, half);
                 lx.hypot(ly - cy) <= r
             }
+        }
+    }
+
+    /// Centre height in absolute game metres, when the data has it.
+    pub fn z(&self) -> Option<f32> {
+        match *self {
+            Shape::Circle { z, .. } | Shape::Box { z, .. } | Shape::Capsule { z, .. } => z,
         }
     }
 
@@ -150,7 +161,7 @@ impl Shape {
     /// One closed outline in layer metres (a capsule is a single stadium), counter-clockwise on screen.
     pub fn ring(&self) -> Vec<(f32, f32)> {
         match *self {
-            Shape::Capsule { x, y, r, half, rot } => {
+            Shape::Capsule { x, y, r, half, rot, .. } => {
                 let (sn, cs) = rot.to_radians().sin_cos();
                 let k = 24;
                 let mut out = Vec::with_capacity(2 * k + 2);
@@ -184,9 +195,9 @@ impl Shape {
                 .collect()
         }
         match *self {
-            Shape::Circle { x, y, r } => vec![circle(x, y, r)],
-            Shape::Box { x, y, hx, hy, rot } => vec![rect(x, y, hx, hy, rot)],
-            Shape::Capsule { x, y, r, half, rot } => {
+            Shape::Circle { x, y, r, .. } => vec![circle(x, y, r)],
+            Shape::Box { x, y, hx, hy, rot, .. } => vec![rect(x, y, hx, hy, rot)],
+            Shape::Capsule { x, y, r, half, rot, .. } => {
                 let (sn, cs) = rot.to_radians().sin_cos();
                 let (ax, ay) = (x - half * sn, y + half * cs);
                 let (bx, by) = (x + half * sn, y - half * cs);
@@ -202,7 +213,7 @@ mod shape_tests {
 
     #[test]
     fn capsule_ring_hugs_the_shape() {
-        let k = Shape::Capsule { x: 50.0, y: 50.0, r: 5.0, half: 20.0, rot: 30.0 };
+        let k = Shape::Capsule { x: 50.0, y: 50.0, r: 5.0, half: 20.0, rot: 30.0, z: None };
         let ring = k.ring();
         assert!(ring.len() > 40);
         for &(px, py) in &ring {
@@ -212,18 +223,18 @@ mod shape_tests {
             assert!(k.contains(px - dx / l * 0.05, py - dy / l * 0.05));
             assert!(!k.contains(px + dx / l * 0.05, py + dy / l * 0.05));
         }
-        assert_eq!(Shape::Circle { x: 0.0, y: 0.0, r: 3.0 }.ring().len(), 48);
+        assert_eq!(Shape::Circle { x: 0.0, y: 0.0, r: 3.0, z: None }.ring().len(), 48);
     }
 
     #[test]
     fn contains_matches_the_outlines() {
-        let c = Shape::Circle { x: 0.0, y: 0.0, r: 10.0 };
+        let c = Shape::Circle { x: 0.0, y: 0.0, r: 10.0, z: None };
         assert!(c.contains(6.0, 6.0) && !c.contains(8.0, 8.0));
         // a 20x4 box turned 90 degrees stands upright
-        let b = Shape::Box { x: 100.0, y: 100.0, hx: 10.0, hy: 2.0, rot: 90.0 };
+        let b = Shape::Box { x: 100.0, y: 100.0, hx: 10.0, hy: 2.0, rot: 90.0, z: None, hz: None };
         assert!(b.contains(100.0, 108.0) && !b.contains(108.0, 100.0));
         // every outline vertex nudged toward the centre is inside
-        for sh in [b.clone(), Shape::Capsule { x: 50.0, y: 50.0, r: 5.0, half: 20.0, rot: 30.0 }] {
+        for sh in [b.clone(), Shape::Capsule { x: 50.0, y: 50.0, r: 5.0, half: 20.0, rot: 30.0, z: None }] {
             for ring in sh.outlines() {
                 let (cx, cy) = ring.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
                 let (cx, cy) = (cx / ring.len() as f32, cy / ring.len() as f32);
@@ -232,7 +243,7 @@ mod shape_tests {
                 }
             }
         }
-        let cap = Shape::Capsule { x: 0.0, y: 0.0, r: 5.0, half: 20.0, rot: 0.0 };
+        let cap = Shape::Capsule { x: 0.0, y: 0.0, r: 5.0, half: 20.0, rot: 0.0, z: None };
         assert!(cap.contains(0.0, 24.0) && !cap.contains(0.0, 26.0) && !cap.contains(6.0, 0.0));
     }
 

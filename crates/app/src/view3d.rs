@@ -193,6 +193,7 @@ struct Gpu {
     target: Option<Target>,
     rs: RenderState,
     solid_pipe: wgpu::RenderPipeline,
+    zone_pipe: wgpu::RenderPipeline,
     inst_pipe: wgpu::RenderPipeline,
     scenery: Option<SceneryGpu>,
 }
@@ -240,6 +241,8 @@ pub struct Scene<'a> {
     /// Draw the buildings and the trees (#102), when the scenery is loaded.
     pub buildings: bool,
     pub trees: bool,
+    /// Capture zone volumes (#119), see-through triangles from `zones3d`.
+    pub zones: &'a [SVertex],
 }
 
 pub struct View3d {
@@ -537,6 +540,10 @@ impl View3d {
         }
         gpu.ensure_target(rs, size);
         let t = gpu.target.as_ref().unwrap();
+        // rebuilt every frame: flag states and colours change
+        let zbuf = (!scene.zones.is_empty()).then(|| {
+            rs.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d zones"), contents: bytemuck::cast_slice(scene.zones), usage: wgpu::BufferUsages::VERTEX })
+        });
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d") });
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -580,6 +587,11 @@ impl View3d {
                         pass.draw(0..g.n_verts, 0..g.n_inst);
                     }
                 }
+            }
+            if let Some(zb) = &zbuf {
+                pass.set_pipeline(&gpu.zone_pipe);
+                pass.set_vertex_buffer(0, zb.slice(..));
+                pass.draw(0..scene.zones.len() as u32, 0..1);
             }
         }
         rs.queue.submit([enc.finish()]);
@@ -700,6 +712,34 @@ impl Gpu {
             multiview_mask: None,
             cache: None,
         });
+        // see-through capture zones (#119): hidden by the ground and buildings, not hiding anything
+        let zone_target = [Some(wgpu::ColorTargetState { format: COLOR_FMT, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })];
+        let zone_pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("view3d zones"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_zone"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<SVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Unorm8x4],
+                })],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FMT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: ms,
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_zone"), compilation_options: Default::default(), targets: &zone_target }),
+            multiview_mask: None,
+            cache: None,
+        });
         let inst_pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d trees"),
             layout: Some(&pl),
@@ -754,7 +794,7 @@ impl Gpu {
         let heat = blank(rs);
         let expo = blank(rs);
         let bind = make_bind(rs, &layout, &sampler, &ubuf, &base, &overlay, &heat, &expo);
-        Gpu { pipeline, sky, layout, sampler, ubuf, vbuf, ibuf, n_idx: idx.len() as u32, base, overlay, heat, expo, bind, target: None, rs: rs.clone(), solid_pipe, inst_pipe, scenery: None }
+        Gpu { pipeline, sky, layout, sampler, ubuf, vbuf, ibuf, n_idx: idx.len() as u32, base, overlay, heat, expo, bind, target: None, rs: rs.clone(), solid_pipe, zone_pipe, inst_pipe, scenery: None }
     }
 
     fn rebind(&mut self, rs: &RenderState) {

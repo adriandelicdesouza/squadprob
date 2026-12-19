@@ -234,3 +234,31 @@ fn fs_obj(i: OOut) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(sc_shade(i.color, n), 1.0);
 }
+
+// ---- capture zones (#119): see-through volumes, brighter where the surface turns away from the eye
+
+struct ZOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@vertex
+fn vs_zone(v: SIn) -> ZOut {
+    var o: ZOut;
+    let w = vec3<f32>(v.pos.x, v.pos.y + v.anchor * (u.cam.w - 1.0), v.pos.z);
+    o.clip = u.view_proj * vec4<f32>(w, 1.0);
+    o.world = w;
+    o.color = vec4<f32>(srgb_to_linear(v.color.rgb), v.color.a);
+    return o;
+}
+
+@fragment
+fn fs_zone(i: ZOut) -> @location(0) vec4<f32> {
+    let n = normalize(cross(dpdx(i.world), dpdy(i.world)));
+    let facing = abs(dot(n, normalize(u.cam.xyz - i.world)));
+    // a soft body with a bright rim, like a glass bubble
+    let rim = pow(1.0 - facing, 2.0);
+    let a = clamp(i.color.a * (0.45 + 1.6 * rim), 0.0, 0.85);
+    return vec4<f32>(i.color.rgb * (0.8 + 0.6 * rim), a);
+}

@@ -196,17 +196,19 @@ def shapes_of(objs, x0, y0):
     """Capture zone shapes from SDK objects, in local metres (x east, y south), following SquadCalc's
     squadCapZone.js (github.com/sh4rkman/SquadCalc, credited). Rotation is degrees clockwise on the map
     (y down): a local offset (dx, dy) maps to (dx cos - dy sin, dx sin + dy cos).
-      circle:  {kind, x, y, r}
-      box:     {kind, x, y, hx, hy, rot}           half extents along the unrotated x and y axes
+      circle:  {kind, x, y, r, z}                  a sphere in the game
+      box:     {kind, x, y, hx, hy, rot, z, hz}     half extents along the unrotated x and y axes, hz upward
       capsule: {kind, x, y, r, half, rot}          a box of half extents (r, half) plus circles of radius r
-                                                   at (0, +-half) before rotation
+                                                   at (0, +-half) before rotation (z too)
+    z is the piece's centre height in absolute game metres (location_z / 100), for the 3D view (#119).
     sphereRadius is set on boxes and capsules too (as the bounding radius), so the flags decide the kind."""
     out = []
     for o in objs or []:
         x = round(_f(o.get("location_x")) / 100 - x0, 1)
         y = round(_f(o.get("location_y")) / 100 - y0, 1)
+        zk = {"z": round(_f(o["location_z"]) / 100, 1)} if o.get("location_z") is not None else {}
         if o.get("isSphere") or not (o.get("isBox") or o.get("isCapsule")):
-            out.append({"kind": "circle", "x": x, "y": y, "r": round(_f(o.get("sphereRadius"), 5000) / 100, 1)})
+            out.append({"kind": "circle", "x": x, "y": y, "r": round(_f(o.get("sphereRadius"), 5000) / 100, 1), **zk})
             continue
         be = o.get("boxExtent") or {}
         rot = _f(be.get("rotation_z"))
@@ -217,13 +219,14 @@ def shapes_of(objs, x0, y0):
         if o.get("isBox"):
             hx = abs(_f(be.get("extent_x")) / 100 * _f(be.get("scaling_x"), 1.0))
             hy = abs(_f(be.get("extent_y")) / 100 * _f(be.get("scaling_y"), 1.0))
-            out.append({"kind": "box", "x": x, "y": y, "hx": round(hx, 1), "hy": round(hy, 1), "rot": rot})
+            hz = abs(_f(be.get("extent_z")) / 100 * _f(be.get("scaling_z"), 1.0))
+            out.append({"kind": "box", "x": x, "y": y, "hx": round(hx, 1), "hy": round(hy, 1), "rot": rot, **zk, "hz": round(hz, 1)})
         else:
             r = _f(o.get("capsuleRadius")) / 100
             half = (_f(o.get("capsuleLength")) - _f(o.get("capsuleRadius"))) / 100
             if _f(o.get("capsuleLength")) == _f(o.get("capsuleRadius")):
                 rot = 0.0
-            out.append({"kind": "capsule", "x": x, "y": y, "r": round(abs(r), 1), "half": round(abs(half), 1), "rot": rot})
+            out.append({"kind": "capsule", "x": x, "y": y, "r": round(abs(r), 1), "half": round(abs(half), 1), "rot": rot, **zk})
     return out
 
 
