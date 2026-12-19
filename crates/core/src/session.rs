@@ -415,6 +415,33 @@ pub struct EditState {
     pub marks: Vec<Mark>,
     pub flag_events: Vec<FlagEvent>,
     pub outcomes: Vec<Outcome>,
+    /// Vehicles lost in this match (#33): each costs tickets and starts a respawn timer.
+    #[serde(default)]
+    pub losses: Vec<VehicleLoss>,
+}
+
+/// One vehicle lost. `tickets` is its ticket cost; `respawn_min` is minutes until it can respawn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VehicleLoss {
+    /// Team that lost it (1 or 2).
+    pub team: u8,
+    pub vehicle: String,
+    pub t: f32,
+    #[serde(default)]
+    pub tickets: f32,
+    #[serde(default)]
+    pub respawn_min: f32,
+}
+
+impl EditState {
+    /// Tickets a team has left: its starting count minus the cost of every vehicle it lost.
+    pub fn tickets_left(&self, team: u8, start: f32) -> f32 {
+        start - self.losses.iter().filter(|l| l.team == team).map(|l| l.tickets).sum::<f32>()
+    }
+    /// Match second when a lost vehicle can spawn again.
+    pub fn respawn_at(l: &VehicleLoss) -> f32 {
+        l.t + l.respawn_min * 60.0
+    }
 }
 
 impl EditState {
@@ -597,6 +624,16 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tickets_and_respawn_follow_losses() {
+        let mut st = EditState::default();
+        st.losses.push(VehicleLoss { team: 1, vehicle: "M1A2".into(), t: 100.0, tickets: 5.0, respawn_min: 10.0 });
+        st.losses.push(VehicleLoss { team: 2, vehicle: "T-90A".into(), t: 200.0, tickets: 15.0, respawn_min: 20.0 });
+        assert_eq!(st.tickets_left(1, 250.0), 245.0);
+        assert_eq!(st.tickets_left(2, 250.0), 235.0);
+        assert_eq!(EditState::respawn_at(&st.losses[0]), 700.0);
+    }
 
     #[test]
     fn clock_parse_and_format() {

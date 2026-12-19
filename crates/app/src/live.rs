@@ -634,6 +634,9 @@ impl Live {
         egui::CollapsingHeader::new(RichText::new("Marks").strong()).id_salt("sec-marks").default_open(true).show(ui, |ui| {
             self.marks_section(ui, keymap);
         });
+        egui::CollapsingHeader::new(RichText::new("Vehicle losses").strong()).id_salt("sec-losses").default_open(false).show(ui, |ui| {
+            self.losses_section(ui);
+        });
         egui::CollapsingHeader::new(RichText::new("Flags").strong()).id_salt("sec-flags").default_open(false).show(ui, |ui| {
             self.flags_section(ui);
         });
@@ -1927,6 +1930,64 @@ impl Live {
             }
         }
         self.hud(&painter, rect, settings, keymap);
+    }
+
+    /// Log a lost vehicle (#33): tickets come off that team's count and the vehicle respawns after
+    /// its timer. Starting tickets are the layer's; the match limit is in the View section.
+    fn losses_section(&mut self, ui: &mut egui::Ui) {
+        let now = self.now();
+        let l = &self.data.layer;
+        let start = [l.team1.tickets, l.team2.tickets];
+        ui.horizontal(|ui| {
+            for team in [1u8, 2u8] {
+                let name = if team == self.session.my_team { "Ours" } else { "Enemy" };
+                let left = start[(team - 1) as usize].map(|t| self.session.state.tickets_left(team, t));
+                let txt = match left {
+                    Some(t) => format!("{name} team: {t:.0} tickets left"),
+                    None => format!("{name} team: tickets unknown"),
+                };
+                ui.label(RichText::new(txt).size(11.0).color(style::TEXT_DIM));
+            }
+        });
+        let key = egui::Id::new("loss-draft");
+        let mut draft: (u8, String, f32, f32) = ui.data_mut(|d| d.get_temp(key)).unwrap_or((2, String::new(), 5.0, 10.0));
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut draft.0, 2, "Enemy");
+            ui.selectable_value(&mut draft.0, 1, "Ours");
+        });
+        ui.add(egui::TextEdit::singleline(&mut draft.1).hint_text("vehicle, e.g. T-90A").desired_width(f32::INFINITY));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("tickets").size(11.0));
+            ui.add(egui::DragValue::new(&mut draft.2).range(0.0..=100.0).speed(0.5));
+            ui.label(RichText::new("respawn min").size(11.0));
+            ui.add(egui::DragValue::new(&mut draft.3).range(0.0..=120.0).speed(0.5));
+        });
+        if ui.add_enabled(!draft.1.trim().is_empty(), egui::Button::new("Log vehicle lost")).clicked() {
+            let loss = squadprob_core::session::VehicleLoss {
+                team: draft.0,
+                vehicle: draft.1.trim().to_string(),
+                t: now,
+                tickets: draft.2,
+                respawn_min: draft.3,
+            };
+            self.edit(|st, _| st.losses.push(loss));
+            draft.1.clear();
+        }
+        ui.data_mut(|d| d.insert_temp(key, draft.clone()));
+        // the timers: when each lost vehicle can spawn again
+        let mut rows: Vec<(usize, squadprob_core::session::VehicleLoss)> = self.session.state.losses.iter().cloned().enumerate().collect();
+        rows.sort_by(|a, b| a.1.t.total_cmp(&b.1.t));
+        for (_, loss) in rows.iter().rev().take(12) {
+            let ready = squadprob_core::session::EditState::respawn_at(loss);
+            let timer = if loss.respawn_min <= 0.0 {
+                "no respawn".to_string()
+            } else if ready <= now {
+                "back up".to_string()
+            } else {
+                format!("back in {:.0}s", ready - now)
+            };
+            ui.label(RichText::new(format!("{} · {} · −{:.0} tickets · {}", if loss.team == self.session.my_team { "ours" } else { "enemy" }, loss.vehicle, loss.tickets, timer)).size(11.0));
+        }
     }
 
     fn commit_move(&mut self, id: MarkId, to: (f32, f32)) {
