@@ -94,7 +94,9 @@ fn lane_seqs(layer: &Layer, enemy_team: u8) -> Vec<Vec<usize>> {
         // no lane data at all: all flags in order
         let mut all: Vec<usize> = (0..layer.slots.len()).collect();
         all.sort_by_key(|&i| (layer.slots[i].team.map(|t| if t == 1 { -1 } else { 1 }).unwrap_or(0), layer.slots[i].order));
-        seqs.push(all);
+        if !all.is_empty() {
+            seqs.push(all);
+        }
     }
     for s in &mut seqs {
         // orient: start at the enemy main if it's on the lane, else from the end nearer to it
@@ -680,5 +682,20 @@ mod tests {
         let sn = snap(&l, &f, 1);
         assert_eq!(sn.implied.get(&1), Some(&FlagState::Ours));
         assert_eq!(sn.implied.get(&5), Some(&FlagState::Theirs));
+    }
+
+    /// Jensen's Range (Training) has no flags at all: nothing may index into an empty lane.
+    #[test]
+    fn a_layer_with_no_flags_does_not_panic() {
+        let mut l = layer();
+        l.gamemode = "Training".into();
+        l.slots = vec![];
+        l.lanes = vec![];
+        assert!(lane_seqs(&l, 2).is_empty());
+        let s = situation(&l, &BTreeMap::new(), 1, 1.0, 0.4);
+        assert!(s.lanes.is_empty() && s.targets.is_empty());
+        let sn = snap(&l, &BTreeMap::new(), 1);
+        assert_eq!(sn.next, None);
+        let _ = flag_sets(&l);
     }
 }
