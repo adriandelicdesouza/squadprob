@@ -88,7 +88,7 @@ impl Picker {
         let mut fetch = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Game server").color(style::TEXT_DIM));
-            crate::widgets::field(ui, &mut self.server_addr, false, |t| t.hint_text("ip:query port").desired_width(170.0));
+            crate::widgets::field(ui, &mut self.server_addr, false, |t| t.hint_text("ip:query port or BattleMetrics id").desired_width(170.0));
             let busy = self.server_job.is_some();
             if ui.add_enabled(!busy && !self.server_addr.trim().is_empty(), egui::Button::new("Current layer")).clicked() {
                 fetch = Some(false);

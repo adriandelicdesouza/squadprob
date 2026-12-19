@@ -21,6 +21,8 @@ Outside data, fetched by this server only, cached under <store>/feeds and rate l
   GET  /api/v2/feeds/servers/<ip:port | bm id>         live layer, next layer, teams, players, enemy headcount (A2S)
   GET  /api/v2/precomputed?layer=<raw>                 manifest of precomputed grids (squadprob-precompute)
   GET  /api/v2/history?layer=<raw>&enemy_team=<1|2>    where the enemy spawned and was seen in past matches
+  GET  /api/v2/assets/<vehicle|flag|unit|vehicle-icon>/<name>[?mod=vanilla]
+                                                       game art cached from SquadCalc's site (never in git)
   GET  /api/v2/credits                                 where outside data comes from
 """
 from __future__ import annotations
@@ -140,6 +142,19 @@ class Handler(BaseHTTPRequestHandler):
         layer = (q.get("layer") or [""])[0]
         if p == ["health"]:
             return self.send_json({"ok": True, "version": 2, "feeds": True, "precomputed": True})
+        if len(p) == 3 and p[0] == "assets":
+            try:
+                body, ext = self.feeds.assets.get(p[1], p[2], (q.get("mod") or ["vanilla"])[0])
+            except FeedError as e:
+                return self.send_json({"error": str(e)}, e.code)
+            self.send_response(200)
+            self.send_header("content-type", "image/webp" if ext == "webp" else "image/svg+xml")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("cache-control", "public, max-age=604800")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            return
         if p[:1] == ["feeds"]:
             return self.v2_feeds(p[1:], q)
         if p == ["precomputed"]:

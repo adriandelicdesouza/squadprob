@@ -47,6 +47,8 @@ class FakeAPI:
             return [[-128.0, 128.0, 0.35], [-10.0, 10.0, 0.35], [50.0, 300.0, 1.0]]  # last one is off the map
         if "/api/get/targets" in url:
             return [[-200.0, 60.0, 0.35]]
+        if "/api/get/servers" in url:
+            return {"data": [BM_SERVER["data"]]}
         if url.endswith("/servers/1234"):
             d = json.loads(json.dumps(BM_SERVER))
             d["data"]["attributes"]["details"]["map"] = self.layer
@@ -126,7 +128,51 @@ class FeedTests(unittest.TestCase):
             self.f.server("12; rm")
         self.f.bm_token = None
         with self.assertRaises(feeds.FeedError):
-            self.f.server("1234")  # BattleMetrics needs a token now
+            self.f.server("999")  # without a token, only servers in SquadCalc's list
+
+    def test_squadcalc_servers_without_keys(self):
+        self.f.bm_token = None
+        r = self.f.servers_search("test")
+        self.assertEqual(r["servers"][0]["id"], "1234")
+        self.assertIn("SquadCalc", r["credit"]["source"])
+        self.assertEqual(self.f.servers_search("nomatch")["servers"], [])
+        s = self.f.server("1234")["server"]
+        self.assertEqual(s["next_layer_match"]["raw_name"], "AlBasrah_Invasion_v1")
+        with self.assertRaises(feeds.FeedError):
+            self.f.server("999")
+
+    def test_assets(self):
+        got = []
+        webp = b"RIFF\x00\x00\x00\x00WEBPVP8 data"
+
+        def fb(url):
+            got.append(url)
+            if "Nope" in url:
+                raise feeds.FeedError("HTTP 404", 404)
+            if "Html" in url:
+                return b"<!doctype html>"
+            return webp
+        self.f.assets.fetch_bytes = fb
+        self.f.assets.limiter = feeds.RateLimiter(0, 1000)
+        body, ext = self.f.assets.get("vehicle", "M1A2 Abrams.webp")
+        self.assertEqual((body, ext), (webp, "webp"))
+        self.assertTrue(got[0].endswith("/img/vehicles/vanilla/M1A2 Abrams.webp"))
+        self.f.assets.get("vehicle", "M1A2 Abrams")
+        self.assertEqual(len(got), 1)  # cached
+        self.f.assets.get("flag", "USA", "supermod")
+        self.assertTrue(got[1].endswith("/img/flags/supermod/USA.webp"))
+        for bad in [("vehicle", "../x"), ("vehicle", "a/b"), ("nope", "x")]:
+            with self.assertRaises(feeds.FeedError):
+                self.f.assets.get(*bad)
+        with self.assertRaises(feeds.FeedError):
+            self.f.assets.get("flag", "USA", "evilmod")
+        for name in ("Nope", "Html"):
+            with self.assertRaises(feeds.FeedError):
+                self.f.assets.get("unit", name)
+            n = len(got)
+            with self.assertRaises(feeds.FeedError):
+                self.f.assets.get("unit", name)
+            self.assertEqual(len(got), n)  # remembered as missing
 
     def test_map_change(self):
         t = self.f.changes
@@ -232,10 +278,9 @@ class A2STests(unittest.TestCase):
         # cached for a few seconds
         self.assertTrue(self.f.server(f"x:{self.srv.addr[1]}")["cached"])
 
-    def test_search_needs_key(self):
-        with self.assertRaises(feeds.FeedError) as e:
-            self.f.servers_search("x")
-        self.assertEqual(e.exception.code, 400)
+    def test_search_without_keys_uses_squadcalc(self):
+        r = self.f.servers_search("")
+        self.assertIn("SquadCalc", r["credit"]["source"])
 
     def test_private_refused(self):
         with self.assertRaises(a2s.A2SError):
