@@ -176,27 +176,32 @@ impl Picker {
         out
     }
 
-    /// The server's flag for a faction code, or None until it has arrived (or when there is none).
-    fn flag_icon(&mut self, ctx: &egui::Context, remote: &Arc<RwLock<Remote>>, code: &str) -> Option<egui::TextureId> {
-        if let Some(t) = self.flag_tex.get(code) {
+    /// Server art (`assets/<kind>/<name>`: flags, vehicle pictures), or None until it has arrived
+    /// or when the server has none. Fetched off the UI thread and cached.
+    fn art_icon(&mut self, ctx: &egui::Context, remote: &Arc<RwLock<Remote>>, kind: &str, name: &str) -> Option<egui::TextureId> {
+        let code = format!("{kind}/{name}");
+        if let Some(t) = self.flag_tex.get(&code) {
             return Some(t.id());
         }
-        let arrived = self.flag_fetch.lock().ok().and_then(|mut m| m.remove(code));
+        let arrived = self.flag_fetch.lock().ok().and_then(|mut m| m.remove(&code));
         if let Some(img) = arrived {
             if let Some(img) = img {
-                let t = ctx.load_texture(format!("flag-{code}"), img, egui::TextureOptions::LINEAR);
+                let t = ctx.load_texture(format!("art-{code}"), img, egui::TextureOptions::LINEAR);
                 let id = t.id();
-                self.flag_tex.insert(code.to_string(), t);
+                self.flag_tex.insert(code, t);
                 return Some(id);
             }
             return None;
         }
-        if self.flag_asked.insert(code.to_string()) {
+        if self.flag_asked.insert(code.clone()) {
             let r = remote.read().clone();
-            let (fetch, ctx2, code2) = (self.flag_fetch.clone(), ctx.clone(), code.to_string());
+            let (fetch, ctx2, code2) = (self.flag_fetch.clone(), ctx.clone(), code.clone());
+            // percent-encode the name: vehicle types contain spaces
+            let enc: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            let path = format!("assets/{kind}/{enc}.webp");
             std::thread::spawn(move || {
                 let img = r
-                    .api_get(&format!("assets/flag/{code2}.webp"))
+                    .api_get(&path)
                     .ok()
                     .and_then(|b| image::load_from_memory(&b).ok())
                     .map(|i| {
@@ -593,7 +598,7 @@ impl Picker {
                                         let on = self.faction_pick[k].as_deref() == Some(code.as_str());
                                         let fill = if on { style::FRIEND_DARK } else { style::PANEL_2 };
                                         let btn = egui::Button::new(RichText::new(format!("{code}\n{name}")).size(11.0)).fill(fill).min_size(Vec2::new(120.0, 38.0));
-                                        let flag = self.flag_icon(&ctx, remote, code);
+                                        let flag = self.art_icon(&ctx, remote, "flag", code);
                                         ui.vertical(|ui| {
                                             if let Some(id) = flag {
                                                 ui.add(egui::Image::new(egui::load::SizedTexture::new(id, Vec2::new(40.0, 24.0))));
@@ -648,13 +653,29 @@ impl Picker {
                                     ui.add(egui::TextEdit::singleline(&mut self.vehicle_hint[k]).desired_width(120.0).hint_text("e.g. LAV"));
                                 });
                                 if let Some(u) = self.units[k].as_ref().and_then(|u| cat.units.get(u)) {
-                                    // roster rows: count, vehicle, and its type; the vehicle picture is not in this build
+                                    // roster rows: count, picture, name, tickets, respawn and delay (minutes, from SquadCalc)
                                     if !u.vehicles.is_empty() {
-                                        egui::Grid::new(("roster", team)).num_columns(3).striped(true).show(ui, |ui| {
-                                            for v in &u.vehicles {
-                                                ui.label(RichText::new(format!("{}×", v.count)).size(11.0));
-                                                ui.label(RichText::new(&v.name).size(11.0));
-                                                ui.label(RichText::new(&v.raw_type).size(10.5).color(style::TEXT_DIM));
+                                        let rows: Vec<(u32, String, String, Option<f32>, f32, f32)> = u
+                                            .vehicles
+                                            .iter()
+                                            .map(|v| (v.count, v.name.clone(), v.raw_type.clone(), v.tickets, v.respawn, v.delay))
+                                            .collect();
+                                        egui::Grid::new(("roster", team)).num_columns(6).striped(true).show(ui, |ui| {
+                                            for (count, name, raw, tickets, respawn, delay) in &rows {
+                                                ui.label(RichText::new(format!("{count}×")).size(11.0));
+                                                match self.art_icon(&ctx, remote, "vehicle", name) {
+                                                    Some(id) => {
+                                                        ui.add(egui::Image::new(egui::load::SizedTexture::new(id, Vec2::new(48.0, 28.0))));
+                                                    }
+                                                    None => {
+                                                        ui.allocate_exact_size(Vec2::new(48.0, 28.0), Sense::hover());
+                                                    }
+                                                }
+                                                ui.label(RichText::new(name).size(11.0)).on_hover_text(raw.as_str());
+                                                let t = tickets.map(|t| format!("{t:.0} tickets")).unwrap_or_else(|| "–".into());
+                                                ui.label(RichText::new(t).size(10.5).color(style::TEXT_DIM));
+                                                ui.label(RichText::new(if *respawn > 0.0 { format!("respawn {respawn:.0} min") } else { "–".into() }).size(10.5).color(style::TEXT_DIM));
+                                                ui.label(RichText::new(if *delay > 0.0 { format!("in {delay:.0} min") } else { "at start".into() }).size(10.5).color(style::TEXT_DIM));
                                                 ui.end_row();
                                             }
                                         });
