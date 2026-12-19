@@ -71,6 +71,10 @@ pub struct Situation {
     pub split: bool,
     pub targets: Vec<Target>,
     pub routes: Vec<Route>,
+    /// Per slot: still possible. A lane slot is possible only while some lane that is still
+    /// consistent with the picks runs through it; slots off every lane (FOBs, extras) stay possible.
+    /// Eliminated lanes are not drawn, so their slots are hidden.
+    pub candidates: Vec<bool>,
 }
 
 /// Lane slot sequences ordered from the enemy main toward ours.
@@ -191,7 +195,10 @@ pub fn situation(
             w: lanes.iter().find(|(x, _)| *x == l).map_or(0.0, |(_, w)| *w),
         })
         .collect();
-    Situation { slots, lanes, split, targets, routes }
+    let candidates: Vec<bool> = (0..layer.slots.len())
+        .map(|i| !on_lane[i] || ok.iter().any(|&l| seqs[l].contains(&i)))
+        .collect();
+    Situation { slots, lanes, split, targets, routes, candidates }
 }
 
 /// The lane the picks point to, read from our main outward: flags confirmed on it imply the
