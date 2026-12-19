@@ -830,6 +830,8 @@ impl Live {
                 ui.horizontal(|ui| {
                     ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_buildings, "Buildings"));
                     ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_trees, "Trees"));
+                    ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.cam_collide, "Ground collision"))
+                        .on_hover_text("Keep the free camera above the terrain. Off lets it fly through hills.");
                     if let Some(n) = &self.scenery_note {
                         ui.label(RichText::new(n).small().color(style::TEXT_DIM));
                     }
