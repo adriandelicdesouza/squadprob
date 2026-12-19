@@ -208,7 +208,7 @@ def protection_zones(L, x0, y0):
 def no_deploy_zones(L, x0, y0):
     """Explicit no-deploy zones (only Destruction layers carry them, under capturePoints.destructionObject).
     Their objects have no shape flags: boxExtent.location_x/y are half extents (cm), unrotated. Objects under
-    1 m are markers and are skipped."""
+    5 m are markers (or unscaled, as in the old wiki data) and are skipped."""
     out = []
     dobj = (L.get("capturePoints") or {}).get("destructionObject") or {}
     for z in dobj.get("noDeployZones") or []:
@@ -216,7 +216,7 @@ def no_deploy_zones(L, x0, y0):
         for o in z.get("objects") or []:
             be = o.get("boxExtent") or {}
             hx, hy = abs(_f(be.get("location_x"))) / 100, abs(_f(be.get("location_y"))) / 100
-            if hx < 1 or hy < 1:
+            if hx < 5 or hy < 5:
                 continue
             shapes.append({"kind": "box", "x": round(_f(o.get("location_x")) / 100 - x0, 1), "y": round(_f(o.get("location_y")) / 100 - y0, 1),
                            "hx": round(hx, 1), "hy": round(hy, 1), "rot": 0.0})
