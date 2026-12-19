@@ -818,7 +818,11 @@ impl Live {
                     }
                 });
             });
-            ui.checkbox(&mut settings.show_no_deploy, "No-deploy zones (some layers, until a phase)");
+            // only Destruction layers have no-deploy zones; elsewhere the box would draw nothing (#123)
+            let has_nd = !self.data.layer.no_deploy_zones.is_empty();
+            ui.add_enabled(has_nd, egui::Checkbox::new(&mut settings.show_no_deploy,
+                if has_nd { "No-deploy zones (until a phase)" } else { "No-deploy zones (none on this layer)" }))
+                .on_disabled_hover_text("Only Destruction layers have no-deploy zones.");
             ui.checkbox(&mut settings.show_coord_tip, "Cursor tooltip (grid, height, heat, zone, mortar)");
             ui.add_enabled_ui(settings.show_elevation, |ui| {
                 ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Terrain opacity"));
