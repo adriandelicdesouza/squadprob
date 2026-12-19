@@ -37,7 +37,8 @@ pub struct Grid {
 
 const GEO_CACHE_CAP: usize = 256;
 
-fn point_in_poly(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
+/// Even-odd test: is the point inside the closed polygon?
+pub fn point_in_poly(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
     let mut inside = false;
     let n = poly.len();
     let mut j = n - 1;

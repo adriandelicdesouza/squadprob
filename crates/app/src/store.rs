@@ -106,8 +106,8 @@ pub struct Settings {
     /// 3D view: draw buildings and trees (#102).
     pub show_buildings: bool,
     pub show_trees: bool,
-    /// How long a rally point lasts if not burned first (s).
-    pub rally_life_s: f32,
+    /// Tooltip at the cursor with the data for the point under it (#106).
+    pub show_coord_tip: bool,
     /// Muzzle speed (m/s) of each mortar charge, for the calculator.
     pub mortar_charges: Vec<f32>,
     /// The weapon the mortar window solves for (a name from squadprob_core::mortar::WEAPONS).
@@ -140,7 +140,7 @@ impl Default for Settings {
             show_no_deploy: false,
             show_buildings: true,
             show_trees: true,
-            rally_life_s: 900.0,
+            show_coord_tip: true,
             // placeholder speeds: replace with values checked against the game
             mortar_charges: vec![110.0],
             mortar_weapon: "Mortar".into(),

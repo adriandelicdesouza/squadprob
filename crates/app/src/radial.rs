@@ -78,6 +78,9 @@ pub enum Outcome<A> {
 pub struct Menu<A: Clone> {
     pub at: Pos2,
     stack: Vec<Ring<A>>,
+    /// Degrees added to items with a fixed angle (the compass ring), so north points where map
+    /// north is on screen. 0 in 2D; the camera's turn in 3D.
+    turn: f32,
 }
 
 /// Shared with the compass ring and the heading drag tooltip.
@@ -112,7 +115,13 @@ pub fn heading_ring<A: Clone>(title: &str, unknown: A, make: impl Fn(f32) -> A, 
 
 impl<A: Clone> Menu<A> {
     pub fn new(at: Pos2, root: Ring<A>) -> Self {
-        Menu { at, stack: vec![root] }
+        Menu { at, stack: vec![root], turn: 0.0 }
+    }
+
+    /// Turn compass items by `deg` (clockwise), for a view where north is not up.
+    pub fn turned(mut self, deg: f32) -> Self {
+        self.turn = deg;
+        self
     }
 
     pub fn top(&self) -> &Ring<A> {
@@ -128,7 +137,7 @@ impl<A: Clone> Menu<A> {
         let ring = self.top();
         let n = ring.items.len().max(1);
         let node = &ring.items[i];
-        let deg = node.angle.unwrap_or(360.0 * i as f32 / n as f32);
+        let deg = node.angle.map_or(360.0 * i as f32 / n as f32, |a| a + self.turn);
         let r = Self::radius(n);
         let a = deg.to_radians();
         let c = self.at + Vec2::new(a.sin(), -a.cos()) * r;

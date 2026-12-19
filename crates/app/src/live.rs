@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 #[path = "live3d.rs"]
 mod live3d;
+#[path = "coordtip.rs"]
+mod coordtip;
 
 /// Generic Squad roles for the optional kit field (faction-specific kit lists aren't in the data yet).
 const KITS: [&str; 16] = [
@@ -39,6 +41,15 @@ const KITS: [&str; 16] = [
     "Raider",
     "Ambusher",
 ];
+
+/// A button with several options opens one of these lists (#107) instead of cycling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Picker {
+    MapStyle = 0,
+    Heat = 1,
+    RallyHab = 2,
+    Friendly = 3,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tool {
@@ -199,9 +210,10 @@ pub struct Live {
     outcomes_open: bool,
     /// An outcome waiting for the map click that says where it happened.
     pending_outcome: Option<OutcomeKind>,
-    /// Seconds a rally point lasts if not burned (from settings).
-    rally_life: f32,
     mortar_open: bool,
+    /// The open option list, if any, and where each picker's button was drawn last frame.
+    picker: Option<Picker>,
+    picker_anchor: [Rect; 4],
     /// The next map click sets the firing point (true) or the target (false).
     mortar_pick: Option<bool>,
     mortar_from: Option<(f32, f32)>,
@@ -236,8 +248,8 @@ pub struct Live {
     scenery_note: Option<String>,
     /// Vertical exaggeration of the 3D terrain.
     exag3d: f32,
-    /// The right button holds the 3D fly keys (WASD), so hotkeys are paused.
-    fly_held: bool,
+    /// Which view the open radial menu belongs to.
+    radial_3d: bool,
     /// Size of the heat image in `rgba` and a counter that moves when it changes.
     heat_dims: (usize, usize),
     heat_rev: u64,
@@ -291,8 +303,9 @@ impl Live {
             dirty_save: None,
             outcomes_open: false,
             pending_outcome: None,
-            rally_life: squadprob_core::session::RALLY_LIFE_S,
             mortar_open: false,
+            picker: None,
+            picker_anchor: [Rect::NOTHING; 4],
             mortar_pick: None,
             mortar_missions: Vec::new(),
             mortar_from: None,
@@ -316,7 +329,7 @@ impl Live {
             scenery_job: None,
             scenery_note: None,
             exag3d: 1.0,
-            fly_held: false,
+            radial_3d: false,
             heat_dims: (0, 0),
             heat_rev: 0,
             mortar_weapon_name: String::new(),
@@ -409,6 +422,11 @@ impl Live {
         self.now().max(60.0)
     }
 
+    /// Where the timeline ends: the forecast past now, but never past Squad's match limit (#108).
+    fn timeline_span(&self, future_span: f32) -> f32 {
+        (self.timeline_end() + future_span).min(MATCH_LIMIT_S.max(self.timeline_end()))
+    }
+
     fn place(&mut self, kind: MarkKind, x: f32, y: f32, heading: Option<(f32, f32)>, radius: Option<f32>) -> MarkId {
         self.place_spec(kind, x, y, None, heading.map(|h| h.0), heading.map(|h| h.1), radius, None, None)
     }
@@ -427,7 +445,6 @@ impl Live {
         veh: Option<(String, String)>,
     ) -> MarkId {
         let t = self.stamp_t();
-        let rally_life = self.rally_life;
         let fk = friendly.unwrap_or(self.friendly_kind);
         let n_friendly = self.session.state.marks.iter().filter(|m| m.kind == MarkKind::Friendly).count();
         let mut new_id = 0;
@@ -436,10 +453,6 @@ impl Live {
             *next += 1;
             new_id = id;
             let mut m = Mark::new(id, kind, x, y, t);
-            if kind == MarkKind::Rally {
-                // a rally expires on its own unless burned first
-                m.end = Some(t + rally_life);
-            }
             if let Some(hd) = heading {
                 m.heading = Some(hd);
                 m.speed = speed;
@@ -497,16 +510,18 @@ impl Live {
     }
 
     fn arm(&mut self, kind: MarkKind) {
-        self.tool = match (self.tool, kind) {
-            (Tool::Place(MarkKind::Rally), MarkKind::Rally) => Tool::Place(MarkKind::Hab),
-            (Tool::Place(MarkKind::Hab), MarkKind::Rally) => Tool::Place(MarkKind::Rally),
-            (Tool::Place(MarkKind::Friendly), MarkKind::Friendly) => {
-                let i = FriendlyKind::ALL.iter().position(|k| *k == self.friendly_kind).unwrap_or(0);
-                self.friendly_kind = FriendlyKind::ALL[(i + 1) % FriendlyKind::ALL.len()];
-                Tool::Place(MarkKind::Friendly)
-            }
-            _ => Tool::Place(kind),
+        // pressing Rally/HAB or Friendly again opens its option list instead of cycling (#107)
+        let again = match (self.tool, kind) {
+            (Tool::Place(MarkKind::Rally | MarkKind::Hab), MarkKind::Rally) => Some(Picker::RallyHab),
+            (Tool::Place(MarkKind::Friendly), MarkKind::Friendly) => Some(Picker::Friendly),
+            _ => None,
         };
+        if let Some(p) = again {
+            self.toggle_picker(p);
+            return;
+        }
+        self.picker = None;
+        self.tool = Tool::Place(kind);
         self.poly.clear();
     }
 
@@ -523,7 +538,9 @@ impl Live {
                 Action::Cleared => self.arm(MarkKind::Cleared),
                 Action::Friendly => self.arm(MarkKind::Friendly),
                 Action::Select => {
-                    if self.pending_outcome.is_some() {
+                    if self.picker.is_some() {
+                        self.picker = None;
+                    } else if self.pending_outcome.is_some() {
                         self.pending_outcome = None;
                     } else if self.radial.is_some() {
                         self.radial = None;
@@ -587,7 +604,7 @@ impl Live {
 
     /// Count keys 1-9 and +/- act on the selected mark.
     fn count_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() || self.radial.is_some() {
+        if ctx.egui_wants_keyboard_input() || self.radial.is_some() || self.picker.is_some() {
             return;
         }
         let Some(id) = self.selected else { return };
@@ -623,13 +640,21 @@ impl Live {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus, settings_ui: &mut dyn FnMut(&mut egui::Ui)) -> LiveEvent {
         self.no_deploy_on = settings.show_no_deploy;
-        self.rally_life = settings.rally_life_s;
         self.mortar_panel(ui.ctx(), settings);
         let ctx = ui.ctx().clone();
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.25);
         self.last_frame = std::time::Instant::now();
-        // while the right button flies the 3D camera, WASD are movement keys, not mark hotkeys
-        let mut ev = if self.show_3d && self.fly_held { LiveEvent::None } else { self.handle_actions(&keymap.pressed(&ctx), settings) };
+        // in 3D, plain W/A/S/D/Q/E always move the camera, so hotkeys bound to them wait for 2D
+        let mut acts = keymap.pressed(&ctx);
+        if self.show_3d {
+            acts.retain(|a| !keymap.binds.get(a).is_some_and(|c| !c.ctrl && !c.alt && c.key().is_some_and(|k| crate::view3d::FLY_KEYS.contains(&k))));
+        }
+        if self.show_3d != self.radial_3d {
+            // a ring opened in one view has no place in the other
+            self.radial = None;
+            self.radial_3d = self.show_3d;
+        }
+        let mut ev = self.handle_actions(&acts, settings);
         self.count_keys(&ctx);
 
         let now = self.now();
@@ -642,7 +667,7 @@ impl Live {
                 self.playing = false;
             }
         }
-        let end = self.timeline_end() + settings.future_span;
+        let end = self.timeline_span(settings.future_span);
         self.view_t = self.view_t.clamp(0.0, end);
         self.cache.set_focus(self.view_t, now, end);
 
@@ -668,6 +693,7 @@ impl Live {
         if !matches!(e, LiveEvent::None) {
             ev = e;
         }
+        self.picker_ui(&ctx, settings);
 
         // keep the clock, playback and incoming frames moving
         if self.session.clock.running() || self.playing {
@@ -793,14 +819,7 @@ impl Live {
                 });
             });
             ui.checkbox(&mut settings.show_no_deploy, "No-deploy zones (some layers, until a phase)");
-            // match time limit (#33): Squad's layers don't carry one, so 120 min by default
-            let before = self.session.time_limit_min;
-            ui.add(egui::Slider::new(&mut self.session.time_limit_min, 30.0..=240.0).step_by(5.0).text("Match time limit (min)"));
-            if self.session.time_limit_min != before {
-                self.session.revision += 1;
-                self.session.updated = wall_ms();
-            }
-            ui.add(egui::Slider::new(&mut settings.rally_life_s, 300.0..=3600.0).step_by(60.0).text("Rally lifetime (s)"));
+            ui.checkbox(&mut settings.show_coord_tip, "Cursor tooltip (grid, height, heat, zone, mortar)");
             ui.add_enabled_ui(settings.show_elevation, |ui| {
                 ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Terrain opacity"));
             });
@@ -852,8 +871,18 @@ impl Live {
                 style::draw_mark(p, rect.left_center() + Vec2::new(13.0, 0.0), shown, Some(self.friendly_kind), 7.0, 1.0, false);
                 p.text(rect.left_center() + Vec2::new(26.0, 0.0), Align2::LEFT_CENTER, &name, egui::FontId::proportional(12.0), style::TEXT);
                 p.text(rect.right_center() - Vec2::new(5.0, 0.0), Align2::RIGHT_CENTER, keymap.text(*a), egui::FontId::monospace(11.0), style::TEXT_DIM);
+                match k {
+                    MarkKind::Rally => self.picker_anchor[Picker::RallyHab as usize] = rect,
+                    MarkKind::Friendly => self.picker_anchor[Picker::Friendly as usize] = rect,
+                    _ => {}
+                }
                 if resp.clicked() {
-                    self.arm(*k);
+                    match k {
+                        // several options behind this button: list them (#107)
+                        MarkKind::Rally => self.toggle_picker(Picker::RallyHab),
+                        MarkKind::Friendly => self.toggle_picker(Picker::Friendly),
+                        _ => self.arm(*k),
+                    }
                 }
                 if i % 2 == 1 {
                     ui.end_row();
@@ -1053,7 +1082,7 @@ impl Live {
     fn flags_section(&mut self, ui: &mut egui::Ui) {
         let layer = self.data.layer.clone();
         let flags = self.session.state.flags_at(self.view_t);
-        ui.label(RichText::new("Click a flag on the map to cycle it, right-click for all states.").size(10.5).color(style::TEXT_DIM));
+        ui.label(RichText::new("Click a flag on the map to pick its state.").size(10.5).color(style::TEXT_DIM));
         // lane weights from the confirmed flags (v1's lane inference)
         let sit = squadprob_core::flags::situation(&layer, &flags, self.session.my_team, 1.0, 0.4);
         if !sit.lanes.is_empty() {
@@ -1252,13 +1281,20 @@ impl Live {
             }
         }
         if let Some(id) = del {
-            self.edit(|st, _| st.outcomes.retain(|o| o.id != id));
+            self.edit(|st, _| {
+                st.outcomes.retain(|o| o.id != id);
+                st.losses.retain(|l| l.outcome != Some(id));
+            });
         }
         if let Some((id, k)) = change {
-            if let Some(o) = self.session.state.outcomes.iter_mut().find(|o| o.id == id) {
-                o.kind = k;
-            }
-            self.after_change(None);
+            // a vehicle picked from the roster is also logged lost (#105): tickets and timer from setup
+            let loss = self.outcome_loss(&k, outs.iter().find(|o| o.id == id).map_or(t, |o| o.t));
+            self.edit(|st, _| {
+                if let Some(o) = st.outcomes.iter_mut().find(|o| o.id == id) {
+                    o.kind = k;
+                }
+                st.sync_outcome_loss(id, loss);
+            });
         }
     }
 
@@ -1470,7 +1506,7 @@ impl Live {
 
     fn timeline(&mut self, ui: &mut egui::Ui, settings: &Settings) {
         let now = self.now();
-        let end = self.timeline_end() + settings.future_span;
+        let end = self.timeline_span(settings.future_span);
         ui.horizontal(|ui| {
             ui.label(RichText::new(fmt_clock(now)).size(26.0).monospace().strong().color(if self.session.clock.running() { style::TEXT } else { style::TEXT_DIM }));
             let running = self.session.clock.running();
@@ -1615,9 +1651,6 @@ impl Live {
                 ui.selectable_value(&mut self.show_3d, true, RichText::new(" 3D ").strong());
             });
         });
-        if !self.show_3d {
-            self.fly_held = false;
-        }
     }
 
     fn mils(&self, v: f32, d: f32, dh: f32) -> Option<f32> {
@@ -2056,10 +2089,17 @@ impl Live {
             }
         }
         self.hud(&painter, rect, settings, keymap);
+        // the data for the point under the cursor (#106)
+        if let (Some(h), Some((x, y))) = (resp.hover_pos(), self.hover_world) {
+            if self.coord_tip_allowed(ui, settings) {
+                let rows = self.coord_rows(x, y, self.data.height_at(x, y), settings);
+                Self::draw_coord_tip(&painter, h, rect, &rows);
+            }
+        }
     }
 
     /// Log a lost vehicle (#33): tickets come off that team's count and the vehicle respawns after
-    /// its timer. Starting tickets are the layer's; the match limit is in the View section.
+    /// its timer. Starting tickets are the layer's; the match limit is Squad's two hours (#108).
     fn losses_section(&mut self, ui: &mut egui::Ui) {
         let now = self.now();
         let l = &self.data.layer;
@@ -2075,56 +2115,47 @@ impl Live {
                 ui.label(RichText::new(txt).size(11.0).color(style::TEXT_DIM));
             }
         });
+        // whose vehicle, then pick it from that team's roster: ticket value and respawn timer come
+        // from the faction/unit picked in match setup (#105), nothing to type
         let key = ui.scope_id().with("loss-draft");
-        let mut draft: (u8, String, f32, f32) = ui.data_mut(|d| d.get_temp(key)).unwrap_or((self.session.enemy_team(), String::new(), DEFAULT_LOSS_TICKETS, 10.0));
+        let mut draft: (u8, String) = ui.data_mut(|d| d.get_temp(key)).unwrap_or((self.session.enemy_team(), String::new()));
         let (mine, enemy) = (self.session.my_team, self.session.enemy_team());
         ui.horizontal(|ui| {
-            let before = draft.0;
             ui.selectable_value(&mut draft.0, enemy, "Enemy");
             ui.selectable_value(&mut draft.0, mine, "Ours");
-            if draft.0 != before {
-                draft.1.clear();
-            }
         });
-        // pick from that team's roster (fills tickets and respawn); type a name only when it is missing
         let roster = self.team_roster(draft.0);
+        let mut log: Option<VehicleLoss> = None;
         if !roster.is_empty() {
-            let shown = if draft.1.is_empty() { "Pick the vehicle…".to_string() } else { draft.1.clone() };
-            egui::ComboBox::from_id_salt("loss-pick").width(ui.available_width().min(260.0)).selected_text(shown).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("loss-pick").width(ui.available_width().min(260.0)).selected_text("Log a lost vehicle…").show_ui(ui, |ui| {
                 for v in &roster {
                     let loss = VehicleLoss::from_roster(draft.0, v, now);
-                    let txt = format!("{} ({}) · −{:.0} · {:.0} min", v.name, v.veh_type, loss.tickets, loss.respawn_min);
-                    if ui.selectable_label(draft.1 == v.name, txt).clicked() {
-                        draft.1 = loss.vehicle;
-                        draft.2 = loss.tickets;
-                        draft.3 = loss.respawn_min;
+                    let respawn = if loss.respawn_min > 0.0 { format!("{:.0} min", loss.respawn_min) } else { "no respawn".into() };
+                    if ui.selectable_label(false, format!("{} ({}) · −{:.0} · {respawn}", v.name, v.veh_type, loss.tickets)).clicked() {
+                        log = Some(loss);
                     }
                 }
             });
+        } else {
+            // no unit picked for this team: its vehicles, tickets and timers are unknown
+            ui.label(RichText::new("No unit picked for this team in match setup, so its tickets and timers are unknown.").size(10.5).color(style::TEXT_DIM));
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut draft.1).hint_text("vehicle, e.g. T-90A").desired_width(150.0));
+                if ui.add_enabled(!draft.1.trim().is_empty(), egui::Button::new("Log lost")).on_hover_text(format!("Counts {DEFAULT_LOSS_TICKETS:.0} tickets, no respawn timer")).clicked() {
+                    log = Some(VehicleLoss { team: draft.0, vehicle: draft.1.trim().to_string(), t: now, tickets: DEFAULT_LOSS_TICKETS, respawn_min: 0.0, outcome: None });
+                    draft.1.clear();
+                }
+            });
         }
-        ui.add(egui::TextEdit::singleline(&mut draft.1).hint_text(if roster.is_empty() { "vehicle, e.g. T-90A" } else { "or type another" }).desired_width(f32::INFINITY));
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("tickets").size(11.0));
-            ui.add(egui::DragValue::new(&mut draft.2).range(0.0..=100.0).speed(0.5));
-            ui.label(RichText::new("respawn min").size(11.0));
-            ui.add(egui::DragValue::new(&mut draft.3).range(0.0..=120.0).speed(0.5));
-        });
-        if ui.add_enabled(!draft.1.trim().is_empty(), egui::Button::new("Log vehicle lost")).clicked() {
-            let loss = squadprob_core::session::VehicleLoss {
-                team: draft.0,
-                vehicle: draft.1.trim().to_string(),
-                t: now,
-                tickets: draft.2,
-                respawn_min: draft.3,
-            };
+        if let Some(loss) = log {
             self.edit(|st, _| st.losses.push(loss));
-            draft.1.clear();
         }
         ui.data_mut(|d| d.insert_temp(key, draft.clone()));
         // the timers: when each lost vehicle can spawn again
         let mut rows: Vec<(usize, squadprob_core::session::VehicleLoss)> = self.session.state.losses.iter().cloned().enumerate().collect();
         rows.sort_by(|a, b| a.1.t.total_cmp(&b.1.t));
-        for (_, loss) in rows.iter().rev().take(12) {
+        let mut del: Option<usize> = None;
+        for (i, loss) in rows.iter().rev().take(12) {
             let ready = squadprob_core::session::EditState::respawn_at(loss);
             let timer = if loss.respawn_min <= 0.0 {
                 "no respawn".to_string()
@@ -2133,7 +2164,19 @@ impl Live {
             } else {
                 format!("back in {:.0}s", ready - now)
             };
-            ui.label(RichText::new(format!("{} · {} · −{:.0} tickets · {}", if loss.team == self.session.my_team { "ours" } else { "enemy" }, loss.vehicle, loss.tickets, timer)).size(11.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} · {} · −{:.0} tickets · {}", if loss.team == self.session.my_team { "ours" } else { "enemy" }, loss.vehicle, loss.tickets, timer)).size(11.0));
+                if ui.small_button("x").on_hover_text("Remove this loss").clicked() {
+                    del = Some(*i);
+                }
+            });
+        }
+        if let Some(i) = del {
+            self.edit(|st, _| {
+                if i < st.losses.len() {
+                    st.losses.remove(i);
+                }
+            });
         }
     }
 
@@ -2479,6 +2522,27 @@ impl Live {
     }
 
     /// The team's vehicles for the loss picker, one per name.
+    /// The loss a "vehicle lost" outcome stands for (#105): its roster vehicle, lost at t.
+    fn outcome_loss(&self, kind: &OutcomeKind, t: f32) -> Option<VehicleLoss> {
+        let OutcomeKind::VehicleLost { side, vehicle: Some(raw), .. } = kind else { return None };
+        let (team, v) = match side {
+            Side::Mine => (self.session.my_team, self.my_vehicles.iter().find(|v| &v.raw_type == raw)),
+            Side::Enemy => (self.session.enemy_team(), self.enemy_vehicles.get(raw)),
+        };
+        v.map(|v| VehicleLoss::from_roster(team, v, t))
+    }
+
+    /// A vehicle mark's roster entry and team: enemy vehicles from the enemy unit, our vehicle
+    /// marks from ours.
+    fn mark_roster_vehicle(&self, m: &Mark) -> Option<(u8, Vehicle)> {
+        let raw = m.vehicle.as_ref()?;
+        match m.kind {
+            MarkKind::Vehicle => self.enemy_vehicles.get(raw).map(|v| (self.session.enemy_team(), v.clone())),
+            MarkKind::Friendly if m.friendly == Some(FriendlyKind::Vehicle) => self.my_vehicles.iter().find(|v| &v.raw_type == raw).map(|v| (self.session.my_team, v.clone())),
+            _ => None,
+        }
+    }
+
     fn team_roster(&self, team: u8) -> Vec<Vehicle> {
         if team == self.session.my_team {
             roster_list(self.my_vehicles.iter().cloned())
@@ -2617,6 +2681,9 @@ impl Live {
             MarkKind::Friendly => {
                 if m.end.is_none() {
                     items.push(Node::leaf("Left now", style::FRIEND, mk(MOp::SetEnd(true))));
+                    if self.mark_roster_vehicle(m).is_some() {
+                        items.push(Node::leaf("Lost", style::ENEMY, ROp::LoseMark(id)).titled("Destroyed: log our vehicle lost (tickets, respawn)"));
+                    }
                 } else {
                     items.push(Node::leaf("Back here", style::FRIEND, mk(MOp::SetEnd(false))));
                 }
@@ -2628,7 +2695,7 @@ impl Live {
                     // a rally is burned (its enemies' spawn is gone), not destroyed
                     let end_label = if m.kind == MarkKind::Rally { "Burned" } else { "Destroyed" };
                     items.push(Node::leaf(end_label, red, mk(MOp::SetEnd(true))));
-                    if m.kind == MarkKind::Vehicle && m.vehicle.as_ref().is_some_and(|r| self.enemy_vehicles.contains_key(r)) {
+                    if m.kind == MarkKind::Vehicle && self.mark_roster_vehicle(m).is_some() {
                         items.push(Node::leaf("Lost", red, ROp::LoseMark(id)).titled("Destroyed: log the vehicle lost (tickets, respawn)"));
                     }
                 } else {
@@ -2658,12 +2725,11 @@ impl Live {
             ROp::Loss(loss) => self.edit(|st, _| st.losses.push(loss)),
             ROp::LoseMark(id) => {
                 let t = self.stamp_t();
-                let enemy = self.session.enemy_team();
-                let Some(v) = self.session.mark(id).and_then(|m| m.vehicle.as_ref()).and_then(|r| self.enemy_vehicles.get(r)).cloned() else { return };
+                let Some((team, v)) = self.session.mark(id).and_then(|m| self.mark_roster_vehicle(m)) else { return };
                 self.edit(|st, _| {
                     if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
                         m.end = Some(t.max(m.t));
-                        st.losses.push(VehicleLoss::from_roster(enemy, &v, t.max(m.t)));
+                        st.losses.push(VehicleLoss::from_roster(team, &v, t.max(m.t)));
                     }
                 });
             }
@@ -2724,34 +2790,24 @@ impl Live {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
                 ui.set_width(30.0);
-                let style_name = if !settings.show_elevation { "Base" } else if settings.elevation_topo { "Topographic" } else { "Terrain" };
-                let next = if !has_heights { "no heightmap for this map" } else { "click for the next" };
-                if style::map_button_enabled(ui, style::ToolIcon::Layers, false, has_heights, &format!("Map style: {style_name} ({next})")).clicked() {
-                    // Base -> Terrain -> Topographic -> Base, SquadCalc's three map styles
-                    match (settings.show_elevation, settings.elevation_topo) {
-                        (false, _) => {
-                            settings.show_elevation = true;
-                            settings.elevation_topo = false;
-                        }
-                        (true, false) => settings.elevation_topo = true,
-                        (true, true) => {
-                            settings.show_elevation = false;
-                            settings.elevation_topo = false;
-                        }
-                    }
+                let style_name = MAP_STYLES[map_style(settings)];
+                let tip = if has_heights { format!("Map style: {style_name}") } else { "Map style: no heightmap for this map".to_string() };
+                let r = style::map_button_enabled(ui, style::ToolIcon::Layers, self.picker == Some(Picker::MapStyle), has_heights, &tip);
+                self.picker_anchor[Picker::MapStyle as usize] = r.rect;
+                if r.clicked() {
+                    self.toggle_picker(Picker::MapStyle);
                 }
                 if style::map_button(ui, style::ToolIcon::Grid, settings.show_grid, "Grid and keypads").clicked() {
                     settings.show_grid = !settings.show_grid;
                 }
                 let (glyph, tip) = match settings.heat_mode {
-                    HeatMode::Relative => ("%", "Heat shows likelihood (click for expected headcount)"),
-                    HeatMode::Headcount => ("#", "Heat shows expected headcount (click for likelihood)"),
+                    HeatMode::Relative => ("%", "Heat shows: likelihood"),
+                    HeatMode::Headcount => ("#", "Heat shows: expected headcount"),
                 };
-                if style::map_button(ui, style::ToolIcon::Text(glyph), false, tip).clicked() {
-                    settings.heat_mode = match settings.heat_mode {
-                        HeatMode::Relative => HeatMode::Headcount,
-                        HeatMode::Headcount => HeatMode::Relative,
-                    };
+                let r = style::map_button(ui, style::ToolIcon::Text(glyph), self.picker == Some(Picker::Heat), tip);
+                self.picker_anchor[Picker::Heat as usize] = r.rect;
+                if r.clicked() {
+                    self.toggle_picker(Picker::Heat);
                 }
                 ui.add_space(12.0);
                 if style::map_button(ui, style::ToolIcon::Crosshair, self.mortar_open, "Mortar calculator").clicked() {
@@ -2781,6 +2837,244 @@ impl Live {
         ev
     }
 
+    fn toggle_picker(&mut self, p: Picker) {
+        self.picker = if self.picker == Some(p) {
+            None
+        } else {
+            Some(p)
+        };
+    }
+
+    /// The open option list (#107): beside its button, every option listed with the current one
+    /// highlighted. Click or press its number to pick; Esc or a click elsewhere closes it.
+    fn picker_ui(&mut self, ctx: &egui::Context, settings: &mut Settings) {
+        let Some(p) = self.picker else { return };
+        let anchor = self.picker_anchor[p as usize];
+        if !anchor.is_positive() {
+            self.picker = None;
+            return;
+        }
+        enum Icon {
+            None,
+            Glyph(&'static str),
+            Mark(MarkKind, Option<FriendlyKind>),
+        }
+        let has_heights = self.data.elevation.is_some();
+        // (label, icon, current, enabled)
+        let (title, opts): (&str, Vec<(&str, Icon, bool, bool)>) = match p {
+            Picker::MapStyle => {
+                let cur = map_style(settings);
+                (
+                    "Map style",
+                    MAP_STYLES
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| (*n, Icon::None, i == cur, i == 0 || has_heights))
+                        .collect(),
+                )
+            }
+            Picker::Heat => (
+                "Heat shows",
+                vec![
+                    (
+                        "Likelihood",
+                        Icon::Glyph("%"),
+                        settings.heat_mode == HeatMode::Relative,
+                        true,
+                    ),
+                    (
+                        "Expected headcount",
+                        Icon::Glyph("#"),
+                        settings.heat_mode == HeatMode::Headcount,
+                        true,
+                    ),
+                ],
+            ),
+            Picker::RallyHab => (
+                "Place",
+                vec![
+                    (
+                        "Rally",
+                        Icon::Mark(MarkKind::Rally, None),
+                        self.tool == Tool::Place(MarkKind::Rally),
+                        true,
+                    ),
+                    (
+                        "HAB",
+                        Icon::Mark(MarkKind::Hab, None),
+                        self.tool == Tool::Place(MarkKind::Hab),
+                        true,
+                    ),
+                ],
+            ),
+            Picker::Friendly => {
+                let armed = self.tool == Tool::Place(MarkKind::Friendly);
+                (
+                    "Place friendly",
+                    FriendlyKind::ALL
+                        .iter()
+                        .map(|k| {
+                            (
+                                k.label(),
+                                Icon::Mark(MarkKind::Friendly, Some(*k)),
+                                armed && *k == self.friendly_kind,
+                                true,
+                            )
+                        })
+                        .collect(),
+                )
+            }
+        };
+        // map buttons sit on the right edge, so their list opens to the left; sidebar ones open right
+        let (pos, pivot) = match p {
+            Picker::MapStyle | Picker::Heat => {
+                (anchor.left_top() - Vec2::new(6.0, 0.0), Align2::RIGHT_TOP)
+            }
+            _ => (anchor.right_top() + Vec2::new(6.0, 0.0), Align2::LEFT_TOP),
+        };
+        let mut pick: Option<usize> = None;
+        let area = egui::Area::new(egui::Id::unique("live-picker"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .pivot(pivot)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_premultiplied(17, 17, 17, 245))
+                    .stroke(Stroke::new(1.0, Color32::from_white_alpha(28)))
+                    .corner_radius(3.0)
+                    .inner_margin(4.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                        ui.label(RichText::new(title).size(10.5).color(style::TEXT_DIM));
+                        for (i, (label, icon, cur, enabled)) in opts.iter().enumerate() {
+                            let sense = if *enabled {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            };
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(170.0, 26.0), sense);
+                            let pt = ui.painter();
+                            let fill = if *cur {
+                                style::ACCENT
+                            } else if *enabled && resp.hovered() {
+                                Color32::from_rgb(52, 52, 54)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            pt.rect_filled(rect, 3.0, fill);
+                            let col = if *enabled {
+                                style::TEXT
+                            } else {
+                                Color32::from_gray(90)
+                            };
+                            let ic = rect.left_center() + Vec2::new(13.0, 0.0);
+                            match icon {
+                                Icon::None => {}
+                                Icon::Glyph(g) => {
+                                    pt.text(
+                                        ic,
+                                        Align2::CENTER_CENTER,
+                                        *g,
+                                        egui::FontId::proportional(14.0),
+                                        col,
+                                    );
+                                }
+                                Icon::Mark(k, f) => {
+                                    style::draw_mark(pt, ic, *k, *f, 7.0, 1.0, false)
+                                }
+                            }
+                            let tx = if matches!(icon, Icon::None) {
+                                8.0
+                            } else {
+                                26.0
+                            };
+                            pt.text(
+                                rect.left_center() + Vec2::new(tx, 0.0),
+                                Align2::LEFT_CENTER,
+                                *label,
+                                egui::FontId::proportional(12.5),
+                                col,
+                            );
+                            pt.text(
+                                rect.right_center() - Vec2::new(6.0, 0.0),
+                                Align2::RIGHT_CENTER,
+                                (i + 1).to_string(),
+                                egui::FontId::monospace(11.0),
+                                style::TEXT_DIM,
+                            );
+                            let resp = if *enabled {
+                                resp
+                            } else {
+                                resp.on_hover_text("No heightmap for this map")
+                            };
+                            if resp.clicked() {
+                                pick = Some(i);
+                            }
+                        }
+                    });
+            })
+            .response;
+        if !ctx.egui_wants_keyboard_input() {
+            let keys = [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+                Key::Num9,
+            ];
+            ctx.input(|i| {
+                for (k, key) in keys.iter().enumerate() {
+                    if i.key_pressed(*key) && !i.modifiers.any() && opts.get(k).is_some_and(|o| o.3)
+                    {
+                        pick = Some(k);
+                    }
+                }
+            });
+        }
+        let outside = ctx.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|q| !area.rect.contains(q) && !anchor.contains(q))
+        });
+        if let Some(i) = pick {
+            match p {
+                Picker::MapStyle => {
+                    settings.show_elevation = i > 0;
+                    settings.elevation_topo = i == 2;
+                }
+                Picker::Heat => {
+                    settings.heat_mode = if i == 0 {
+                        HeatMode::Relative
+                    } else {
+                        HeatMode::Headcount
+                    }
+                }
+                Picker::RallyHab => {
+                    self.tool = Tool::Place(if i == 0 {
+                        MarkKind::Rally
+                    } else {
+                        MarkKind::Hab
+                    });
+                    self.poly.clear();
+                }
+                Picker::Friendly => {
+                    self.friendly_kind = FriendlyKind::ALL[i];
+                    self.tool = Tool::Place(MarkKind::Friendly);
+                    self.poly.clear();
+                }
+            }
+            self.picker = None;
+        } else if outside {
+            self.picker = None;
+        }
+    }
+
     fn hud(&self, painter: &egui::Painter, rect: Rect, settings: &Settings, keymap: &Keymap) {
         // top-left: tool and cursor grid ref
         let tool = match self.tool {
@@ -2800,7 +3094,7 @@ impl Live {
         };
         let stamp = if self.follow || self.view_t > self.now() { String::new() } else { format!("  ·  new marks at {}", fmt_clock(self.view_t)) };
         style::label(painter, rect.min + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, &format!("{tool}{stamp}"), 13.0, style::TEXT);
-        if let Some((x, y)) = self.hover_world {
+        if let (Some((x, y)), false) = (self.hover_world, settings.show_coord_tip) {
             style::label(painter, rect.min + Vec2::new(10.0, 26.0), Align2::LEFT_TOP, &style::grid_ref(x, y), 13.0, style::ACCENT);
         }
         // top-right: the layer in capitals, as SquadCalc titles its map, then the heat legend
@@ -2830,6 +3124,17 @@ impl Live {
         } else if !self.follow {
             style::label(painter, Pos2::new(rect.center().x, rect.top() + 10.0), Align2::CENTER_TOP, &format!("PAST  {}", fmt_clock(self.view_t)), 16.0, style::ACCENT);
         }
+    }
+}
+
+/// SquadCalc's three map styles, in the order the map style list shows them.
+const MAP_STYLES: [&str; 3] = ["Base", "Terrain", "Topographic"];
+
+fn map_style(settings: &Settings) -> usize {
+    match (settings.show_elevation, settings.elevation_topo) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
     }
 }
 

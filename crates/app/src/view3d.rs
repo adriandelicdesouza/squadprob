@@ -252,6 +252,9 @@ pub struct View3d {
     scenery_new: bool,
 }
 
+/// Keys that move the 3D camera (WASD, Q/E zoom). In 3D they are not mark hotkeys.
+pub const FLY_KEYS: [egui::Key; 6] = [egui::Key::W, egui::Key::A, egui::Key::S, egui::Key::D, egui::Key::Q, egui::Key::E];
+
 impl View3d {
     pub fn new(width: f32, height: f32, heights: Option<(&[f32], usize, usize)>) -> View3d {
         let ground = Ground::new(width, height, heights);
@@ -356,9 +359,10 @@ impl View3d {
     }
 
     /// Camera input over the 3D view: left drag pans, right or middle drag orbits, the wheel
-    /// zooms towards the pointer, and holding the right button with WASD (Q/E down/up) flies.
-    /// Returns true while the right button holds the fly keys, so the caller can skip hotkeys.
-    pub fn input(&mut self, ui: &egui::Ui, resp: &Response) -> bool {
+    /// zooms towards the pointer, and WASD always move the camera (Q/E zoom out/in, Shift faster).
+    /// `keys` is false while something else owns the keyboard (a text field, an open radial menu).
+    /// Returns true while a movement key is held.
+    pub fn input(&mut self, ui: &egui::Ui, resp: &Response, keys: bool) -> bool {
         let size = self.ground.w.max(self.ground.h);
         if resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
@@ -387,29 +391,33 @@ impl View3d {
                 self.cam.dist = nd;
             }
         }
-        let fly = resp.hovered() && ui.input(|i| i.pointer.secondary_down());
-        if fly {
+        // WASD move along the ground the way the camera faces, Q/E zoom; Ctrl/Alt chords are
+        // left to hotkeys (Ctrl+S, Ctrl+Z ...)
+        let mut fly = false;
+        if keys {
             let dt = ui.input(|i| i.stable_dt).min(0.1);
             let (s, c) = self.cam.yaw.sin_cos();
             let right = Vec3::new(c, 0.0, -s);
             let fwd = Vec3::new(-s, 0.0, -c);
-            let speed = self.cam.dist * 0.9 * dt;
-            let mut mv = Vec3::ZERO;
+            let (mut mv, mut dd, mut fast) = (Vec3::ZERO, 0.0f32, false);
             ui.input(|i| {
+                if i.modifiers.command || i.modifiers.alt {
+                    return;
+                }
                 if i.key_down(egui::Key::W) { mv += fwd; }
                 if i.key_down(egui::Key::S) { mv -= fwd; }
                 if i.key_down(egui::Key::D) { mv += right; }
                 if i.key_down(egui::Key::A) { mv -= right; }
-            });
-            let mut dd = 0.0;
-            ui.input(|i| {
                 if i.key_down(egui::Key::Q) { dd += 1.0; }
                 if i.key_down(egui::Key::E) { dd -= 1.0; }
+                fast = i.modifiers.shift;
             });
             if mv != Vec3::ZERO || dd != 0.0 {
+                let speed = self.cam.dist * 0.9 * dt * if fast { 3.0 } else { 1.0 };
                 self.cam.target += mv.normalize_or_zero() * speed;
                 self.cam.dist = (self.cam.dist * (1.0 + dd * dt)).clamp(25.0, size * 2.5);
                 ui.ctx().request_repaint();
+                fly = true;
             }
         }
         // keep the target on the map and on the ground (a framed shot keeps its raised target until moved)

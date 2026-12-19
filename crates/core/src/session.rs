@@ -164,8 +164,13 @@ pub struct Mark {
     pub fob: Option<MarkId>,
 }
 
-/// Default for how long a rally point stays usable if nobody burns it first (s). A setting in the app.
-pub const RALLY_LIFE_S: f32 = 900.0;
+/// Squad's match time limit (#108): every vanilla round is capped at two hours. Not a setting.
+/// (Destruction layers add `roundTimerIncrease` per phase; the app doesn't track phases yet.)
+pub const MATCH_LIMIT_S: f32 = 7200.0;
+
+// Rally points have no timed expiry in Squad (#108): one lasts until an enemy comes within 30 m
+// (burned) or its SL picks it up or places another, and respawns have been unlimited since V12.
+// So a rally mark stays open until it is marked Burned.
 
 fn one() -> u32 {
     1
@@ -431,6 +436,9 @@ pub struct VehicleLoss {
     pub tickets: f32,
     #[serde(default)]
     pub respawn_min: f32,
+    /// The outcome entry that logged this loss (#105), so changing or deleting it updates the loss.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<u64>,
 }
 
 /// Ticket cost used when the roster has no value for a vehicle.
@@ -446,6 +454,7 @@ impl VehicleLoss {
             t,
             tickets: v.tickets.unwrap_or(DEFAULT_LOSS_TICKETS),
             respawn_min: if v.single_use { 0.0 } else { v.respawn.max(0.0) },
+            outcome: None,
         }
     }
 }
@@ -454,6 +463,15 @@ impl EditState {
     /// Tickets a team has left: its starting count minus the cost of every vehicle it lost.
     pub fn tickets_left(&self, team: u8, start: f32) -> f32 {
         start - self.losses.iter().filter(|l| l.team == team).map(|l| l.tickets).sum::<f32>()
+    }
+    /// Keep the loss tied to outcome `id` in step with it (#105): the roster vehicle it names is
+    /// lost at time t (tickets off, timer started); no vehicle (or one off the roster) removes it.
+    pub fn sync_outcome_loss(&mut self, id: u64, loss: Option<VehicleLoss>) {
+        self.losses.retain(|l| l.outcome != Some(id));
+        if let Some(mut l) = loss {
+            l.outcome = Some(id);
+            self.losses.push(l);
+        }
     }
     /// Match second when a lost vehicle can spawn again.
     pub fn respawn_at(l: &VehicleLoss) -> f32 {
@@ -544,14 +562,6 @@ pub struct Session {
     /// Bumped on every change; the sync queue uses it to drop stale uploads.
     #[serde(default)]
     pub revision: u64,
-    /// Match time limit in minutes (#33). Squad's layers don't carry one, so the default is 120,
-    /// editable in the match.
-    #[serde(default = "default_time_limit_min")]
-    pub time_limit_min: f32,
-}
-
-pub fn default_time_limit_min() -> f32 {
-    120.0
 }
 
 impl Session {
@@ -571,7 +581,6 @@ impl Session {
             created: wall_ms,
             updated: wall_ms,
             revision: 0,
-            time_limit_min: default_time_limit_min(),
         }
     }
     pub fn enemy_team(&self) -> u8 {
@@ -645,8 +654,8 @@ mod tests {
     #[test]
     fn tickets_and_respawn_follow_losses() {
         let mut st = EditState::default();
-        st.losses.push(VehicleLoss { team: 1, vehicle: "M1A2".into(), t: 100.0, tickets: 5.0, respawn_min: 10.0 });
-        st.losses.push(VehicleLoss { team: 2, vehicle: "T-90A".into(), t: 200.0, tickets: 15.0, respawn_min: 20.0 });
+        st.losses.push(VehicleLoss { team: 1, vehicle: "M1A2".into(), t: 100.0, tickets: 5.0, respawn_min: 10.0, outcome: None });
+        st.losses.push(VehicleLoss { team: 2, vehicle: "T-90A".into(), t: 200.0, tickets: 15.0, respawn_min: 20.0, outcome: None });
         assert_eq!(st.tickets_left(1, 250.0), 245.0);
         assert_eq!(st.tickets_left(2, 250.0), 235.0);
         assert_eq!(EditState::respawn_at(&st.losses[0]), 700.0);
@@ -663,6 +672,22 @@ mod tests {
         let once: crate::data::Vehicle = serde_json::from_str(r#"{"type": "Drone", "rawType": "BP_D", "respawn": 5, "singleUse": true}"#).unwrap();
         let l = VehicleLoss::from_roster(1, &once, 0.0);
         assert_eq!((l.tickets, l.respawn_min), (DEFAULT_LOSS_TICKETS, 0.0));
+    }
+
+    #[test]
+    fn outcome_loss_follows_its_outcome() {
+        let mut st = EditState::default();
+        let l = |v: &str, tk: f32| VehicleLoss { team: 2, vehicle: v.into(), t: 60.0, tickets: tk, respawn_min: 10.0, outcome: None };
+        st.losses.push(l("BTR-82A", 5.0));
+        st.sync_outcome_loss(7, Some(l("T-90A", 15.0)));
+        assert_eq!(st.tickets_left(2, 100.0), 80.0);
+        // picking another vehicle on the same outcome replaces its loss, never adds a second
+        st.sync_outcome_loss(7, Some(l("T-72B3", 10.0)));
+        assert_eq!((st.losses.len(), st.tickets_left(2, 100.0)), (2, 85.0));
+        assert_eq!(st.losses[1].outcome, Some(7));
+        // clearing it leaves losses logged elsewhere alone
+        st.sync_outcome_loss(7, None);
+        assert_eq!((st.losses.len(), st.losses[0].vehicle.as_str()), (1, "BTR-82A"));
     }
 
     #[test]
