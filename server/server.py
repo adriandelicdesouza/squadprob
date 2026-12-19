@@ -21,6 +21,8 @@ Outside data, fetched by this server only, cached under <store>/feeds and rate l
   GET  /api/v2/feeds/servers/<ip:port | bm id>         live layer, next layer, teams, players, enemy headcount (A2S)
   GET  /api/v2/precomputed?layer=<raw>                 manifest of precomputed grids (squadprob-precompute)
   GET  /api/v2/history?layer=<raw>&enemy_team=<1|2>    where the enemy spawned and was seen in past matches
+  GET  /api/v2/history/impacts?layer=<raw>[&weapon=&kind=impact|weapon&res=]
+                                                       every recorded weapon impact / emplacement mark, all matches
   GET  /api/v2/assets/<vehicle|flag|unit|vehicle-icon>/<name>[?mod=vanilla]
                                                        game art cached from SquadCalc's site (never in git)
   GET  /api/v2/credits                                 where outside data comes from
@@ -159,6 +161,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.v2_feeds(p[1:], q)
         if p == ["precomputed"]:
             return self.v2_precomputed(layer)
+        if p == ["history", "impacts"]:
+            return self.v2_impacts(layer, q)
         if p == ["history"]:
             return self.v2_history(layer, (q.get("enemy_team") or [""])[0], (q.get("res") or ["64"])[0])
         if p == ["credits"]:
@@ -270,6 +274,60 @@ class Handler(BaseHTTPRequestHandler):
                                "matches": matches, "res": res, "coords": "u,v fractions of the minimap (u east, v south)",
                                "spawns": {"count": len(spawns), "grid": grid(spawns)},
                                "contacts": {"count": len(contacts), "grid": grid(contacts)}})
+
+    IMPACT_KINDS = {"impact", "weapon"}
+
+    def v2_impacts(self, layer, q):
+        """One record per weapon mark saved in any match on this layer (or on any layer of the same map
+        variant with all_variant=1): kind "impact" is where a round landed, "weapon" where a mortar,
+        rocket or other emplacement was seen. Positions are layer metres, like the marks themselves."""
+        rec = self.feeds.layers.match(layer) if layer else None
+        if not rec:
+            return self.send_json({"error": "need layer=<raw>"}, 400)
+        arg = lambda k: (q.get(k) or [""])[0]
+        want_weapon, want_kind = arg("weapon").strip().lower(), arg("kind").strip().lower()
+        if want_kind and want_kind not in self.IMPACT_KINDS:
+            return self.send_json({"error": "kind must be impact or weapon"}, 400)
+        same_variant = arg("all_variant") == "1"
+        try:
+            meta = json.loads((self.data / "variants" / rec["variant"] / "meta.json").read_text())
+            w, h = float(meta["width"]), float(meta["height"])
+        except (OSError, ValueError, KeyError):
+            w = h = 0.0
+        records, matches = [], set()
+        for m in self.v2_matches():
+            ml = m.get("layer")
+            if ml != rec["raw_name"]:
+                other = self.feeds.layers.match(ml) if same_variant and ml else None
+                if not other or other["variant"] != rec["variant"]:
+                    continue
+            for k in m.get("marks", []):
+                kind = k.get("kind")
+                if kind not in self.IMPACT_KINDS or (want_kind and kind != want_kind):
+                    continue
+                weapon = k.get("weapon") or k.get("kit") or k.get("vehicle") or None
+                if want_weapon and (weapon or "").lower() != want_weapon:
+                    continue
+                try:
+                    x, y = float(k["x"]), float(k["y"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                matches.add(m.get("id"))
+                records.append({"match": m.get("id"), "layer": ml, "variant": rec["variant"] if ml == rec["raw_name"]
+                                else self.feeds.layers.match(ml)["variant"], "kind": kind, "x": round(x, 1), "y": round(y, 1),
+                                "t": k.get("t"), "weapon": weapon, "count": int(k.get("count") or 1),
+                                "my_team": m.get("my_team")})
+        out = {"layer": rec["raw_name"], "variant": rec["variant"], "matches": len(matches), "count": len(records),
+               "coords": "x east, y south, metres from the minimap's top-left corner (same as marks)",
+               "records": records}
+        if arg("res") and w and h:
+            try:
+                res = max(16, min(128, int(arg("res"))))
+            except ValueError:
+                res = 64
+            pts = [(r["x"] / w, r["y"] / h, float(r["count"])) for r in records if 0 <= r["x"] <= w and 0 <= r["y"] <= h]
+            out["res"], out["grid"] = res, (density_grid(pts, res, 1.2) if pts else None)
+        return self.send_json(out)
 
     def v2_put(self, p, body):
         if len(p) == 2 and p[0] == "matches" and SAFE.match(p[1]):
