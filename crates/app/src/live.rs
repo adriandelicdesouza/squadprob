@@ -1121,17 +1121,27 @@ impl Live {
             if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
                 let d = (b.0 - a.0).hypot(b.1 - a.1);
                 ui.label(RichText::new(format!("Distance {d:.0} m")).strong());
-                egui::Grid::new("mortar-grid").num_columns(3).striped(true).show(ui, |ui| {
+                egui::Grid::new("mortar-grid").num_columns(4).striped(true).show(ui, |ui| {
                     ui.label(RichText::new("Charge").strong());
                     ui.label(RichText::new("Max range").strong());
                     ui.label(RichText::new("Elevation").strong());
+                    ui.label(RichText::new("Spread (deep × wide)").strong());
                     ui.end_row();
                     for (i, v) in settings.mortar_charges.iter().enumerate() {
                         ui.label(format!("{}", i + 1));
                         ui.label(format!("{:.0} m", squadprob_core::mortar::max_range(*v)));
                         match squadprob_core::mortar::elevation_mils(*v, d, self.mortar_dh) {
-                            Some(m) => ui.label(RichText::new(format!("{m:.0} mil")).color(style::ACCENT)),
-                            None => ui.label(RichText::new("out of range").color(style::TEXT_DIM)),
+                            Some(m) => {
+                                ui.label(RichText::new(format!("{m:.0} mil")).color(style::ACCENT));
+                                let rad = m / squadprob_core::mortar::MILS_PER_RAD;
+                                let deep = squadprob_core::mortar::spread_vertical(*v, rad);
+                                let wide = squadprob_core::mortar::spread_horizontal(*v, rad);
+                                ui.label(format!("{deep:.0} × {wide:.0} m"));
+                            }
+                            None => {
+                                ui.label(RichText::new("out of range").color(style::TEXT_DIM));
+                                ui.label("");
+                            }
                         };
                         ui.end_row();
                     }
