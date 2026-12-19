@@ -1240,13 +1240,20 @@ impl Live {
             }
         }
         if let Some(id) = del {
-            self.edit(|st, _| st.outcomes.retain(|o| o.id != id));
+            self.edit(|st, _| {
+                st.outcomes.retain(|o| o.id != id);
+                st.losses.retain(|l| l.outcome != Some(id));
+            });
         }
         if let Some((id, k)) = change {
-            if let Some(o) = self.session.state.outcomes.iter_mut().find(|o| o.id == id) {
-                o.kind = k;
-            }
-            self.after_change(None);
+            // a vehicle picked from the roster is also logged lost (#105): tickets and timer from setup
+            let loss = self.outcome_loss(&k, outs.iter().find(|o| o.id == id).map_or(t, |o| o.t));
+            self.edit(|st, _| {
+                if let Some(o) = st.outcomes.iter_mut().find(|o| o.id == id) {
+                    o.kind = k;
+                }
+                st.sync_outcome_loss(id, loss);
+            });
         }
     }
 
@@ -2063,56 +2070,47 @@ impl Live {
                 ui.label(RichText::new(txt).size(11.0).color(style::TEXT_DIM));
             }
         });
+        // whose vehicle, then pick it from that team's roster: ticket value and respawn timer come
+        // from the faction/unit picked in match setup (#105), nothing to type
         let key = ui.scope_id().with("loss-draft");
-        let mut draft: (u8, String, f32, f32) = ui.data_mut(|d| d.get_temp(key)).unwrap_or((self.session.enemy_team(), String::new(), DEFAULT_LOSS_TICKETS, 10.0));
+        let mut draft: (u8, String) = ui.data_mut(|d| d.get_temp(key)).unwrap_or((self.session.enemy_team(), String::new()));
         let (mine, enemy) = (self.session.my_team, self.session.enemy_team());
         ui.horizontal(|ui| {
-            let before = draft.0;
             ui.selectable_value(&mut draft.0, enemy, "Enemy");
             ui.selectable_value(&mut draft.0, mine, "Ours");
-            if draft.0 != before {
-                draft.1.clear();
-            }
         });
-        // pick from that team's roster (fills tickets and respawn); type a name only when it is missing
         let roster = self.team_roster(draft.0);
+        let mut log: Option<VehicleLoss> = None;
         if !roster.is_empty() {
-            let shown = if draft.1.is_empty() { "Pick the vehicle…".to_string() } else { draft.1.clone() };
-            egui::ComboBox::from_id_salt("loss-pick").width(ui.available_width().min(260.0)).selected_text(shown).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("loss-pick").width(ui.available_width().min(260.0)).selected_text("Log a lost vehicle…").show_ui(ui, |ui| {
                 for v in &roster {
                     let loss = VehicleLoss::from_roster(draft.0, v, now);
-                    let txt = format!("{} ({}) · −{:.0} · {:.0} min", v.name, v.veh_type, loss.tickets, loss.respawn_min);
-                    if ui.selectable_label(draft.1 == v.name, txt).clicked() {
-                        draft.1 = loss.vehicle;
-                        draft.2 = loss.tickets;
-                        draft.3 = loss.respawn_min;
+                    let respawn = if loss.respawn_min > 0.0 { format!("{:.0} min", loss.respawn_min) } else { "no respawn".into() };
+                    if ui.selectable_label(false, format!("{} ({}) · −{:.0} · {respawn}", v.name, v.veh_type, loss.tickets)).clicked() {
+                        log = Some(loss);
                     }
                 }
             });
+        } else {
+            // no unit picked for this team: its vehicles, tickets and timers are unknown
+            ui.label(RichText::new("No unit picked for this team in match setup, so its tickets and timers are unknown.").size(10.5).color(style::TEXT_DIM));
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut draft.1).hint_text("vehicle, e.g. T-90A").desired_width(150.0));
+                if ui.add_enabled(!draft.1.trim().is_empty(), egui::Button::new("Log lost")).on_hover_text(format!("Counts {DEFAULT_LOSS_TICKETS:.0} tickets, no respawn timer")).clicked() {
+                    log = Some(VehicleLoss { team: draft.0, vehicle: draft.1.trim().to_string(), t: now, tickets: DEFAULT_LOSS_TICKETS, respawn_min: 0.0, outcome: None });
+                    draft.1.clear();
+                }
+            });
         }
-        ui.add(egui::TextEdit::singleline(&mut draft.1).hint_text(if roster.is_empty() { "vehicle, e.g. T-90A" } else { "or type another" }).desired_width(f32::INFINITY));
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("tickets").size(11.0));
-            ui.add(egui::DragValue::new(&mut draft.2).range(0.0..=100.0).speed(0.5));
-            ui.label(RichText::new("respawn min").size(11.0));
-            ui.add(egui::DragValue::new(&mut draft.3).range(0.0..=120.0).speed(0.5));
-        });
-        if ui.add_enabled(!draft.1.trim().is_empty(), egui::Button::new("Log vehicle lost")).clicked() {
-            let loss = squadprob_core::session::VehicleLoss {
-                team: draft.0,
-                vehicle: draft.1.trim().to_string(),
-                t: now,
-                tickets: draft.2,
-                respawn_min: draft.3,
-            };
+        if let Some(loss) = log {
             self.edit(|st, _| st.losses.push(loss));
-            draft.1.clear();
         }
         ui.data_mut(|d| d.insert_temp(key, draft.clone()));
         // the timers: when each lost vehicle can spawn again
         let mut rows: Vec<(usize, squadprob_core::session::VehicleLoss)> = self.session.state.losses.iter().cloned().enumerate().collect();
         rows.sort_by(|a, b| a.1.t.total_cmp(&b.1.t));
-        for (_, loss) in rows.iter().rev().take(12) {
+        let mut del: Option<usize> = None;
+        for (i, loss) in rows.iter().rev().take(12) {
             let ready = squadprob_core::session::EditState::respawn_at(loss);
             let timer = if loss.respawn_min <= 0.0 {
                 "no respawn".to_string()
@@ -2121,7 +2119,19 @@ impl Live {
             } else {
                 format!("back in {:.0}s", ready - now)
             };
-            ui.label(RichText::new(format!("{} · {} · −{:.0} tickets · {}", if loss.team == self.session.my_team { "ours" } else { "enemy" }, loss.vehicle, loss.tickets, timer)).size(11.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} · {} · −{:.0} tickets · {}", if loss.team == self.session.my_team { "ours" } else { "enemy" }, loss.vehicle, loss.tickets, timer)).size(11.0));
+                if ui.small_button("x").on_hover_text("Remove this loss").clicked() {
+                    del = Some(*i);
+                }
+            });
+        }
+        if let Some(i) = del {
+            self.edit(|st, _| {
+                if i < st.losses.len() {
+                    st.losses.remove(i);
+                }
+            });
         }
     }
 
@@ -2467,6 +2477,27 @@ impl Live {
     }
 
     /// The team's vehicles for the loss picker, one per name.
+    /// The loss a "vehicle lost" outcome stands for (#105): its roster vehicle, lost at t.
+    fn outcome_loss(&self, kind: &OutcomeKind, t: f32) -> Option<VehicleLoss> {
+        let OutcomeKind::VehicleLost { side, vehicle: Some(raw), .. } = kind else { return None };
+        let (team, v) = match side {
+            Side::Mine => (self.session.my_team, self.my_vehicles.iter().find(|v| &v.raw_type == raw)),
+            Side::Enemy => (self.session.enemy_team(), self.enemy_vehicles.get(raw)),
+        };
+        v.map(|v| VehicleLoss::from_roster(team, v, t))
+    }
+
+    /// A vehicle mark's roster entry and team: enemy vehicles from the enemy unit, our vehicle
+    /// marks from ours.
+    fn mark_roster_vehicle(&self, m: &Mark) -> Option<(u8, Vehicle)> {
+        let raw = m.vehicle.as_ref()?;
+        match m.kind {
+            MarkKind::Vehicle => self.enemy_vehicles.get(raw).map(|v| (self.session.enemy_team(), v.clone())),
+            MarkKind::Friendly if m.friendly == Some(FriendlyKind::Vehicle) => self.my_vehicles.iter().find(|v| &v.raw_type == raw).map(|v| (self.session.my_team, v.clone())),
+            _ => None,
+        }
+    }
+
     fn team_roster(&self, team: u8) -> Vec<Vehicle> {
         if team == self.session.my_team {
             roster_list(self.my_vehicles.iter().cloned())
@@ -2605,6 +2636,9 @@ impl Live {
             MarkKind::Friendly => {
                 if m.end.is_none() {
                     items.push(Node::leaf("Left now", style::FRIEND, mk(MOp::SetEnd(true))));
+                    if self.mark_roster_vehicle(m).is_some() {
+                        items.push(Node::leaf("Lost", style::ENEMY, ROp::LoseMark(id)).titled("Destroyed: log our vehicle lost (tickets, respawn)"));
+                    }
                 } else {
                     items.push(Node::leaf("Back here", style::FRIEND, mk(MOp::SetEnd(false))));
                 }
@@ -2616,7 +2650,7 @@ impl Live {
                     // a rally is burned (its enemies' spawn is gone), not destroyed
                     let end_label = if m.kind == MarkKind::Rally { "Burned" } else { "Destroyed" };
                     items.push(Node::leaf(end_label, red, mk(MOp::SetEnd(true))));
-                    if m.kind == MarkKind::Vehicle && m.vehicle.as_ref().is_some_and(|r| self.enemy_vehicles.contains_key(r)) {
+                    if m.kind == MarkKind::Vehicle && self.mark_roster_vehicle(m).is_some() {
                         items.push(Node::leaf("Lost", red, ROp::LoseMark(id)).titled("Destroyed: log the vehicle lost (tickets, respawn)"));
                     }
                 } else {
@@ -2646,12 +2680,11 @@ impl Live {
             ROp::Loss(loss) => self.edit(|st, _| st.losses.push(loss)),
             ROp::LoseMark(id) => {
                 let t = self.stamp_t();
-                let enemy = self.session.enemy_team();
-                let Some(v) = self.session.mark(id).and_then(|m| m.vehicle.as_ref()).and_then(|r| self.enemy_vehicles.get(r)).cloned() else { return };
+                let Some((team, v)) = self.session.mark(id).and_then(|m| self.mark_roster_vehicle(m)) else { return };
                 self.edit(|st, _| {
                     if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
                         m.end = Some(t.max(m.t));
-                        st.losses.push(VehicleLoss::from_roster(enemy, &v, t.max(m.t)));
+                        st.losses.push(VehicleLoss::from_roster(team, &v, t.max(m.t)));
                     }
                 });
             }
