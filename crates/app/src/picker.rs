@@ -8,6 +8,7 @@ use crate::style;
 use egui::{Color32, Key, RichText, Sense, Vec2};
 use parking_lot::RwLock;
 use squadprob_core::data::{IndexEntry, IndexLayer, IndexVariant, Layer, Units};
+use squadprob_core::factions;
 use squadprob_core::session::Session;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,6 +47,8 @@ pub struct Picker {
     vehicle_hint: [String; 2],
     /// Faction tile picked for each team in the Teams step (faction code).
     faction_pick: [Option<String>; 2],
+    /// The layer the Teams step was set up for (raw name), so picks reset when the layer changes.
+    teams_for: Option<String>,
     /// Faction flag textures from the server (assets/flag/<code>), loaded off the UI thread.
     flag_tex: HashMap<String, egui::TextureHandle>,
     flag_fetch: std::sync::Arc<std::sync::Mutex<HashMap<String, Option<egui::ColorImage>>>>,
@@ -90,6 +93,7 @@ impl Picker {
             unit_filter: [String::new(), String::new()],
             vehicle_hint: [String::new(), String::new()],
             faction_pick: [None, None],
+            teams_for: None,
             flag_tex: HashMap::new(),
             flag_fetch: Default::default(),
             flag_asked: Default::default(),
@@ -256,8 +260,21 @@ impl Picker {
         None
     }
 
-    fn enter_teams(&mut self, l: &Layer) {
-        self.units = [l.default_unit(1).map(String::from), l.default_unit(2).map(String::from)];
+    /// Set up the Teams step for a layer. Factions are voted per team (#103), so a layer that offers
+    /// a choice starts with nothing picked; a legacy layer with one setup per team keeps it.
+    fn enter_teams(&mut self, cat: &Catalog, l: &Layer) {
+        self.faction_pick = [None, None];
+        self.units = [None, None];
+        for k in 0..2 {
+            let team = (k + 1) as u8;
+            let fs = factions::team_factions(l, &cat.units, team);
+            if fs.len() == 1 {
+                self.faction_pick[k] = Some(fs[0].clone());
+                let only: Vec<&String> = l.allowed_units(team).iter().filter(|id| cat.units.contains_key(id.as_str())).collect();
+                self.units[k] = if only.len() == 1 { Some(only[0].clone()) } else { l.default_unit(team).map(String::from) };
+            }
+        }
+        self.teams_for = Some(l.raw_name.clone());
         self.step = Step::Teams;
     }
 
@@ -267,33 +284,37 @@ impl Picker {
         let default = ld.default_unit(team).map(String::from);
         // only the units this layer allows for the team, plus the layer default
         let allowed = ld.allowed_units(team);
-        let mut factions: Vec<(String, String)> = Vec::new();
-        for id in allowed.iter().map(|s| s.as_str()).chain(default.as_deref()) {
-            if let Some(u) = cat.units.get(id) {
-                let code = u.faction.clone().unwrap_or_else(|| "?".into());
-                if !factions.iter().any(|(c, _)| *c == code) {
-                    factions.push((code, u.faction_name.clone().unwrap_or_default()));
-                }
-            }
-        }
-        factions.sort();
-        if self.faction_pick[k].is_none() {
-            self.faction_pick[k] = self.units[k]
-                .as_ref()
-                .and_then(|id| cat.units.get(id))
-                .and_then(|u| u.faction.clone())
-                .or_else(|| factions.first().map(|(c, _)| c.clone()));
-        }
+        let factions: Vec<(String, String)> = factions::team_factions(ld, &cat.units, team)
+            .into_iter()
+            .map(|code| {
+                let name = allowed
+                    .iter()
+                    .filter_map(|id| cat.units.get(id))
+                    .find(|u| u.faction.as_deref() == Some(code.as_str()))
+                    .and_then(|u| u.faction_name.clone())
+                    .unwrap_or_default();
+                (code, name)
+            })
+            .collect();
+        let other = self.faction_pick[1 - k].clone();
         egui::Frame::new().fill(style::PANEL_2).corner_radius(2.0).inner_margin(10.0).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("FACTION").size(10.5).color(style::TEXT_DIM));
+            ui.horizontal(|ui| {
+                let head = if factions.len() > 1 { format!("FACTION VOTE  ·  {} options", factions.len()) } else { "FACTION  ·  fixed by this layer".to_string() };
+                ui.label(RichText::new(head).size(10.5).color(style::TEXT_DIM));
+                if self.faction_pick[k].is_none() {
+                    ui.label(RichText::new("pick the faction that won the vote").size(10.5).color(style::ACCENT));
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 for (code, name) in &factions {
                     let on = self.faction_pick[k].as_deref() == Some(code.as_str());
+                    let clash = other.as_deref().and_then(|o| factions::clash_reason(code, o));
                     let flag = self.art_icon(ctx, remote, "flag", code);
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(70.0, 52.0), Sense::click());
+                    let sense = if clash.is_some() { Sense::hover() } else { Sense::click() };
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(70.0, 52.0), sense);
                     let p = ui.painter();
-                    p.rect_filled(r, 2.0, if on { style::ACCENT } else if resp.hovered() { Color32::from_rgb(52, 52, 54) } else { Color32::from_rgb(24, 24, 24) });
+                    p.rect_filled(r, 2.0, if on { style::ACCENT } else if resp.hovered() && clash.is_none() { Color32::from_rgb(52, 52, 54) } else { Color32::from_rgb(24, 24, 24) });
                     let fr = egui::Rect::from_center_size(r.center_top() + Vec2::new(0.0, 18.0), Vec2::new(42.0, 25.0));
                     match flag {
                         Some(id) => {
@@ -304,8 +325,19 @@ impl Picker {
                         }
                     }
                     p.text(r.center_bottom() - Vec2::new(0.0, 8.0), egui::Align2::CENTER_CENTER, code, egui::FontId::proportional(11.0), style::TEXT);
-                    if resp.on_hover_text(name.as_str()).clicked() {
+                    if clash.is_some() {
+                        // can't be voted against the other team's faction: dim it
+                        p.rect_filled(r, 2.0, Color32::from_black_alpha(170));
+                    }
+                    let tip = format!("{name}  ·  {}{}", factions::alliance(code).label(), clash.map(|c| format!("\n{c}")).unwrap_or_default());
+                    if resp.on_hover_text(tip).clicked() && !on {
                         self.faction_pick[k] = Some(code.clone());
+                        // keep the setup only if it belongs to the new faction; pick it outright when there's one
+                        let of_faction: Vec<&String> = allowed
+                            .iter()
+                            .filter(|id| cat.units.get(id.as_str()).and_then(|u| u.faction.as_deref()) == Some(code.as_str()))
+                            .collect();
+                        self.units[k] = if of_faction.len() == 1 { Some(of_faction[0].clone()) } else { None };
                     }
                 }
             });
@@ -325,7 +357,7 @@ impl Picker {
                     ids.push(d);
                 }
             }
-            egui::ScrollArea::vertical().id_salt(("setups", team)).max_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("setups", team)).min_scrolled_height(440.0).max_height(440.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 for id in ids {
                     let Some(u) = cat.units.get(id) else { continue };
@@ -573,12 +605,18 @@ impl Picker {
                                         painter.circle_filled(q, 2.5, col);
                                     }
                                 }
-                                let t1 = ld.team1.short.clone().or(ld.team1.faction.clone()).unwrap_or_default();
-                                let t2 = ld.team2.short.clone().or(ld.team2.faction.clone()).unwrap_or_default();
+                                // factions are voted per team (#103): only legacy one-setup layers have a fixed matchup
+                                let teams = if factions::is_vote(&ld, &cat.units) {
+                                    format!("Faction vote  ·  {} possible matchups", factions::matchups(&ld, &cat.units).len())
+                                } else {
+                                    let fs = [factions::team_factions(&ld, &cat.units, 1), factions::team_factions(&ld, &cat.units, 2)];
+                                    let t = |i: usize, ti: &squadprob_core::data::TeamInfo| fs[i].first().cloned().or(ti.short.clone()).or(ti.faction.clone()).unwrap_or_default();
+                                    format!("{} vs {}", t(0, &ld.team1), t(1, &ld.team2))
+                                };
                                 painter.text(
                                     rect.min + Vec2::new(92.0, 50.0),
                                     egui::Align2::LEFT_TOP,
-                                    format!("{t1} vs {t2}  ·  {} flags", ld.slots.iter().filter(|s| s.team.is_none()).count()),
+                                    format!("{teams}  ·  {} flags", ld.slots.iter().filter(|s| s.team.is_none()).count()),
                                     egui::FontId::proportional(12.0),
                                     style::TEXT_DIM,
                                 );
@@ -595,9 +633,10 @@ impl Picker {
                     let raw = l.raw_name.clone();
                     self.layer_pick = Some((v, l));
                     if let Some(ld) = self.layer(&ctx, remote, &raw) {
-                        self.enter_teams(&ld);
+                        self.enter_teams(cat, &ld);
                     } else {
-                        self.units = [None, None];
+                        // set up once the layer has loaded
+                        self.teams_for = None;
                         self.step = Step::Teams;
                     }
                 }
@@ -622,17 +661,10 @@ impl Picker {
                     ui.spinner();
                     return None;
                 };
-                if self.units[0].is_none() || self.units[1].is_none() {
-                    let d = [ld.default_unit(1).map(String::from), ld.default_unit(2).map(String::from)];
-                    for k in 0..2 {
-                        if self.units[k].is_none() {
-                            self.units[k] = d[k].clone();
-                        }
-                    }
+                if self.teams_for.as_deref() != Some(ld.raw_name.as_str()) {
+                    self.enter_teams(cat, &ld);
                 }
-                if self.units == [None, None] {
-                    self.units = [ld.default_unit(1).map(String::from), ld.default_unit(2).map(String::from)];
-                }
+                let missing: Vec<u8> = (0..2).filter(|&k| self.units[k].is_none()).map(|k| k as u8 + 1).collect();
                 // The matchup screen, laid out like SquadCalc's factions view (github.com/sh4rkman/SquadCalc):
                 // a TEAM 1 VS TEAM 2 header with flags and a pill under each side, then each team's
                 // vehicle roster as mirrored rows (stats outside, name, count and icon towards the middle).
@@ -684,7 +716,7 @@ impl Picker {
                             if ui.add(pill).clicked() {
                                 self.my_team = team;
                             }
-                            let name = unit.as_ref().map(|u| u.name.clone().unwrap_or_else(|| u.id.clone())).or_else(|| ld.team(team).faction.clone()).unwrap_or_default();
+                            let name = unit.as_ref().map(|u| u.name.clone().unwrap_or_else(|| u.id.clone())).unwrap_or_else(|| if code.is_some() { "pick a setup".into() } else { "faction vote".into() });
                             let tickets = ld.team(team).tickets.map(|t| format!("  ·  {t:.0} tickets")).unwrap_or_default();
                             ui.label(RichText::new(format!("{name}{tickets}")).size(11.0).color(style::TEXT_DIM));
                         });
@@ -697,7 +729,12 @@ impl Picker {
                             ui.add_space(30.0);
                             ui.label(RichText::new("VS").font(style::logo_font(46.0)).color(style::TEXT));
                             let b = egui::Button::new(RichText::new("START").font(style::logo_font(16.0)).color(style::TEXT)).fill(style::ACCENT).corner_radius(2.0).min_size(Vec2::new(96.0, 26.0));
-                            if ui.add(b).on_hover_text("Start the match (Enter)").clicked() {
+                            let tip = if missing.is_empty() {
+                                "Start the match (Enter)".to_string()
+                            } else {
+                                format!("Pick the voted faction and setup for team {} first", missing.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" and "))
+                            };
+                            if ui.add_enabled(missing.is_empty(), b).on_hover_text(tip.clone()).on_disabled_hover_text(tip).clicked() {
                                 start_clicked = true;
                             }
                         },
@@ -729,7 +766,7 @@ impl Picker {
                         });
                     });
                 }));
-                if start_clicked || enter {
+                if start_clicked || (enter && missing.is_empty()) {
                     out = Some(PickerOutcome::Start(Recent {
                         layer: l.raw_name.clone(),
                         layer_name: l.name.clone(),
