@@ -38,5 +38,24 @@ class Shapes(unittest.TestCase):
         self.assertEqual(p["shapes"][0]["kind"], "box")
 
 
+class Zones(unittest.TestCase):
+    def test_protection_box(self):
+        L = {"mapAssets": {"protectionZones": [{"displayName": "Team1 Protection Zone", "deployableLockDistance": 15000, "teamid": "1",
+             "objects": [{"objectName": "Box", "isSphere": False, "sphereRadius": 35580.89, "location_x": -134448.05, "location_y": -151368.39,
+                          "isBox": True, "boxExtent": {"extent_x": 25000, "extent_y": 25000, "extent_z": 4000, "rotation_x": 0, "rotation_y": 0,
+                                                       "rotation_z": 9.999999046325684}, "isCapsule": False}]}]}}
+        z = build_data.protection_zones(L, -1990.0, -1999.0)[0]
+        self.assertEqual((z["team"], z["r"], z["lockDistance"]), (1, 355.8, 150.0))
+        self.assertEqual(z["shapes"], [{"kind": "box", "x": 645.5, "y": 485.3, "hx": 250.0, "hy": 250.0, "rot": 10.0}])
+
+    def test_no_deploy(self):
+        L = {"capturePoints": {"destructionObject": {"noDeployZones": [{"name": "BP_NoDeployZone_X_29", "objects": [
+            {"location_x": -97040, "location_y": -57810, "sphereRadius": "68516.59", "boxExtent": {"location_x": 26584, "location_y": 62824, "location_z": 6400}},
+            {"location_x": -92600, "location_y": -56420, "sphereRadius": "69.28", "boxExtent": {"location_x": 40, "location_y": 40, "location_z": 40}}]}]}}}
+        z = build_data.no_deploy_zones(L, -1000.0, -1000.0)
+        self.assertEqual(z, [{"name": "BP_NoDeployZone_X_29", "shapes": [{"kind": "box", "x": 29.6, "y": 421.9, "hx": 265.8, "hy": 628.2, "rot": 0.0}]}])
+        self.assertEqual(build_data.no_deploy_zones({}, 0, 0), [])
+
+
 if __name__ == "__main__":
     unittest.main()
