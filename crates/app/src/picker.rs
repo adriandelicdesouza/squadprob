@@ -390,6 +390,21 @@ impl Picker {
                                 // every unit in the catalogue, the layer's own default marked and listed first
                                 let default = ld.default_unit(team).map(String::from);
                                 let mut items: Vec<(String, String)> = cat.units.iter().map(|(id, u)| (id.clone(), u.label())).collect();
+                                // units that share a label get their id and vehicle list appended, so they can be told apart
+                                let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+                                for (_, l) in &items {
+                                    *counts.entry(l.clone()).or_default() += 1;
+                                }
+                                for (id, l) in items.iter_mut() {
+                                    if counts.get(l.as_str()).copied().unwrap_or(0) > 1 {
+                                        let u = &cat.units[id.as_str()];
+                                        let mut veh: Vec<String> = u.vehicles.iter().map(|v| v.name.clone()).collect();
+                                        veh.sort();
+                                        veh.dedup();
+                                        let tail = if veh.is_empty() { id.clone() } else { format!("{id} · {}", veh.join(", ")) };
+                                        *l = format!("{l}  [{tail}]");
+                                    }
+                                }
                                 items.sort_by(|a, b| a.1.cmp(&b.1));
                                 if let Some(d) = &default {
                                     if let Some(pos) = items.iter().position(|(id, _)| id == d) {

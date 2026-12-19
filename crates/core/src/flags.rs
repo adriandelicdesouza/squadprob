@@ -197,6 +197,8 @@ pub struct Snap {
     pub implied: BTreeMap<usize, FlagState>,
     /// The first flag on the lane from our main that nothing has decided yet.
     pub next: Option<usize>,
+    /// The lane's flags in pick order, from our main outward (slot indices).
+    pub order: Vec<usize>,
 }
 
 pub fn snap(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> Snap {
@@ -213,6 +215,7 @@ pub fn snap(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> 
     // lane_seqs runs from the enemy main; our order runs from ours
     let ours_first: Vec<usize> = enemy_first.iter().rev().copied().filter(|&i| layer.slots[i].team.is_none()).collect();
     out.lane = Some(lane);
+    out.order = ours_first.clone();
     let decided = |i: usize| flags_of(layer, flags, i).is_some();
     for (p, &si) in ours_first.iter().enumerate() {
         match slot_view(&layer.slots[si], flags).state {
