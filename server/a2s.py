@@ -1,10 +1,10 @@
 """Steam server queries for Squad servers (stdlib only): the public A2S protocol that every Steam game
-server answers on its query port, and server discovery through the Steam master server list.
+server answers on its query port, and server search through the Steam Web API server list (needs a free key; the old keyless
+master server hl2master.steampowered.com is gone).
 
 This queries the public game server, never the game client.
 
   https://developer.valvesoftware.com/wiki/Server_queries
-  https://developer.valvesoftware.com/wiki/Master_Server_Query_Protocol
 """
 from __future__ import annotations
 
@@ -228,36 +228,4 @@ def steam_web_list(name: str, key: str, limit: int = 15, timeout: float = 10.0) 
         out.append({"id": s.get("addr"), "name": s.get("name", ""), "players": s.get("players", 0),
                     "max_players": s.get("max_players"), "layer": s.get("map"), "game_port": s.get("gameport")})
     out.sort(key=lambda s: -(s["players"] or 0))
-    return out[:limit]
-
-
-MASTER = ("hl2master.steampowered.com", 27011)
-
-
-def master_list(name: str, limit: int = 15, timeout: float = 4.0) -> list[tuple[str, int]]:
-    """Legacy Steam master server (UDP). Returns query addresses; info is fetched separately."""
-    flt = f"\\appid\\{SQUAD_APPID}" + (f"\\name_match\\*{name}*" if name else "")
-    seed = "0.0.0.0:0"
-    out = []
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.settimeout(timeout)
-        while len(out) < limit:
-            s.sendto(b"\x31\xff" + seed.encode() + b"\x00" + flt.encode() + b"\x00", MASTER)
-            try:
-                pkt, _ = s.recvfrom(65535)
-            except socket.timeout:
-                break
-            if pkt[:6] != b"\xff\xff\xff\xff\x66\x0a":
-                break
-            body, last = pkt[6:], None
-            for i in range(0, len(body) - 5, 6):
-                ip = socket.inet_ntoa(body[i:i + 4])
-                port = struct.unpack(">H", body[i + 4:i + 6])[0]
-                last = (ip, port)
-                if ip == "0.0.0.0":
-                    return out[:limit]
-                out.append(last)
-            if not last:
-                break
-            seed = f"{last[0]}:{last[1]}"
     return out[:limit]
