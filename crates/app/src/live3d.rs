@@ -25,7 +25,9 @@ impl Live {
         };
         v3.exag = self.exag3d;
         self.update_heat(&ctx, settings);
-        self.fly_held = v3.input(ui, &resp);
+        // WASD always fly the camera here, unless a text field or an open radial menu has the keys
+        let keys = !ctx.egui_wants_keyboard_input() && self.radial.is_none();
+        let flying = v3.input(ui, &resp, keys);
         self.hover_world = v3.hover;
 
         let overlay = if settings.show_elevation {
@@ -47,12 +49,30 @@ impl Live {
         self.draw3d_marks(&v3, &painter);
         self.draw3d_mortar(&v3, &painter);
 
-        // clicks: aim the mortar, place a pending outcome, or select a mark
-        if resp.clicked_by(PointerButton::Primary) {
+        // double click flies to the point (and drops the ring its first click opened)
+        let double = resp.double_clicked_by(PointerButton::Primary);
+        if double {
+            self.radial = None;
+            if let Some(w) = resp.interact_pointer_pos().and_then(|p| v3.pick(p)) {
+                let d = v3.cam.dist * 0.6;
+                v3.look_at(w.0, w.1, d);
+            }
+        }
+        // the radial rings turn with the camera so their compass points match the ground
+        let turn = v3.cam.yaw.to_degrees();
+        // left click: aim the mortar, place a pending outcome or an armed mark, or (as in 2D) open
+        // the ring for a flag or the ground, or select a mark
+        if resp.clicked_by(PointerButton::Primary) && !double {
             let pp = resp.interact_pointer_pos();
             let hit = pp.and_then(|p| v3.pick(p));
             let mods = ui.input(|i| i.modifiers);
-            if let Some(w) = hit {
+            if let (Some(mut menu), Some(p)) = (self.radial.take(), pp) {
+                match menu.click(p) {
+                    ROut::Stay => self.radial = Some(menu),
+                    ROut::Close => {}
+                    ROut::Act(op) => self.apply_rop(op),
+                }
+            } else if let (Some(w), Some(p)) = (hit, pp) {
                 if let Some(is_from) = self.mortar_pick.take() {
                     if is_from { self.mortar_from = Some(w) } else { self.mortar_to = Some(w) }
                 } else if let Some(kind) = self.pending_outcome.take() {
@@ -64,19 +84,42 @@ impl Live {
                     let r = (kind == MarkKind::Cleared).then_some(75.0);
                     self.place(kind, w.0, w.1, None, r);
                 } else if self.mortar_open && !mods.alt {
-                    // with the mortar window open a click aims (Alt+click still selects a mark)
+                    // with the mortar window open a click aims (Alt+click still opens the ring)
                     if mods.ctrl || mods.shift { self.mortar_from = Some(w) } else { self.mortar_to = Some(w) }
-                } else if let Some(id) = pp.and_then(|p| self.mark_hit3d(&v3, p)) {
+                } else if mods.alt {
+                    // Alt+click goes straight through marks and flags to the ground
+                    self.selected = None;
+                    self.radial = Some(Menu::new(p, self.empty_menu(w)).turned(turn));
+                } else if let Some(id) = self.mark_hit3d(&v3, p) {
                     self.selected = Some(id);
+                } else if let Some((si, pi)) = self.flag_hit3d(&v3, p) {
+                    self.radial = Some(Menu::new(p, self.flag_menu(si, pi)).turned(turn));
                 } else {
                     self.selected = None;
+                    self.radial = Some(Menu::new(p, self.empty_menu(w)).turned(turn));
                 }
+            } else {
+                // off the terrain (the sky): nothing to place on
+                self.selected = None;
             }
         }
-        if resp.double_clicked_by(PointerButton::Primary) {
-            if let Some(w) = resp.interact_pointer_pos().and_then(|p| v3.pick(p)) {
-                let d = v3.cam.dist * 0.6;
-                v3.look_at(w.0, w.1, d);
+        // right click (without orbiting): a mark's ring, a flag's, or the ground's, as in 2D
+        if resp.secondary_clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let through = ui.input(|i| i.modifiers.alt);
+                let mark = if through { None } else { self.mark_hit3d(&v3, p) };
+                let flag = if through || mark.is_some() { None } else { self.flag_hit3d(&v3, p) };
+                let ring = if self.radial.take().is_some() {
+                    None
+                } else if let Some(id) = mark {
+                    self.selected = Some(id);
+                    self.mark_menu(id)
+                } else if let Some((si, pi)) = flag {
+                    Some(self.flag_menu(si, pi))
+                } else {
+                    v3.pick(p).map(|w| self.empty_menu(w))
+                };
+                self.radial = ring.map(|r| Menu::new(p, r).turned(turn));
             }
         }
         self.hud3d(&v3, &painter, rect);
@@ -94,7 +137,17 @@ impl Live {
                 v3.frame_shot(a, b, apex);
             }
         }
-        if self.fly_held {
+        if let Some(mut menu) = self.radial.take() {
+            match ctx.input(|i| menu.keys(i)) {
+                ROut::Stay => {
+                    menu.draw(&painter, ctx.pointer_hover_pos());
+                    self.radial = Some(menu);
+                }
+                ROut::Close => {}
+                ROut::Act(op) => self.apply_rop(op),
+            }
+        }
+        if flying {
             ctx.request_repaint();
         }
         self.view3d = Some(v3);
@@ -240,6 +293,36 @@ impl Live {
         best.map(|b| b.1)
     }
 
+    /// The flag under the pointer: its pole and name label, for flags still in play.
+    fn flag_hit3d(&self, v3: &View3d, p: Pos2) -> Option<(usize, usize)> {
+        let layer = &self.data.layer;
+        let flags = self.session.state.flags_at(self.view_t);
+        let sit = squadprob_core::flags::situation(layer, &flags, self.session.my_team, 1.0, 0.4);
+        let mut best: Option<(f32, (usize, usize))> = None;
+        for (si, slot) in layer.slots.iter().enumerate() {
+            if slot.team.is_some() || !sit.candidates.get(si).copied().unwrap_or(true) {
+                continue;
+            }
+            for (pi, pt) in slot.points.iter().enumerate() {
+                if point_ruled_out(slot, pi, &flags) {
+                    continue;
+                }
+                let foot = v3.on_ground(pt.x, pt.y, 0.0);
+                let (Some(a), Some(b)) = (v3.project(foot), v3.project(foot + glam::Vec3::new(0.0, 40.0, 0.0))) else { continue };
+                // distance to the pole, or to the name above it
+                let ab = b - a;
+                let t = ((p - a).dot(ab) / ab.length_sq().max(1.0)).clamp(0.0, 1.0);
+                let pole = p.distance(a + ab * t);
+                let label = p.distance(b + Vec2::new(0.0, -9.0)) - pt.name.chars().count() as f32 * 3.5;
+                let d = pole.min(label.max(0.0));
+                if d < 10.0 && best.is_none_or(|q| d < q.0) {
+                    best = Some((d, (si, pi)));
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
     fn draw3d_marks(&self, v3: &View3d, painter: &egui::Painter) {
         let t = self.view_t;
         for m in self.visible_marks3d() {
@@ -362,8 +445,8 @@ impl Live {
         let mode = match self.tool {
             Tool::Place(MarkKind::Friendly) => format!("3D  ·  click to place: Friendly {}", self.friendly_kind.label()),
             Tool::Place(k) => format!("3D  ·  click to place: {}", k.label()),
-            Tool::Select if self.mortar_open => "3D  ·  click: mortar target  ·  Ctrl+click: firing point  ·  Alt+click: select a mark".to_string(),
-            Tool::Select => "3D  ·  click a mark to select it".to_string(),
+            Tool::Select if self.mortar_open => "3D  ·  click: mortar target  ·  Ctrl+click: firing point  ·  Alt+click: place menu".to_string(),
+            Tool::Select => "3D  ·  click the ground to place  ·  click a mark to select it".to_string(),
         };
         style::label(painter, Pos2::new(rect.left() + 10.0, y), Align2::LEFT_TOP, &mode, 13.0, style::TEXT);
         y += 18.0;
@@ -373,10 +456,10 @@ impl Live {
         }
         // controls, bottom left (SquadCalc's 3D mode lists its keys the same way)
         let help = [
+            "WASD  move  ·  Shift faster  ·  Q/E zoom",
             "Drag  pan",
             "Right drag  orbit",
             "Wheel  zoom",
-            "Hold right + WASD  move, Q/E zoom",
             "Double click  fly to",
         ];
         for (i, h) in help.iter().rev().enumerate() {

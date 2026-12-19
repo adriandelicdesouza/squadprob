@@ -244,7 +244,8 @@ pub struct Live {
     /// Vertical exaggeration of the 3D terrain.
     exag3d: f32,
     /// The right button holds the 3D fly keys (WASD), so hotkeys are paused.
-    fly_held: bool,
+    /// Which view the open radial menu belongs to.
+    radial_3d: bool,
     /// Size of the heat image in `rgba` and a counter that moves when it changes.
     heat_dims: (usize, usize),
     heat_rev: u64,
@@ -322,7 +323,7 @@ impl Live {
             show_3d: false,
             view3d: None,
             exag3d: 1.0,
-            fly_held: false,
+            radial_3d: false,
             heat_dims: (0, 0),
             heat_rev: 0,
             mortar_weapon_name: String::new(),
@@ -637,8 +638,17 @@ impl Live {
         let ctx = ui.ctx().clone();
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.25);
         self.last_frame = std::time::Instant::now();
-        // while the right button flies the 3D camera, WASD are movement keys, not mark hotkeys
-        let mut ev = if self.show_3d && self.fly_held { LiveEvent::None } else { self.handle_actions(&keymap.pressed(&ctx), settings) };
+        // in 3D, plain W/A/S/D/Q/E always move the camera, so hotkeys bound to them wait for 2D
+        let mut acts = keymap.pressed(&ctx);
+        if self.show_3d {
+            acts.retain(|a| !keymap.binds.get(a).is_some_and(|c| !c.ctrl && !c.alt && c.key().is_some_and(|k| crate::view3d::FLY_KEYS.contains(&k))));
+        }
+        if self.show_3d != self.radial_3d {
+            // a ring opened in one view has no place in the other
+            self.radial = None;
+            self.radial_3d = self.show_3d;
+        }
+        let mut ev = self.handle_actions(&acts, settings);
         self.count_keys(&ctx);
 
         let now = self.now();
@@ -1627,9 +1637,6 @@ impl Live {
                 ui.selectable_value(&mut self.show_3d, true, RichText::new(" 3D ").strong());
             });
         });
-        if !self.show_3d {
-            self.fly_held = false;
-        }
     }
 
     fn mils(&self, v: f32, d: f32, dh: f32) -> Option<f32> {
