@@ -617,3 +617,78 @@ mod tests {
         assert!((lo[0] - 499.0).abs() < 1e-3 && (hi[0] - 501.0).abs() < 1e-3 && (hi[1] - lo[1] - 3.0).abs() < 1e-3);
     }
 }
+
+// ---------------------------------------------------------------- sight blockers (#120)
+
+/// Raise the exposure tool's obstacle surface with the buildings and trees: every building
+/// triangle where it stands, every placed structure over its footprint, every tree over the
+/// ellipse of its crown, each to its top. Heights match `Surface` (m above the heightmap's lowest
+/// point, as `Built` is).
+pub fn raise_obstacles(b: &Built, s: &mut squadprob_core::viewshed::Surface) {
+    for t in b.solid_idx.chunks_exact(3) {
+        let p = |k: u32| b.solid.get(k as usize).map(|v| v.pos);
+        if let (Some(a), Some(c), Some(d)) = (p(t[0]), p(t[1]), p(t[2])) {
+            s.raise_triangle(a, c, d);
+        }
+    }
+    for g in &b.groups {
+        if g.verts.is_empty() {
+            continue;
+        }
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for v in &g.verts {
+            for d in 0..3 {
+                lo[d] = lo[d].min(v.pos[d]);
+                hi[d] = hi[d].max(v.pos[d]);
+            }
+        }
+        for i in &g.inst {
+            let m = &i.rows;
+            let at = |p: [f32; 3]| {
+                let f = |r: &[f32; 4]| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3];
+                [f(&m[0]), f(&m[1]), f(&m[2])]
+            };
+            let mut top = f32::MIN;
+            for k in 0..8 {
+                let c = [if k & 1 == 0 { lo[0] } else { hi[0] }, if k & 2 == 0 { lo[1] } else { hi[1] }, if k & 4 == 0 { lo[2] } else { hi[2] }];
+                top = top.max(at(c)[1]);
+            }
+            let foot = |x: f32, z: f32| {
+                let w = at([x, lo[1], z]);
+                (w[0], w[2])
+            };
+            let corners = [foot(lo[0], lo[2]), foot(hi[0], lo[2]), foot(hi[0], hi[2]), foot(lo[0], hi[2])];
+            s.raise_footprint(corners, top, !g.building);
+        }
+    }
+}
+
+#[cfg(test)]
+mod obstacle_tests {
+    use super::*;
+    use squadprob_core::viewshed::Surface;
+
+    #[test]
+    fn buildings_and_trees_raise_the_surface() {
+        let sv = |x: f32, y: f32, z: f32| SVertex { pos: [x, y, z], anchor: 0.0, color: [0; 4] };
+        // a flat roof triangle 8 m up around (100, 100)
+        let solid = vec![sv(95.0, 8.0, 95.0), sv(105.0, 8.0, 95.0), sv(100.0, 8.0, 105.0)];
+        // a 2 m wide, 12 m tall tree shape, placed at (200, 50) scaled x3 across
+        let iv = |x: f32, y: f32, z: f32| IVertex { pos: [x, y, z], color: [1.0; 3] };
+        let tree = Group {
+            name: "tree",
+            verts: vec![iv(-1.0, 0.0, -1.0), iv(1.0, 12.0, 1.0)],
+            inst: vec![Inst { rows: [[3.0, 0.0, 0.0, 200.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 3.0, 50.0]], anchor: 0.0, tint: [1.0; 3] }],
+            building: false,
+        };
+        let b = Built { solid, solid_idx: vec![0, 1, 2], groups: vec![tree], buildings: 1, trees: 1, ground: None, texture: None, note: None };
+        let mut s = Surface::new(400.0, 400.0, None, 2.0);
+        raise_obstacles(&b, &mut s);
+        assert_eq!(s.top_at(100.0, 98.0), 8.0);
+        assert_eq!(s.top_at(150.0, 150.0), 0.0);
+        assert_eq!(s.top_at(200.0, 50.0), 12.0);
+        assert_eq!(s.top_at(202.0, 50.0), 12.0, "crown is 6 m across");
+        assert_eq!(s.top_at(210.0, 50.0), 0.0);
+        assert_eq!(s.ground_at(200.0, 50.0), 0.0);
+    }
+}

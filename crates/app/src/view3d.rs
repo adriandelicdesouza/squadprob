@@ -37,6 +37,8 @@ struct Uniforms {
     fog: [f32; 4],
     map: [f32; 4],
     flags: [f32; 4],
+    /// Exposure image extent (#120): x0, y0, x1, y1 in map metres; x1 <= x0 for none.
+    expo: [f32; 4],
 }
 
 /// Heights resampled for the mesh and for ground queries, in metres above the lowest point.
@@ -186,6 +188,7 @@ struct Gpu {
     base: wgpu::Texture,
     overlay: wgpu::Texture,
     heat: wgpu::Texture,
+    expo: wgpu::Texture,
     bind: wgpu::BindGroup,
     target: Option<Target>,
     rs: RenderState,
@@ -221,12 +224,17 @@ struct Target {
 /// extent in metres.
 pub type HeatImage<'a> = (&'a [u8], usize, usize, u64, (f32, f32));
 
+/// Exposure shading (#120) as unmultiplied RGBA, its size, a key that changes with the content, and
+/// its extent on the map (x0, y0, x1, y1 metres).
+pub type ExposureImage<'a> = (&'a [u8], usize, usize, u64, [f32; 4]);
+
 /// What the 3D view draws this frame.
 pub struct Scene<'a> {
     pub minimap: Option<&'a egui::ColorImage>,
     /// Terrain or Topo overlay (premultiplied), its key (changes when the style changes) and opacity.
     pub overlay: Option<(&'a egui::ColorImage, u8, f32)>,
     pub heat: Option<HeatImage<'a>>,
+    pub exposure: Option<ExposureImage<'a>>,
     /// Draw the 300 m grid and 100 m keypads on the ground.
     pub grid: bool,
     /// Draw the buildings and the trees (#102), when the scenery is loaded.
@@ -241,6 +249,7 @@ pub struct View3d {
     gpu: Option<Gpu>,
     overlay_key: Option<u8>,
     heat_key: Option<u64>,
+    expo_key: Option<u64>,
     view_proj: Mat4,
     rect: Rect,
     /// Ground point under the pointer (map x, y), if any.
@@ -271,6 +280,7 @@ impl View3d {
             gpu: None,
             overlay_key: None,
             heat_key: None,
+            expo_key: None,
             view_proj: Mat4::IDENTITY,
             rect: Rect::NOTHING,
             hover: None,
@@ -298,6 +308,7 @@ impl View3d {
             self.gpu = None;
             self.overlay_key = None;
             self.heat_key = None;
+            self.expo_key = None;
         }
         self.scenery = Some(b);
         self.scenery_new = true;
@@ -496,6 +507,19 @@ impl View3d {
             }
             self.heat_key = hkey;
         }
+        let ekey = scene.exposure.map(|e| e.3);
+        if ekey != self.expo_key {
+            if let Some((px, w, h, _, _)) = scene.exposure {
+                if px.len() >= w * h * 4 && w > 0 && h > 0 {
+                    if gpu.expo.width() != w as u32 || gpu.expo.height() != h as u32 {
+                        gpu.expo = make_tex(rs, "exposure", w as u32, h as u32, 1, wgpu::TextureFormat::Rgba8UnormSrgb);
+                        gpu.rebind(rs);
+                    }
+                    write_level(rs, &gpu.expo, 0, w as u32, h as u32, &px[..w * h * 4]);
+                }
+            }
+            self.expo_key = ekey;
+        }
         let heat_ext = scene.heat.map(|h| h.4).unwrap_or((1.0, 1.0));
         let u = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
@@ -504,6 +528,7 @@ impl View3d {
             fog: [0.55, 0.62, 0.70, self.brightness],
             map: [self.ground.w, self.ground.h, heat_ext.0, heat_ext.1],
             flags: [(scene.minimap.is_some() || self.ground_tex.is_some()) as u32 as f32, scene.overlay.is_some() as u32 as f32, scene.heat.is_some() as u32 as f32, scene.grid as u32 as f32],
+            expo: scene.exposure.map(|e| e.4).unwrap_or([0.0; 4]),
         };
         rs.queue.write_buffer(&gpu.ubuf, 0, bytemuck::bytes_of(&u));
         if self.scenery_new {
@@ -597,6 +622,7 @@ impl Gpu {
                 tex_entry(2),
                 tex_entry(3),
                 tex_entry(4),
+                tex_entry(5),
             ],
         });
         let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
@@ -726,12 +752,13 @@ impl Gpu {
         };
         let overlay = blank(rs);
         let heat = blank(rs);
-        let bind = make_bind(rs, &layout, &sampler, &ubuf, &base, &overlay, &heat);
-        Gpu { pipeline, sky, layout, sampler, ubuf, vbuf, ibuf, n_idx: idx.len() as u32, base, overlay, heat, bind, target: None, rs: rs.clone(), solid_pipe, inst_pipe, scenery: None }
+        let expo = blank(rs);
+        let bind = make_bind(rs, &layout, &sampler, &ubuf, &base, &overlay, &heat, &expo);
+        Gpu { pipeline, sky, layout, sampler, ubuf, vbuf, ibuf, n_idx: idx.len() as u32, base, overlay, heat, expo, bind, target: None, rs: rs.clone(), solid_pipe, inst_pipe, scenery: None }
     }
 
     fn rebind(&mut self, rs: &RenderState) {
-        self.bind = make_bind(rs, &self.layout, &self.sampler, &self.ubuf, &self.base, &self.overlay, &self.heat);
+        self.bind = make_bind(rs, &self.layout, &self.sampler, &self.ubuf, &self.base, &self.overlay, &self.heat, &self.expo);
     }
 
     fn ensure_target(&mut self, rs: &RenderState, size: [u32; 2]) {
@@ -793,8 +820,9 @@ impl SceneryGpu {
     }
 }
 
-fn make_bind(rs: &RenderState, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, ubuf: &wgpu::Buffer, base: &wgpu::Texture, overlay: &wgpu::Texture, heat: &wgpu::Texture) -> wgpu::BindGroup {
+fn make_bind(rs: &RenderState, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, ubuf: &wgpu::Buffer, base: &wgpu::Texture, overlay: &wgpu::Texture, heat: &wgpu::Texture, expo: &wgpu::Texture) -> wgpu::BindGroup {
     let (b, o, h) = (base.create_view(&Default::default()), overlay.create_view(&Default::default()), heat.create_view(&Default::default()));
+    let e = expo.create_view(&Default::default());
     rs.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("view3d"),
         layout,
@@ -804,6 +832,7 @@ fn make_bind(rs: &RenderState, layout: &wgpu::BindGroupLayout, sampler: &wgpu::S
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&b) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&o) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&h) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&e) },
         ],
     })
 }
