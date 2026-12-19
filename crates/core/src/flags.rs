@@ -120,15 +120,22 @@ pub fn situation(
     let slots: Vec<SlotView> = layer.slots.iter().map(|s| slot_view(s, flags)).collect();
     let seqs = lane_seqs(layer, enemy_team);
     // a lane is ruled out when a slot off it has a confirmed point
-    let confirmed: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].live.is_some() && layer.slots[i].team.is_none()).collect();
+    // only flags that sit on a lane are evidence for which lane is live; a pick off every lane says nothing
+    let on_lane: Vec<bool> = (0..layer.slots.len()).map(|i| seqs.iter().any(|q| q.contains(&i))).collect();
+    let confirmed: Vec<usize> = (0..slots.len())
+        .filter(|&i| slots[i].live.is_some() && layer.slots[i].team.is_none() && on_lane[i])
+        .collect();
     let mut ok: Vec<usize> = (0..seqs.len()).filter(|&l| confirmed.iter().all(|c| seqs[l].contains(c))).collect();
     let split = ok.is_empty() && !confirmed.is_empty();
     let lanes: Vec<(usize, f32)> = if split {
-        // contradictory input (picks on different lanes): weight each lane by how many confirmed flags it explains
+        // picks that no single lane explains: the lane that explains the most picks wins outright,
+        // and only a tie between lanes shares the weight
         ok = (0..seqs.len()).collect();
-        let hits: Vec<f32> = ok.iter().map(|&l| 1e-3 + confirmed.iter().filter(|c| seqs[l].contains(c)).count() as f32).collect();
-        let z: f32 = hits.iter().sum();
-        ok.iter().zip(hits).map(|(&l, h)| (l, h / z)).collect()
+        let hits: Vec<usize> = ok.iter().map(|&l| confirmed.iter().filter(|c| seqs[l].contains(c)).count()).collect();
+        let best = hits.iter().copied().max().unwrap_or(0);
+        let winners: Vec<usize> = ok.iter().zip(&hits).filter(|(_, &h)| h == best).map(|(&l, _)| l).collect();
+        let w = 1.0 / winners.len() as f32;
+        winners.into_iter().map(|l| (l, w)).collect()
     } else {
         if ok.is_empty() {
             ok = (0..seqs.len()).collect();

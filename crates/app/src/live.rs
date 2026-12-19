@@ -923,7 +923,7 @@ impl Live {
                 ui.label(RichText::new(format!("  {name}  {:.0}%", w * 100.0)).size(11.5));
             }
             if sit.split {
-                ui.label(RichText::new("Your picks are on different lanes, so each lane gets the weight of the picks it explains.").size(10.5).color(style::ACCENT));
+                ui.label(RichText::new("Your picks don't fit one lane. The lane that explains the most picks is used; a tie shares the weight.").size(10.5).color(style::ACCENT));
             }
         }
         // the lane the picks point to: implied flags and the next flag to pick
