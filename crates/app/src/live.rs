@@ -2013,10 +2013,16 @@ impl Live {
             let c = if z.team == self.session.my_team { style::FRIEND } else { style::ENEMY };
             painter.circle_stroke(self.to_screen(rect, z.x, z.y), z.r * self.view.zoom, Stroke::new(1.5, c.gamma_multiply(0.7)));
         }
-        // lane lines between flags (thin), then flags
+        // lane lines between flags (thin), then flags. Only candidates still possible are drawn:
+        // eliminated lanes and resolved clusters are hidden, not greyed (#flag-lanes).
+        let sit = squadprob_core::flags::situation(&layer, &flags, self.session.my_team, 1.0, 0.4);
+        let is_candidate = |id: &str| layer.slots.iter().position(|s| s.id == id).map_or(true, |i| sit.candidates[i]);
         let mut order: Vec<&squadprob_core::data::Slot> = layer.slots.iter().collect();
         order.sort_by_key(|s| s.order);
         for (a, b) in &layer.edges {
+            if !is_candidate(a) || !is_candidate(b) {
+                continue;
+            }
             let (Some(sa), Some(sb)) = (layer.slots.iter().find(|s| &s.id == a), layer.slots.iter().find(|s| &s.id == b)) else { continue };
             let (va, vb) = (slot_view(sa, &flags), slot_view(sb, &flags));
             painter.line_segment([self.to_screen(rect, va.x, va.y), self.to_screen(rect, vb.x, vb.y)], Stroke::new(1.0, Color32::from_white_alpha(40)));
@@ -2032,12 +2038,19 @@ impl Live {
                 style::label(painter, p + Vec2::new(0.0, 12.0), Align2::CENTER_TOP, "MAIN", 11.0, c);
                 continue;
             }
+            if !sit.candidates[slot_ix] {
+                continue;
+            }
             let sv = slot_view(slot, &flags);
             let tag = if slot.order > 0 && slot.order < 100 { slot.order.to_string() } else { String::new() };
             for (pi, pt) in slot.points.iter().enumerate() {
                 let key = point_key(&slot.id, &pt.name);
                 let st = flags.get(&key).copied().unwrap_or_default();
                 let out = point_ruled_out(slot, pi, &flags);
+                if out {
+                    // the cluster is resolved: this point can't be the flag any more
+                    continue;
+                }
                 let p = self.to_screen(rect, pt.x, pt.y);
                 let r = (pt.r * self.view.zoom).clamp(9.0, 60.0);
                 let col = if out { Color32::from_gray(110) } else { style::flag_color(st) };
