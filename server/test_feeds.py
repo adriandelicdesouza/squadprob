@@ -232,6 +232,11 @@ class A2STests(unittest.TestCase):
         # cached for a few seconds
         self.assertTrue(self.f.server(f"x:{self.srv.addr[1]}")["cached"])
 
+    def test_search_needs_key(self):
+        with self.assertRaises(feeds.FeedError) as e:
+            self.f.servers_search("x")
+        self.assertEqual(e.exception.code, 400)
+
     def test_private_refused(self):
         with self.assertRaises(a2s.A2SError):
             self.real_parse("127.0.0.1:27165")

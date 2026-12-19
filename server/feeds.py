@@ -415,7 +415,7 @@ class Feeds:
         return out
 
     # Game servers: BattleMetrics when a token is configured (its API now needs a subscription),
-    # otherwise Steam: server list (Web API key, else the legacy master server) and A2S queries.
+    # otherwise Steam: server list (needs a Steam Web API key) and A2S queries.
     def servers_search(self, search: str, limit: int = 10):
         limit = max(1, min(25, int(limit)))
         search = re.sub(r"[\\*]", "", search or "")[:80]
@@ -440,26 +440,13 @@ class Feeds:
             return hit[1], {"fetched": hit[0], "cached": True, "stale": False}
         try:
             self.steam_limiter.wait()
-            if self.steam_key:
-                servers = a2s.steam_web_list(search, self.steam_key, limit)
-            else:
-                addrs = a2s.master_list(search, limit)
-                servers = [None] * len(addrs)
-
-                def one(i, addr):
-                    try:
-                        q = a2s.query(addr, timeout=2.0, rules=False)
-                        inf = q["info"]
-                        servers[i] = {"id": f"{addr[0]}:{addr[1]}", "name": inf["name"], "players": inf["players"],
-                                      "max_players": inf["max_players"], "layer": inf["map"], "game_port": inf.get("port")}
-                    except (a2s.A2SError, OSError):
-                        pass
-                ts = [threading.Thread(target=one, args=(i, a)) for i, a in enumerate(addrs)]
-                for t in ts:
-                    t.start()
-                for t in ts:
-                    t.join(5)
-                servers = sorted((s for s in servers if s), key=lambda s: -(s["players"] or 0))
+            if not self.steam_key:
+                # Steam's keyless master server (hl2master.steampowered.com) no longer exists
+                raise FeedError("server search needs a Steam Web API key (STEAM_API_KEY on the homeserver); "
+                                "you can still link a server by its ip:query port", 400)
+            servers = a2s.steam_web_list(search, self.steam_key, limit)
+        except FeedError:
+            raise
         except (OSError, ValueError, a2s.A2SError) as e:
             if hit:
                 return hit[1], {"fetched": hit[0], "cached": True, "stale": True, "error": str(e)}
