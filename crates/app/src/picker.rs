@@ -27,6 +27,10 @@ pub enum PickerOutcome {
 pub struct Picker {
     step: Step,
     search: String,
+    /// Layer search in step 2 (loose words over map, layer and mode).
+    layer_search: String,
+    /// Raw name of the layer the linked server is running now, shown first in step 2.
+    server_layer_raw: Option<String>,
     focus_search: bool,
     map_sel: usize,
     layer_sel: usize,
@@ -72,6 +76,8 @@ impl Picker {
         Picker {
             step: Step::Map,
             search: String::new(),
+            layer_search: String::new(),
+            server_layer_raw: None,
             focus_search: true,
             map_sel: 0,
             layer_sel: 0,
@@ -133,6 +139,10 @@ impl Picker {
             }
         };
         let (want, name) = if next { (s.next_layer_match.clone(), s.next_layer.clone()) } else { (s.layer_match.clone(), s.layer.clone()) };
+        if !next {
+            // the live layer stays at the top of the layer list, whatever the search
+            self.server_layer_raw = s.layer_match.as_ref().map(|m| m.raw_name.clone());
+        }
         let Some(m) = want else {
             self.server_msg = Some(format!("{}: layer {} isn't in the map data", s.name, name.unwrap_or_else(|| "?".into())));
             return;
@@ -167,12 +177,24 @@ impl Picker {
             .collect()
     }
 
-    fn layer_list(map: &IndexEntry) -> Vec<(IndexVariant, IndexLayer)> {
+    /// The map's layers, filtered by loose word matching on map, layer and mode (SquadCalc style:
+    /// "mut raas" finds Mutaha RAAS v2). The linked server's current layer goes to the top.
+    fn layer_list(map: &IndexEntry, query: &str, live: Option<&str>) -> Vec<(IndexVariant, IndexLayer)> {
         let mut out: Vec<(IndexVariant, IndexLayer)> =
             map.variants.iter().flat_map(|v| v.layers.iter().map(move |l| (v.clone(), l.clone()))).collect();
+        out.retain(|(_, l)| {
+            let text = format!("{} {} {} {}", map.map_name, l.name, l.gamemode, l.raw_name);
+            fuzzy_match(query, &text)
+        });
         out.sort_by(|a, b| {
             (mode_rank(&a.1.gamemode), &a.1.gamemode, natural(&a.1.name)).cmp(&(mode_rank(&b.1.gamemode), &b.1.gamemode, natural(&b.1.name)))
         });
+        if let Some(raw) = live {
+            if let Some(i) = out.iter().position(|(_, l)| l.raw_name == raw) {
+                let row = out.remove(i);
+                out.insert(0, row);
+            }
+        }
         out
     }
 
@@ -386,7 +408,7 @@ impl Picker {
                     self.step = Step::Map;
                     return None;
                 };
-                let list = Self::layer_list(&map);
+                let list = Self::layer_list(&map, &self.layer_search, self.server_layer_raw.as_deref());
                 if down {
                     self.layer_sel = (self.layer_sel + 1).min(list.len().saturating_sub(1));
                 }
@@ -405,6 +427,10 @@ impl Picker {
                     }
                     ui.label(RichText::new("Pick a layer (arrows and Enter, Esc back)").color(style::TEXT_DIM));
                 });
+                let lresp = crate::widgets::field(ui, &mut self.layer_search, false, |t| t.hint_text("Search layers, e.g. mut raas").desired_width(360.0));
+                if lresp.changed() {
+                    self.layer_sel = 0;
+                }
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     let mut last_mode = String::new();
                     for (i, (v, l)) in list.iter().enumerate() {
@@ -785,4 +811,18 @@ fn natural(s: &str) -> Vec<(String, u64)> {
     }
     out.push((text, num.parse().unwrap_or(0)));
     out
+}
+
+#[cfg(test)]
+mod layer_search_tests {
+    use super::fuzzy_match;
+
+    #[test]
+    fn loose_words_find_a_layer() {
+        let text = "Mutaha RAAS v2 Raas mutahamutahaminimap";
+        assert!(fuzzy_match("mut raas", text));
+        assert!(fuzzy_match("RAAS mutaha", text));
+        assert!(!fuzzy_match("mut aas", "Mutaha Insurgency"));
+        assert!(fuzzy_match("", text));
+    }
 }
