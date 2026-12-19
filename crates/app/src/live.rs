@@ -818,7 +818,11 @@ impl Live {
                     }
                 });
             });
-            ui.checkbox(&mut settings.show_no_deploy, "No-deploy zones (some layers, until a phase)");
+            // only Destruction layers have no-deploy zones; elsewhere the box would draw nothing (#123)
+            let has_nd = !self.data.layer.no_deploy_zones.is_empty();
+            ui.add_enabled(has_nd, egui::Checkbox::new(&mut settings.show_no_deploy,
+                if has_nd { "No-deploy zones (until a phase)" } else { "No-deploy zones (none on this layer)" }))
+                .on_disabled_hover_text("Only Destruction layers have no-deploy zones.");
             ui.checkbox(&mut settings.show_coord_tip, "Cursor tooltip (grid, height, heat, zone, mortar)");
             ui.add_enabled_ui(settings.show_elevation, |ui| {
                 ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Terrain opacity"));
@@ -1097,15 +1101,20 @@ impl Live {
         }
         // the lane the picks point to: implied flags and the next flag to pick
         let sn = squadprob_core::flags::snap(&layer, &flags, self.session.my_team);
-        if let Some(li) = sn.lane {
-            let name = layer.lanes.get(li).map(|l| l.name.clone()).unwrap_or_else(|| "Line".into());
-            ui.label(RichText::new(format!("Snapped to lane {name}")).size(11.5).color(style::FRIEND));
+        if !sn.order.is_empty() {
+            if let Some(li) = sn.lane {
+                let name = layer.lanes.get(li).map(|l| l.name.clone()).unwrap_or_else(|| "Line".into());
+                ui.label(RichText::new(format!("Snapped to lane {name}")).size(11.5).color(style::FRIEND));
+            } else {
+                ui.label(RichText::new(format!("{} lanes still possible", sn.lanes)).size(11.5).color(style::TEXT_DIM));
+            }
             if let Some(n) = sn.next {
                 ui.label(RichText::new(format!("Next flag to pick: {}", layer.slots[n].name)).size(11.5));
             }
-            // the lane's flags in order from our main, numbered, so the picks run in sequence
-            ui.label(RichText::new("Pick order from our main").size(11.0).strong());
-            for (k, &si) in sn.order.iter().enumerate() {
+            // the flags in capture order from our main, numbered as on the map; alternatives for
+            // the same step share a number
+            ui.label(RichText::new("Capture order from our main").size(11.0).strong());
+            for &si in &sn.order {
                 let slot = &layer.slots[si];
                 let sv = slot_view(slot, &flags);
                 let (txt, col) = if let Some(imp) = sn.implied.get(&si).filter(|_| sv.state == FlagState::Neutral) {
@@ -1114,7 +1123,8 @@ impl Live {
                     (sv.state.label().to_string(), style::flag_color(sv.state))
                 };
                 let mark = if Some(si) == sn.next { "  <- next" } else { "" };
-                ui.label(RichText::new(format!("{:>2}. {}  {}{}", k + 1, slot.name, txt, mark)).size(11.5).color(col));
+                let k = sn.numbers[si].unwrap_or(0);
+                ui.label(RichText::new(format!("{k:>2}. {}  {}{}", slot.name, txt, mark)).size(11.5).color(col));
             }
         }
         let mut set: Option<(String, FlagState)> = None;
@@ -1159,8 +1169,8 @@ impl Live {
             let slot_id = key.split('/').next().unwrap_or("").to_string();
             let layer = self.data.layer.clone();
             let flags = self.session.state.flags_at(self.view_t);
-            if let Some(si) = layer.slots.iter().position(|s| s.id == slot_id) {
-                for q in squadprob_core::flags::chain_before(&layer, si, self.session.my_team) {
+            if layer.slots.iter().any(|s| s.id == slot_id) {
+                for q in squadprob_core::flags::chain_before(&layer, &flags, &key, self.session.my_team) {
                     let qs = &layer.slots[q];
                     if squadprob_core::flags::flags_of_slot(&layer, &flags, q).is_some() {
                         continue;
@@ -1328,6 +1338,24 @@ impl Live {
             });
             let grid = |p: Option<(f32, f32)>| p.map(|(x, y)| style::grid_ref(x, y)).unwrap_or_else(|| "not set".into());
             ui.label(format!("Firing point {}   ·   Target {}", grid(self.mortar_from), grid(self.mortar_to)));
+            // clear the markers and the work (#124)
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.mortar_from.is_some(), egui::Button::new("Clear firing point")).clicked() {
+                    self.mortar_from = None;
+                    self.mortar_pick = None;
+                }
+                if ui.add_enabled(self.mortar_to.is_some(), egui::Button::new("Clear target")).clicked() {
+                    self.mortar_to = None;
+                    self.mortar_pick = None;
+                }
+                let any = self.mortar_from.is_some() || self.mortar_to.is_some() || !self.mortar_missions.is_empty();
+                if ui.add_enabled(any, egui::Button::new("Clear all")).on_hover_text("Remove both markers and every fire mission").clicked() {
+                    self.mortar_from = None;
+                    self.mortar_to = None;
+                    self.mortar_pick = None;
+                    self.mortar_missions.clear();
+                }
+            });
             ui.horizontal(|ui| {
                 ui.label("Target height vs firing point (m)");
                 let auto_ok = self.data.heights.is_some();
@@ -1426,7 +1454,7 @@ impl Live {
                         self.mortar_missions.push((a, b, self.mortar_charge, self.mortar_dh));
                     }
                 }
-                if ui.button("Clear").clicked() {
+                if ui.add_enabled(!self.mortar_missions.is_empty(), egui::Button::new("Clear missions")).clicked() {
                     self.mortar_missions.clear();
                 }
             });
@@ -1439,6 +1467,7 @@ impl Live {
                     }
                 });
             });
+            let mut remove = None;
             for (k, (a, b, ci, dh)) in self.mortar_missions.clone().iter().enumerate() {
                 let v = settings.mortar_charges.get(*ci).copied().unwrap_or(0.0);
                 let d = (b.0 - a.0).hypot(b.1 - a.1);
@@ -1446,7 +1475,15 @@ impl Live {
                     Some(m) => format!("{:>2}. {} → {}  charge {}  {:.0} mil ({:.1}°)  {:.0} m", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1, m, squadprob_core::mortar::mils_to_degrees(m), d),
                     None => format!("{:>2}. {} → {}  charge {}  out of range", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1),
                 };
-                ui.label(RichText::new(text).size(11.0));
+                ui.horizontal(|ui| {
+                    if ui.small_button("✖").on_hover_text("Remove this mission").clicked() {
+                        remove = Some(k);
+                    }
+                    ui.label(RichText::new(text).size(11.0));
+                });
+            }
+            if let Some(k) = remove {
+                self.mortar_missions.remove(k);
             }
             ui.separator();
             // weapon picker: the speeds and gravity below follow the chosen weapon
@@ -1465,7 +1502,7 @@ impl Live {
             });
             ui.label(RichText::new("Speeds and gravity from SquadCalc's weapon data (credited). Spread uses each weapon's MOA.").size(10.5).color(style::TEXT_DIM));
             ui.label(RichText::new("Muzzle speed per charge (m/s)").size(11.0).strong());
-            ui.label(RichText::new("The standard mortar fires at 110 m/s with no charges (SquadCalc weapons.js and wiki). A weapon picker for the other vanilla weapons is issue #54.").size(10.5).color(style::TEXT_DIM));
+            ui.label(RichText::new("The standard mortar fires at 110 m/s with no charges (SquadCalc weapons.js and wiki).").size(10.5).color(style::TEXT_DIM));
             for (i, v) in settings.mortar_charges.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.label(format!("Charge {}", i + 1));
@@ -2339,6 +2376,7 @@ impl Live {
             painter.line_segment([self.to_screen(rect, va.x, va.y), self.to_screen(rect, vb.x, vb.y)], Stroke::new(1.0, Color32::from_white_alpha(40)));
         }
         let set_of = squadprob_core::flags::flag_sets(&layer);
+        let sn = squadprob_core::flags::snap(&layer, &flags, self.session.my_team);
         for slot in order {
             let slot_ix = layer.slots.iter().position(|s| s.id == slot.id).unwrap_or(0);
             if let Some(t) = slot.team {
@@ -2353,7 +2391,10 @@ impl Live {
                 continue;
             }
             let sv = slot_view(slot, &flags);
-            let tag = if slot.order > 0 && slot.order < 100 { slot.order.to_string() } else { String::new() };
+            // the flag's number in the capture sequence from our main (#118)
+            let tag = sn.numbers[slot_ix].map(|n| n.to_string()).unwrap_or_default();
+            // a flag the picks decide (one they hold beyond a flag of theirs, say) shows that state
+            let implied = sn.implied.get(&slot_ix).copied().filter(|_| sv.live.is_none());
             for (pi, pt) in slot.points.iter().enumerate() {
                 let key = point_key(&slot.id, &pt.name);
                 let st = flags.get(&key).copied().unwrap_or_default();
@@ -2364,8 +2405,8 @@ impl Live {
                 }
                 let p = self.to_screen(rect, pt.x, pt.y);
                 let r = (pt.r * self.view.zoom).clamp(9.0, 60.0);
-                let col = if out { Color32::from_gray(110) } else { style::flag_color(st) };
-                let alpha = if out { 0.35 } else { 1.0 };
+                let col = if out { Color32::from_gray(110) } else { style::flag_color(implied.unwrap_or(st)) };
+                let alpha = if out { 0.35 } else if implied.is_some() { 0.7 } else { 1.0 };
                 let fill = if st == FlagState::Active { 0.35 } else { 0.18 };
                 if pt.shapes.is_empty() {
                     painter.circle_filled(p, r, col.gamma_multiply(fill * alpha));

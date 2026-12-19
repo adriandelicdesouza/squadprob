@@ -55,6 +55,12 @@ class Zones(unittest.TestCase):
         z = build_data.no_deploy_zones(L, -1000.0, -1000.0)
         self.assertEqual(z, [{"name": "BP_NoDeployZone_X_29", "shapes": [{"kind": "box", "x": 29.6, "y": 421.9, "hx": 265.8, "hy": 628.2, "rot": 0.0}]}])
         self.assertEqual(build_data.no_deploy_zones({}, 0, 0), [])
+        # SquadCalc's layer data (Narva Destruction): full-size box plus a 1 cm marker that is skipped
+        L = {"capturePoints": {"destructionObject": {"noDeployZones": [{"name": "NoDeployPrePhase2", "objects": [
+            {"location_x": 12826.93, "location_y": 53928.84, "boxExtent": {"location_x": 30000, "location_y": 50000, "location_z": 6000}},
+            {"location_x": 12826.93, "location_y": 53928.84, "boxExtent": {"location_x": 1, "location_y": 1, "location_z": 1}}]}]}}}
+        self.assertEqual(build_data.no_deploy_zones(L, 0.0, 0.0),
+                         [{"name": "NoDeployPrePhase2", "shapes": [{"kind": "box", "x": 128.3, "y": 539.3, "hx": 300.0, "hy": 500.0, "rot": 0.0}]}])
 
     def test_round_timer(self):
         L = {"capturePoints": {"destructionObject": {"roundTimerIncrease": 1980, "timerIncreasePerPhaseActive": True}}}
