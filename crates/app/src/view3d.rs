@@ -160,19 +160,41 @@ impl Ground {
     }
 }
 
-/// Orbit camera around a point on the ground.
+/// Free camera (#138): its own position and heading, never pinned to the terrain.
+/// `yaw` 0 looks north (towards -z) and grows turning left; `pitch` > 0 looks down.
 #[derive(Clone, Copy)]
 pub struct Camera {
-    pub target: Vec3,
+    pub pos: Vec3,
     pub yaw: f32,
     pub pitch: f32,
-    pub dist: f32,
 }
 
 impl Camera {
     pub fn eye(&self) -> Vec3 {
+        self.pos
+    }
+
+    /// Unit view direction.
+    pub fn forward(&self) -> Vec3 {
         let (cp, sp) = (self.pitch.cos(), self.pitch.sin());
-        self.target + Vec3::new(cp * self.yaw.sin(), sp, cp * self.yaw.cos()) * self.dist
+        Vec3::new(-cp * self.yaw.sin(), -sp, -cp * self.yaw.cos())
+    }
+
+    /// Unit screen-right direction (always level).
+    pub fn right(&self) -> Vec3 {
+        let (s, c) = self.yaw.sin_cos();
+        Vec3::new(c, 0.0, -s)
+    }
+
+    /// Unit level direction the camera faces.
+    pub fn ahead(&self) -> Vec3 {
+        let (s, c) = self.yaw.sin_cos();
+        Vec3::new(-s, 0.0, -c)
+    }
+
+    /// Put the eye `dist` metres back from `target` along the current heading.
+    pub fn aim(&mut self, target: Vec3, dist: f32) {
+        self.pos = target - self.forward() * dist;
     }
 }
 
@@ -257,8 +279,8 @@ pub struct View3d {
     rect: Rect,
     /// Ground point under the pointer (map x, y), if any.
     pub hover: Option<(f32, f32)>,
-    /// The camera was set by `frame_shot`: keep its raised target until the user moves it.
-    framed: bool,
+    /// Keep the camera above the terrain (#138). Off lets it fly through the ground.
+    pub collide: bool,
     /// Buildings and trees (#102), and whether they still need uploading.
     scenery: Option<Built>,
     scenery_new: bool,
@@ -268,7 +290,7 @@ pub struct View3d {
     pub brightness: f32,
 }
 
-/// Keys that move the 3D camera (WASD, Q/E zoom). In 3D they are not mark hotkeys.
+/// Keys that move the 3D camera (WASD, Q/E down/up). In 3D they are not mark hotkeys.
 pub const FLY_KEYS: [egui::Key; 6] = [egui::Key::W, egui::Key::A, egui::Key::S, egui::Key::D, egui::Key::Q, egui::Key::E];
 
 impl View3d {
@@ -276,8 +298,10 @@ impl View3d {
         let ground = Ground::new(width, height, heights);
         let size = width.max(height);
         let target = Vec3::new(width * 0.5, ground.at(width * 0.5, height * 0.5), height * 0.5);
+        let mut cam = Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.75 };
+        cam.aim(target, size * 0.75);
         View3d {
-            cam: Camera { target, yaw: 0.0, pitch: 0.75, dist: size * 0.75 },
+            cam,
             ground,
             exag: 1.0,
             gpu: None,
@@ -287,7 +311,7 @@ impl View3d {
             view_proj: Mat4::IDENTITY,
             rect: Rect::NOTHING,
             hover: None,
-            framed: false,
+            collide: true,
             scenery: None,
             scenery_new: false,
             ground_tex: None,
@@ -377,64 +401,93 @@ impl View3d {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let d = dx.hypot(dy).max(50.0);
         let mid = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
-        self.cam.target = self.on_ground(mid.0, mid.1, 0.0);
-        self.cam.target.y += apex * 0.45 * self.exag;
-        // eye off to the side of the line of fire: yaw points the eye along (sin, cos)
+        let mut target = self.on_ground(mid.0, mid.1, 0.0);
+        target.y += apex * 0.45 * self.exag;
+        // face the line of fire side on: its normal (-dy, dx) is the direction the eye sits in
         let (px, py) = (-dy / d, dx / d);
         self.cam.yaw = px.atan2(py);
         self.cam.pitch = 0.22;
-        self.cam.dist = (d.max(apex * 1.6) * 1.25).clamp(80.0, self.ground.w.max(self.ground.h) * 2.5);
-        self.framed = true;
+        let dist = (d.max(apex * 1.6) * 1.25).clamp(80.0, self.ground.w.max(self.ground.h) * 2.5);
+        self.cam.aim(target, dist);
+        self.keep_in_bounds();
     }
 
-    /// Point the camera at a ground point from `dist` metres.
+    /// Point the camera at a ground point from `dist` metres, keeping its heading (looking down
+    /// at least a little, so the eye ends up above the point).
     pub fn look_at(&mut self, x: f32, y: f32, dist: f32) {
-        self.cam.target = self.on_ground(x, y, 0.0);
-        self.cam.dist = dist.clamp(30.0, self.ground.w.max(self.ground.h) * 2.5);
+        self.cam.pitch = self.cam.pitch.max(0.35);
+        let dist = dist.clamp(30.0, self.ground.w.max(self.ground.h) * 2.5);
+        self.cam.aim(self.on_ground(x, y, 0.0), dist);
+        self.keep_in_bounds();
     }
 
-    /// Camera input over the 3D view: left drag pans, right or middle drag orbits, the wheel
-    /// zooms towards the pointer, and WASD always move the camera (Q/E zoom out/in, Shift faster).
+    /// Terrain height (with exaggeration) under the camera.
+    fn ground_under_eye(&self) -> f32 {
+        self.ground.at(self.cam.pos.x, self.cam.pos.z) * self.exag
+    }
+
+    /// Height of the camera above the terrain under it (never below 1 m, for speed scaling).
+    pub fn altitude(&self) -> f32 {
+        (self.cam.pos.y - self.ground_under_eye()).abs().max(1.0)
+    }
+
+    /// Keep the camera near the map, and above the ground when collision is on.
+    fn keep_in_bounds(&mut self) {
+        let size = self.ground.w.max(self.ground.h);
+        let p = &mut self.cam.pos;
+        p.x = p.x.clamp(-size * 0.5, self.ground.w + size * 0.5);
+        p.z = p.z.clamp(-size * 0.5, self.ground.h + size * 0.5);
+        p.y = p.y.clamp(-size * 0.5, size * 2.5);
+        if self.collide {
+            let floor = self.ground_under_eye() + 2.0;
+            if self.cam.pos.y < floor {
+                self.cam.pos.y = floor;
+            }
+        }
+    }
+
+    /// Free-cam input over the 3D view (#138). The camera never follows the terrain:
+    /// - WASD fly along the view direction (W goes where you look), A/D strafe, Q/E straight
+    ///   down/up, Shift 4x faster; speed grows with height above the ground.
+    /// - Right or middle drag turns the view in place (mouse look).
+    /// - Left drag slides the camera sideways/ahead at its height, like grabbing the map.
+    /// - The wheel moves towards (or away from) the point under the pointer.
     /// `keys` is false while something else owns the keyboard (a text field, an open radial menu).
     /// Returns true while a movement key is held.
     pub fn input(&mut self, ui: &egui::Ui, resp: &Response, keys: bool) -> bool {
-        let size = self.ground.w.max(self.ground.h);
+        let alt = self.altitude();
         if resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
-            let k = self.cam.dist / self.rect.height().max(1.0) * 1.6;
-            let (s, c) = self.cam.yaw.sin_cos();
-            // screen right = (cos, 0, -sin), screen up (forward on the ground) = (-sin, 0, -cos)
-            let right = Vec3::new(c, 0.0, -s);
-            let fwd = Vec3::new(-s, 0.0, -c);
-            self.cam.target += (-right * d.x + fwd * d.y) * k;
+            let k = alt.max(20.0) / self.rect.height().max(1.0) * 1.6;
+            self.cam.pos += (-self.cam.right() * d.x + self.cam.ahead() * d.y) * k;
         }
         if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
             let d = resp.drag_delta();
-            self.cam.yaw -= d.x * 0.006;
-            self.cam.pitch = (self.cam.pitch + d.y * 0.005).clamp(0.06, 1.55);
+            self.cam.yaw -= d.x * 0.004;
+            self.cam.pitch = (self.cam.pitch + d.y * 0.004).clamp(-1.55, 1.55);
         }
         if let Some(hp) = resp.hover_pos() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y) ;
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             let f = (-scroll * 0.0018).exp() / ui.input(|i| i.zoom_delta());
             if (f - 1.0).abs() > 1e-4 {
-                let nd = (self.cam.dist * f).clamp(25.0, size * 2.5);
-                let f = nd / self.cam.dist;
-                if let Some((x, y)) = self.pick(hp) {
-                    let to = self.on_ground(x, y, 0.0);
-                    self.cam.target += (to - self.cam.target) * (1.0 - f);
-                }
-                self.cam.dist = nd;
+                // move along the pointer's ray: the share (1 - f) of the way to the ground point
+                // under it, or of the height above ground when the pointer is on the sky
+                let to = self.pick(hp).map(|(x, y)| self.on_ground(x, y, 0.0));
+                let (dir, dist) = match to {
+                    Some(t) => ((t - self.cam.pos).normalize_or_zero(), (t - self.cam.pos).length()),
+                    None => (self.cam.forward(), alt.max(20.0)),
+                };
+                // never step past (or right onto) the point
+                let step = (dist * (1.0 - f)).min(dist - 5.0).max(-self.ground.w.max(self.ground.h));
+                self.cam.pos += dir * step;
             }
         }
-        // WASD move along the ground the way the camera faces, Q/E zoom; Ctrl/Alt chords are
-        // left to hotkeys (Ctrl+S, Ctrl+Z ...)
+        // Ctrl/Alt chords are left to hotkeys (Ctrl+S, Ctrl+Z ...)
         let mut fly = false;
         if keys {
             let dt = ui.input(|i| i.stable_dt).min(0.1);
-            let (s, c) = self.cam.yaw.sin_cos();
-            let right = Vec3::new(c, 0.0, -s);
-            let fwd = Vec3::new(-s, 0.0, -c);
-            let (mut mv, mut dd, mut fast) = (Vec3::ZERO, 0.0f32, false);
+            let (fwd, right) = (self.cam.forward(), self.cam.right());
+            let (mut mv, mut fast) = (Vec3::ZERO, false);
             ui.input(|i| {
                 if i.modifiers.command || i.modifiers.alt {
                     return;
@@ -443,27 +496,18 @@ impl View3d {
                 if i.key_down(egui::Key::S) { mv -= fwd; }
                 if i.key_down(egui::Key::D) { mv += right; }
                 if i.key_down(egui::Key::A) { mv -= right; }
-                if i.key_down(egui::Key::Q) { dd += 1.0; }
-                if i.key_down(egui::Key::E) { dd -= 1.0; }
+                if i.key_down(egui::Key::E) { mv += Vec3::Y; }
+                if i.key_down(egui::Key::Q) { mv -= Vec3::Y; }
                 fast = i.modifiers.shift;
             });
-            if mv != Vec3::ZERO || dd != 0.0 {
-                let speed = self.cam.dist * 0.9 * dt * if fast { 3.0 } else { 1.0 };
-                self.cam.target += mv.normalize_or_zero() * speed;
-                self.cam.dist = (self.cam.dist * (1.0 + dd * dt)).clamp(25.0, size * 2.5);
+            if mv != Vec3::ZERO {
+                let speed = (alt * 0.9).clamp(12.0, 2500.0) * dt * if fast { 4.0 } else { 1.0 };
+                self.cam.pos += mv.normalize_or_zero() * speed;
                 ui.ctx().request_repaint();
                 fly = true;
             }
         }
-        // keep the target on the map and on the ground (a framed shot keeps its raised target until moved)
-        if resp.dragged() || resp.hovered() && ui.input(|i| i.smooth_scroll_delta.y != 0.0) || fly {
-            self.framed = false;
-        }
-        self.cam.target.x = self.cam.target.x.clamp(0.0, self.ground.w);
-        self.cam.target.z = self.cam.target.z.clamp(0.0, self.ground.h);
-        if !self.framed {
-            self.cam.target.y = self.ground.at(self.cam.target.x, self.cam.target.z) * self.exag;
-        }
+        self.keep_in_bounds();
         self.hover = resp.hover_pos().and_then(|p| self.pick(p));
         fly
     }
@@ -476,10 +520,11 @@ impl View3d {
         // camera matrices
         let span = self.ground.w.max(self.ground.h);
         let eye = self.cam.eye();
-        let near = (self.cam.dist * 0.01).clamp(0.5, 50.0);
-        let far = span * 6.0 + self.cam.dist * 2.0;
+        let alt = self.altitude();
+        let near = (alt * 0.01).clamp(0.3, 50.0);
+        let far = span * 6.0 + alt * 2.0;
         let proj = Mat4::perspective_rh(50f32.to_radians(), rect.width() / rect.height().max(1.0), near, far);
-        let view = Mat4::look_at_rh(eye, self.cam.target, Vec3::Y);
+        let view = Mat4::look_at_rh(eye, eye + self.cam.forward(), Vec3::Y);
         self.view_proj = proj * view;
 
         if self.gpu.is_none() {
@@ -996,5 +1041,44 @@ mod tests {
         let b = Vec3::new(195.0, 2.0, 50.0);
         assert!(!g.clear_line(a, b, 1.0));
         assert!(g.clear_line(Vec3::new(5.0, 80.0, 50.0), Vec3::new(195.0, 80.0, 50.0), 1.0));
+    }
+}
+
+#[cfg(test)]
+mod cam_tests {
+    use super::*;
+
+    #[test]
+    fn free_cam_axes_and_aim() {
+        let mut c = Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0 };
+        // yaw 0 looks north (-z), right is +x
+        assert!((c.forward() - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5);
+        assert!((c.right() - Vec3::X).length() < 1e-5);
+        c.yaw = 0.7;
+        c.pitch = 0.4;
+        assert!(c.forward().dot(c.right()).abs() < 1e-5);
+        let t = Vec3::new(100.0, 5.0, 200.0);
+        c.aim(t, 50.0);
+        assert!(((t - c.eye()).length() - 50.0).abs() < 1e-3);
+        assert!(c.eye().y > t.y, "looking down puts the eye above the target");
+    }
+
+    #[test]
+    fn camera_does_not_follow_terrain_but_collides() {
+        // a ramp: height = x / 10
+        let n = 64;
+        let hs: Vec<f32> = (0..n * n).map(|i| (i % n) as f32 * 1000.0 / (n - 1) as f32 / 10.0).collect();
+        let mut v = View3d::new(1000.0, 1000.0, Some((&hs, n, n)));
+        v.cam.pos = Vec3::new(100.0, 300.0, 500.0);
+        v.cam.pos.x = 900.0; // move over higher ground: height stays put
+        v.keep_in_bounds();
+        assert_eq!(v.cam.pos.y, 300.0);
+        v.cam.pos.y = 0.0; // below the ramp: collision lifts it 2 m over the ground
+        v.keep_in_bounds();
+        assert!((v.cam.pos.y - (v.ground.at(900.0, 500.0) + 2.0)).abs() < 1e-3);
+        v.collide = false;
+        v.cam.pos.y = 0.0;
+        v.keep_in_bounds();
+        assert_eq!(v.cam.pos.y, 0.0);
     }
 }

@@ -25,6 +25,7 @@ impl Live {
         };
         v3.exag = self.exag3d;
         v3.brightness = settings.ground_brightness;
+        v3.collide = settings.cam_collide;
         self.poll_scenery(&ctx, &mut v3);
         self.update_heat(&ctx, settings);
         // WASD always fly the camera here, unless a text field or an open radial menu has the keys
@@ -61,7 +62,7 @@ impl Live {
         if double {
             self.radial = None;
             if let Some(w) = resp.interact_pointer_pos().and_then(|p| v3.pick(p)) {
-                let d = v3.cam.dist * 0.6;
+                let d = (v3.on_ground(w.0, w.1, 0.0) - v3.cam.eye()).length() * 0.6;
                 v3.look_at(w.0, w.1, d);
             }
         }
@@ -601,10 +602,11 @@ impl Live {
         }
         // controls, bottom left (SquadCalc's 3D mode lists its keys the same way)
         let help = [
-            "WASD  move  ·  Shift faster  ·  Q/E zoom",
-            "Drag  pan",
-            "Right drag  orbit",
-            "Wheel  zoom",
+            "WASD  fly where you look  ·  Shift faster",
+            "Q/E  down/up",
+            "Right drag  look around",
+            "Drag  slide",
+            "Wheel  move to pointer",
             "Double click  fly to",
         ];
         for (i, h) in help.iter().rev().enumerate() {
@@ -612,8 +614,10 @@ impl Live {
         }
         // compass: which way north is on screen
         let c = Pos2::new(rect.right() - 36.0, rect.top() + 70.0);
-        if let (Some(a), Some(b)) = (v3.project(v3.cam.target), v3.project(v3.cam.target + glam::Vec3::new(0.0, 0.0, -v3.cam.dist * 0.1))) {
-            let d = (b - a).normalized();
+        {
+            // north relative to the heading: screen up is straight ahead
+            let (sy, cy) = v3.cam.yaw.sin_cos();
+            let d = Vec2::new(sy, -cy);
             painter.circle(c, 18.0, Color32::from_rgba_unmultiplied(20, 23, 28, 200), Stroke::new(1.0, style::TEXT_DIM));
             painter.arrow(c - d * 12.0, d * 24.0, Stroke::new(2.0, style::ENEMY));
             style::label(painter, c + d * 26.0, Align2::CENTER_CENTER, "N", 11.0, style::TEXT);
@@ -628,9 +632,10 @@ impl Live {
             painter.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             let to = |x: f32, y: f32| Pos2::new(r.left() + x / mw * r.width(), r.top() + y / mh * r.height());
             let eye = v3.cam.eye();
-            let (pe, pt) = (to(eye.x.clamp(0.0, mw), eye.z.clamp(0.0, mh)), to(v3.cam.target.x, v3.cam.target.z));
-            painter.line_segment([pe, pt], Stroke::new(1.5, style::ACCENT));
-            painter.circle_filled(pt, 3.0, style::ACCENT);
+            let pe = to(eye.x.clamp(0.0, mw), eye.z.clamp(0.0, mh));
+            let a = v3.cam.ahead();
+            painter.line_segment([pe, pe + Vec2::new(a.x, a.z) * 14.0], Stroke::new(1.5, style::ACCENT));
+            painter.circle_filled(pe, 3.0, style::ACCENT);
             if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
                 painter.line_segment([to(a.0, a.1), to(b.0, b.1)], Stroke::new(1.5, Color32::from_rgb(255, 196, 30)));
             }
