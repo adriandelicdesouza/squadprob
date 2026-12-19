@@ -3,8 +3,7 @@
 //!
 //! Palette follows SquadCalc (sh4rkman/SquadCalc, MIT): base #111, text #fff, accent firebrick
 //! (#b22222, its $mainColor), friendly #1960b1 and enemy #e63435 from its map styles, green #0fa10f
-//! for cleared. The UI font there is Montserrat and the logo font Oswald; this build uses egui's
-//! default font until those are bundled.
+//! for cleared. The UI font there is Montserrat (bundled here, OFL); the logo font Oswald is not bundled yet.
 
 use egui::{Align2, Color32, FontId, Pos2, Shape, Stroke, Vec2};
 use squadprob_core::session::{FlagState, FriendlyKind, MarkKind};
@@ -25,6 +24,16 @@ pub const NEUTRAL: Color32 = Color32::from_rgb(235, 235, 235);
 pub const FUTURE: Color32 = Color32::from_rgb(70, 54, 110);
 
 pub fn apply(ctx: &egui::Context) {
+    // Montserrat (SIL Open Font License, see assets/fonts/OFL-Montserrat.txt), SquadCalc's UI font
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "montserrat".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Montserrat-Variable.ttf"))),
+    );
+    for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(fam).or_default().insert(0, "montserrat".to_owned());
+    }
+    ctx.set_fonts(fonts);
     let mut v = egui::Visuals::dark();
     v.panel_fill = PANEL;
     v.window_fill = PANEL;
