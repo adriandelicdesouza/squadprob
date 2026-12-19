@@ -13,6 +13,8 @@ struct U {
     map: vec4<f32>,
     // has base texture, has overlay, has heat, grid lines
     flags: vec4<f32>,
+    // exposure image extent (#120): x0, y0, x1, y1 (m); none when x1 <= x0
+    expo: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -20,6 +22,7 @@ struct U {
 @group(0) @binding(2) var base_tex: texture_2d<f32>;
 @group(0) @binding(3) var overlay_tex: texture_2d<f32>;
 @group(0) @binding(4) var heat_tex: texture_2d<f32>;
+@group(0) @binding(5) var expo_tex: texture_2d<f32>;
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -59,6 +62,13 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
         if (huv.x >= 0.0 && huv.x <= 1.0 && huv.y >= 0.0 && huv.y <= 1.0) {
             let h = textureSample(heat_tex, samp, huv);
             col = mix(col, h.rgb, h.a);
+        }
+    }
+    if (u.expo.z > u.expo.x) {
+        let euv = (i.world.xz - u.expo.xy) / (u.expo.zw - u.expo.xy);
+        if (euv.x >= 0.0 && euv.x <= 1.0 && euv.y >= 0.0 && euv.y <= 1.0) {
+            let e = textureSample(expo_tex, samp, euv);
+            col = mix(col, e.rgb, e.a * 0.75);
         }
     }
     // Squad grid: 300 m squares, 100 m keypads (fade the keypads out with distance)

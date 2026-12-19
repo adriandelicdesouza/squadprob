@@ -423,6 +423,9 @@ pub struct EditState {
     /// Vehicles lost in this match (#33): each costs tickets and starts a respawn timer.
     #[serde(default)]
     pub losses: Vec<VehicleLoss>,
+    /// Reference points placed with the exposure tool (#120), map metres.
+    #[serde(default)]
+    pub exposure_points: Vec<(f32, f32)>,
 }
 
 /// One vehicle lost. `tickets` is its ticket cost; `respawn_min` is minutes until it can respawn.

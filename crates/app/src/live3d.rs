@@ -30,6 +30,7 @@ impl Live {
         let keys = !ctx.egui_wants_keyboard_input() && self.radial.is_none();
         let flying = v3.input(ui, &resp, keys);
         self.hover_world = v3.hover;
+        self.update_exposure(&ctx);
 
         let overlay = if settings.show_elevation {
             let (img, key) = if settings.elevation_topo { (self.data.contours.as_ref(), 2u8) } else { (self.data.elevation.as_ref(), 1u8) };
@@ -39,7 +40,9 @@ impl Live {
         };
         let g = &self.data.grid;
         let heat = (self.heat_dims.0 > 0).then(|| (self.rgba.as_slice(), self.heat_dims.0, self.heat_dims.1, self.heat_rev, (g.w as f32 * g.cell, g.h as f32 * g.cell)));
-        let scene = Scene { minimap: self.data.minimap.as_ref(), overlay, heat, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees };
+        let e = &self.exposure;
+        let exposure = e.has_image().then(|| (e.img.as_slice(), e.img_w, e.img_h, e.rev, e.img_rect));
+        let scene = Scene { minimap: self.data.minimap.as_ref(), overlay, heat, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees };
         v3.paint(ui, rect, rs, &scene);
 
         let painter = ui.painter_at(rect);
@@ -47,6 +50,7 @@ impl Live {
             Self::draw3d_grid_labels(&v3, &painter);
         }
         self.draw3d_layer(&v3, &painter);
+        self.draw3d_exposure(&v3, &painter);
         self.draw3d_marks(&v3, &painter);
         self.draw3d_mortar(&v3, &painter);
 
@@ -80,6 +84,9 @@ impl Live {
                     let t = self.stamp_t();
                     let units = self.encounter_units(w, t);
                     self.add_outcome(kind, t, Some(w), units);
+                } else if self.tool == Tool::Exposure {
+                    let hit = self.exposure_hit(p, |x, y| v3.project(v3.on_ground(x, y, super::exposure::EYE_M)));
+                    self.exposure_click(w, hit);
                 } else if let Tool::Place(kind) = self.tool {
                     // an armed mark tool places on the ground under the click (areas get a radius)
                     let r = (kind == MarkKind::Cleared).then_some(75.0);
@@ -162,29 +169,50 @@ impl Live {
         self.view3d = Some(v3);
     }
 
-    /// Start loading the map's buildings and trees the first time the 3D view opens, and hand them
-    /// to the view when they arrive.
+    /// Hand the buildings and trees to the 3D view once they are loaded (the first time it opens).
     fn poll_scenery(&mut self, ctx: &egui::Context, v3: &mut View3d) {
         if v3.has_scenery() {
             return;
         }
-        if self.scenery_job.is_none() && self.scenery_note.is_none() {
-            let meta = &self.data.meta;
-            let (Some(corners), Some(remote)) = (meta.world_corners, self.intel.remote().cloned()) else {
-                self.scenery_note = Some("no buildings or trees for this map".into());
-                return;
-            };
-            let (map, w, h) = (meta.map_id.clone(), meta.width, meta.height);
-            let hs = self.data.heights.clone();
-            self.scenery_note = Some("loading buildings and trees…".into());
-            self.scenery_job = Some(crate::assets::Job::spawn("scenery", ctx, move || crate::scenery::load(&remote, &map, w, h, corners, hs)));
+        self.start_scenery(ctx);
+        self.poll_scenery_job();
+        if let Some(b) = self.scenery_wait.take() {
+            v3.set_scenery(b);
         }
+    }
+
+    /// Start loading the map's buildings and trees, for the 3D view and the exposure tool (#120),
+    /// unless that has been done.
+    pub(super) fn start_scenery(&mut self, ctx: &egui::Context) {
+        if self.scenery_job.is_some() || self.scenery_note.is_some() {
+            return;
+        }
+        let meta = &self.data.meta;
+        let (Some(corners), Some(remote)) = (meta.world_corners, self.intel.remote().cloned()) else {
+            self.scenery_note = Some("no buildings or trees for this map".into());
+            return;
+        };
+        let (map, w, h) = (meta.map_id.clone(), meta.width, meta.height);
+        let hs = self.data.heights.clone();
+        self.scenery_note = Some("loading buildings and trees…".into());
+        self.scenery_job = Some(crate::assets::Job::spawn("scenery", ctx, move || {
+            let cell = super::exposure::surface_cell(w, h);
+            let mut s = squadprob_core::viewshed::Surface::new(w, h, hs.as_ref().map(|(v, a, b)| (v.as_slice(), *a, *b)), cell);
+            let b = crate::scenery::load(&remote, &map, w, h, corners, hs)?;
+            crate::scenery::raise_obstacles(&b, &mut s);
+            Ok((b, s))
+        }));
+    }
+
+    /// Take the loaded scenery: the surface goes to the exposure tool, the meshes wait for the 3D view.
+    pub(super) fn poll_scenery_job(&mut self) {
         if let Some(r) = self.scenery_job.as_mut().and_then(|j| j.take()) {
             self.scenery_job = None;
             match r {
-                Ok(b) => {
+                Ok((b, surface)) => {
                     self.scenery_note = Some(format!("{} buildings, {} trees", b.buildings, b.trees));
-                    v3.set_scenery(b);
+                    self.exposure.set_surface(surface);
+                    self.scenery_wait = Some(b);
                 }
                 Err(e) => self.scenery_note = Some(format!("no buildings or trees: {e}")),
             }
@@ -483,6 +511,7 @@ impl Live {
         let mode = match self.tool {
             Tool::Place(MarkKind::Friendly) => format!("3D  ·  click to place: Friendly {}", self.friendly_kind.label()),
             Tool::Place(k) => format!("3D  ·  click to place: {}", k.label()),
+            Tool::Exposure => format!("3D  ·  {}", self.exposure_hud()),
             Tool::Select if self.mortar_open => "3D  ·  click: mortar target  ·  Ctrl+click: firing point  ·  Alt+click: place menu".to_string(),
             Tool::Select => "3D  ·  click the ground to place  ·  click a mark to select it".to_string(),
         };

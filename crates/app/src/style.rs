@@ -225,6 +225,8 @@ pub enum ToolIcon {
     Undo,
     Redo,
     Save,
+    /// An eye: the exposure tool (#120).
+    Eye,
     Text(&'static str),
 }
 
@@ -314,6 +316,21 @@ pub fn draw_tool_icon(p: &egui::Painter, r: egui::Rect, icon: ToolIcon, col: Col
             let a = vec![Pos2::new(c.x - w * 0.26, r.bottom() - h * 0.5), Pos2::new(c.x + w * 0.26, r.bottom() - h * 0.5), Pos2::new(c.x, r.bottom() - h * 0.18)];
             p.add(Shape::convex_polygon(a, col, Stroke::NONE));
             p.line_segment([Pos2::new(r.left(), r.bottom()), Pos2::new(r.right(), r.bottom())], st);
+        }
+        ToolIcon::Eye => {
+            // almond outline with the pupil
+            let n = 12;
+            let mut pts = Vec::with_capacity(2 * n + 2);
+            for k in 0..=n {
+                let t = k as f32 / n as f32;
+                pts.push(Pos2::new(r.left() + w * t, c.y - h * 0.34 * (std::f32::consts::PI * t).sin()));
+            }
+            for k in (0..=n).rev() {
+                let t = k as f32 / n as f32;
+                pts.push(Pos2::new(r.left() + w * t, c.y + h * 0.34 * (std::f32::consts::PI * t).sin()));
+            }
+            p.add(Shape::closed_line(pts, st));
+            p.circle_filled(c, w * 0.17, col);
         }
         ToolIcon::Text(t) => {
             p.text(c, Align2::CENTER_CENTER, t, FontId::proportional(12.5), col);

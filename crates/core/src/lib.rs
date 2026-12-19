@@ -12,3 +12,4 @@ pub mod precomputed;
 pub mod rules;
 pub mod session;
 pub mod terrain;
+pub mod viewshed;

@@ -19,6 +19,8 @@ use std::sync::Arc;
 
 #[path = "live3d.rs"]
 mod live3d;
+#[path = "exposure.rs"]
+mod exposure;
 #[path = "coordtip.rs"]
 mod coordtip;
 
@@ -49,12 +51,15 @@ enum Picker {
     Heat = 1,
     RallyHab = 2,
     Friendly = 3,
+    Exposure = 4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tool {
     Select,
     Place(MarkKind),
+    /// Exposure tool (#120): hover previews, click places or removes a reference point.
+    Exposure,
 }
 
 #[derive(Debug, Clone)]
@@ -213,7 +218,7 @@ pub struct Live {
     mortar_open: bool,
     /// The open option list, if any, and where each picker's button was drawn last frame.
     picker: Option<Picker>,
-    picker_anchor: [Rect; 4],
+    picker_anchor: [Rect; 5],
     /// The next map click sets the firing point (true) or the target (false).
     mortar_pick: Option<bool>,
     mortar_from: Option<(f32, f32)>,
@@ -244,8 +249,12 @@ pub struct Live {
     show_3d: bool,
     view3d: Option<crate::view3d::View3d>,
     /// Buildings and trees for the 3D view (#102): loading, or why they are missing.
-    scenery_job: Option<crate::assets::Job<crate::scenery::Built>>,
+    /// The scenery and the exposure tool's sight-blocking surface built from it (#120).
+    scenery_job: Option<crate::assets::Job<(crate::scenery::Built, squadprob_core::viewshed::Surface)>>,
     scenery_note: Option<String>,
+    /// Scenery that arrived before the 3D view was opened.
+    scenery_wait: Option<crate::scenery::Built>,
+    exposure: exposure::Exposure,
     /// Vertical exaggeration of the 3D terrain.
     exag3d: f32,
     /// Which view the open radial menu belongs to.
@@ -305,7 +314,7 @@ impl Live {
             pending_outcome: None,
             mortar_open: false,
             picker: None,
-            picker_anchor: [Rect::NOTHING; 4],
+            picker_anchor: [Rect::NOTHING; 5],
             mortar_pick: None,
             mortar_missions: Vec::new(),
             mortar_from: None,
@@ -328,6 +337,8 @@ impl Live {
             view3d: None,
             scenery_job: None,
             scenery_note: None,
+            scenery_wait: None,
+            exposure: exposure::Exposure::default(),
             exag3d: 1.0,
             radial_3d: false,
             heat_dims: (0, 0),
@@ -597,6 +608,10 @@ impl Live {
                     self.follow = false;
                 }
                 Action::LogOutcome => self.outcomes_open = true,
+                Action::Exposure => {
+                    self.tool = if self.tool == Tool::Exposure { Tool::Select } else { Tool::Exposure };
+                    self.poly.clear();
+                }
             }
         }
         ev
@@ -1801,7 +1816,7 @@ impl Live {
         }
         // pan with right or middle drag (and left drag on empty map in select mode)
         // a left drag only pans in Select mode: with a placing tool it sets the speed and heading vector (#61)
-        let left_pan = self.tool == Tool::Select && matches!(self.drag, Drag::Pan) && resp.dragged_by(PointerButton::Primary);
+        let left_pan = matches!(self.tool, Tool::Select | Tool::Exposure) && matches!(self.drag, Drag::Pan) && resp.dragged_by(PointerButton::Primary);
         if resp.dragged_by(PointerButton::Secondary) || resp.dragged_by(PointerButton::Middle) || left_pan {
             let d = resp.drag_delta() / self.view.zoom;
             self.view.center.0 -= d.x;
@@ -1809,6 +1824,7 @@ impl Live {
         }
 
         self.update_heat(&ctx, settings);
+        self.update_exposure(&ctx);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, style::BG);
         let map_rect = Rect::from_min_max(self.to_screen(rect, 0.0, 0.0), self.to_screen(rect, mw, mh));
@@ -1834,6 +1850,7 @@ impl Live {
         if settings.show_grid {
             self.draw_grid(&painter, rect, map_rect);
         }
+        self.draw_exposure(&ctx, &painter, rect);
         self.draw_layer(&painter, rect);
         if self.show_fob_field {
             self.draw_fob_field(&painter, rect);
@@ -1878,6 +1895,7 @@ impl Live {
                 self.drag = match self.tool {
                     Tool::Place(kind) if kind != MarkKind::Cleared || self.poly.is_empty() => Drag::Place { kind, from: w, to: w },
                     Tool::Place(_) => Drag::None,
+                    Tool::Exposure => Drag::Pan,
                     Tool::Select => {
                         if let Some((id, idx)) = self.vertex_hit(rect, start) {
                             Drag::Vertex { id, idx, to: w }
@@ -1983,6 +2001,10 @@ impl Live {
                         }
                         Tool::Place(kind) => {
                             self.place(kind, w.0, w.1, None, None);
+                        }
+                        Tool::Exposure => {
+                            let hit = self.exposure_hit(pp, |x, y| Some(self.to_screen(rect, x, y)));
+                            self.exposure_click(w, hit);
                         }
                         Tool::Select => {
                             // left click: a flag or empty ground opens its ring (v1); a mark selects.
@@ -2782,7 +2804,7 @@ impl Live {
             return ev;
         }
         let has_heights = self.data.elevation.is_some();
-        let groups_h = 30.0 * 10.0 + 2.0 * 6.0 + 12.0 * 3.0;
+        let groups_h = 30.0 * 11.0 + 2.0 * 6.0 + 12.0 * 3.0;
         let top = (rect.center().y - groups_h * 0.5).max(rect.top() + 84.0);
         egui::Area::new(egui::Id::unique("map-tools"))
             .order(egui::Order::Foreground)
@@ -2815,6 +2837,12 @@ impl Live {
                 }
                 if style::map_button(ui, style::ToolIcon::FobRadius, self.show_fob_field, "FOB probability from your FOB marks").clicked() {
                     self.show_fob_field = !self.show_fob_field;
+                }
+                let tip = format!("Exposure: where a spot can be seen from ({})", keymap.text(Action::Exposure));
+                let r = style::map_button(ui, style::ToolIcon::Eye, self.tool == Tool::Exposure || self.picker == Some(Picker::Exposure), &tip);
+                self.picker_anchor[Picker::Exposure as usize] = r.rect;
+                if r.clicked() {
+                    self.toggle_picker(Picker::Exposure);
                 }
                 if style::map_button(ui, style::ToolIcon::Text("V"), settings.show_vehicles, "Include enemy vehicles in the heat").clicked() {
                     settings.show_vehicles = !settings.show_vehicles;
@@ -2862,6 +2890,15 @@ impl Live {
         let has_heights = self.data.elevation.is_some();
         // (label, icon, current, enabled)
         let (title, opts): (&str, Vec<(&str, Icon, bool, bool)>) = match p {
+            Picker::Exposure => {
+                let on = self.tool == Tool::Exposure;
+                let mut o: Vec<(&str, Icon, bool, bool)> = vec![("Off", Icon::None, !on, true)];
+                for (k, r) in exposure::RANGES.iter().enumerate() {
+                    o.push((EXPOSURE_RANGE_LABELS[k], Icon::None, on && self.exposure.range == *r, true));
+                }
+                o.push(("Clear placed points", Icon::None, false, !self.session.state.exposure_points.is_empty()));
+                ("Exposure range (standing eye)", o)
+            }
             Picker::MapStyle => {
                 let cur = map_style(settings);
                 (
@@ -2927,7 +2964,7 @@ impl Live {
         };
         // map buttons sit on the right edge, so their list opens to the left; sidebar ones open right
         let (pos, pivot) = match p {
-            Picker::MapStyle | Picker::Heat => {
+            Picker::MapStyle | Picker::Heat | Picker::Exposure => {
                 (anchor.left_top() - Vec2::new(6.0, 0.0), Align2::RIGHT_TOP)
             }
             _ => (anchor.right_top() + Vec2::new(6.0, 0.0), Align2::LEFT_TOP),
@@ -3006,7 +3043,7 @@ impl Live {
                             let resp = if *enabled {
                                 resp
                             } else {
-                                resp.on_hover_text("No heightmap for this map")
+                                resp.on_hover_text(if p == Picker::Exposure { "No points placed" } else { "No heightmap for this map" })
                             };
                             if resp.clicked() {
                                 pick = Some(i);
@@ -3068,6 +3105,19 @@ impl Live {
                     self.tool = Tool::Place(MarkKind::Friendly);
                     self.poly.clear();
                 }
+                Picker::Exposure => {
+                    if i == 0 {
+                        if self.tool == Tool::Exposure {
+                            self.tool = Tool::Select;
+                        }
+                    } else if let Some(r) = exposure::RANGES.get(i - 1) {
+                        self.exposure.range = *r;
+                        self.tool = Tool::Exposure;
+                        self.poly.clear();
+                    } else {
+                        self.edit(|st, _| st.exposure_points.clear());
+                    }
+                }
             }
             self.picker = None;
         } else if outside {
@@ -3091,6 +3141,7 @@ impl Live {
             ),
             Tool::Place(MarkKind::Friendly) => format!("Placing: Friendly {}", self.friendly_kind.label()),
             Tool::Place(k) => format!("Placing: {}", k.label()),
+            Tool::Exposure => self.exposure_hud(),
         };
         let stamp = if self.follow || self.view_t > self.now() { String::new() } else { format!("  ·  new marks at {}", fmt_clock(self.view_t)) };
         style::label(painter, rect.min + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, &format!("{tool}{stamp}"), 13.0, style::TEXT);
@@ -3126,6 +3177,9 @@ impl Live {
         }
     }
 }
+
+/// The exposure range list's labels, matching `exposure::RANGES`.
+const EXPOSURE_RANGE_LABELS: [&str; 5] = ["300 m", "600 m", "1 km", "1.5 km", "2.5 km"];
 
 /// SquadCalc's three map styles, in the order the map style list shows them.
 const MAP_STYLES: [&str; 3] = ["Base", "Terrain", "Topographic"];
