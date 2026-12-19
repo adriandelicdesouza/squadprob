@@ -335,10 +335,19 @@ mod tests {
         st.marks.push(m);
         let mut inp2 = (*inp).clone();
         inp2.state = Arc::new(st);
+        // Workers may recompute and insert frames at t >= 80 at any moment after set_input, so the
+        // check is that frames before the edit survive it, not that no frame at or after 80 exists.
+        let kept_before: Vec<i64> = {
+            let s = cache.shared.st.lock();
+            s.frames.keys().copied().filter(|&k| (k as f32) * STEP < 80.0).collect()
+        };
+        assert!(!kept_before.is_empty(), "frames before the edit should exist before it");
         cache.set_input(Arc::new(inp2), Some(80.0));
         {
             let s = cache.shared.st.lock();
-            assert!(s.frames.keys().all(|&k| (k as f32) * STEP < 80.0));
+            for k in &kept_before {
+                assert!(s.frames.contains_key(k), "frame {k} before the edit was dropped");
+            }
         }
         assert!(cache.wait_for(100.0, Duration::from_secs(20)));
         let (a, _, _) = cache.sample(100.0).unwrap();
