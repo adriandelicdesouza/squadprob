@@ -164,6 +164,8 @@ pub struct Live {
     /// Take the height difference from the heightmap at the two points (SquadCalc's method).
     mortar_auto: bool,
     mortar_charge: usize,
+    /// Copy of Settings.mortar_charges, so the map can draw the impact ellipse.
+    mortar_speed_cache: Vec<f32>,
     hover_world: Option<(f32, f32)>,
     last_frame: std::time::Instant,
     input_latency: Option<(std::time::Instant, f32)>,
@@ -224,6 +226,7 @@ impl Live {
             mortar_dh: 0.0,
             mortar_auto: true,
             mortar_charge: 0,
+            mortar_speed_cache: vec![70.0, 110.0, 150.0, 190.0, 240.0],
             hover_world: None,
             last_frame: std::time::Instant::now(),
             input_latency: None,
@@ -1100,6 +1103,7 @@ impl Live {
     /// Mortar calculator: firing point and target from the map, the height difference, and the
     /// elevation in mils for each charge.
     fn mortar_panel(&mut self, ctx: &egui::Context, settings: &mut Settings) {
+        self.mortar_speed_cache = settings.mortar_charges.clone();
         if !self.mortar_open {
             return;
         }
@@ -1405,6 +1409,11 @@ impl Live {
 
     // ---------------------------------------------------------------- map
 
+    /// Muzzle speed of the charge chosen in the mortar window (0 if none).
+    fn settings_mortar_speed(&self) -> f32 {
+        self.mortar_speed_cache.get(self.mortar_charge).copied().unwrap_or(0.0)
+    }
+
     fn to_screen(&self, rect: Rect, x: f32, y: f32) -> Pos2 {
         rect.center() + Vec2::new((x - self.view.center.0) * self.view.zoom, (y - self.view.center.1) * self.view.zoom)
     }
@@ -1580,6 +1589,26 @@ impl Live {
             painter.line_segment([pa, pb], Stroke::new(1.5, style::ACCENT));
             painter.circle_filled(pa, 5.0, style::FRIEND);
             painter.circle_filled(pb, 5.0, style::ENEMY);
+            // impact ellipse at the target for the chosen charge: depth along the line of fire, width across it
+            let v = self.settings_mortar_speed();
+            let d = (b.0 - a.0).hypot(b.1 - a.1);
+            if let Some(m) = squadprob_core::mortar::elevation_mils(v, d, self.mortar_dh) {
+                let rad = m / squadprob_core::mortar::MILS_PER_RAD;
+                let deep = squadprob_core::mortar::spread_vertical(v, rad) / 2.0;
+                let wide = squadprob_core::mortar::spread_horizontal(v, rad) / 2.0;
+                if d > 1.0 {
+                    let (ux, uy) = ((b.0 - a.0) / d, (b.1 - a.1) / d);
+                    let (px, py) = (-uy, ux);
+                    let pts: Vec<Pos2> = (0..48)
+                        .map(|k| {
+                            let t = k as f32 / 48.0 * std::f32::consts::TAU;
+                            let (c, sn) = (t.cos() * deep, t.sin() * wide);
+                            self.to_screen(rect, b.0 + ux * c + px * sn, b.1 + uy * c + py * sn)
+                        })
+                        .collect();
+                    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.5, style::ACCENT)));
+                }
+            }
         }
 
         // ------------------------------------------------ input
