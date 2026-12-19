@@ -168,6 +168,8 @@ pub struct Live {
     mortar_charge: usize,
     /// Copy of Settings.mortar_charges, so the map can draw the impact ellipse.
     mortar_speed_cache: Vec<f32>,
+    /// Gravity scale of the selected mortar weapon (1.0 for the standard mortar).
+    mortar_gscale: f32,
     hover_world: Option<(f32, f32)>,
     last_frame: std::time::Instant,
     input_latency: Option<(std::time::Instant, f32)>,
@@ -230,6 +232,7 @@ impl Live {
             show_fob_field: false,
             mortar_charge: 0,
             mortar_speed_cache: vec![110.0],
+            mortar_gscale: 1.0,
             hover_world: None,
             last_frame: std::time::Instant::now(),
             input_latency: None,
@@ -1134,6 +1137,7 @@ impl Live {
             settings.mortar_charges = vec![110.0];
         }
         self.mortar_speed_cache = settings.mortar_charges.clone();
+        self.mortar_gscale = squadprob_core::mortar::weapon(&settings.mortar_weapon).gravity_scale;
         if !self.mortar_open {
             return;
         }
@@ -1179,7 +1183,7 @@ impl Live {
                     for (i, v) in settings.mortar_charges.iter().enumerate() {
                         ui.label(format!("{}", i + 1));
                         ui.label(format!("{:.0} m", squadprob_core::mortar::max_range(*v)));
-                        match squadprob_core::mortar::elevation_mils(*v, d, self.mortar_dh) {
+                        match self.mils(*v, d, self.mortar_dh) {
                             Some(m) => {
                                 ui.label(RichText::new(format!("{m:.0} mil")).color(style::ACCENT));
                                 let rad = m / squadprob_core::mortar::MILS_PER_RAD;
@@ -1206,7 +1210,7 @@ impl Live {
             if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
                 let v = settings.mortar_charges.get(self.mortar_charge).copied().unwrap_or(0.0);
                 let d0 = (b.0 - a.0).hypot(b.1 - a.1);
-                if let Some(m0) = squadprob_core::mortar::elevation_mils(v, d0, self.mortar_dh) {
+                if let Some(m0) = self.mils(v, d0, self.mortar_dh) {
                     let rad = m0 / squadprob_core::mortar::MILS_PER_RAD;
                     let step = squadprob_core::mortar::spread_horizontal(v, rad).max(5.0);
                     ui.separator();
@@ -1224,7 +1228,7 @@ impl Live {
                                     (Some(hc), Some(ha)) if self.mortar_auto => hc - ha,
                                     _ => self.mortar_dh,
                                 };
-                                let txt = match squadprob_core::mortar::elevation_mils(v, d, dh) {
+                                let txt = match self.mils(v, d, dh) {
                                     Some(m) => format!("{:.0} m\n{:03.0}°\n{:.0} mil", d, brg, m),
                                     None => format!("{:.0} m\n{:03.0}°\nout", d, brg),
                                 };
@@ -1265,13 +1269,28 @@ impl Live {
             for (k, (a, b, ci, dh)) in self.mortar_missions.clone().iter().enumerate() {
                 let v = settings.mortar_charges.get(*ci).copied().unwrap_or(0.0);
                 let d = (b.0 - a.0).hypot(b.1 - a.1);
-                let text = match squadprob_core::mortar::elevation_mils(v, d, *dh) {
+                let text = match self.mils(v, d, *dh) {
                     Some(m) => format!("{:>2}. {} → {}  charge {}  {:.0} mil ({:.1}°)  {:.0} m", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1, m, squadprob_core::mortar::mils_to_degrees(m), d),
                     None => format!("{:>2}. {} → {}  charge {}  out of range", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1),
                 };
                 ui.label(RichText::new(text).size(11.0));
             }
             ui.separator();
+            // weapon picker: the speeds and gravity below follow the chosen weapon
+            ui.horizontal(|ui| {
+                ui.label("Weapon");
+                let cur = settings.mortar_weapon.clone();
+                egui::ComboBox::from_id_salt("mortar-weapon").selected_text(cur.clone()).show_ui(ui, |ui| {
+                    for w in squadprob_core::mortar::WEAPONS.iter() {
+                        if ui.selectable_label(cur == w.name, w.name).clicked() {
+                            settings.mortar_weapon = w.name.to_string();
+                            settings.mortar_charges = vec![w.velocity];
+                            self.mortar_charge = 0;
+                        }
+                    }
+                });
+            });
+            ui.label(RichText::new("Speeds and gravity from SquadCalc's weapon data (credited). Spread uses the standard 50 MOA for all weapons for now.").size(10.5).color(style::TEXT_DIM));
             ui.label(RichText::new("Muzzle speed per charge (m/s)").size(11.0).strong());
             ui.label(RichText::new("The standard mortar fires at 110 m/s with no charges (SquadCalc weapons.js and wiki). A weapon picker for the other vanilla weapons is issue #54.").size(10.5).color(style::TEXT_DIM));
             for (i, v) in settings.mortar_charges.iter_mut().enumerate() {
@@ -1443,6 +1462,11 @@ impl Live {
     }
 
     // ---------------------------------------------------------------- map
+
+    /// Mortar solution for the selected weapon's gravity scale.
+    fn mils(&self, v: f32, d: f32, dh: f32) -> Option<f32> {
+        squadprob_core::mortar::elevation_mils_g(v, d, dh, self.mortar_gscale)
+    }
 
     /// Muzzle speed of the charge chosen in the mortar window (0 if none).
     fn settings_mortar_speed(&self) -> f32 {
@@ -1632,7 +1656,7 @@ impl Live {
             // impact ellipse at the target for the chosen charge: depth along the line of fire, width across it
             let v = self.settings_mortar_speed();
             let d = (b.0 - a.0).hypot(b.1 - a.1);
-            if let Some(m) = squadprob_core::mortar::elevation_mils(v, d, self.mortar_dh) {
+            if let Some(m) = self.mils(v, d, self.mortar_dh) {
                 let rad = m / squadprob_core::mortar::MILS_PER_RAD;
                 let deep = squadprob_core::mortar::spread_vertical(v, rad) / 2.0;
                 let wide = squadprob_core::mortar::spread_horizontal(v, rad) / 2.0;

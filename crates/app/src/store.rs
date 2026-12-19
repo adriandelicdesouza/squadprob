@@ -104,6 +104,8 @@ pub struct Settings {
     pub rally_life_s: f32,
     /// Muzzle speed (m/s) of each mortar charge, for the calculator.
     pub mortar_charges: Vec<f32>,
+    /// The weapon the mortar window solves for (a name from squadprob_core::mortar::WEAPONS).
+    pub mortar_weapon: String,
     /// Seconds of future shown past "now" on the timeline.
     pub future_span: f32,
     /// Linked game server (ip:query port) for live layer and player counts. Empty = none.
@@ -132,6 +134,7 @@ impl Default for Settings {
             rally_life_s: 900.0,
             // placeholder speeds: replace with values checked against the game
             mortar_charges: vec![110.0],
+            mortar_weapon: "Mortar".into(),
             future_span: 600.0,
             game_server: String::new(),
             server_headcount: true,
