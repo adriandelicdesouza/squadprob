@@ -433,6 +433,23 @@ pub struct VehicleLoss {
     pub respawn_min: f32,
 }
 
+/// Ticket cost used when the roster has no value for a vehicle.
+pub const DEFAULT_LOSS_TICKETS: f32 = 5.0;
+
+impl VehicleLoss {
+    /// A loss picked from the team's roster (#33): ticket cost and respawn come from the unit
+    /// data (minutes, as SquadCalc shows them). A single-use vehicle never respawns.
+    pub fn from_roster(team: u8, v: &crate::data::Vehicle, t: f32) -> VehicleLoss {
+        VehicleLoss {
+            team,
+            vehicle: v.name.clone(),
+            t,
+            tickets: v.tickets.unwrap_or(DEFAULT_LOSS_TICKETS),
+            respawn_min: if v.single_use { 0.0 } else { v.respawn.max(0.0) },
+        }
+    }
+}
+
 impl EditState {
     /// Tickets a team has left: its starting count minus the cost of every vehicle it lost.
     pub fn tickets_left(&self, team: u8, start: f32) -> f32 {
@@ -633,6 +650,19 @@ mod tests {
         assert_eq!(st.tickets_left(1, 250.0), 245.0);
         assert_eq!(st.tickets_left(2, 250.0), 235.0);
         assert_eq!(EditState::respawn_at(&st.losses[0]), 700.0);
+    }
+
+    #[test]
+    fn loss_from_roster_takes_tickets_and_respawn() {
+        let v: crate::data::Vehicle = serde_json::from_str(
+            r#"{"type": "M1A2", "rawType": "BP_M1A2_C", "count": 1, "respawn": 15, "vehType": "MBT", "tickets": 15}"#,
+        )
+        .unwrap();
+        let l = VehicleLoss::from_roster(2, &v, 300.0);
+        assert_eq!((l.team, l.vehicle.as_str(), l.tickets, l.respawn_min), (2, "M1A2", 15.0, 15.0));
+        let once: crate::data::Vehicle = serde_json::from_str(r#"{"type": "Drone", "rawType": "BP_D", "respawn": 5, "singleUse": true}"#).unwrap();
+        let l = VehicleLoss::from_roster(1, &once, 0.0);
+        assert_eq!((l.tickets, l.respawn_min), (DEFAULT_LOSS_TICKETS, 0.0));
     }
 
     #[test]
