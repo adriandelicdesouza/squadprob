@@ -196,6 +196,21 @@ pub struct ProtectionZone {
     pub x: f32,
     pub y: f32,
     pub r: f32,
+    /// Real outline (#30). Empty on older data: draw the circle of radius `r`.
+    #[serde(default)]
+    pub shapes: Vec<Shape>,
+    /// Enemy deployables can't be placed within this many metres of the zone. 0 means none.
+    #[serde(default, rename = "lockDistance")]
+    pub lock_distance: f32,
+}
+
+/// A no-deploy zone (radios, FOBs, emplacements can't go here, in some layers only until a phase).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoDeployZone {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub shapes: Vec<Shape>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,6 +233,9 @@ pub struct Layer {
     pub lanes: Vec<Lane>,
     #[serde(default)]
     pub protection_zones: Vec<ProtectionZone>,
+    /// No-deploy zones (#30). Only four layers have them, so most layers have none.
+    #[serde(default, rename = "noDeployZones")]
+    pub no_deploy_zones: Vec<NoDeployZone>,
     #[serde(default)]
     pub border: Vec<(f32, f32)>,
     /// "1" / "2" -> unit ids allowed for that team.

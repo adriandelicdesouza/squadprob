@@ -372,6 +372,7 @@ mod tests {
                 Lane { name: "south".into(), slots: vec!["M1".into(), "A".into(), "C".into(), "M2".into()] },
             ],
             protection_zones: vec![],
+            no_deploy_zones: vec![],
             border: vec![],
             units: Default::default(),
             default_units: Default::default(),

@@ -128,6 +128,8 @@ pub struct Live {
     cache: FrameCache,
     minimap_tex: Option<egui::TextureHandle>,
     elevation_tex: Option<egui::TextureHandle>,
+    /// Mirrors Settings.show_no_deploy for the map draw (#30).
+    no_deploy_on: bool,
     contour_tex: Option<egui::TextureHandle>,
     heat_tex: Option<egui::TextureHandle>,
     heat_key: (u64, i64, HeatMode, u32, bool),
@@ -200,6 +202,7 @@ impl Live {
             cfg: Config::default(),
             cache: FrameCache::new(threads),
             minimap_tex,
+            no_deploy_on: false,
             elevation_tex: data.elevation.clone().map(|img| ctx.load_texture("elevation", img, egui::TextureOptions::LINEAR)),
             contour_tex: data.contours.clone().map(|img| ctx.load_texture("contours", img, egui::TextureOptions::LINEAR)),
             heat_tex: None,
@@ -538,6 +541,7 @@ impl Live {
     // ---------------------------------------------------------------- UI
 
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus, settings_ui: &mut dyn FnMut(&mut egui::Ui)) -> LiveEvent {
+        self.no_deploy_on = settings.show_no_deploy;
         self.rally_life = settings.rally_life_s;
         self.mortar_panel(ui.ctx(), settings);
         let ctx = ui.ctx().clone();
@@ -682,6 +686,7 @@ impl Live {
             if !has_heights { style = 0; }
             settings.show_elevation = style != 0;
             settings.elevation_topo = style == 2;
+            ui.checkbox(&mut settings.show_no_deploy, "No-deploy zones (some layers, until a phase)");
             ui.add(egui::Slider::new(&mut settings.rally_life_s, 300.0..=3600.0).step_by(60.0).text("Rally lifetime (s)"));
             ui.add_enabled_ui(settings.show_elevation, |ui| {
                 ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Terrain opacity"));
@@ -2009,9 +2014,32 @@ impl Live {
             pts.push(pts[0]);
             painter.add(Shape::line(pts, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 80, 60, 140))));
         }
+        if self.no_deploy_on {
+            for z in &layer.no_deploy_zones {
+                for sh in &z.shapes {
+                    for ring in sh.outlines() {
+                        let pts: Vec<Pos2> = ring.iter().map(|&(x, y)| self.to_screen(rect, x, y)).collect();
+                        painter.add(egui::epaint::PathShape::closed_line(pts, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 200, 40, 170))));
+                    }
+                }
+            }
+        }
         for z in &layer.protection_zones {
             let c = if z.team == self.session.my_team { style::FRIEND } else { style::ENEMY };
-            painter.circle_stroke(self.to_screen(rect, z.x, z.y), z.r * self.view.zoom, Stroke::new(1.5, c.gamma_multiply(0.7)));
+            if z.shapes.is_empty() {
+                painter.circle_stroke(self.to_screen(rect, z.x, z.y), z.r * self.view.zoom, Stroke::new(1.5, c.gamma_multiply(0.7)));
+            } else {
+                for sh in &z.shapes {
+                    for ring in sh.outlines() {
+                        let pts: Vec<Pos2> = ring.iter().map(|&(x, y)| self.to_screen(rect, x, y)).collect();
+                        painter.add(egui::epaint::PathShape::closed_line(pts, Stroke::new(1.5, c.gamma_multiply(0.7))));
+                    }
+                }
+            }
+            // enemy deployables can't be placed inside the lock distance (#30); a thin ring shows it
+            if z.lock_distance > 0.0 && z.shapes.len() <= 1 {
+                painter.circle_stroke(self.to_screen(rect, z.x, z.y), (z.r + z.lock_distance) * self.view.zoom, Stroke::new(0.8, c.gamma_multiply(0.35)));
+            }
         }
         // lane lines between flags (thin), then flags. Only candidates still possible are drawn:
         // eliminated lanes and resolved clusters are hidden, not greyed (#flag-lanes).
