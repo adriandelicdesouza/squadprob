@@ -42,6 +42,10 @@ pub struct Picker {
     vehicle_hint: [String; 2],
     /// Faction tile picked for each team in the Teams step (faction code).
     faction_pick: [Option<String>; 2],
+    /// Faction flag textures from the server (assets/flag/<code>), loaded off the UI thread.
+    flag_tex: HashMap<String, egui::TextureHandle>,
+    flag_fetch: std::sync::Arc<std::sync::Mutex<HashMap<String, Option<egui::ColorImage>>>>,
+    flag_asked: std::collections::HashSet<String>,
     /// Linked game server (ip:query port), kept in step with Settings by the app.
     pub server_addr: String,
     server_job: Option<Job<crate::feeds::ServerInfo>>,
@@ -80,6 +84,9 @@ impl Picker {
             unit_filter: [String::new(), String::new()],
             vehicle_hint: [String::new(), String::new()],
             faction_pick: [None, None],
+            flag_tex: HashMap::new(),
+            flag_fetch: Default::default(),
+            flag_asked: Default::default(),
             server_addr: String::new(),
             server_job: None,
             server_msg: None,
@@ -167,6 +174,43 @@ impl Picker {
             (mode_rank(&a.1.gamemode), &a.1.gamemode, natural(&a.1.name)).cmp(&(mode_rank(&b.1.gamemode), &b.1.gamemode, natural(&b.1.name)))
         });
         out
+    }
+
+    /// The server's flag for a faction code, or None until it has arrived (or when there is none).
+    fn flag_icon(&mut self, ctx: &egui::Context, remote: &Arc<RwLock<Remote>>, code: &str) -> Option<egui::TextureId> {
+        if let Some(t) = self.flag_tex.get(code) {
+            return Some(t.id());
+        }
+        let arrived = self.flag_fetch.lock().ok().and_then(|mut m| m.remove(code));
+        if let Some(img) = arrived {
+            if let Some(img) = img {
+                let t = ctx.load_texture(format!("flag-{code}"), img, egui::TextureOptions::LINEAR);
+                let id = t.id();
+                self.flag_tex.insert(code.to_string(), t);
+                return Some(id);
+            }
+            return None;
+        }
+        if self.flag_asked.insert(code.to_string()) {
+            let r = remote.read().clone();
+            let (fetch, ctx2, code2) = (self.flag_fetch.clone(), ctx.clone(), code.to_string());
+            std::thread::spawn(move || {
+                let img = r
+                    .api_get(&format!("assets/flag/{code2}.webp"))
+                    .ok()
+                    .and_then(|b| image::load_from_memory(&b).ok())
+                    .map(|i| {
+                        let rgba = i.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw())
+                    });
+                if let Ok(mut m) = fetch.lock() {
+                    m.insert(code2, img);
+                }
+                ctx2.request_repaint();
+            });
+        }
+        None
     }
 
     fn layer(&mut self, ctx: &egui::Context, remote: &Arc<RwLock<Remote>>, raw: &str) -> Option<Arc<Layer>> {
@@ -549,9 +593,15 @@ impl Picker {
                                         let on = self.faction_pick[k].as_deref() == Some(code.as_str());
                                         let fill = if on { style::FRIEND_DARK } else { style::PANEL_2 };
                                         let btn = egui::Button::new(RichText::new(format!("{code}\n{name}")).size(11.0)).fill(fill).min_size(Vec2::new(120.0, 38.0));
-                                        if ui.add(btn).clicked() {
-                                            self.faction_pick[k] = Some(code.clone());
-                                        }
+                                        let flag = self.flag_icon(&ctx, remote, code);
+                                        ui.vertical(|ui| {
+                                            if let Some(id) = flag {
+                                                ui.add(egui::Image::new(egui::load::SizedTexture::new(id, Vec2::new(40.0, 24.0))));
+                                            }
+                                            if ui.add(btn).clicked() {
+                                                self.faction_pick[k] = Some(code.clone());
+                                            }
+                                        });
                                     }
                                 });
                                 // step 2: pick that faction's unit setup, as cards (type, name, vehicles)
