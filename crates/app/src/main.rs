@@ -339,8 +339,13 @@ impl eframe::App for App {
                 s.show_elevation = view.show_elevation;
                 s.elevation_topo = view.elevation_topo;
                 s.elevation_opacity = view.elevation_opacity;
-                s.mortar_charges = view.mortar_charges.clone();
                 s.future_span = view.future_span;
+                self.settings_dirty = true;
+            }
+            // the mortar window's weapon picker and charge speeds edit the same clone (#117)
+            if (&s.mortar_weapon, &s.mortar_charges) != (&view.mortar_weapon, &view.mortar_charges) {
+                s.mortar_weapon = view.mortar_weapon.clone();
+                s.mortar_charges = view.mortar_charges.clone();
                 self.settings_dirty = true;
             }
             if (&s.game_server, s.server_headcount) != (&view.game_server, view.server_headcount) {
