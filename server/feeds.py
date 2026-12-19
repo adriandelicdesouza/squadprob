@@ -546,7 +546,8 @@ class Feeds:
     def _squadcalc_servers(self):
         """SquadCalc's own server browser feed (BattleMetrics-shaped, no key needed)."""
         data, meta = self.squadcalc.get("/api/get/servers", None, self.TTL_BM_SEARCH)
-        rows = data.get("data") if isinstance(data, dict) else data
+        # SquadCalc answers {"success": true, "servers": [BattleMetrics server resources]}
+        rows = (data.get("servers") or data.get("data")) if isinstance(data, dict) else data
         return [bm_server_summary(d) for d in (rows or []) if isinstance(d, dict)], meta
 
     def server(self, server_id: str):

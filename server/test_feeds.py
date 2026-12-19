@@ -47,8 +47,8 @@ class FakeAPI:
             return [[-128.0, 128.0, 0.35], [-10.0, 10.0, 0.35], [50.0, 300.0, 1.0]]  # last one is off the map
         if "/api/get/targets" in url:
             return [[-200.0, 60.0, 0.35]]
-        if "/api/get/servers" in url:
-            return {"data": [BM_SERVER["data"]]}
+        if "/api/get/servers" in url:  # SquadCalc's real shape
+            return {"success": True, "servers": [BM_SERVER["data"]]}
         if url.endswith("/servers/1234"):
             d = json.loads(json.dumps(BM_SERVER))
             d["data"]["attributes"]["details"]["map"] = self.layer
