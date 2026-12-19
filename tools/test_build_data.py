@@ -67,6 +67,21 @@ class Zones(unittest.TestCase):
         self.assertEqual(build_data.round_timer(L), {"timeLimit": None, "roundTimerIncrease": 1980})
         self.assertEqual(build_data.round_timer({"capturePoints": {}}), {"timeLimit": None, "roundTimerIncrease": None})
 
+    def test_images_past_the_edge(self):
+        # Manicouagan Seed v1 sticks 12 m past SquadCalc's image: still covered
+        self.assertTrue(build_data.covers((-2016, -2016, 2015, 2015), (-401.2, 262.2, 1363.8, 2027.2)))
+        self.assertFalse(build_data.covers((0, 0, 100, 100), (50, 50, 150, 150)))
+        from PIL import Image
+        im = Image.new("L", (4, 4))
+        im.putpixel((3, 3), 200)
+        out = build_data.padded(im, (2.0, 2.0, 8.0, 8.0), (6, 6), Image.NEAREST)
+        self.assertEqual(out.getpixel((5, 5)), 200)  # the edge pixel is stretched outward
+        self.assertEqual(out.getpixel((0, 0)), 0)
+
+    def test_wiki_aliases(self):
+        self.assertEqual(list(build_data.wiki_names("Manicouagan_AAS_v1")), ["manicouagan_aas_v1.jpg", "manic_aas_v1.jpg"])
+        self.assertEqual(list(build_data.wiki_names("Narva_RAAS_v1")), ["narva_raas_v1.jpg"])
+
 
 if __name__ == "__main__":
     unittest.main()

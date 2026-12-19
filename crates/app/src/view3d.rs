@@ -250,6 +250,10 @@ pub struct View3d {
     /// Buildings and trees (#102), and whether they still need uploading.
     scenery: Option<Built>,
     scenery_new: bool,
+    /// SquadCalc's full-size ground picture (#116), used in place of the minimap when loaded.
+    ground_tex: Option<egui::ColorImage>,
+    /// Multiplies the ground picture's brightness (1 = as SquadCalc draws it).
+    pub brightness: f32,
 }
 
 /// Keys that move the 3D camera (WASD, Q/E zoom). In 3D they are not mark hotkeys.
@@ -273,11 +277,28 @@ impl View3d {
             framed: false,
             scenery: None,
             scenery_new: false,
+            ground_tex: None,
+            brightness: 1.0,
         }
     }
 
     /// Buildings and trees to draw from the next frame on.
-    pub fn set_scenery(&mut self, b: Built) {
+    pub fn set_scenery(&mut self, mut b: Built) {
+        // SquadCalc's own ground came with it: rebuild the terrain and its picture from that
+        let ground = b.ground.take();
+        let tex = b.texture.take();
+        if ground.is_some() || tex.is_some() {
+            if let Some(hs) = ground {
+                let n = crate::scenery::GROUND_N;
+                self.ground = Ground::new(self.ground.w, self.ground.h, Some((hs.as_slice(), n, n)));
+            }
+            if tex.is_some() {
+                self.ground_tex = tex;
+            }
+            self.gpu = None;
+            self.overlay_key = None;
+            self.heat_key = None;
+        }
         self.scenery = Some(b);
         self.scenery_new = true;
     }
@@ -448,7 +469,7 @@ impl View3d {
         self.view_proj = proj * view;
 
         if self.gpu.is_none() {
-            self.gpu = Some(Gpu::new(rs, &self.ground, scene.minimap));
+            self.gpu = Some(Gpu::new(rs, &self.ground, self.ground_tex.as_ref().or(scene.minimap)));
         }
         let gpu = self.gpu.as_mut().unwrap();
         // overlay and heat textures follow the 2D view
@@ -480,9 +501,9 @@ impl View3d {
             view_proj: self.view_proj.to_cols_array_2d(),
             cam: [eye.x, eye.y, eye.z, self.exag],
             sun: [-0.45, 0.75, 0.35, scene.overlay.map(|o| o.2).unwrap_or(0.0)],
-            fog: [0.55, 0.62, 0.70, 0.35 / span.max(1.0)],
+            fog: [0.55, 0.62, 0.70, self.brightness],
             map: [self.ground.w, self.ground.h, heat_ext.0, heat_ext.1],
-            flags: [scene.minimap.is_some() as u32 as f32, scene.overlay.is_some() as u32 as f32, scene.heat.is_some() as u32 as f32, scene.grid as u32 as f32],
+            flags: [(scene.minimap.is_some() || self.ground_tex.is_some()) as u32 as f32, scene.overlay.is_some() as u32 as f32, scene.heat.is_some() as u32 as f32, scene.grid as u32 as f32],
         };
         rs.queue.write_buffer(&gpu.ubuf, 0, bytemuck::bytes_of(&u));
         if self.scenery_new {

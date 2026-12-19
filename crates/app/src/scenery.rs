@@ -15,6 +15,7 @@
 use crate::net::Remote;
 use crate::scshapes::{self as sc, hex, Geo};
 use crate::view3d::Ground;
+use squadprob_core::data::Sc3dFrame;
 use serde_json::Value;
 use std::time::{Duration, SystemTime};
 
@@ -67,7 +68,18 @@ pub struct Built {
     /// Building parts and placed structures, and tree/bush instances, on the map.
     pub buildings: usize,
     pub trees: usize,
+    /// SquadCalc's 3D ground for this map (#116): heights from its landscape.png over the map
+    /// (GROUND_N x GROUND_N) and its full-size basemap cropped to the map, when they loaded.
+    pub ground: Option<Vec<f32>>,
+    pub texture: Option<egui::ColorImage>,
+    /// Why the scenery or the ground is missing, if one is.
+    pub note: Option<String>,
 }
+
+/// Height samples per side of the ground taken from landscape.png (the 3D view keeps <= 512 vertices).
+pub const GROUND_N: usize = 513;
+/// Largest ground picture side uploaded (wgpu's default texture limit).
+const TEX_MAX: u32 = 8192;
 
 // ---------------------------------------------------------------- loading
 
@@ -100,15 +112,101 @@ fn fetch(remote: &Remote, map_id: &str, name: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Fetch a map's scenery and build it over its heightmap.
-pub fn load(remote: &Remote, map_id: &str, width: f32, height: f32, corners: [f32; 4], heights: Option<(Vec<f32>, usize, usize)>) -> Result<Built, String> {
+/// Fetch a map's ground (SquadCalc's landscape.png and basemap, when the map has its frame) and
+/// scenery, and build the scenery over that ground (or over our own heightmap without it).
+pub fn load(
+    remote: &Remote,
+    map_id: &str,
+    width: f32,
+    height: f32,
+    corners: [f32; 4],
+    heights: Option<(Vec<f32>, usize, usize)>,
+    frame: Option<Sc3dFrame>,
+) -> Result<Built, String> {
     let get = |n: &str| fetch(remote, map_id, n);
-    let pj: Value = serde_json::from_slice(&get("props.json")?).map_err(|e| format!("props.json: {e}"))?;
-    let pb = get("props.bin")?;
-    let tj: Value = serde_json::from_slice(&get("trees.json")?).map_err(|e| format!("trees.json: {e}"))?;
-    let tb = get("trees.bin")?;
-    let ground = Ground::new(width, height, heights.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h)));
-    Ok(build(&pj, &pb, &tj, &tb, &ground, corners))
+    let mut notes = Vec::new();
+    let (sc_heights, texture) = match &frame {
+        Some(f) => {
+            let hs = get("landscape.png").and_then(|b| landscape_heights(&b, f, width, height, corners));
+            let tex = get("basemap.webp").and_then(|b| ground_picture(&b, f, corners));
+            (hs.map_err(|e| notes.push(e)).ok(), tex.map_err(|e| notes.push(e)).ok())
+        }
+        None => (None, None),
+    };
+    let ground = match &sc_heights {
+        Some(v) => Ground::new(width, height, Some((v.as_slice(), GROUND_N, GROUND_N))),
+        None => Ground::new(width, height, heights.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h))),
+    };
+    let scenery = (|| {
+        let pj: Value = serde_json::from_slice(&get("props.json")?).map_err(|e| format!("props.json: {e}"))?;
+        let pb = get("props.bin")?;
+        let tj: Value = serde_json::from_slice(&get("trees.json")?).map_err(|e| format!("trees.json: {e}"))?;
+        let tb = get("trees.bin")?;
+        Ok::<_, String>(build(&pj, &pb, &tj, &tb, &ground, corners))
+    })();
+    let mut b = match scenery {
+        Ok(b) => b,
+        Err(e) if sc_heights.is_some() || texture.is_some() => {
+            notes.push(e);
+            Built { solid: vec![], solid_idx: vec![], groups: vec![], buildings: 0, trees: 0, ground: None, texture: None, note: None }
+        }
+        Err(e) => return Err(e),
+    };
+    b.ground = sc_heights;
+    b.texture = texture;
+    b.note = (!notes.is_empty()).then(|| notes.join("; "));
+    Ok(b)
+}
+
+/// Heights over the map (GROUND_N x GROUND_N, metres) from SquadCalc's landscape.png, decoded as
+/// SquadCalc decodes it ((255 + r - b) * heightScale), sampled bilinearly. The picture covers
+/// corner0 .. corner0 + size; outside it the edge is held.
+pub fn landscape_heights(png: &[u8], f: &Sc3dFrame, width: f32, height: f32, corners: [f32; 4]) -> Result<Vec<f32>, String> {
+    let img = image::load_from_memory(png).map_err(|e| format!("landscape.png: {e}"))?.to_rgb8();
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < 2 || h < 2 {
+        return Err("landscape.png: empty".into());
+    }
+    let raw = img.as_raw();
+    let at = |x: usize, y: usize| {
+        let i = (y.min(h - 1) * w + x.min(w - 1)) * 3;
+        (255.0 + raw[i] as f32 - raw[i + 2] as f32) * f.height_scale
+    };
+    let n = GROUND_N;
+    let mut out = vec![0f32; n * n];
+    for j in 0..n {
+        let gy = corners[1] + j as f32 / (n - 1) as f32 * height;
+        let fy = ((gy - f.corner0[1]) / f.size * (h - 1) as f32).clamp(0.0, (h - 1) as f32);
+        let (y0, ty) = (fy.floor() as usize, fy.fract());
+        for i in 0..n {
+            let gx = corners[0] + i as f32 / (n - 1) as f32 * width;
+            let fx = ((gx - f.corner0[0]) / f.size * (w - 1) as f32).clamp(0.0, (w - 1) as f32);
+            let (x0, tx) = (fx.floor() as usize, fx.fract());
+            let a = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
+            let b = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
+            out[j * n + i] = a * (1.0 - ty) + b * ty;
+        }
+    }
+    Ok(out)
+}
+
+/// SquadCalc's full-size basemap cropped to the map's corners, for the 3D ground.
+pub fn ground_picture(webp: &[u8], f: &Sc3dFrame, corners: [f32; 4]) -> Result<egui::ColorImage, String> {
+    let img = image::load_from_memory(webp).map_err(|e| format!("basemap.webp: {e}"))?;
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let px = |g: f32, c: f32, n: f32| ((g - c) / f.size * n).clamp(0.0, n);
+    let (x0, x1) = (px(corners[0], f.corner0[0], w), px(corners[2], f.corner0[0], w));
+    let (y0, y1) = (px(corners[1], f.corner0[1], h), px(corners[3], f.corner0[1], h));
+    let (cw, ch) = ((x1 - x0).round() as u32, (y1 - y0).round() as u32);
+    if cw < 2 || ch < 2 {
+        return Err("basemap.webp: does not cover the map".into());
+    }
+    let mut crop = img.crop_imm(x0.round() as u32, y0.round() as u32, cw, ch);
+    if cw.max(ch) > TEX_MAX {
+        crop = crop.resize(TEX_MAX, TEX_MAX, image::imageops::FilterType::Triangle);
+    }
+    let rgba = crop.to_rgba8();
+    Ok(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
 }
 
 fn num(v: &Value, k: &str) -> usize {
@@ -414,7 +512,7 @@ pub fn build(pj: &Value, pb: &[u8], tj: &Value, tb: &[u8], ground: &Ground, corn
         }
         groups.push(Group { name, verts: verts(&geo), inst, building });
     }
-    Built { solid, solid_idx, groups, buildings, trees }
+    Built { solid, solid_idx, groups, buildings, trees, ground: None, texture: None, note: None }
 }
 
 #[cfg(test)]
@@ -424,6 +522,35 @@ mod tests {
 
     fn bytes_f32(v: &[f32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn png(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| image::Rgb(f(x, y)));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn landscape_heights_follow_squadcalc_frame() {
+        // 101 px over 1000 m from (-500, -500); height rises east: r = x, b = 255 -> (255 + x - 255) * 0.5
+        let f = Sc3dFrame { corner0: [-500.0, -500.0], size: 1000.0, height_scale: 0.5, z_offset: 0.0 };
+        let p = png(101, 101, |x, _| [x as u8, 0, 255]);
+        // our map: the east half, x from 0 to 500
+        let hs = landscape_heights(&p, &f, 500.0, 1000.0, [0.0, -500.0, 500.0, 500.0]).unwrap();
+        let n = GROUND_N;
+        assert!((hs[0] - 25.0).abs() < 1e-3, "{}", hs[0]); // x = 0 m -> pixel 50
+        assert!((hs[n - 1] - 50.0).abs() < 1e-3); // x = 500 m -> pixel 100
+        assert!((hs[(n / 2) * n + n / 2] - 37.5).abs() < 0.1);
+    }
+
+    #[test]
+    fn ground_picture_crops_to_the_map() {
+        let f = Sc3dFrame { corner0: [0.0, 0.0], size: 100.0, height_scale: 1.0, z_offset: 0.0 };
+        let p = png(200, 200, |x, y| if x >= 100 && y >= 100 { [255, 0, 0] } else { [0, 0, 255] });
+        let img = ground_picture(&p, &f, [50.0, 50.0, 100.0, 100.0]).unwrap();
+        assert_eq!(img.size(), [100, 100]);
+        assert_eq!(img[(0, 0)], egui::Color32::from_rgb(255, 0, 0));
     }
 
     #[test]

@@ -24,6 +24,7 @@ impl Live {
             }
         };
         v3.exag = self.exag3d;
+        v3.brightness = settings.ground_brightness;
         self.poll_scenery(&ctx, &mut v3);
         self.update_heat(&ctx, settings);
         // WASD always fly the camera here, unless a text field or an open radial menu has the keys
@@ -176,14 +177,20 @@ impl Live {
             };
             let (map, w, h) = (meta.map_id.clone(), meta.width, meta.height);
             let hs = self.data.heights.clone();
+            let frame = meta.squadcalc3d.clone();
             self.scenery_note = Some("loading buildings and trees…".into());
-            self.scenery_job = Some(crate::assets::Job::spawn("scenery", ctx, move || crate::scenery::load(&remote, &map, w, h, corners, hs)));
+            self.scenery_job = Some(crate::assets::Job::spawn("scenery", ctx, move || crate::scenery::load(&remote, &map, w, h, corners, hs, frame)));
         }
         if let Some(r) = self.scenery_job.as_mut().and_then(|j| j.take()) {
             self.scenery_job = None;
             match r {
                 Ok(b) => {
-                    self.scenery_note = Some(format!("{} buildings, {} trees", b.buildings, b.trees));
+                    let ground = if b.ground.is_some() { ", SquadCalc ground" } else { "" };
+                    let mut note = format!("{} buildings, {} trees{ground}", b.buildings, b.trees);
+                    if let Some(n) = &b.note {
+                        note += &format!(" ({n})");
+                    }
+                    self.scenery_note = Some(note);
                     v3.set_scenery(b);
                 }
                 Err(e) => self.scenery_note = Some(format!("no buildings or trees: {e}")),

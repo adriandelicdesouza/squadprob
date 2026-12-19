@@ -68,6 +68,21 @@ pub struct VariantMeta {
     /// game's own frame, for data placed in absolute coordinates such as 3D scenery.
     #[serde(default)]
     pub world_corners: Option<[f32; 4]>,
+    /// SquadCalc's 3D terrain frame for this map (#116): its landscape.png and basemap.webp cover
+    /// `corner0` to `corner0 + size` in game metres.
+    #[serde(default)]
+    pub squadcalc3d: Option<Sc3dFrame>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sc3dFrame {
+    pub corner0: [f32; 2],
+    pub size: f32,
+    /// Metres per landscape.png height unit ((255 + r - b) * height_scale).
+    pub height_scale: f32,
+    #[serde(default)]
+    pub z_offset: f32,
 }
 
 fn default_fob_exclusion() -> f32 {

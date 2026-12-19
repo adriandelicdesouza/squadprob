@@ -25,7 +25,7 @@ Outside data, fetched by this server only, cached under <store>/feeds and rate l
                                                        every recorded weapon impact / emplacement mark, all matches
   GET  /api/v2/assets/<vehicle|flag|unit|vehicle-icon>/<name>[?mod=vanilla]
                                                        game art cached from SquadCalc's site (never in git)
-  GET  /api/v2/scenery/<mapId>/<props|trees>.<json|bin>
+  GET  /api/v2/scenery/<mapId>/<props|trees>.<json|bin>, landscape.png, <basemap|terrainmap|topomap>.webp
                                                        3D buildings and trees from SquadCalc's 3D mode (never in git)
   GET  /api/v2/credits                                 where outside data comes from
 """
@@ -218,7 +218,8 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return self.send_json({"error": "not available"}, 404)
         self.send_response(200)
-        self.send_header("content-type", "application/json" if name.endswith(".json") else "application/octet-stream")
+        ctype = {".json": "application/json", ".png": "image/png", ".webp": "image/webp"}.get(f.suffix, "application/octet-stream")
+        self.send_header("content-type", ctype)
         if use_gz:
             self.send_header("content-encoding", "gzip")
         self.send_header("content-length", str(len(body)))
