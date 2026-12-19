@@ -26,6 +26,11 @@ pub fn elevation_mils(v: f32, d: f32, dh: f32) -> Option<f32> {
     Some(u.atan() * MILS_PER_RAD)
 }
 
+/// Degrees for a mil value (6400 mil per circle, so 360° = 6400 mil).
+pub fn mils_to_degrees(mils: f32) -> f32 {
+    mils * 360.0 / 6400.0
+}
+
 /// Longest flat-ground range at speed `v` (m): v²/g.
 pub fn max_range(v: f32) -> f32 {
     v * v / GRAVITY
