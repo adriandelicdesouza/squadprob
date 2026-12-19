@@ -738,3 +738,46 @@ mod tests {
         assert!(ahead > 3.0 * behind.max(1e-3), "ahead {ahead} behind {behind}");
     }
 }
+
+/// Probability field for where a FOB is likely to go, learned from placed FOB positions: a Gaussian
+/// kernel of width `sigma` (m) on a `cols` × `rows` grid covering `w` × `h` metres, scaled so the
+/// hottest cell is 1.0. Returns an empty grid when there are no FOBs.
+pub fn fob_field(fobs: &[(f32, f32)], w: f32, h: f32, cols: usize, rows: usize, sigma: f32) -> Vec<f32> {
+    let mut out = vec![0f32; cols * rows];
+    if fobs.is_empty() || cols == 0 || rows == 0 || sigma <= 0.0 {
+        return out;
+    }
+    let (cw, ch) = (w / cols as f32, h / rows as f32);
+    let inv = 1.0 / (2.0 * sigma * sigma);
+    for r in 0..rows {
+        for c in 0..cols {
+            let (x, y) = ((c as f32 + 0.5) * cw, (r as f32 + 0.5) * ch);
+            out[r * cols + c] = fobs.iter().map(|&(fx, fy)| (-((x - fx).powi(2) + (y - fy).powi(2)) * inv).exp()).sum();
+        }
+    }
+    let max = out.iter().copied().fold(0f32, f32::max);
+    if max > 0.0 {
+        for v in &mut out {
+            *v /= max;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod fob_field_tests {
+    use super::fob_field;
+
+    #[test]
+    fn hottest_cell_is_at_the_fob() {
+        let g = fob_field(&[(550.0, 550.0)], 1000.0, 1000.0, 10, 10, 100.0);
+        let best = g.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        assert_eq!((best % 10, best / 10), (5, 5));
+        assert!((g[best] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn no_fobs_is_an_empty_field() {
+        assert!(fob_field(&[], 1000.0, 1000.0, 4, 4, 100.0).iter().all(|&v| v == 0.0));
+    }
+}

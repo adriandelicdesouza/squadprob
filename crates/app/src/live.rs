@@ -163,6 +163,8 @@ pub struct Live {
     mortar_dh: f32,
     /// Take the height difference from the heightmap at the two points (SquadCalc's method).
     mortar_auto: bool,
+    /// Show the FOB probability field learned from this session's FOB marks (#62).
+    show_fob_field: bool,
     mortar_charge: usize,
     /// Copy of Settings.mortar_charges, so the map can draw the impact ellipse.
     mortar_speed_cache: Vec<f32>,
@@ -225,6 +227,7 @@ impl Live {
             mortar_to: None,
             mortar_dh: 0.0,
             mortar_auto: true,
+            show_fob_field: false,
             mortar_charge: 0,
             mortar_speed_cache: vec![110.0],
             hover_world: None,
@@ -658,6 +661,7 @@ impl Live {
             ui.checkbox(&mut settings.show_vehicles, "Include enemy vehicles in heat");
             ui.checkbox(&mut settings.show_grid, "Grid and keypads");
             ui.checkbox(&mut self.mortar_open, "Mortar calculator");
+            ui.checkbox(&mut self.show_fob_field, "FOB probability from your FOB marks");
             ui.add_enabled(self.data.elevation.is_some(), egui::Checkbox::new(&mut settings.show_elevation, "Elevation overlay (heightmap)"));
             ui.add(egui::Slider::new(&mut settings.rally_life_s, 300.0..=3600.0).step_by(60.0).text("Rally lifetime (s)"));
             ui.add_enabled_ui(self.data.elevation.is_some() && settings.show_elevation, |ui| {
@@ -1615,6 +1619,9 @@ impl Live {
             self.draw_grid(&painter, rect, map_rect);
         }
         self.draw_layer(&painter, rect);
+        if self.show_fob_field {
+            self.draw_fob_field(&painter, rect);
+        }
         self.draw_marks(&painter, rect);
         // mortar calculator: firing point, target and the line between
         if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
@@ -2013,6 +2020,31 @@ impl Live {
                 if show_name && !out {
                     style::label(painter, p + Vec2::new(0.0, r + 2.0), Align2::CENTER_TOP, &pt.name, 11.5, style::TEXT);
                 }
+            }
+        }
+    }
+
+    /// FOB probability field: a soft heat grid from every FOB mark this session (#62). Cross-match
+    /// learning from the homeserver history is not wired yet; this covers the marks in view.
+    fn draw_fob_field(&self, painter: &egui::Painter, rect: Rect) {
+        let fobs: Vec<(f32, f32)> = self.session.state.marks.iter().filter(|m| m.kind == MarkKind::Fob).map(|m| (m.x, m.y)).collect();
+        if fobs.is_empty() {
+            return;
+        }
+        let (w, h) = (self.data.meta.width, self.data.meta.height);
+        let (cols, rows) = (48usize, 48usize);
+        let g = squadprob_core::field::fob_field(&fobs, w, h, cols, rows, 400.0);
+        let (cw, ch) = (w / cols as f32, h / rows as f32);
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = g[r * cols + c];
+                if v < 0.05 {
+                    continue;
+                }
+                let a = (v * 140.0) as u8;
+                let p0 = self.to_screen(rect, c as f32 * cw, r as f32 * ch);
+                let p1 = self.to_screen(rect, (c + 1) as f32 * cw, (r + 1) as f32 * ch);
+                painter.rect_filled(Rect::from_two_pos(p0, p1), 0.0, Color32::from_rgba_unmultiplied(230, 90, 40, a));
             }
         }
     }
