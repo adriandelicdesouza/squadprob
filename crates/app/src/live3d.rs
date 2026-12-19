@@ -196,8 +196,7 @@ impl Live {
         let hs = self.data.heights.clone();
         self.scenery_note = Some("loading buildings and trees…".into());
         self.scenery_job = Some(crate::assets::Job::spawn("scenery", ctx, move || {
-            let cell = super::exposure::surface_cell(w, h);
-            let mut s = squadprob_core::viewshed::Surface::new(w, h, hs.as_ref().map(|(v, a, b)| (v.as_slice(), *a, *b)), cell);
+            let mut s = super::exposure::surface_3d(w, h, hs.as_ref().map(|(v, a, b)| (v.as_slice(), *a, *b)));
             let b = crate::scenery::load(&remote, &map, w, h, corners, hs)?;
             crate::scenery::raise_obstacles(&b, &mut s);
             Ok((b, s))

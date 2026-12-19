@@ -56,6 +56,23 @@ impl Surface {
         Surface { width, height, n, m, cell, ground, top, base }
     }
 
+    /// Ground from a height function (m above `base`) sampled at each cell centre, so the
+    /// surface can follow exactly the terrain another view draws (the 3D mesh).
+    pub fn from_fn(width: f32, height: f32, cell: f32, base: f32, f: impl Fn(f32, f32) -> f32 + Sync) -> Surface {
+        let cell = cell.max(0.5);
+        let n = ((width / cell).ceil() as usize).max(2);
+        let m = ((height / cell).ceil() as usize).max(2);
+        let mut ground = vec![0f32; n * m];
+        ground.par_chunks_mut(n).enumerate().for_each(|(j, row)| {
+            let y = ((j as f32 + 0.5) * cell).min(height);
+            for (i, out) in row.iter_mut().enumerate() {
+                *out = f(((i as f32 + 0.5) * cell).min(width), y);
+            }
+        });
+        let top = ground.clone();
+        Surface { width, height, n, m, cell, ground, top, base }
+    }
+
     #[inline]
     fn idx(&self, x: f32, y: f32) -> Option<usize> {
         if !(x >= 0.0 && y >= 0.0 && x < self.width && y < self.height) {
@@ -308,6 +325,14 @@ mod tests {
         let v = viewshed(&s, (100.0, 500.0), &ViewParams { range: 600.0, ..Default::default() });
         assert!(v.seen_at(250.0, 500.0), "the near slope");
         assert!(!v.seen_at(450.0, 500.0), "just behind the ridge");
+    }
+
+    #[test]
+    fn from_fn_follows_the_given_terrain() {
+        let s = Surface::from_fn(100.0, 100.0, 2.0, 5.0, |x, _| x * 0.1);
+        assert!((s.ground_at(51.0, 10.0) - 5.1).abs() < 0.01);
+        assert_eq!(s.top_at(51.0, 10.0), s.ground_at(51.0, 10.0));
+        assert_eq!(s.base, 5.0);
     }
 
     #[test]

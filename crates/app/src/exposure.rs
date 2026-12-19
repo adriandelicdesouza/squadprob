@@ -20,6 +20,13 @@ pub fn surface_cell(width: f32, height: f32) -> f32 {
     (width.max(height) / 2048.0).max(2.0)
 }
 
+/// The sight surface's ground, taken from the 3D view's terrain mesh (Adrian: sightlines always
+/// come from the 3D scene), before the buildings and trees are added.
+pub fn surface_3d(width: f32, height: f32, heights: Option<(&[f32], usize, usize)>) -> Surface {
+    let g = crate::view3d::Ground::new(width, height, heights);
+    Surface::from_fn(width, height, surface_cell(width, height), g.base, |x, y| g.at(x, y))
+}
+
 pub struct Exposure {
     pub range: f32,
     surface: Option<Arc<Surface>>,
@@ -27,6 +34,8 @@ pub struct Exposure {
     surface_rev: u64,
     /// The surface includes buildings and trees.
     pub with_scenery: bool,
+    /// Waiting for the 3D buildings and trees before anything is shaded.
+    pub loading: bool,
     placed: Vec<Viewshed>,
     placed_key: Option<(Vec<(f32, f32)>, u32, u64)>,
     hover: Option<Viewshed>,
@@ -47,6 +56,7 @@ impl Default for Exposure {
             surface: None,
             surface_rev: 0,
             with_scenery: false,
+            loading: false,
             placed: Vec::new(),
             placed_key: None,
             hover: None,
@@ -173,15 +183,22 @@ impl Live {
             self.exposure.clear_image();
             return;
         }
-        // buildings and trees block sight too: load them now if the 3D view hasn't yet
+        // sight comes from the 3D scene: its terrain mesh plus its buildings and trees. Load them
+        // now if the 3D view hasn't yet, and show nothing until they are in.
         self.start_scenery(ctx);
         self.poll_scenery_job();
         if self.exposure.surface.is_none() {
+            if self.scenery_job.is_some() {
+                self.exposure.loading = true;
+                return;
+            }
+            // this map has no buildings or trees: the 3D terrain alone
             let m = &self.data.meta;
             let hs = self.data.heights.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h));
-            self.exposure.surface = Some(Arc::new(Surface::new(m.width, m.height, hs, surface_cell(m.width, m.height))));
+            self.exposure.surface = Some(Arc::new(surface_3d(m.width, m.height, hs)));
             self.exposure.surface_rev += 1;
         }
+        self.exposure.loading = false;
         let s = self.exposure.surface.clone().unwrap();
         let mut changed = false;
         let key = (self.session.state.exposure_points.clone(), self.exposure.range.to_bits(), self.exposure.surface_rev);
@@ -278,7 +295,10 @@ impl Live {
     /// One line for the HUD while the tool is armed.
     pub(super) fn exposure_hud(&self) -> String {
         let r = self.exposure.range;
-        let what = if self.exposure.with_scenery { "terrain, buildings, trees" } else { "terrain only" };
+        if self.exposure.loading {
+            return format!("Exposure {r:.0} m · loading the 3D buildings and trees…");
+        }
+        let what = if self.exposure.with_scenery { "3D terrain, buildings, trees" } else { "3D terrain (no buildings or trees for this map)" };
         match self.exposure.hover_share() {
             Some(s) => format!("Exposure {r:.0} m · seen from {:.0}% of the ground in range · {what}", s * 100.0),
             None => format!("Exposure {r:.0} m · hover to preview, click to place or remove · {what}"),
