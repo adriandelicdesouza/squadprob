@@ -44,11 +44,36 @@ middle drag pans, wheel zooms, right click opens the radial menu.
   world grid with geodesic distances, the presence field, rule weights, frame cache. No UI.
 - `crates/app` – the Windows app (eframe/egui on wgpu, DirectX 12).
 - `server/server.py` – homeserver data endpoint: `/data` (built map data) and `/api/v2`
-  (matches, outcomes, learned weights). The v1 web app and its routes were retired.
+  (matches, outcomes, learned weights, outside data feeds, precomputed grids, match history).
+  The v1 web app and its routes were retired.
+- `server/feeds.py`, `server/a2s.py` – outside data, fetched by the homeserver only, cached on disk
+  and rate limited (see below).
+- `crates/precompute` – `squadprob-precompute`, run on the homeserver after a data build: terrain,
+  line-of-sight exposure and travel-from-main grids, so the app downloads them instead of computing.
+- `tools/squadcalc_sync.py` + `deploy/refresh_data.sh` (weekly `squadprob-refresh.timer`) – pull
+  newer layers from SquadCalc after a game update, rebuild the data, precompute.
 - `tools/build_data.py` – builds normalized map data from the Squad Wiki pipeline, SquadCalc and
   squadmc heightmaps.
 - `.github/workflows/windows.yml` – builds Windows ARM64 and x64 on every push; a `v2*` tag
   publishes both zips as a GitHub release.
+
+## Outside data (Intel)
+All of it goes through the homeserver, which caches it and keeps well under each source's limits.
+In Live mode the **Intel** sidebar section shows it; the picker has a **Game server** row.
+- **SquadCalc** ([squadcalc.app](https://squadcalc.app), by sharkman, MIT Non-Commercial): newer
+  layer data (capture zones, lanes, factions, vehicles) and crowdsourced mortar/emplacement and
+  target positions, shown as overlays. squadprob is personal and non-commercial; SquadCalc is
+  credited in the app and in every API response. Game data © Offworld Industries.
+- **Game server**: link a server by its `ip:query port` and the app shows its current and next
+  layer, teams, players and queue, flags a map change, and (optionally) uses half the player count
+  as the enemy headcount. This uses Steam's public server query (A2S) against the game server;
+  nothing touches the game client. The picker can jump straight to the server's current or next
+  layer. BattleMetrics' API now needs a subscription; set `BATTLEMETRICS_TOKEN` in the service to
+  use it instead, and `STEAM_API_KEY` for faster server search.
+- **Your past matches**: where the enemy put HABs, FOBs and rallies, and where you saw them, on
+  this layer in matches where they held the same side.
+- **Exposure**: precomputed line of sight from the ground around each spot within 800 m, thinned by
+  trees and buildings.
 
 ## Homeserver access
 The app sends a Cloudflare Access **service token** (`CF-Access-Client-Id` /

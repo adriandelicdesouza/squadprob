@@ -177,6 +177,10 @@ pub struct MatchData {
     pub contours: Option<egui::ColorImage>,
     /// Heights in metres, row-major, with the heightmap's pixel size.
     pub heights: Option<(Vec<f32>, usize, usize)>,
+    /// Exposure grid from the homeserver (0..255 per cell) and its side length.
+    pub exposure: Option<(Vec<u8>, usize)>,
+    /// Terrain or travel grids came precomputed from the homeserver.
+    pub precomputed: bool,
     pub prep_ms: u128,
 }
 
@@ -209,14 +213,19 @@ pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<Matc
         None => None,
     };
     let hs = heights.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h));
-    let terr = match &img {
-        Some(i) => {
+    // the homeserver's precomputed grids, when it has them (same classification code, done once there)
+    let mut pre = crate::feeds::Precomputed::load(remote, &vid, layer_raw);
+    let precomputed = pre.terrain.is_some();
+    let terr = match (pre.terrain.take(), &img) {
+        (Some(t), _) => t,
+        (None, Some(i)) => {
             let small = i.resize_exact(terrain::RES as u32, terrain::RES as u32, image::imageops::FilterType::Triangle).to_rgb8();
             terrain::classify(small.as_raw(), hs)
         }
-        None => terrain::TerrainMap::empty(),
+        (None, None) => terrain::TerrainMap::empty(),
     };
     let grid = Grid::build(&meta, hs, &terr, &layer.border, cfg);
+    let seeded = pre.seed(&grid);
     let minimap = img.map(|i| {
         let i = if i.width() > 4096 { i.resize(4096, 4096, image::imageops::FilterType::Triangle) } else { i };
         let rgba = i.to_rgba8();
@@ -231,6 +240,8 @@ pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<Matc
         contours: heights.as_ref().map(|(v, w, h)| contour_image(v, *w, *h)),
         has_heights: heights.is_some(),
         heights: heights.clone(),
+        exposure: pre.exposure.take(),
+        precomputed: precomputed || seeded > 0,
         prep_ms: t0.elapsed().as_millis(),
     })
 }

@@ -12,6 +12,16 @@ retired; it is preserved in the v1.0.0 release. Its saved data was archived on t
   GET  /api/v2/weights?layer=<raw>     learned rule weights: global, layer, and the layer's outcome count
   PUT  /api/v2/weights/global
   PUT  /api/v2/weights/layer/<raw>
+
+Outside data, fetched by this server only, cached under <store>/feeds and rate limited (feeds.py):
+  GET  /api/v2/feeds/squadcalc/layers?map=<mapId>      SquadCalc layer list for a map
+  GET  /api/v2/feeds/squadcalc/layer?name=<raw>        SquadCalc layer data
+  GET  /api/v2/feeds/priors?layer=<raw>[&weapon=&res=] crowdsourced weapon/target density grids
+  GET  /api/v2/feeds/servers?search=<text>             Squad server search (Steam list, or BattleMetrics with a token)
+  GET  /api/v2/feeds/servers/<ip:port | bm id>         live layer, next layer, teams, players, enemy headcount (A2S)
+  GET  /api/v2/precomputed?layer=<raw>                 manifest of precomputed grids (squadprob-precompute)
+  GET  /api/v2/history?layer=<raw>&enemy_team=<1|2>    where the enemy spawned and was seen in past matches
+  GET  /api/v2/credits                                 where outside data comes from
 """
 from __future__ import annotations
 
@@ -20,10 +30,14 @@ import json
 import mimetypes
 import os
 import re
+import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from feeds import BATTLEMETRICS_CREDIT, SQUADCALC_CREDIT, STEAM_CREDIT, FeedError, Feeds, density_grid  # noqa: E402
 
 SAFE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 MAX_BODY = 32 * 1024 * 1024
@@ -44,6 +58,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "squadprob/2"
     data: Path
     store: Path
+    feeds: Feeds
 
     def log_message(self, fmt, *args):  # quieter logs
         if not self.path.startswith("/data"):
@@ -124,7 +139,16 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(urlparse(self.path).query)
         layer = (q.get("layer") or [""])[0]
         if p == ["health"]:
-            return self.send_json({"ok": True, "version": 2})
+            return self.send_json({"ok": True, "version": 2, "feeds": True, "precomputed": True})
+        if p[:1] == ["feeds"]:
+            return self.v2_feeds(p[1:], q)
+        if p == ["precomputed"]:
+            return self.v2_precomputed(layer)
+        if p == ["history"]:
+            return self.v2_history(layer, (q.get("enemy_team") or [""])[0], (q.get("res") or ["64"])[0])
+        if p == ["credits"]:
+            return self.send_json({"squadcalc": SQUADCALC_CREDIT, "battlemetrics": BATTLEMETRICS_CREDIT, "steam": STEAM_CREDIT,
+                                   "map_data": "Squad Wiki map pipeline, SquadCalc, squadmc; game data (c) Offworld Industries"})
         if p == ["matches"]:
             out = [{"id": m.get("id"), "name": m.get("name", ""), "layer": m.get("layer", ""), "updated": m.get("updated", 0),
                     "revision": m.get("revision", 0), "marks": len(m.get("marks", [])), "outcomes": len(m.get("outcomes", []))}
@@ -154,6 +178,83 @@ class Handler(BaseHTTPRequestHandler):
             n = sum(len(m.get("outcomes", [])) for m in self.v2_matches() if m.get("layer") == layer) if layer else 0
             return self.send_json({"global": glob, "layer": lw, "layer_outcomes": n, "k": glob.get("k", 20) if isinstance(glob, dict) else 20})
         return self.send_json({"error": "not found"}, 404)
+
+    def v2_feeds(self, p, q):
+        arg = lambda k: (q.get(k) or [""])[0]
+        try:
+            if p == ["squadcalc", "layers"] and arg("map"):
+                return self.send_json(self.feeds.sc_layers(arg("map")))
+            if p == ["squadcalc", "layer"] and arg("name"):
+                return self.send_json(self.feeds.sc_layer(arg("name")))
+            if p == ["priors"] and (arg("layer") or arg("map")):
+                return self.send_json(self.feeds.sc_priors(arg("layer") or arg("map"), arg("weapon") or None,
+                                                           int(arg("res") or 64)))
+            if p == ["servers"]:
+                return self.send_json(self.feeds.servers_search(arg("search"), int(arg("limit") or 10)))
+            if len(p) == 2 and p[0] == "servers":
+                return self.send_json(self.feeds.server(p[1]))
+        except FeedError as e:
+            return self.send_json({"error": str(e)}, e.code)
+        except ValueError:
+            return self.send_json({"error": "bad parameter"}, 400)
+        return self.send_json({"error": "not found"}, 404)
+
+    def v2_precomputed(self, layer):
+        """Which precomputed files exist for a layer's variant (built by tools/precompute on this server)."""
+        rec = self.feeds.layers.match(layer) if layer else None
+        if not rec:
+            return self.send_json({"error": "unknown layer"}, 404)
+        root = self.data / "precomputed"
+        out = {"layer": rec["raw_name"], "variant": rec["variant"], "variant_manifest": None, "layer_manifest": None}
+        for key, f in (("variant_manifest", root / "variants" / rec["variant"] / "manifest.json"),
+                       ("layer_manifest", root / "layers" / f"{rec['raw_name']}.json")):
+            try:
+                out[key] = json.loads(f.read_text())
+            except (OSError, ValueError):
+                pass
+        return self.send_json(out)
+
+    SPAWN_KINDS = {"rally", "hab", "fob"}
+    CONTACT_KINDS = {"seen", "sound", "death", "vehicle"}
+
+    def v2_history(self, layer, enemy_team, res):
+        """Enemy marks from every saved match on this layer where the enemy held the same side, as
+        density grids. Sides swap between matches, so only matches with the same enemy team count."""
+        rec = self.feeds.layers.match(layer) if layer else None
+        if not rec or enemy_team not in ("1", "2"):
+            return self.send_json({"error": "need layer and enemy_team=1|2"}, 400)
+        try:
+            meta = json.loads((self.data / "variants" / rec["variant"] / "meta.json").read_text())
+            w, h = float(meta["width"]), float(meta["height"])
+        except (OSError, ValueError, KeyError):
+            return self.send_json({"error": "variant meta missing"}, 404)
+        try:
+            res = max(16, min(128, int(res)))
+        except ValueError:
+            res = 64
+        spawns, contacts, matches = [], [], 0
+        for m in self.v2_matches():
+            if m.get("layer") != rec["raw_name"] or str(3 - int(m.get("my_team") or 0)) != enemy_team:
+                continue
+            matches += 1
+            for k in m.get("marks", []):
+                kind = k.get("kind")
+                try:
+                    u, v = float(k["x"]) / w, float(k["y"]) / h
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not (0 <= u <= 1 and 0 <= v <= 1):
+                    continue
+                wt = max(1.0, float(k.get("count") or 1))
+                if kind in self.SPAWN_KINDS:
+                    spawns.append((u, v, wt))
+                elif kind in self.CONTACT_KINDS:
+                    contacts.append((u, v, wt))
+        grid = lambda pts: density_grid(pts, res, 1.2) if pts else None
+        return self.send_json({"layer": rec["raw_name"], "variant": rec["variant"], "enemy_team": int(enemy_team),
+                               "matches": matches, "res": res, "coords": "u,v fractions of the minimap (u east, v south)",
+                               "spawns": {"count": len(spawns), "grid": grid(spawns)},
+                               "contacts": {"count": len(contacts), "grid": grid(contacts)}})
 
     def v2_put(self, p, body):
         if len(p) == 2 and p[0] == "matches" and SAFE.match(p[1]):
@@ -204,6 +305,8 @@ def main():
     a = ap.parse_args()
     Handler.data = Path(a.data)
     Handler.store = Path(a.store)
+    Handler.feeds = Feeds(Handler.store, Handler.data, bm_token=os.environ.get("BATTLEMETRICS_TOKEN") or None,
+                          steam_key=os.environ.get("STEAM_API_KEY") or None)
     (Handler.store / "v2" / "matches").mkdir(parents=True, exist_ok=True)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print(f"squadprob on http://{a.host}:{a.port}", flush=True)

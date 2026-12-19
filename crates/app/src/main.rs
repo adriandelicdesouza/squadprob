@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod feeds;
 mod keys;
 mod live;
 mod net;
@@ -286,7 +287,11 @@ impl eframe::App for App {
                 match r {
                     Ok(data) => {
                         let units = self.catalog.as_mut().and_then(|c| c.poll()).and_then(|r| r.as_ref().ok()).map(|c| c.units.clone()).unwrap_or_default();
-                        let live = Live::new(p.session, data, units, Rules::default(), &ctx);
+                        let mut live = Live::new(p.session, data, units, Rules::default(), &ctx);
+                        let enemy = live.session.enemy_team();
+                        let layer = live.session.layer.clone();
+                        let exposure = live.data.exposure.clone();
+                        live.intel.start(&ctx, self.remote.read().clone(), &layer, enemy, exposure, &self.settings);
                         let _ = store::save_session_local(&self.paths, &live.session);
                         self.sync.push(&live.session);
                         self.live = Some(live);
@@ -331,6 +336,12 @@ impl eframe::App for App {
                 s.rally_life_s = view.rally_life_s;
                 s.mortar_charges = view.mortar_charges.clone();
                 s.future_span = view.future_span;
+                self.settings_dirty = true;
+            }
+            if (&s.game_server, s.server_headcount) != (&view.game_server, view.server_headcount) {
+                s.game_server = view.game_server.clone();
+                s.server_headcount = view.server_headcount;
+                self.picker.server_addr = view.game_server.clone();
                 self.settings_dirty = true;
             }
             match ev {
@@ -393,7 +404,18 @@ impl eframe::App for App {
                         let recents = self.settings.recents.clone();
                         let mut job = self.catalog.take();
                         let out = match job.as_mut().and_then(|j| j.poll()) {
-                            Some(Ok(cat)) => self.picker.ui(ui, cat, &mut self.thumbs, &self.remote, &recents, &resumable),
+                            Some(Ok(cat)) => {
+                                if self.picker.server_addr.is_empty() && !self.settings.game_server.is_empty() {
+                                    self.picker.server_addr = self.settings.game_server.clone();
+                                }
+                                let r = self.picker.ui(ui, cat, &mut self.thumbs, &self.remote, &recents, &resumable);
+                                let a = self.picker.server_addr.trim();
+                                if crate::feeds::valid_addr(a) && a != self.settings.game_server {
+                                    self.settings.game_server = a.to_string();
+                                    self.settings_dirty = true;
+                                }
+                                r
+                            }
                             _ => None,
                         };
                         self.catalog = job;
