@@ -984,10 +984,32 @@ impl Live {
 
     fn set_flag(&mut self, key: String, state: FlagState) {
         let t = self.stamp_t();
+        // marking a flag ours also marks the undecided flags before it on its lane as ours (#59)
+        let mut extra: Vec<String> = Vec::new();
+        if state == FlagState::Ours {
+            let slot_id = key.split('/').next().unwrap_or("").to_string();
+            let layer = self.data.layer.clone();
+            let flags = self.session.state.flags_at(self.view_t);
+            if let Some(si) = layer.slots.iter().position(|s| s.id == slot_id) {
+                for q in squadprob_core::flags::chain_before(&layer, si, self.session.my_team) {
+                    let qs = &layer.slots[q];
+                    if squadprob_core::flags::flags_of_slot(&layer, &flags, q).is_some() {
+                        continue;
+                    }
+                    for p in &qs.points {
+                        extra.push(point_key(&qs.id, &p.name));
+                    }
+                }
+            }
+        }
         self.edit(|st, _| {
             // a second change at the same moment replaces the first
             st.flag_events.retain(|e| !(e.key == key && (e.t - t).abs() < 0.5));
             st.flag_events.push(FlagEvent { t, key, state });
+            for k in extra {
+                st.flag_events.retain(|e| !(e.key == k && (e.t - t).abs() < 0.5));
+                st.flag_events.push(FlagEvent { t, key: k, state: FlagState::Ours });
+            }
         });
     }
 

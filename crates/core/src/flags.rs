@@ -249,7 +249,24 @@ pub fn snap(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> 
     out
 }
 
+/// Flags on the lane that come before slot `slot` when counting from our main (in pick order):
+/// the ones that must also be ours if `slot` is ours. Empty when the slot is on no lane.
+pub fn chain_before(layer: &Layer, slot: usize, my_team: u8) -> Vec<usize> {
+    let enemy_team = if my_team == 1 { 2 } else { 1 };
+    let seqs = lane_seqs(layer, enemy_team);
+    let Some(enemy_first) = seqs.iter().find(|q| q.contains(&slot)) else { return Vec::new() };
+    let ours_first: Vec<usize> = enemy_first.iter().rev().copied().filter(|&i| layer.slots[i].team.is_none()).collect();
+    match ours_first.iter().position(|&i| i == slot) {
+        Some(p) => ours_first[..p].to_vec(),
+        None => Vec::new(),
+    }
+}
+
 /// The state a slot's own flags give it, if the user set one.
+pub fn flags_of_slot(layer: &Layer, flags: &BTreeMap<String, FlagState>, i: usize) -> Option<FlagState> {
+    flags_of(layer, flags, i)
+}
+
 fn flags_of(layer: &Layer, flags: &BTreeMap<String, FlagState>, i: usize) -> Option<FlagState> {
     let s = &layer.slots[i];
     let v = slot_view(s, flags);
