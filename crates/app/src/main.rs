@@ -12,6 +12,7 @@ mod picker;
 mod radial;
 mod store;
 mod style;
+mod view3d;
 mod widgets;
 
 use assets::{load_catalog, load_match, Catalog, Job, MatchData, Thumbs};
@@ -274,7 +275,7 @@ fn open_folder(p: &std::path::Path) -> std::io::Result<()> {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ctx.set_theme(egui::Theme::Dark);
         self.capture_rebind(&ctx);
@@ -312,6 +313,7 @@ impl eframe::App for App {
         }
 
         if let Some(mut live) = self.live.take() {
+            live.gpu = frame.wgpu_render_state().cloned();
             let keymap = self.settings.keymap.clone();
             let status = self.sync.status.lock().clone();
             let mut view = self.settings.clone();

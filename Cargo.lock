@@ -1395,6 +1395,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "glam"
+version = "0.30.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19fc433e8437a212d1b6f1e68c7824af3aed907da60afa994e7f542d18d12aa9"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "glifo"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3338,10 +3347,12 @@ name = "squadprob"
 version = "2.0.0-alpha.18"
 dependencies = [
  "arboard",
+ "bytemuck",
  "crossbeam-channel",
  "directories",
  "eframe",
  "egui",
+ "glam",
  "image",
  "keyring",
  "parking_lot",
@@ -3641,7 +3652,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

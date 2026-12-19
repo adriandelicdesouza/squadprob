@@ -1,0 +1,370 @@
+//! The Live map in 3D (#6): terrain from `view3d`, with flags, marks, the playable border and
+//! mortar shots drawn over it. Shots are full arcs from firing point to target, with the impact
+//! ellipse, damage rings and max range draped on the ground, as in SquadCalc's 3D mode.
+
+use super::*;
+use crate::view3d::{trajectory, Scene, View3d};
+
+impl Live {
+    pub(super) fn map3d(&mut self, ui: &mut egui::Ui, settings: &mut Settings, rs: &eframe::egui_wgpu::RenderState) {
+        let ctx = ui.ctx().clone();
+        let rect = ui.available_rect_before_wrap();
+        let resp = ui.interact(rect, ui.scope_id().with("map3d"), Sense::click_and_drag());
+        let mut v3 = match self.view3d.take() {
+            Some(v) => v,
+            None => {
+                let hs = self.data.heights.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h));
+                let mut v = View3d::new(self.data.meta.width, self.data.meta.height, hs);
+                // start over the shot if there is one, else over the whole map
+                if let Some(b) = self.mortar_to {
+                    v.look_at(b.0, b.1, 1400.0);
+                }
+                v
+            }
+        };
+        v3.exag = self.exag3d;
+        self.update_heat(&ctx, settings);
+        self.fly_held = v3.input(ui, &resp);
+        self.hover_world = v3.hover;
+
+        let overlay = if settings.show_elevation {
+            let (img, key) = if settings.elevation_topo { (self.data.contours.as_ref(), 2u8) } else { (self.data.elevation.as_ref(), 1u8) };
+            img.map(|i| (i, key, settings.elevation_opacity.clamp(0.0, 1.0)))
+        } else {
+            None
+        };
+        let g = &self.data.grid;
+        let heat = (self.heat_dims.0 > 0).then(|| (self.rgba.as_slice(), self.heat_dims.0, self.heat_dims.1, self.heat_rev, (g.w as f32 * g.cell, g.h as f32 * g.cell)));
+        let scene = Scene { minimap: self.data.minimap.as_ref(), overlay, heat };
+        v3.paint(ui, rect, rs, &scene);
+
+        let painter = ui.painter_at(rect);
+        self.draw3d_layer(&v3, &painter);
+        self.draw3d_marks(&v3, &painter);
+        self.draw3d_mortar(&v3, &painter);
+
+        // clicks: aim the mortar, place a pending outcome, or select a mark
+        if resp.clicked_by(PointerButton::Primary) {
+            let pp = resp.interact_pointer_pos();
+            let hit = pp.and_then(|p| v3.pick(p));
+            let mods = ui.input(|i| i.modifiers);
+            if let Some(w) = hit {
+                if let Some(is_from) = self.mortar_pick.take() {
+                    if is_from { self.mortar_from = Some(w) } else { self.mortar_to = Some(w) }
+                } else if let Some(kind) = self.pending_outcome.take() {
+                    let t = self.stamp_t();
+                    let units = self.encounter_units(w, t);
+                    self.add_outcome(kind, t, Some(w), units);
+                } else if let Tool::Place(kind) = self.tool {
+                    // an armed mark tool places on the ground under the click (areas get a radius)
+                    let r = (kind == MarkKind::Cleared).then_some(75.0);
+                    self.place(kind, w.0, w.1, None, r);
+                } else if self.mortar_open && !mods.alt {
+                    // with the mortar window open a click aims (Alt+click still selects a mark)
+                    if mods.ctrl || mods.shift { self.mortar_from = Some(w) } else { self.mortar_to = Some(w) }
+                } else if let Some(id) = pp.and_then(|p| self.mark_hit3d(&v3, p)) {
+                    self.selected = Some(id);
+                } else {
+                    self.selected = None;
+                }
+            }
+        }
+        if resp.double_clicked_by(PointerButton::Primary) {
+            if let Some(w) = resp.interact_pointer_pos().and_then(|p| v3.pick(p)) {
+                let d = v3.cam.dist * 0.6;
+                v3.look_at(w.0, w.1, d);
+            }
+        }
+        self.hud3d(&v3, &painter, rect);
+        if self.fly_held {
+            ctx.request_repaint();
+        }
+        self.view3d = Some(v3);
+    }
+
+    /// A polyline that follows the ground, `up` metres above it, split every `step` metres.
+    fn draped(v3: &View3d, pts: &[(f32, f32)], closed: bool, up: f32) -> Vec<Vec<Pos2>> {
+        let mut runs: Vec<Vec<Pos2>> = vec![Vec::new()];
+        let n = pts.len();
+        let segs = if closed { n } else { n.saturating_sub(1) };
+        let step = (v3.ground.w.max(v3.ground.h) / 400.0).max(4.0);
+        let mut push = |p: Option<Pos2>| match p {
+            Some(p) => runs.last_mut().unwrap().push(p),
+            None => {
+                if !runs.last().unwrap().is_empty() {
+                    runs.push(Vec::new());
+                }
+            }
+        };
+        for i in 0..segs {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            let k = ((a.0 - b.0).hypot(a.1 - b.1) / step).ceil().max(1.0) as usize;
+            for s in 0..k {
+                let f = s as f32 / k as f32;
+                let (x, y) = (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f);
+                push(v3.project(v3.on_ground(x, y, up)));
+            }
+        }
+        if let Some(&last) = if closed { pts.first() } else { pts.last() } {
+            push(v3.project(v3.on_ground(last.0, last.1, up)));
+        }
+        runs.into_iter().filter(|r| r.len() >= 2).collect()
+    }
+
+    fn ground_ring(v3: &View3d, c: (f32, f32), r: f32) -> Vec<(f32, f32)> {
+        let k = ((r * 0.25) as usize).clamp(24, 160);
+        (0..k).map(|i| {
+            let t = i as f32 / k as f32 * std::f32::consts::TAU;
+            (c.0 + r * t.cos(), c.1 + r * t.sin())
+        }).filter(|p| p.0 >= 0.0 && p.1 >= 0.0 && p.0 <= v3.ground.w && p.1 <= v3.ground.h).collect()
+    }
+
+    fn draw3d_layer(&self, v3: &View3d, painter: &egui::Painter) {
+        let layer = &self.data.layer;
+        if layer.border.len() >= 3 {
+            for run in Self::draped(v3, &layer.border, true, 2.0) {
+                painter.add(Shape::line(run, Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 80, 60, 170))));
+            }
+        }
+        for z in &layer.protection_zones {
+            let c = if z.team == self.session.my_team { style::FRIEND } else { style::ENEMY };
+            let rings: Vec<Vec<(f32, f32)>> = if z.shapes.is_empty() {
+                vec![Self::ground_ring(v3, (z.x, z.y), z.r)]
+            } else {
+                z.shapes.iter().flat_map(|s| s.outlines()).collect()
+            };
+            for ring in rings {
+                for run in Self::draped(v3, &ring, true, 2.0) {
+                    painter.add(Shape::line(run, Stroke::new(1.5, c.gamma_multiply(0.7))));
+                }
+            }
+        }
+        let flags = self.session.state.flags_at(self.view_t);
+        let sit = squadprob_core::flags::situation(layer, &flags, self.session.my_team, 1.0, 0.4);
+        for (slot_ix, slot) in layer.slots.iter().enumerate() {
+            if !sit.candidates.get(slot_ix).copied().unwrap_or(true) {
+                continue;
+            }
+            for (pi, pt) in slot.points.iter().enumerate() {
+                if point_ruled_out(slot, pi, &flags) {
+                    continue;
+                }
+                let st = flags.get(&point_key(&slot.id, &pt.name)).copied().unwrap_or_default();
+                let col = style::flag_color(st);
+                let width = if st == FlagState::Active { 3.5 } else { 2.0 };
+                let rings: Vec<Vec<(f32, f32)>> = if pt.shapes.is_empty() {
+                    vec![Self::ground_ring(v3, (pt.x, pt.y), pt.r.max(10.0))]
+                } else {
+                    pt.shapes.iter().flat_map(|s| s.outlines()).collect()
+                };
+                for ring in rings {
+                    for run in Self::draped(v3, &ring, true, 1.5) {
+                        painter.add(Shape::line(run, Stroke::new(width, col)));
+                    }
+                }
+                // a pole with the name on top
+                let foot = v3.on_ground(pt.x, pt.y, 0.0);
+                let top = foot + glam::Vec3::new(0.0, 40.0, 0.0);
+                if let (Some(a), Some(b)) = (v3.project(foot), v3.project(top)) {
+                    painter.line_segment([a, b], Stroke::new(2.0, col));
+                    style::label(painter, b + Vec2::new(0.0, -2.0), Align2::CENTER_BOTTOM, &pt.name, 12.0, style::TEXT);
+                }
+            }
+        }
+    }
+
+    fn mark3d_pos(&self, v3: &View3d, m: &Mark) -> Option<(Pos2, Pos2)> {
+        let foot = v3.on_ground(m.x, m.y, 0.0);
+        let head = foot + glam::Vec3::new(0.0, 14.0, 0.0);
+        Some((v3.project(foot)?, v3.project(head)?))
+    }
+
+    fn visible_marks3d(&self) -> Vec<&Mark> {
+        let t = self.view_t;
+        self.session.state.marks.iter().filter(|m| {
+            if m.t > t + 0.5 {
+                return false;
+            }
+            let ended = m.end.is_some_and(|e| e <= t);
+            !(ended && (m.kind == MarkKind::Friendly || t - m.end.unwrap() > 180.0))
+        }).collect()
+    }
+
+    fn mark_hit3d(&self, v3: &View3d, p: Pos2) -> Option<MarkId> {
+        let mut best: Option<(f32, MarkId)> = None;
+        for m in self.visible_marks3d() {
+            if let Some((_, head)) = self.mark3d_pos(v3, m) {
+                let d = head.distance(p);
+                if d < 16.0 && best.is_none_or(|b| d < b.0) {
+                    best = Some((d, m.id));
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    fn draw3d_marks(&self, v3: &View3d, painter: &egui::Painter) {
+        let t = self.view_t;
+        for m in self.visible_marks3d() {
+            let age = t - m.t;
+            let ended = m.end.is_some_and(|e| e <= t);
+            let fade = match m.kind {
+                MarkKind::Seen | MarkKind::Vehicle => (-age / 240.0).exp().max(0.3),
+                MarkKind::Sound | MarkKind::Death => (-age / 180.0).exp().max(0.25),
+                MarkKind::Cleared => (-age / 90.0).exp().max(0.15),
+                _ => 1.0,
+            } * if ended { 0.4 } else { 1.0 };
+            if m.kind == MarkKind::Cleared {
+                let ring = if m.poly.len() >= 3 { m.poly.clone() } else { Self::ground_ring(v3, (m.x, m.y), m.r.unwrap_or(75.0)) };
+                for run in Self::draped(v3, &ring, true, 1.5) {
+                    painter.add(Shape::line(run, Stroke::new(2.0, style::CLEARED.gamma_multiply(fade))));
+                }
+                continue;
+            }
+            let Some((foot, head)) = self.mark3d_pos(v3, m) else { continue };
+            let sel = self.selected == Some(m.id);
+            // dim marks the ground hides from the camera
+            let hidden = !v3.ground.clear_line(v3.cam.eye(), v3.on_ground(m.x, m.y, 14.0), v3.exag);
+            let fade = if hidden { fade * 0.45 } else { fade };
+            let col = if m.friendly.is_some() { style::FRIEND } else { style::ENEMY };
+            painter.line_segment([foot, head], Stroke::new(1.5, col.gamma_multiply(fade)));
+            painter.circle_filled(foot, 2.5, col.gamma_multiply(fade));
+            style::draw_mark(painter, head, m.kind, m.friendly, 11.0, fade, sel);
+        }
+    }
+
+    fn draw3d_mortar(&self, v3: &View3d, painter: &egui::Painter) {
+        let gscale = self.mortar_gscale;
+        let arc = |a: (f32, f32), b: (f32, f32), v: f32, dh_manual: f32, stroke: Stroke| -> Option<(f32, f32, f32)> {
+            let (ha, hb) = (v3.ground.at(a.0, a.1), v3.ground.at(b.0, b.1));
+            let dh = if self.mortar_auto && self.data.heights.is_some() { hb - ha } else { dh_manual };
+            let d = (b.0 - a.0).hypot(b.1 - a.1);
+            let mils = self.mils(v, d, dh)?;
+            let (pts, tof) = trajectory((a.0, a.1, ha), (b.0, b.1, ha + dh), v, mils, gscale, 96);
+            let apex = pts.iter().map(|p| p.2).fold(f32::MIN, f32::max) - ha;
+            let scr: Vec<Pos2> = pts.iter().filter_map(|p| v3.project(glam::Vec3::new(p.0, p.2 * v3.exag, p.1))).collect();
+            if scr.len() >= 2 {
+                painter.add(Shape::line(scr, stroke));
+            }
+            Some((mils, tof, apex))
+        };
+        // queued fire missions, dimmer
+        for (a, b, ci, dh) in &self.mortar_missions {
+            let v = self.mortar_speed_cache.get(*ci).copied().unwrap_or(0.0);
+            arc(*a, *b, v, *dh, Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 190, 40, 120)));
+        }
+        let v = self.settings_mortar_speed();
+        if let Some(a) = self.mortar_from {
+            // max range around the firing point (flat ground)
+            let r = squadprob_core::mortar::max_range(v);
+            for run in Self::draped(v3, &Self::ground_ring(v3, a, r), false, 2.0) {
+                painter.add(Shape::line(run, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 70, 60, 150))));
+            }
+            if let Some(p) = v3.project(v3.on_ground(a.0, a.1, 0.0)) {
+                painter.circle(p, 6.0, style::FRIEND, Stroke::new(1.5, Color32::BLACK));
+            }
+        }
+        let Some(b) = self.mortar_to else { return };
+        let tp = v3.project(v3.on_ground(b.0, b.1, 0.0));
+        if let Some(a) = self.mortar_from {
+            let d = (b.0 - a.0).hypot(b.1 - a.1);
+            let shot = arc(a, b, v, self.mortar_dh, Stroke::new(3.0, Color32::from_rgb(255, 196, 30)));
+            match shot {
+                Some((mils, tof, apex)) => {
+                    // impact ellipse (depth along the line of fire, width across) and damage rings
+                    let rad = mils / squadprob_core::mortar::MILS_PER_RAD;
+                    let deep = squadprob_core::mortar::spread_vertical_moa(v, rad, self.mortar_moa) / 2.0;
+                    let wide = squadprob_core::mortar::spread_horizontal_moa(v, rad, self.mortar_moa) / 2.0;
+                    if d > 1.0 {
+                        let (ux, uy) = ((b.0 - a.0) / d, (b.1 - a.1) / d);
+                        let ell: Vec<(f32, f32)> = (0..48).map(|k| {
+                            let t = k as f32 / 48.0 * std::f32::consts::TAU;
+                            let (c, s) = (t.cos() * deep, t.sin() * wide);
+                            (b.0 + ux * c - uy * s, b.1 + uy * c + ux * s)
+                        }).collect();
+                        for run in Self::draped(v3, &ell, true, 1.0) {
+                            painter.add(Shape::line(run, Stroke::new(2.0, style::ACCENT)));
+                        }
+                    }
+                    let dm = squadprob_core::mortar::weapon(&self.mortar_weapon_name).damage;
+                    for (hp, alpha) in [(100.0, 200u8), (25.0, 110u8)] {
+                        let r = dm.distance_for(hp);
+                        if r > 0.5 {
+                            for run in Self::draped(v3, &Self::ground_ring(v3, b, r), true, 1.0) {
+                                painter.add(Shape::line(run, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 60, 50, alpha))));
+                            }
+                        }
+                    }
+                    if let Some(p) = tp {
+                        let txt = format!("{mils:.0} mil\n{d:.0} m · {tof:.1} s\napex {apex:.0} m");
+                        let anchor = p + Vec2::new(0.0, -14.0);
+                        let galley = painter.layout(txt, egui::FontId::proportional(13.0), style::TEXT, 200.0);
+                        let r = Rect::from_center_size(anchor - Vec2::new(0.0, galley.size().y * 0.5), galley.size() + Vec2::new(12.0, 8.0));
+                        painter.rect_filled(r, 4.0, Color32::from_rgba_unmultiplied(20, 23, 28, 230));
+                        painter.galley(r.min + Vec2::new(6.0, 4.0), galley, style::TEXT);
+                    }
+                }
+                None => {
+                    if let Some(p) = tp {
+                        style::label(painter, p + Vec2::new(0.0, -12.0), Align2::CENTER_BOTTOM, &format!("out of range · {d:.0} m"), 13.0, style::ENEMY);
+                    }
+                }
+            }
+        }
+        if let Some(p) = tp {
+            painter.circle(p, 6.0, style::ENEMY, Stroke::new(1.5, Color32::BLACK));
+        }
+    }
+
+    fn hud3d(&self, v3: &View3d, painter: &egui::Painter, rect: Rect) {
+        let mut y = rect.top() + 8.0;
+        let mode = match self.tool {
+            Tool::Place(MarkKind::Friendly) => format!("3D  ·  click to place: Friendly {}", self.friendly_kind.label()),
+            Tool::Place(k) => format!("3D  ·  click to place: {}", k.label()),
+            Tool::Select if self.mortar_open => "3D  ·  click: mortar target  ·  Ctrl+click: firing point  ·  Alt+click: select a mark".to_string(),
+            Tool::Select => "3D  ·  click a mark to select it".to_string(),
+        };
+        style::label(painter, Pos2::new(rect.left() + 10.0, y), Align2::LEFT_TOP, &mode, 13.0, style::TEXT);
+        y += 18.0;
+        if let Some((x, yy)) = self.hover_world {
+            let h = v3.ground.at(x, yy) + v3.ground.base;
+            style::label(painter, Pos2::new(rect.left() + 10.0, y), Align2::LEFT_TOP, &format!("{}  ·  {h:.0} m", style::grid_ref(x, yy)), 13.0, style::ACCENT);
+        }
+        // controls, bottom left (SquadCalc's 3D mode lists its keys the same way)
+        let help = [
+            "Drag  pan",
+            "Right drag  orbit",
+            "Wheel  zoom",
+            "Hold right + WASD  move, Q/E zoom",
+            "Double click  fly to",
+        ];
+        for (i, h) in help.iter().rev().enumerate() {
+            style::label(painter, Pos2::new(rect.left() + 10.0, rect.bottom() - 10.0 - i as f32 * 16.0), Align2::LEFT_BOTTOM, h, 11.5, style::TEXT_DIM);
+        }
+        // compass: which way north is on screen
+        let c = Pos2::new(rect.right() - 36.0, rect.top() + 70.0);
+        if let (Some(a), Some(b)) = (v3.project(v3.cam.target), v3.project(v3.cam.target + glam::Vec3::new(0.0, 0.0, -v3.cam.dist * 0.1))) {
+            let d = (b - a).normalized();
+            painter.circle(c, 18.0, Color32::from_rgba_unmultiplied(20, 23, 28, 200), Stroke::new(1.0, style::TEXT_DIM));
+            painter.arrow(c - d * 12.0, d * 24.0, Stroke::new(2.0, style::ENEMY));
+            style::label(painter, c + d * 26.0, Align2::CENTER_CENTER, "N", 11.0, style::TEXT);
+        }
+        // minimap inset, bottom right, with the camera position and heading
+        if let Some(t) = &self.minimap_tex {
+            let side = (rect.width().min(rect.height()) * 0.22).clamp(110.0, 220.0);
+            let (mw, mh) = (self.data.meta.width, self.data.meta.height);
+            let sz = if mw >= mh { Vec2::new(side, side * mh / mw) } else { Vec2::new(side * mw / mh, side) };
+            let r = Rect::from_min_size(rect.right_bottom() - sz - Vec2::splat(12.0), sz);
+            painter.rect_filled(r.expand(2.0), 2.0, Color32::from_black_alpha(200));
+            painter.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            let to = |x: f32, y: f32| Pos2::new(r.left() + x / mw * r.width(), r.top() + y / mh * r.height());
+            let eye = v3.cam.eye();
+            let (pe, pt) = (to(eye.x.clamp(0.0, mw), eye.z.clamp(0.0, mh)), to(v3.cam.target.x, v3.cam.target.z));
+            painter.line_segment([pe, pt], Stroke::new(1.5, style::ACCENT));
+            painter.circle_filled(pt, 3.0, style::ACCENT);
+            if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
+                painter.line_segment([to(a.0, a.1), to(b.0, b.1)], Stroke::new(1.5, Color32::from_rgb(255, 196, 30)));
+            }
+        }
+    }
+}
