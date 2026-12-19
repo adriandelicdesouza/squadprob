@@ -256,7 +256,9 @@ impl Intel {
         }));
         match exposure {
             Some((e, res)) => {
-                let g = e.iter().map(|v| *v as f32 / 255.0).collect();
+                // stretch to the map's own most exposed spot (real maps top out well below 255)
+                let peak = e.iter().copied().max().unwrap_or(0).max(1) as f32;
+                let g = e.iter().map(|v| *v as f32 / peak).collect();
                 self.overlays[IDX_EXPOSURE].set(Some(g), res, "line of sight from the ground within 800 m, thinned by trees and buildings".into());
             }
             None => self.overlays[IDX_EXPOSURE].set(None, 0, "not precomputed for this map yet".into()),
