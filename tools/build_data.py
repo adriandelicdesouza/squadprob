@@ -147,6 +147,48 @@ def parse_objectives(layer, c0):
     return slots
 
 
+def _f(v, d=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return d
+
+
+def shapes_of(objs, x0, y0):
+    """Capture zone shapes from SDK objects, in local metres (x east, y south), following SquadCalc's
+    squadCapZone.js (github.com/sh4rkman/SquadCalc, credited). Rotation is degrees clockwise on the map
+    (y down): a local offset (dx, dy) maps to (dx cos - dy sin, dx sin + dy cos).
+      circle:  {kind, x, y, r}
+      box:     {kind, x, y, hx, hy, rot}           half extents along the unrotated x and y axes
+      capsule: {kind, x, y, r, half, rot}          a box of half extents (r, half) plus circles of radius r
+                                                   at (0, +-half) before rotation
+    sphereRadius is set on boxes and capsules too (as the bounding radius), so the flags decide the kind."""
+    out = []
+    for o in objs or []:
+        x = round(_f(o.get("location_x")) / 100 - x0, 1)
+        y = round(_f(o.get("location_y")) / 100 - y0, 1)
+        if o.get("isSphere") or not (o.get("isBox") or o.get("isCapsule")):
+            out.append({"kind": "circle", "x": x, "y": y, "r": round(_f(o.get("sphereRadius"), 5000) / 100, 1)})
+            continue
+        be = o.get("boxExtent") or {}
+        rot = _f(be.get("rotation_z"))
+        ry, rx = _f(be.get("rotation_y")), _f(be.get("rotation_x"))
+        if 89 < abs(ry) < 91:  # lying on its side (often capsules)
+            rot = rot - (rx + ry) if ry > 0 else rot + (rx + ry)
+        rot = round(rot, 2)
+        if o.get("isBox"):
+            hx = abs(_f(be.get("extent_x")) / 100 * _f(be.get("scaling_x"), 1.0))
+            hy = abs(_f(be.get("extent_y")) / 100 * _f(be.get("scaling_y"), 1.0))
+            out.append({"kind": "box", "x": x, "y": y, "hx": round(hx, 1), "hy": round(hy, 1), "rot": rot})
+        else:
+            r = _f(o.get("capsuleRadius")) / 100
+            half = (_f(o.get("capsuleLength")) - _f(o.get("capsuleRadius"))) / 100
+            if _f(o.get("capsuleLength")) == _f(o.get("capsuleRadius")):
+                rot = 0.0
+            out.append({"kind": "capsule", "x": x, "y": y, "r": round(abs(r), 1), "half": round(abs(half), 1), "rot": rot})
+    return out
+
+
 def point_of(p, x0, y0):
     r = 50.0
     objs = p.get("objects") or []
@@ -155,12 +197,16 @@ def point_of(p, x0, y0):
             r = float(objs[0].get("sphereRadius", 5000)) / 100
         except (TypeError, ValueError):
             pass
-    return {
+    out = {
         "name": p.get("name") or p.get("objectName", "?"),
         "x": round(p["location_x"] / 100 - x0, 1),
         "y": round(p["location_y"] / 100 - y0, 1),
         "r": round(max(10.0, min(r, 400.0)), 1),
     }
+    shapes = shapes_of(objs, x0, y0)
+    if shapes:
+        out["shapes"] = shapes
+    return out
 
 
 def norm_id(s: str) -> str:
