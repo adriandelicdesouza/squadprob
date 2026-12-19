@@ -3335,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "squadprob"
-version = "2.0.0-alpha.9"
+version = "2.0.0-alpha.10"
 dependencies = [
  "arboard",
  "crossbeam-channel",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "squadprob-core"
-version = "2.0.0-alpha.9"
+version = "2.0.0-alpha.10"
 dependencies = [
  "image",
  "parking_lot",
@@ -3364,7 +3364,7 @@ dependencies = [
 
 [[package]]
 name = "squadprob-precompute"
-version = "2.0.0-alpha.9"
+version = "2.0.0-alpha.10"
 dependencies = [
  "image",
  "serde",

@@ -1162,6 +1162,44 @@ impl Live {
                     }
                 });
             }
+            // impact grid: 5×5 cells around the target, sized by the spread for the chosen charge.
+            // Each cell shows its range and bearing from the firing point, and the mils to hit it.
+            if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
+                let v = settings.mortar_charges.get(self.mortar_charge).copied().unwrap_or(0.0);
+                let d0 = (b.0 - a.0).hypot(b.1 - a.1);
+                if let Some(m0) = squadprob_core::mortar::elevation_mils(v, d0, self.mortar_dh) {
+                    let rad = m0 / squadprob_core::mortar::MILS_PER_RAD;
+                    let step = squadprob_core::mortar::spread_horizontal(v, rad).max(5.0);
+                    ui.separator();
+                    ui.label(RichText::new(format!("Impact grid, cells {step:.0} m (charge {})", self.mortar_charge + 1)).size(11.0).strong());
+                    egui::Grid::new("mortar-impact").num_columns(5).striped(true).show(ui, |ui| {
+                        for row in -2i32..=2 {
+                            for col in -2i32..=2 {
+                                let cx = b.0 + col as f32 * step;
+                                let cy = b.1 + row as f32 * step;
+                                let dx = cx - a.0;
+                                let dy = cy - a.1;
+                                let d = dx.hypot(dy);
+                                let brg = crate::radial::bearing_of_heading(dy.atan2(dx));
+                                let dh = match (self.data.height_at(cx, cy), self.data.height_at(a.0, a.1)) {
+                                    (Some(hc), Some(ha)) if self.mortar_auto => hc - ha,
+                                    _ => self.mortar_dh,
+                                };
+                                let txt = match squadprob_core::mortar::elevation_mils(v, d, dh) {
+                                    Some(m) => format!("{:.0} m\n{:03.0}°\n{:.0} mil", d, brg, m),
+                                    None => format!("{:.0} m\n{:03.0}°\nout", d, brg),
+                                };
+                                let mut rt = RichText::new(txt).size(10.0);
+                                if row == 0 && col == 0 {
+                                    rt = rt.strong().color(style::ACCENT);
+                                }
+                                ui.label(rt);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                }
+            }
             // shot sequencing: the current firing point and target, with a chosen charge, added in order
             ui.separator();
             ui.label(RichText::new("Fire missions (in order)").size(11.0).strong());
