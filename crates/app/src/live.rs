@@ -402,6 +402,40 @@ impl Live {
         self.dirty_save = Some(std::time::Instant::now());
     }
 
+    /// Refit SquadCalc's logged emplacement spots to the match as it stands at the viewed time (#147).
+    fn update_emplacements(&mut self) {
+        let t = self.view_t;
+        let key = (self.session.revision, (t / 5.0).floor() as i64);
+        if !self.intel.emplacements_due(key) {
+            return;
+        }
+        use squadprob_core::session::{FriendlyKind, MarkKind};
+        let flags = self.session.state.flags_at(t);
+        let (mut enemy_fobs, mut seen, mut ours) = (Vec::new(), Vec::new(), Vec::new());
+        for m in self.session.state.marks.iter().filter(|m| m.active_at(t)) {
+            match m.kind {
+                MarkKind::Fob | MarkKind::Hab => enemy_fobs.push((m.x, m.y)),
+                MarkKind::Weapon => seen.push((m.x, m.y)),
+                MarkKind::Friendly if m.friendly != Some(FriendlyKind::Player) => ours.push((m.x, m.y)),
+                _ => {}
+            }
+        }
+        let g = &self.data.grid;
+        let inp = squadprob_core::emplacement::Inputs {
+            width: self.data.meta.width,
+            height: self.data.meta.height,
+            layer: &self.data.layer,
+            flags: &flags,
+            my_team: self.session.my_team,
+            enemy_fobs,
+            seen,
+            ours,
+            exposure: self.data.exposure.as_ref().map(|(e, r)| (e.as_slice(), *r)),
+            blocked: Some((g.water.as_slice(), g.w, g.h, g.cell)),
+        };
+        self.intel.update_emplacements(key, &inp);
+    }
+
     fn undo(&mut self) {
         if let Some(prev) = self.history.undo(&self.session.state) {
             let dirty = self.session.state.dirty_from(&prev);
@@ -1887,6 +1921,7 @@ impl Live {
             let hr = Rect::from_min_max(self.to_screen(rect, 0.0, 0.0), self.to_screen(rect, g.w as f32 * g.cell, g.h as f32 * g.cell));
             painter.image(t.id(), hr, uv, Color32::WHITE);
         }
+        self.update_emplacements();
         self.intel.draw(ui.ctx(), &painter, map_rect);
         if settings.show_grid {
             self.draw_grid(&painter, rect, map_rect);

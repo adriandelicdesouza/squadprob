@@ -134,6 +134,9 @@ struct GridPart {
     count: u32,
     #[serde(default)]
     grid: Option<Vec<f32>>,
+    /// The logged spots themselves: [u, v, weight], u east and v south as fractions of the minimap.
+    #[serde(default)]
+    points: Vec<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -169,13 +172,20 @@ pub struct Overlay {
     pub detail: String,
     pub show: bool,
     color: [u8; 3],
+    /// Alpha = v^curve: 0.5 lifts faint cells (a broad picture), near 1 keeps only the strong ones.
+    curve: f32,
     grid: Option<(Vec<f32>, usize)>,
     tex: Option<egui::TextureHandle>,
 }
 
 impl Overlay {
     fn new(label: &'static str, color: [u8; 3]) -> Overlay {
-        Overlay { label, detail: "loading…".into(), show: false, color, grid: None, tex: None }
+        Overlay { label, detail: "loading…".into(), show: false, color, curve: 0.5, grid: None, tex: None }
+    }
+
+    fn sharp(mut self) -> Overlay {
+        self.curve = 0.9;
+        self
     }
 
     fn set(&mut self, grid: Option<Vec<f32>>, res: usize, detail: String) {
@@ -193,7 +203,9 @@ impl Overlay {
             let (g, res) = self.grid.as_ref()?;
             let mut px = Vec::with_capacity(res * res * 4);
             for v in g {
-                let a = (v.clamp(0.0, 1.0).sqrt() * 210.0) as u8;
+                let v = v.clamp(0.0, 1.0);
+                // below 3% of the peak is noise once sharpened: leave it clear
+                let a = if self.curve > 0.5 && v < 0.03 { 0 } else { (v.powf(self.curve) * 220.0) as u8 };
                 px.extend_from_slice(&[self.color[0], self.color[1], self.color[2], a]);
             }
             let img = egui::ColorImage::from_rgba_unmultiplied([*res, *res], &px);
@@ -212,6 +224,20 @@ pub struct Intel {
     /// Where rounds landed in saved matches on this map (#36), from /api/v2/history/impacts.
     impacts: Option<Job<ImpactHistory>>,
     server_job: Option<Job<ServerInfo>>,
+    /// SquadCalc's logged spots per emplacement weapon (#147), [u, v, w] per spot.
+    guns: Option<Job<Vec<(usize, Vec<[f32; 3]>)>>>,
+    /// The logged emplacement spots, minimap fractions, and how many each weapon had.
+    logged: Vec<(f32, f32, f32, usize)>,
+    gun_counts: [usize; 3],
+    /// The all-weapons, all-layers picture as SquadCalc logs it, for the raw view.
+    raw_weapons: Option<(Vec<f32>, usize, String)>,
+    /// Show SquadCalc's raw spots instead of the ones fitted to this match.
+    pub show_raw: bool,
+    /// What the fitted picture was built from (session revision, time bucket, raw view).
+    sharp_key: Option<(u64, i64)>,
+    /// The likely emplacement spots right now, layer metres.
+    pub spots: Vec<squadprob_core::emplacement::Spot>,
+    map_size: (f32, f32),
     pub overlays: Vec<Overlay>,
     pub opacity: f32,
     pub server: Option<ServerInfo>,
@@ -238,8 +264,16 @@ impl Default for Intel {
             history: None,
             impacts: None,
             server_job: None,
+            guns: None,
+            logged: Vec::new(),
+            gun_counts: [0; 3],
+            raw_weapons: None,
+            show_raw: false,
+            sharp_key: None,
+            spots: Vec::new(),
+            map_size: (1.0, 1.0),
             overlays: vec![
-                Overlay::new("Enemy mortar/emplacement spots (SquadCalc)", [70, 235, 120]),
+                Overlay::new("Enemy mortar/emplacement spots (SquadCalc)", [70, 235, 120]).sharp(),
                 Overlay::new("Common artillery targets (SquadCalc)", [255, 90, 210]),
                 Overlay::new("Past enemy HAB/FOB/rally spots (your matches)", [190, 90, 255]),
                 Overlay::new("Past enemy contacts (your matches)", [255, 220, 60]),
@@ -276,6 +310,23 @@ impl Intel {
             let b = r.api_get(&format!("history?layer={l}&enemy_team={enemy_team}&res=64"))?;
             serde_json::from_slice(&b).map_err(|e| e.to_string())
         }));
+        // each emplacement weapon's logged spots on its own (#147): the all-weapons list mixes in
+        // vehicles and artillery with other ranges
+        let (r, l) = (remote.clone(), layer.to_string());
+        self.guns = Some(Job::spawn("guns", ctx, move || {
+            let mut out = Vec::new();
+            let mut err = None;
+            for (i, (sc, _)) in squadprob_core::emplacement::GUNS.iter().enumerate() {
+                match r.api_get(&format!("feeds/priors?layer={l}&weapon={sc}&res=16")).and_then(|b| serde_json::from_slice::<PriorsResp>(&b).map_err(|e| e.to_string())) {
+                    Ok(p) => out.push((i, p.weapons.points)),
+                    Err(e) => err = Some(e),
+                }
+            }
+            match (out.is_empty(), err) {
+                (true, Some(e)) => Err(e),
+                _ => Ok(out),
+            }
+        }));
         // where rounds landed in every saved match on this map variant (#36); empty until matches record impacts
         let (r, l) = (remote.clone(), layer.to_string());
         self.impacts = Some(Job::spawn("impacts", ctx, move || {
@@ -311,12 +362,31 @@ impl Intel {
             match r {
                 Ok(p) => {
                     let (wc, tc) = (p.weapons.count, p.targets.count);
-                    self.overlays[IDX_WEAPONS].set(p.weapons.grid, p.res, format!("{wc} placements logged by SquadCalc users"));
+                    let detail = format!("{wc} placements logged by SquadCalc users, every layer and both teams");
+                    self.raw_weapons = p.weapons.grid.clone().map(|g| (g, p.res, detail.clone()));
+                    if self.sharp_key.is_none() || self.show_raw {
+                        self.overlays[IDX_WEAPONS].set(p.weapons.grid, p.res, detail);
+                    }
                     self.overlays[IDX_TARGETS].set(p.targets.grid, p.res, format!("{tc} targets logged by SquadCalc users"));
                 }
                 Err(e) => {
                     self.overlays[IDX_WEAPONS].set(None, 0, format!("unavailable: {e}"));
                     self.overlays[IDX_TARGETS].set(None, 0, "unavailable".into());
+                }
+            }
+        }
+        if let Some(r) = self.guns.as_mut().and_then(|j| j.take()) {
+            self.guns = None;
+            if let Ok(per) = r {
+                self.logged.clear();
+                for (gun, pts) in per {
+                    self.gun_counts[gun] = pts.len();
+                    self.logged.extend(pts.iter().map(|p| (p[0], p[1], p[2], gun)));
+                }
+                self.sharp_key = None;
+                if !self.logged.is_empty() && !self.overlays[IDX_WEAPONS].available() {
+                    // the fitted picture is built once the overlay is on: make it switchable
+                    self.overlays[IDX_WEAPONS].set(Some(vec![0.0; 16 * 16]), 16, "fitted to this match when switched on".into());
                 }
             }
         }
@@ -423,9 +493,31 @@ impl Intel {
 
         ui.add_space(6.0);
         ui.label(RichText::new("Overlays").strong());
-        for o in &mut self.overlays {
+        let mut raw_toggled = false;
+        for (i, o) in self.overlays.iter_mut().enumerate() {
             ui.add_enabled(o.available(), egui::Checkbox::new(&mut o.show, o.label));
             ui.label(RichText::new(&o.detail).size(10.5).color(style::TEXT_DIM));
+            if i == IDX_WEAPONS && o.show && !self.logged.is_empty() {
+                ui.indent("emp-raw", |ui| {
+                    raw_toggled = ui
+                        .checkbox(&mut self.show_raw, RichText::new("Raw SquadCalc spots (every layer, both teams)").size(11.0))
+                        .on_hover_text("Off: only spots that fit this match: buildable, on the enemy's side, in range of what they shell, near their FOBs, in cover")
+                        .changed();
+                    if !self.show_raw {
+                        for (n, s) in self.spots.iter().enumerate() {
+                            ui.label(RichText::new(format!("{}. {:.0}% of the likelihood", n + 1, s.share * 100.0)).size(11.0).color(Color32::from_rgb(70, 235, 120)));
+                        }
+                    }
+                });
+            }
+        }
+        if raw_toggled {
+            self.sharp_key = None;
+            if self.show_raw {
+                if let Some((g, res, d)) = self.raw_weapons.clone() {
+                    self.overlays[IDX_WEAPONS].set(Some(g), res, d);
+                }
+            }
         }
         ui.add(egui::Slider::new(&mut self.opacity, 0.1..=1.0).text("Overlay opacity"));
         ui.label(
@@ -447,6 +539,53 @@ impl Intel {
                 }
             }
         }
+        if self.overlays[IDX_WEAPONS].show && !self.show_raw {
+            let (w, h) = self.map_size;
+            let px_per_m = map_rect.width() / w.max(1.0);
+            let col = Color32::from_rgb(70, 235, 120);
+            for (n, s) in self.spots.iter().enumerate() {
+                let c = map_rect.min + egui::vec2(s.x / w * map_rect.width(), s.y / h * map_rect.height());
+                let r = (squadprob_core::emplacement::FOB_RADIUS * px_per_m).max(8.0);
+                painter.circle_stroke(c, r, egui::Stroke::new(2.0, Color32::BLACK));
+                painter.circle_stroke(c, r, egui::Stroke::new(1.2, col));
+                let txt = format!("{} · {:.0}%", n + 1, s.share * 100.0);
+                let at = c + egui::vec2(r * 0.72 + 2.0, -r * 0.72 - 2.0);
+                painter.text(at + egui::vec2(1.0, 1.0), egui::Align2::LEFT_BOTTOM, &txt, egui::FontId::proportional(13.0), Color32::BLACK);
+                painter.text(at, egui::Align2::LEFT_BOTTOM, txt, egui::FontId::proportional(13.0), col);
+            }
+        }
+    }
+
+    /// Whether the fitted emplacement picture needs a rebuild for this key (#147).
+    pub fn emplacements_due(&self, key: (u64, i64)) -> bool {
+        self.overlays[IDX_WEAPONS].show && !self.show_raw && !self.logged.is_empty() && self.sharp_key != Some(key)
+    }
+
+    /// Rebuild the fitted emplacement picture from SquadCalc's logged spots and the match (#147).
+    pub fn update_emplacements(&mut self, key: (u64, i64), inp: &squadprob_core::emplacement::Inputs) {
+        use squadprob_core::emplacement::{sharpen, Logged};
+        self.sharp_key = Some(key);
+        self.map_size = (inp.width, inp.height);
+        let logged: Vec<Logged> = self.logged.iter().map(|&(u, v, w, gun)| Logged { x: u * inp.width, y: v * inp.height, w, gun }).collect();
+        let s = sharpen(&logged, inp, 128);
+        let names: Vec<String> = squadprob_core::emplacement::GUNS
+            .iter()
+            .zip(self.gun_counts)
+            .filter(|(_, n)| *n > 0)
+            .map(|((_, name), n)| format!("{n} {name}"))
+            .collect();
+        let detail = if s.kept == 0 && inp.seen.is_empty() {
+            format!("none of SquadCalc's {} logged spots ({}) fit this match yet", s.total, names.join(", "))
+        } else {
+            format!("{} of {} logged spots ({}) fit now: buildable, enemy side, in range, cover", s.kept, s.total, names.join(", "))
+        };
+        let any = s.grid.iter().any(|v| *v > 0.0);
+        self.overlays[IDX_WEAPONS].set(any.then_some(s.grid), s.res, detail);
+        // keep the checkbox usable when nothing fits, so the raw view stays reachable
+        if !any {
+            self.overlays[IDX_WEAPONS].grid = Some((vec![0.0; 16 * 16], 16));
+        }
+        self.spots = s.spots;
     }
 }
 
