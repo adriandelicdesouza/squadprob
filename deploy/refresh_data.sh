@@ -10,7 +10,17 @@ R=~/squadprob
 FORCE=${1:-}
 BIN="$R/target/release/squadprob-precompute"
 
-python3 "$R/tools/squadcalc_sync.py" --dir "$D/squadcalc" ${FORCE:+--force}
+# keep SquadCalc's maps.js current: the sync takes its map list from it, build_data its map frames.
+# A failed update only means last week's list is used.
+SC_SRC="$D/src/squadcalc"
+if [ -d "$SC_SRC/.git" ]; then
+  { git -C "$SC_SRC" fetch -q --depth 1 origin HEAD && git -C "$SC_SRC" reset -q --hard FETCH_HEAD; } \
+    || echo "could not update $SC_SRC; using the checked-out maps.js" >&2
+fi
+MAPS_JS="$SC_SRC/src/data/maps.js"
+
+# maps SquadCalc no longer offers are skipped and logged, so they don't hold back the rebuild
+python3 "$R/tools/squadcalc_sync.py" --dir "$D/squadcalc" ${FORCE:+--force} ${MAPS_JS:+--maps-js "$MAPS_JS"}
 rc=$?
 if [ $rc -eq 0 ] || [ -n "$FORCE" ] || [ ! -d "$D/build" ]; then
   bash "$R/deploy/build_data.sh" || exit 1

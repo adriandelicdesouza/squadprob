@@ -11,7 +11,24 @@ permissions:
   contents: write
 
 jobs:
+  # a release tag must match the crate version, so the build never reports an older number (v3.2.1 shipped as 3.2.0)
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches crate version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          crate=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          tag="${GITHUB_REF_NAME#v}"
+          echo "tag ${GITHUB_REF_NAME}, workspace Cargo.toml version ${crate}"
+          if [ "$tag" != "$crate" ]; then
+            echo "::error file=Cargo.toml::Tag ${GITHUB_REF_NAME} does not match the crate version ${crate}. Bump [workspace.package] version in Cargo.toml (and Cargo.lock) to ${tag}, commit, and tag that commit."
+            exit 1
+          fi
+
   build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:

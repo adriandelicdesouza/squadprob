@@ -491,7 +491,7 @@ fn main() -> eframe::Result {
         }
     }
     let mut opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("squadprob").with_inner_size([1600.0, 950.0]).with_min_inner_size([900.0, 600.0]).with_drag_and_drop(true),
+        viewport: egui::ViewportBuilder::default().with_title(concat!("squadprob ", env!("CARGO_PKG_VERSION"))).with_inner_size([1600.0, 950.0]).with_min_inner_size([900.0, 600.0]).with_drag_and_drop(true),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
