@@ -92,8 +92,8 @@ jobs:
           Copy-Item target/${{ matrix.target }}/release/squadprob.exe dist/
           Copy-Item README.md dist/
           Compress-Archive -Path dist/* -DestinationPath "squadprob-windows-$arch.zip" -Force
-          # checksums so a download can be checked against the release page
-          (Get-FileHash dist/squadprob.exe -Algorithm SHA256).Hash.ToLower() + "  squadprob.exe" | Out-File -Encoding ascii "squadprob-windows-$arch.exe.sha256"
+          # checksums so a download can be checked against the release description
+          (Get-FileHash dist/squadprob.exe -Algorithm SHA256).Hash.ToLower() + "  squadprob.exe ($arch)" | Out-File -Encoding ascii "squadprob-windows-$arch.exe.sha256"
           (Get-FileHash "squadprob-windows-$arch.zip" -Algorithm SHA256).Hash.ToLower() + "  squadprob-windows-$arch.zip" | Out-File -Encoding ascii "squadprob-windows-$arch.zip.sha256"
           "ARCH=$arch" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: actions/upload-artifact@v4
@@ -121,4 +121,13 @@ jobs:
             *-*) PRE="--prerelease" ;;
             *) PRE="" ;;
           esac
-          gh release create "${GITHUB_REF_NAME}" out/*.zip out/*.sha256 --repo "$GITHUB_REPOSITORY" --title "${GITHUB_REF_NAME}" --notes "squadprob ${GITHUB_REF_NAME}: Windows ARM64 and x64 builds." $PRE
+          # only the two zips are attached; their checksums go in the description (#152)
+          {
+            echo "squadprob ${GITHUB_REF_NAME}: Windows ARM64 and x64 builds."
+            echo
+            echo "SHA-256 checksums:"
+            echo '```'
+            cat out/*.sha256 | tr -d '\r'
+            echo '```'
+          } > notes.md
+          gh release create "${GITHUB_REF_NAME}" out/squadprob-windows-arm64.zip out/squadprob-windows-x64.zip --repo "$GITHUB_REPOSITORY" --title "${GITHUB_REF_NAME}" --notes-file notes.md $PRE
