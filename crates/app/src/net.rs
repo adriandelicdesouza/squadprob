@@ -24,7 +24,9 @@ pub struct Remote {
 fn make_agent() -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
-        .http_status_as_error(true);
+        .http_status_as_error(true)
+        // say who we are instead of the library default (#135)
+        .user_agent(concat!("squadprob/", env!("CARGO_PKG_VERSION"), " (+https://github.com/adriandelicdesouza/squadprob)"));
     // Windows: schannel with the Windows certificate store (ureq's default would replace it with
     // bundled roots, which schannel rejects as "user-specified roots")
     #[cfg(windows)]

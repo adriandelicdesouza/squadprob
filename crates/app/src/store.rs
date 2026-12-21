@@ -122,6 +122,10 @@ pub struct Settings {
     pub game_server: String,
     /// Take the enemy headcount from the linked server's player count.
     pub server_headcount: bool,
+    /// A Cloudflare Access token was saved to the credential store. Credential Manager is only read
+    /// when this is set, so a copy without a token never touches it (#135: reading stored
+    /// credentials and then going online is a pattern Defender's behaviour model scores as hostile).
+    pub cf_token_saved: bool,
     /// Fallback token storage on platforms without a credential store (development only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_token: Option<(String, String)>,
@@ -153,6 +157,7 @@ impl Default for Settings {
             future_span: 600.0,
             game_server: String::new(),
             server_headcount: true,
+            cf_token_saved: false,
             dev_token: None,
         }
     }
@@ -240,13 +245,19 @@ impl Token {
 }
 
 #[cfg(windows)]
-pub fn load_token(_s: &Settings) -> Token {
+pub fn load_token(s: &Settings) -> Token {
+    if !s.cf_token_saved {
+        return Token::default();
+    }
     let get = |user: &str| keyring::Entry::new(KEYRING_SERVICE, user).and_then(|e| e.get_password()).unwrap_or_default();
     Token { client_id: get("client_id"), client_secret: get("client_secret") }
 }
 
 #[cfg(windows)]
-pub fn store_token(_s: &mut Settings, t: &Token) -> Result<(), String> {
+pub fn store_token(s: &mut Settings, t: &Token) -> Result<(), String> {
+    if !t.is_set() && !s.cf_token_saved {
+        return Ok(());
+    }
     for (user, v) in [("client_id", &t.client_id), ("client_secret", &t.client_secret)] {
         let e = keyring::Entry::new(KEYRING_SERVICE, user).map_err(|e| e.to_string())?;
         if v.is_empty() {
@@ -255,6 +266,7 @@ pub fn store_token(_s: &mut Settings, t: &Token) -> Result<(), String> {
             e.set_password(v).map_err(|e| e.to_string())?;
         }
     }
+    s.cf_token_saved = t.is_set();
     Ok(())
 }
 
