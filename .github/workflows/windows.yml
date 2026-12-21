@@ -108,6 +108,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: out
@@ -123,7 +124,12 @@ jobs:
           esac
           # only the two zips are attached; their checksums go in the description (#152)
           {
-            echo "squadprob ${GITHUB_REF_NAME}: Windows ARM64 and x64 builds."
+            # hand-written notes live in docs/releases/<tag>.md
+            if [ -f "docs/releases/${GITHUB_REF_NAME}.md" ]; then
+              cat "docs/releases/${GITHUB_REF_NAME}.md"
+            else
+              echo "squadprob ${GITHUB_REF_NAME}: Windows ARM64 and x64 builds."
+            fi
             echo
             echo "SHA-256 checksums:"
             echo '```'
