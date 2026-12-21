@@ -103,6 +103,8 @@ impl Live {
                     self.radial = Some(Menu::new(p, self.empty_menu(w)).turned(turn));
                 } else if let Some(id) = self.mark_hit3d(&v3, p) {
                     self.selected = Some(id);
+                } else if let Some(i) = self.exposure_hit(p, |x, y| v3.project(v3.on_ground(x, y, super::exposure::EYE_M))) {
+                    self.radial = Some(Menu::new(p, self.exposure_menu(i)).turned(turn));
                 } else if let Some((si, pi)) = self.flag_hit3d(&v3, p) {
                     self.radial = Some(Menu::new(p, self.flag_menu(si, pi)).turned(turn));
                 } else {
@@ -119,12 +121,15 @@ impl Live {
             if let Some(p) = resp.interact_pointer_pos() {
                 let through = ui.input(|i| i.modifiers.alt);
                 let mark = if through { None } else { self.mark_hit3d(&v3, p) };
-                let flag = if through || mark.is_some() { None } else { self.flag_hit3d(&v3, p) };
+                let expo = if through || mark.is_some() { None } else { self.exposure_hit(p, |x, y| v3.project(v3.on_ground(x, y, super::exposure::EYE_M))) };
+                let flag = if through || mark.is_some() || expo.is_some() { None } else { self.flag_hit3d(&v3, p) };
                 let ring = if self.radial.take().is_some() {
                     None
                 } else if let Some(id) = mark {
                     self.selected = Some(id);
                     self.mark_menu(id)
+                } else if let Some(i) = expo {
+                    Some(self.exposure_menu(i))
                 } else if let Some((si, pi)) = flag {
                     Some(self.flag_menu(si, pi))
                 } else {
