@@ -24,24 +24,38 @@ struct U {
 @group(0) @binding(4) var heat_tex: texture_2d<f32>;
 @group(0) @binding(5) var expo_tex: texture_2d<f32>;
 
-struct VIn {
-    @location(0) pos: vec3<f32>,
-    @location(1) grad: vec2<f32>,
-};
+// terrain heights (m above the lowest point), one texel per grid point, and the xz of its normals
+@group(0) @binding(6) var height_tex: texture_2d<f32>;
+@group(0) @binding(7) var normal_tex: texture_2d<f32>;
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
-    @location(1) grad: vec2<f32>,
 };
 
+// One terrain patch (#156): a 64 x 64 square grid laid over the heights from texel node.xy, a quad
+// every node.z texels. g.z marks the hanging edge that hides cracks between patches of different detail.
 @vertex
-fn vs_terrain(v: VIn) -> VOut {
+fn vs_patch(@location(0) g: vec4<u32>, @location(1) node: vec3<u32>, @location(2) drop: f32) -> VOut {
+    let last = textureDimensions(height_tex) - vec2<u32>(1u);
+    let t = min(node.xy + g.xy * node.z, last);
+    var y = textureLoad(height_tex, vec2<i32>(t), 0).r * u.cam.w;
+    if (g.z > 0u) {
+        y = max(y - drop * u.cam.w, 0.0);
+    }
+    let p = vec2<f32>(t) / vec2<f32>(last) * u.map.xy;
     var o: VOut;
-    let w = vec3<f32>(v.pos.x, v.pos.y * u.cam.w, v.pos.z);
-    o.clip = u.view_proj * vec4<f32>(w, 1.0);
-    o.world = w;
-    o.grad = v.grad;
+    o.world = vec3<f32>(p.x, y, p.y);
+    o.clip = u.view_proj * vec4<f32>(o.world, 1.0);
+    return o;
+}
+
+// walls under the map edges
+@vertex
+fn vs_wall(@location(0) pos: vec3<f32>) -> VOut {
+    var o: VOut;
+    o.world = vec3<f32>(pos.x, pos.y * u.cam.w, pos.z);
+    o.clip = u.view_proj * vec4<f32>(o.world, 1.0);
     return o;
 }
 
@@ -81,8 +95,11 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
         let lk = (1.0 - clamp(min(minor.x, minor.y) - 0.3, 0.0, 1.0)) * fade;
         col = mix(col, vec3<f32>(0.0), max(lm * 0.55, lk * 0.25));
     }
-    // slope normal from the height gradient, scaled by the exaggeration; lit as SquadCalc lights it
-    let n = normalize(vec3<f32>(-i.grad.x * u.cam.w, 1.0, -i.grad.y * u.cam.w));
+    // the ground's normal at full height detail, steepened by the exaggeration; lit as SquadCalc lights it
+    let dim = vec2<f32>(textureDimensions(normal_tex));
+    let nt = textureSample(normal_tex, samp, (uv * (dim - 1.0) + 0.5) / dim).xy;
+    let ny = sqrt(max(1.0 - dot(nt, nt), 0.01));
+    let n = normalize(vec3<f32>(nt.x * u.cam.w, ny, nt.y * u.cam.w));
     col = sc_shade(col, n);
     // outside the map: darken
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {

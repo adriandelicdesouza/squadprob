@@ -23,8 +23,12 @@ pub fn surface_cell(width: f32, height: f32) -> f32 {
 /// The sight surface's ground, taken from the 3D view's terrain mesh (Adrian: sightlines always
 /// come from the 3D scene), before the buildings and trees are added.
 pub fn surface_3d(width: f32, height: f32, heights: Option<(&[f32], usize, usize)>) -> Surface {
-    let g = crate::view3d::Ground::new(width, height, heights);
-    Surface::from_fn(width, height, surface_cell(width, height), g.base, |x, y| g.at(x, y))
+    surface_of(&crate::view3d::Ground::new(width, height, heights))
+}
+
+/// The same from a ground that is already built.
+pub fn surface_of(g: &crate::view3d::Ground) -> Surface {
+    Surface::from_fn(g.w, g.h, surface_cell(g.w, g.h), g.base, |x, y| g.at(x, y))
 }
 
 pub struct Exposure {

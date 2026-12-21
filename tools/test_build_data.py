@@ -1,5 +1,6 @@
 """python3 -m unittest tools/test_build_data.py  (needs Pillow, like build_data.py)"""
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -73,6 +74,14 @@ class Zones(unittest.TestCase):
         L = {"capturePoints": {"destructionObject": {"roundTimerIncrease": 1980, "timerIncreasePerPhaseActive": True}}}
         self.assertEqual(build_data.round_timer(L), {"timeLimit": None, "roundTimerIncrease": 1980})
         self.assertEqual(build_data.round_timer({"capturePoints": {}}), {"timeLimit": None, "roundTimerIncrease": None})
+
+    def test_picture_named_after_content(self):
+        # the app keeps a map picture for good once it has it, so a new picture needs a new name
+        with tempfile.TemporaryDirectory() as d:
+            a = build_data.put_image(Path(d), build_data.webp(build_data.Image.new("RGB", (8, 8), "red")))
+            b = build_data.put_image(Path(d), build_data.webp(build_data.Image.new("RGB", (8, 8), "blue")))
+            self.assertNotEqual(a, b)
+            self.assertTrue((Path(d) / a).is_file() and a.startswith("minimap-") and a.endswith(".webp"))
 
     def test_images_past_the_edge(self):
         # Manicouagan Seed v1 sticks 12 m past SquadCalc's image: still covered

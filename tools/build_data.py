@@ -10,7 +10,7 @@ Merges:
 Output layout (under --out):
   index.json                         list of maps -> variants -> layers
   variants/<variantId>/meta.json     corners (m), image, heightmap info
-  variants/<variantId>/minimap.webp
+  variants/<variantId>/minimap-<hash>.webp   (named after its content: the app caches it for good)
   variants/<variantId>/height.bin    float32 little-endian heights (m), HxW from meta
   layers/<rawName>.json              normalized layer
 
@@ -19,6 +19,8 @@ Coordinates: metres, local to the variant's minimap: x east from minX, y south f
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import re
 import shutil
@@ -31,7 +33,7 @@ from PIL import Image
 
 Image.MAX_IMAGE_PIXELS = None
 HEIGHT_RES = 512
-IMG_MAX = 2048
+IMG_MAX = 4096
 
 
 def slug(s: str) -> str:
@@ -133,6 +135,19 @@ def padded(im: Image.Image, box, size, resample):
     else:
         box = (max(0.0, box[0]), max(0.0, box[1]), min(float(w), box[2]), min(float(h), box[3]))
     return im.resize(size, resample, box=box)
+
+
+def webp(im: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    im.save(buf, "WEBP", quality=82, method=4)
+    return buf.getvalue()
+
+
+def put_image(vdir: Path, data: bytes) -> str:
+    """Write a variant's map picture under a name that changes with its content."""
+    name = f"minimap-{hashlib.sha256(data).hexdigest()[:10]}.webp"
+    (vdir / name).write_bytes(data)
+    return name
 
 
 def resample_height(src_img: Image.Image, zscale: float, src_corners, dst_corners, res=HEIGHT_RES):
@@ -531,17 +546,21 @@ def main():
                 w, h = im.size
                 box = ((x0 - ic[0]) / (ic[2] - ic[0]) * w, (y0 - ic[1]) / (ic[3] - ic[1]) * h,
                        (x1 - ic[0]) / (ic[2] - ic[0]) * w, (y1 - ic[1]) / (ic[3] - ic[1]) * h)
+                whole = box[0] > -0.5 and box[1] > -0.5 and abs(box[2] - w) < 0.5 and abs(box[3] - h) < 0.5
+                if whole and max(w, h) <= IMG_MAX and ip.suffix == ".webp":
+                    # already the picture we want: keep it as it is rather than compress it again
+                    image = {"file": put_image(vdir, ip.read_bytes()), "source": "squadcalc", "from": ip.name}
+                    img_src = None
+                    break
                 im = padded(im, box, (min(IMG_MAX, int(box[2] - box[0])), min(IMG_MAX, int(box[3] - box[1]))), Image.LANCZOS)
-                im.save(vdir / "minimap.webp", "WEBP", quality=82, method=4)
-                image = {"file": "minimap.webp", "source": "squadcalc", "from": ip.name}
+                image = {"file": put_image(vdir, webp(im)), "source": "squadcalc", "from": ip.name}
                 img_src = None
                 break
         if img_src and not image:
             im = Image.open(img_src).convert("RGB")
             if max(im.size) > IMG_MAX:
                 im = im.resize((IMG_MAX, IMG_MAX), Image.LANCZOS)
-            im.save(vdir / "minimap.webp", "WEBP", quality=82, method=4)
-            image = {"file": "minimap.webp", "source": "squad-wiki", "from": img_src.name}
+            image = {"file": put_image(vdir, webp(im)), "source": "squad-wiki", "from": img_src.name}
 
         # heightmap: name match + area overlap; prefer squadcalc
         height = None

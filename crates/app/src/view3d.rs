@@ -1,5 +1,5 @@
-//! 3D map view (#6), drawn natively with wgpu: the layer heightmap as a lit mesh draped with the
-//! minimap, the Terrain or Topo overlay and the heat. The scene is rendered to an offscreen
+//! 3D map view (#6), drawn natively with wgpu: the layer heightmap as a lit surface, detailed near the
+//! camera and coarser far off (terrain3d.rs, #156), draped with the minimap, the Terrain or Topo overlay and the heat. The scene is rendered to an offscreen
 //! texture that egui shows as an image, so marks, shots and labels go on top with the egui painter,
 //! placed with `project`. Look and controls follow SquadCalc's 3D mode (sh4rkman/SquadCalc, credited).
 //!
@@ -12,21 +12,12 @@ use egui::{Pos2, Rect, Response};
 use glam::{Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 use crate::scenery::{Built, IVertex, Inst, SVertex};
+pub use crate::terrain3d::Ground;
+use crate::terrain3d::{Patch, PatchVertex, WallVertex};
 
-/// Mesh vertices per side at most: the heightmap is resampled to this.
-const MESH_MAX: usize = 512;
 const SAMPLES: u32 = 4;
-/// Depth of the walls under the map edges (m below the lowest point).
-const SKIRT_M: f32 = 40.0;
 const COLOR_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Vertex {
-    pos: [f32; 3],
-    grad: [f32; 2],
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -39,125 +30,6 @@ struct Uniforms {
     flags: [f32; 4],
     /// Exposure image extent (#120): x0, y0, x1, y1 in map metres; x1 <= x0 for none.
     expo: [f32; 4],
-}
-
-/// Heights resampled for the mesh and for ground queries, in metres above the lowest point.
-pub struct Ground {
-    pub w: f32,
-    pub h: f32,
-    n: usize,
-    m: usize,
-    hs: Vec<f32>,
-    /// Lowest height of the source heightmap (m); heights here are relative to it.
-    pub base: f32,
-}
-
-impl Ground {
-    pub fn new(width: f32, height: f32, heights: Option<(&[f32], usize, usize)>) -> Ground {
-        match heights {
-            Some((src, sw, sh)) if sw >= 2 && sh >= 2 && src.len() >= sw * sh => {
-                let lo = src.iter().take(sw * sh).copied().filter(|v| v.is_finite()).fold(f32::MAX, f32::min);
-                let lo = if lo.is_finite() { lo } else { 0.0 };
-                // keep the map's aspect: the long side gets MESH_MAX vertices
-                let (n, m) = if width >= height {
-                    (MESH_MAX, ((MESH_MAX as f32 * height / width).round() as usize).max(2))
-                } else {
-                    (((MESH_MAX as f32 * width / height).round() as usize).max(2), MESH_MAX)
-                };
-                let n = n.min(sw.max(2) * 2);
-                let m = m.min(sh.max(2) * 2);
-                let at = |x: usize, y: usize| {
-                    let v = src[y.min(sh - 1) * sw + x.min(sw - 1)];
-                    if v.is_finite() { v - lo } else { 0.0 }
-                };
-                let mut hs = vec![0f32; n * m];
-                for j in 0..m {
-                    let fy = j as f32 / (m - 1) as f32 * (sh - 1) as f32;
-                    let (y0, ty) = (fy.floor() as usize, fy.fract());
-                    for i in 0..n {
-                        let fx = i as f32 / (n - 1) as f32 * (sw - 1) as f32;
-                        let (x0, tx) = (fx.floor() as usize, fx.fract());
-                        let a = at(x0, y0) * (1.0 - tx) + at(x0 + 1, y0) * tx;
-                        let b = at(x0, y0 + 1) * (1.0 - tx) + at(x0 + 1, y0 + 1) * tx;
-                        hs[j * n + i] = a * (1.0 - ty) + b * ty;
-                    }
-                }
-                Ground { w: width, h: height, n, m, hs, base: lo }
-            }
-            _ => Ground { w: width, h: height, n: 2, m: 2, hs: vec![0.0; 4], base: 0.0 },
-        }
-    }
-
-    /// Height (m above the lowest point) at a map point, bilinear.
-    pub fn at(&self, x: f32, y: f32) -> f32 {
-        let fx = (x / self.w).clamp(0.0, 1.0) * (self.n - 1) as f32;
-        let fy = (y / self.h).clamp(0.0, 1.0) * (self.m - 1) as f32;
-        let (x0, y0) = ((fx.floor() as usize).min(self.n - 2), (fy.floor() as usize).min(self.m - 2));
-        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-        let g = |i: usize, j: usize| self.hs[j * self.n + i];
-        let a = g(x0, y0) * (1.0 - tx) + g(x0 + 1, y0) * tx;
-        let b = g(x0, y0 + 1) * (1.0 - tx) + g(x0 + 1, y0 + 1) * tx;
-        a * (1.0 - ty) + b * ty
-    }
-
-    /// Whether the straight line between two world points (x, height, y; heights above the lowest point)
-    /// clears the ground, with `exag` applied to the terrain. A first sightline query (#95).
-    pub fn clear_line(&self, a: Vec3, b: Vec3, exag: f32) -> bool {
-        let d = (b - a).length();
-        let step = (self.w / self.n as f32).max(2.0);
-        let k = (d / step).ceil().max(1.0) as usize;
-        for s in 1..k {
-            let p = a + (b - a) * (s as f32 / k as f32);
-            if self.at(p.x, p.z) * exag > p.y + 0.5 {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn mesh(&self) -> (Vec<Vertex>, Vec<u32>) {
-        let (n, m) = (self.n, self.m);
-        let dx = self.w / (n - 1) as f32;
-        let dz = self.h / (m - 1) as f32;
-        let g = |i: usize, j: usize| self.hs[j.min(m - 1) * n + i.min(n - 1)];
-        let mut v = Vec::with_capacity(n * m);
-        for j in 0..m {
-            for i in 0..n {
-                let gx = (g(i + 1, j) - g(i.saturating_sub(1), j)) / (dx * ((i + 1).min(n - 1) - i.saturating_sub(1)) as f32);
-                let gz = (g(i, j + 1) - g(i, j.saturating_sub(1))) / (dz * ((j + 1).min(m - 1) - j.saturating_sub(1)) as f32);
-                v.push(Vertex { pos: [i as f32 * dx, g(i, j), j as f32 * dz], grad: [gx, gz] });
-            }
-        }
-        let mut idx = Vec::with_capacity((n - 1) * (m - 1) * 6);
-        for j in 0..m - 1 {
-            for i in 0..n - 1 {
-                let a = (j * n + i) as u32;
-                let b = a + 1;
-                let c = a + n as u32;
-                let d = c + 1;
-                idx.extend_from_slice(&[a, c, b, b, c, d]);
-            }
-        }
-        // skirts: walls down from each edge, so the map reads as a solid block from low angles
-        let bottom = -SKIRT_M;
-        let wall = |edge: Vec<usize>, v: &mut Vec<Vertex>, idx: &mut Vec<u32>| {
-            let start = v.len() as u32;
-            for &k in &edge {
-                let p = v[k].pos;
-                v.push(Vertex { pos: [p[0], bottom, p[2]], grad: [0.0, 0.0] });
-            }
-            for s in 0..edge.len() - 1 {
-                let (a, b) = (edge[s] as u32, edge[s + 1] as u32);
-                let (c, d) = (start + s as u32, start + s as u32 + 1);
-                idx.extend_from_slice(&[a, c, b, b, c, d]);
-            }
-        };
-        wall((0..n).collect(), &mut v, &mut idx);
-        wall((0..n).map(|i| (m - 1) * n + i).collect(), &mut v, &mut idx);
-        wall((0..m).map(|j| j * n).collect(), &mut v, &mut idx);
-        wall((0..m).map(|j| j * n + n - 1).collect(), &mut v, &mut idx);
-        (v, idx)
-    }
 }
 
 /// Free camera (#138): its own position and heading, never pinned to the terrain.
@@ -204,9 +76,16 @@ struct Gpu {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     ubuf: wgpu::Buffer,
-    vbuf: wgpu::Buffer,
-    ibuf: wgpu::Buffer,
-    n_idx: u32,
+    /// The walls under the map edges.
+    walls: wgpu::Buffer,
+    n_walls: u32,
+    wall_pipe: wgpu::RenderPipeline,
+    /// One terrain patch's grid, drawn once per patch in view (#156).
+    patch: wgpu::Buffer,
+    patch_idx: wgpu::Buffer,
+    n_patch_idx: u32,
+    heights: wgpu::Texture,
+    normals: wgpu::Texture,
     base: wgpu::Texture,
     overlay: wgpu::Texture,
     heat: wgpu::Texture,
@@ -325,9 +204,8 @@ impl View3d {
         let ground = b.ground.take();
         let tex = b.texture.take();
         if ground.is_some() || tex.is_some() {
-            if let Some(hs) = ground {
-                let n = crate::scenery::GROUND_N;
-                self.ground = Ground::new(self.ground.w, self.ground.h, Some((hs.as_slice(), n, n)));
+            if let Some(g) = ground {
+                self.ground = g;
             }
             if tex.is_some() {
                 self.ground_tex = tex;
@@ -370,7 +248,7 @@ impl View3d {
         let dir = (b - a).normalize_or_zero();
         let above = |q: Vec3| q.y - self.ground.at(q.x, q.z) * self.exag;
         let span = self.ground.w.max(self.ground.h);
-        let step = (self.ground.w / self.ground.n as f32).max(1.0);
+        let step = self.ground.spacing().max(2.0);
         let mut prev = self.cam.eye();
         let mut t = 0.0;
         while t < span * 4.0 {
@@ -585,6 +463,11 @@ impl View3d {
         }
         gpu.ensure_target(rs, size);
         let t = gpu.target.as_ref().unwrap();
+        // the terrain patches this view needs, finer near the camera
+        let patches = self.ground.patches(eye, &self.view_proj, self.exag);
+        let patch_buf = (!patches.is_empty()).then(|| {
+            rs.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d patches"), contents: bytemuck::cast_slice(&patches), usage: wgpu::BufferUsages::VERTEX })
+        });
         // rebuilt every frame: flag states and colours change
         let zbuf = (!scene.zones.is_empty()).then(|| {
             rs.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d zones"), contents: bytemuck::cast_slice(scene.zones), usage: wgpu::BufferUsages::VERTEX })
@@ -612,9 +495,15 @@ impl View3d {
             pass.set_pipeline(&gpu.sky);
             pass.draw(0..3, 0..1);
             pass.set_pipeline(&gpu.pipeline);
-            pass.set_vertex_buffer(0, gpu.vbuf.slice(..));
-            pass.set_index_buffer(gpu.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..gpu.n_idx, 0, 0..1);
+            if let Some(pb) = &patch_buf {
+                pass.set_vertex_buffer(0, gpu.patch.slice(..));
+                pass.set_vertex_buffer(1, pb.slice(..));
+                pass.set_index_buffer(gpu.patch_idx.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..gpu.n_patch_idx, 0, 0..patches.len() as u32);
+            }
+            pass.set_pipeline(&gpu.wall_pipe);
+            pass.set_vertex_buffer(0, gpu.walls.slice(..));
+            pass.draw(0..gpu.n_walls, 0..1);
             if let Some(sg) = &gpu.scenery {
                 if scene.buildings {
                     if let Some((vb, ib, n)) = &sg.solid {
@@ -680,37 +569,66 @@ impl Gpu {
                 tex_entry(3),
                 tex_entry(4),
                 tex_entry(5),
+                // terrain heights, read per vertex, and normals
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                tex_entry(7),
             ],
         });
         let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         let ms = wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false };
         let target = [Some(wgpu::ColorTargetState { format: COLOR_FMT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
-        let pipeline = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("view3d terrain"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_terrain"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2],
-                })],
-            },
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
+        let depth = || {
+            Some(wgpu::DepthStencilState {
                 format: DEPTH_FMT,
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: Default::default(),
                 bias: Default::default(),
-            }),
-            multisample: ms,
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_terrain"), compilation_options: Default::default(), targets: &target }),
-            multiview_mask: None,
-            cache: None,
-        });
+            })
+        };
+        let ground_pipe = |label: &str, entry: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
+            dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some(entry), compilation_options: Default::default(), buffers },
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: depth(),
+                multisample: ms,
+                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_terrain"), compilation_options: Default::default(), targets: &target }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = ground_pipe(
+            "view3d terrain",
+            "vs_patch",
+            &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<PatchVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Uint8x4],
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Patch>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![1 => Uint32x3, 2 => Float32],
+                }),
+            ],
+        );
+        let wall_pipe = ground_pipe(
+            "view3d walls",
+            "vs_wall",
+            &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<WallVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+            })],
+        );
         let sky = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d sky"),
             layout: Some(&pl),
@@ -728,15 +646,6 @@ impl Gpu {
             multiview_mask: None,
             cache: None,
         });
-        let depth = || {
-            Some(wgpu::DepthStencilState {
-                format: DEPTH_FMT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            })
-        };
         let solid_pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d buildings"),
             layout: Some(&pl),
@@ -828,9 +737,20 @@ impl Gpu {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (verts, idx) = ground.mesh();
-        let vbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d verts"), contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
-        let ibuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d idx"), contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
+        let buf = |label: &str, data: &[u8], usage: wgpu::BufferUsages| dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage });
+        let wall_verts = ground.walls();
+        let walls = buf("view3d walls", bytemuck::cast_slice(&wall_verts), wgpu::BufferUsages::VERTEX);
+        let (pv, pi) = crate::terrain3d::patch_mesh();
+        let patch = buf("view3d patch", bytemuck::cast_slice(&pv), wgpu::BufferUsages::VERTEX);
+        let patch_idx = buf("view3d patch idx", bytemuck::cast_slice(&pi), wgpu::BufferUsages::INDEX);
+        let (gw, gh) = ground.size();
+        let heights = make_tex(rs, "heights", gw as u32, gh as u32, 1, wgpu::TextureFormat::R32Float);
+        write_level(rs, &heights, 0, gw as u32, gh as u32, bytemuck::cast_slice(ground.heights()));
+        let mips = ground.normal_mips();
+        let normals = make_tex(rs, "normals", gw as u32, gh as u32, mips.len() as u32, wgpu::TextureFormat::Rg8Snorm);
+        for (l, (w, h, px)) in mips.iter().enumerate() {
+            write_level(rs, &normals, l as u32, *w as u32, *h as u32, bytemuck::cast_slice(px));
+        }
         let base = match minimap {
             Some(img) => upload_image(rs, "minimap", img, false),
             None => blank(rs),
@@ -838,12 +758,12 @@ impl Gpu {
         let overlay = blank(rs);
         let heat = blank(rs);
         let expo = blank(rs);
-        let bind = make_bind(rs, &layout, &sampler, &ubuf, &base, &overlay, &heat, &expo);
-        Gpu { pipeline, sky, layout, sampler, ubuf, vbuf, ibuf, n_idx: idx.len() as u32, base, overlay, heat, expo, bind, target: None, rs: rs.clone(), solid_pipe, zone_pipe, inst_pipe, scenery: None }
+        let bind = make_bind(rs, &layout, &sampler, &ubuf, &base, &overlay, &heat, &expo, &heights, &normals);
+        Gpu { pipeline, sky, layout, sampler, ubuf, walls, n_walls: wall_verts.len() as u32, wall_pipe, patch, patch_idx, n_patch_idx: pi.len() as u32, heights, normals, base, overlay, heat, expo, bind, target: None, rs: rs.clone(), solid_pipe, zone_pipe, inst_pipe, scenery: None }
     }
 
     fn rebind(&mut self, rs: &RenderState) {
-        self.bind = make_bind(rs, &self.layout, &self.sampler, &self.ubuf, &self.base, &self.overlay, &self.heat, &self.expo);
+        self.bind = make_bind(rs, &self.layout, &self.sampler, &self.ubuf, &self.base, &self.overlay, &self.heat, &self.expo, &self.heights, &self.normals);
     }
 
     fn ensure_target(&mut self, rs: &RenderState, size: [u32; 2]) {
@@ -905,9 +825,11 @@ impl SceneryGpu {
     }
 }
 
-fn make_bind(rs: &RenderState, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, ubuf: &wgpu::Buffer, base: &wgpu::Texture, overlay: &wgpu::Texture, heat: &wgpu::Texture, expo: &wgpu::Texture) -> wgpu::BindGroup {
+#[allow(clippy::too_many_arguments)]
+fn make_bind(rs: &RenderState, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, ubuf: &wgpu::Buffer, base: &wgpu::Texture, overlay: &wgpu::Texture, heat: &wgpu::Texture, expo: &wgpu::Texture, heights: &wgpu::Texture, normals: &wgpu::Texture) -> wgpu::BindGroup {
     let (b, o, h) = (base.create_view(&Default::default()), overlay.create_view(&Default::default()), heat.create_view(&Default::default()));
     let e = expo.create_view(&Default::default());
+    let (hv, nv) = (heights.create_view(&Default::default()), normals.create_view(&Default::default()));
     rs.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("view3d"),
         layout,
@@ -918,6 +840,8 @@ fn make_bind(rs: &RenderState, layout: &wgpu::BindGroupLayout, sampler: &wgpu::S
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&o) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&h) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&e) },
+            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&hv) },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&nv) },
         ],
     })
 }
@@ -939,7 +863,7 @@ fn write_level(rs: &RenderState, tex: &wgpu::Texture, level: u32, w: u32, h: u32
     rs.queue.write_texture(
         wgpu::TexelCopyTextureInfo { texture: tex, mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
         data,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(data.len() as u32 / h), rows_per_image: Some(h) },
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
 }
@@ -1008,17 +932,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ground_interpolates_heights() {
-        // 2x2 heightmap over a 100 m square: 10 m rise west to east
-        let h = [10.0, 20.0, 10.0, 20.0];
-        let g = Ground::new(100.0, 100.0, Some((&h, 2, 2)));
-        assert!((g.base - 10.0).abs() < 1e-4);
-        assert!(g.at(0.0, 50.0).abs() < 1e-3);
-        assert!((g.at(100.0, 50.0) - 10.0).abs() < 1e-3);
-        assert!((g.at(50.0, 0.0) - 5.0).abs() < 0.2);
-    }
-
-    #[test]
     fn trajectory_lands_on_target() {
         let a = (0.0, 0.0, 0.0);
         let b = (800.0, 0.0, 20.0);
@@ -1030,17 +943,6 @@ mod tests {
         assert!(tof > 10.0 && tof < 30.0);
         let apex = pts.iter().map(|p| p.2).fold(f32::MIN, f32::max);
         assert!(apex > 200.0);
-    }
-
-    #[test]
-    fn sightline_blocked_by_a_ridge() {
-        // 3 columns: low, high ridge, low
-        let h = [0.0, 50.0, 0.0, 0.0, 50.0, 0.0];
-        let g = Ground::new(200.0, 100.0, Some((&h, 3, 2)));
-        let a = Vec3::new(5.0, 2.0, 50.0);
-        let b = Vec3::new(195.0, 2.0, 50.0);
-        assert!(!g.clear_line(a, b, 1.0));
-        assert!(g.clear_line(Vec3::new(5.0, 80.0, 50.0), Vec3::new(195.0, 80.0, 50.0), 1.0));
     }
 }
 
