@@ -1782,7 +1782,8 @@ impl Live {
             }
         }
         let cell = self.data.grid.cell;
-        let per_ha = 10000.0 / (cell * cell);
+        // cells per circle of the readout radius: heat_peak is in enemies within NEAR_R (#145)
+        let per_near = std::f32::consts::PI * coordtip::NEAR_R * coordtip::NEAR_R / (cell * cell);
         // tone mapping: square root so a tight fresh sighting doesn't wash out everything else
         let reference = match settings.heat_mode {
             HeatMode::Relative => {
@@ -1794,13 +1795,13 @@ impl Live {
                     let k = ((sample.len() - 1) as f32 * 0.995) as usize;
                     *sample.select_nth_unstable_by(k, |a, b| a.total_cmp(b)).1
                 };
-                self.heat_peak = r * per_ha;
+                self.heat_peak = r * per_near;
                 r.max(1e-6)
             }
             HeatMode::Headcount => {
-                // full colour at 3 enemies per hectare
+                // full colour at 3 enemies within NEAR_R (about 3.8 per hectare)
                 self.heat_peak = 3.0;
-                3.0 / per_ha
+                3.0 / per_near
             }
         };
         let inv = 1.0 / reference;
@@ -3244,8 +3245,11 @@ impl Live {
         }
         painter.rect_stroke(lr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(200)), StrokeKind::Outside);
         let (title, hi) = match settings.heat_mode {
-            HeatMode::Relative => ("Enemy likelihood (relative)".to_string(), format!("top ≈ {:.1} per hectare", self.heat_peak)),
-            HeatMode::Headcount => ("Expected enemies".to_string(), format!("{:.0}+ per hectare", self.heat_peak)),
+            HeatMode::Relative => (
+                "Enemy likelihood (relative)".to_string(),
+                format!("top ≈ {} within {:.0} m", coordtip::near_count(self.heat_peak), coordtip::NEAR_R),
+            ),
+            HeatMode::Headcount => ("Expected enemies".to_string(), format!("{:.0}+ within {:.0} m", self.heat_peak, coordtip::NEAR_R)),
         };
         style::label(painter, lr.left_bottom() + Vec2::new(0.0, 3.0), Align2::LEFT_TOP, &title, 11.0, style::TEXT);
         style::label(painter, lr.right_bottom() + Vec2::new(0.0, 16.0), Align2::RIGHT_TOP, &hi, 10.5, style::TEXT_DIM);

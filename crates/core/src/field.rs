@@ -3,10 +3,10 @@
 //! Ported from v1's model.ts and evaluated at any match time, past or future.
 
 use crate::data::{is_air, vehicle_speed, Layer, Vehicle};
-use crate::flags::{situation, Route, Target};
+use crate::flags::{invasion_attacker, situation, Route, Target};
 use crate::grid::{Grid, Mobility};
 use crate::rules::{Config, Rules};
-use crate::session::{EditState, FriendlyKind, Mark, MarkId, MarkKind};
+use crate::session::{point_key, EditState, FlagState, FriendlyKind, Mark, MarkId, MarkKind};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -369,6 +369,97 @@ fn poly_outside_dist(x: f32, y: f32, poly: &[(f32, f32)]) -> f32 {
     best
 }
 
+/// Earliest match time (s) any enemy could stand in each cell (#144): the soonest of every place we
+/// know they started from plus the travel time from there, on foot or, from their main and from
+/// vehicle sightings, by ground vehicle after the mount delay. Sources: their main from 0:00, flags
+/// they hold (from when they took them; every flag at 0:00 when they defend an Invasion layer),
+/// their rallies, HABs and FOBs from when placed, and contacts from a little before they were seen.
+/// `None` when the layer has no enemy main.
+pub fn arrival_times(inp: &ModelInput, marks: &[&Mark], t: f32) -> Option<Vec<f32>> {
+    let g = &*inp.grid;
+    let cfg = &inp.cfg;
+    let layer = &*inp.layer;
+    let enemy = inp.enemy_team();
+    let main = layer.main_of(enemy)?;
+    let n = g.w * g.h;
+    let foot = cfg.foot_speed.max(0.5);
+    let drive = cfg.drive_speed.max(foot);
+    let mut out = vec![f32::INFINITY; n];
+    let mut add = |x: f32, y: f32, t0: f32, mode: Option<Mobility>| {
+        if t0 > t {
+            return;
+        }
+        let d = g.geodesic(x, y, Mobility::Infantry);
+        for (o, d) in out.iter_mut().zip(d.iter()) {
+            *o = o.min(t0 + d / foot);
+        }
+        if let Some(mode) = mode {
+            let sp = if mode == Mobility::Air { drive * 3.0 } else { drive };
+            let d = g.geodesic(x, y, mode);
+            for (o, d) in out.iter_mut().zip(d.iter()) {
+                *o = o.min(t0 + cfg.mount_delay + d / sp);
+            }
+        }
+    };
+    add(main.x, main.y, 0.0, Some(Mobility::Vehicle));
+
+    // flags they hold: from the first time they were marked theirs
+    let flags = inp.state.flags_at(t);
+    let defending = invasion_attacker(layer).is_some_and(|a| a != enemy);
+    for s in &layer.slots {
+        if s.team.is_some() {
+            continue;
+        }
+        for p in &s.points {
+            let key = point_key(&s.id, &p.name);
+            if defending && !matches!(flags.get(&key), Some(FlagState::Ours)) {
+                add(p.x, p.y, 0.0, None);
+                continue;
+            }
+            if flags.get(&key) != Some(&FlagState::Theirs) {
+                continue;
+            }
+            let since = inp
+                .state
+                .flag_events
+                .iter()
+                .filter(|e| e.key == key && e.state == FlagState::Theirs && e.t <= t)
+                .map(|e| e.t)
+                .fold(t, f32::min);
+            add(p.x, p.y, since, None);
+        }
+    }
+
+    for m in marks {
+        let lead = match m.kind {
+            MarkKind::Seen => cfg.sigma_seen / foot,
+            MarkKind::Sound => cfg.sigma_sound / foot,
+            MarkKind::Death => cfg.ring_max / foot,
+            MarkKind::Rally | MarkKind::Hab | MarkKind::Fob | MarkKind::Vehicle => 0.0,
+            _ => continue,
+        };
+        let mode = if m.kind == MarkKind::Vehicle {
+            let ros = m.vehicle.as_ref().and_then(|v| inp.enemy_vehicles.get(v));
+            let vclass = m.vclass.as_deref().or(ros.map(|r| r.veh_type.as_str()));
+            Some(mobility_of(vclass, ros.is_some_and(|r| r.amphibious)))
+        } else {
+            None
+        };
+        add(m.x, m.y, (m.t - lead).max(0.0), mode);
+    }
+    Some(out)
+}
+
+/// How much of a cell is reachable by time `t` given its earliest arrival: 1 well inside, 0 well
+/// outside, a short logistic edge between so the frontier doesn't draw as a hard line.
+fn reach_weight(arrive: f32, t: f32, edge: f32) -> f32 {
+    if !arrive.is_finite() {
+        return 0.0;
+    }
+    let z = (t - arrive) / edge.max(1.0);
+    1.0 / (1.0 + (-4.0 * z).exp())
+}
+
 pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
     let g = &*inp.grid;
     let cfg = &inp.cfg;
@@ -508,24 +599,31 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
             let step = 30.0;
             let k = (cfg.spawn_horizon / step).ceil().max(1.0) as usize;
             for s in 0..k {
-                let a = 60.0 + s as f32 * step;
-                if a > t + 60.0 {
+                // a wave that left the main `a` seconds ago; none left before the match started
+                let a = 30.0 + s as f32 * step;
+                if a > t.max(30.0) {
                     break;
                 }
                 add_kernel(&ctx, &mut acc, main.x, main.y, a, 40.0, rules.main_spawn / k as f32, 0.0, 0.0, &inf(rules.spread_speed));
+                mark_mass += rules.main_spawn / k as f32;
             }
-            mark_mass += rules.main_spawn;
         }
     }
 
     // background: the enemies we know nothing about, biased toward objectives, the lane and cover
     let remaining = (cfg.enemy_count - mark_mass).max(0.0);
     if remaining > 0.0 {
+        // only where they could have got to by now (#144)
+        let arrive = arrival_times(inp, &marks, t);
         let mut bg = vec![0f32; n];
         let mut sum = 0f32;
         let speed = &g.speed_inf;
         for c in 0..n {
             if speed[c] <= 0.0 {
+                continue;
+            }
+            let reach = arrive.as_ref().map_or(1.0, |a| reach_weight(a[c], t, cfg.reach_edge));
+            if reach < 1e-3 {
                 continue;
             }
             let (x, y) = g.center(c);
@@ -542,6 +640,7 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
             if let Some(cr) = &corridor {
                 v *= cr[c];
             }
+            v *= reach;
             bg[c] = v;
             sum += v;
         }
@@ -727,6 +826,33 @@ mod tests {
         let with = evaluate(&test_input(vec![f]), 200.0);
         let without = evaluate(&test_input(vec![]), 200.0);
         assert!(mass_near(&with, 1000.0, 1000.0, 80.0) < 0.05 * mass_near(&without, 1000.0, 1000.0, 80.0).max(1e-3) + 1e-3);
+    }
+
+    #[test]
+    fn unknown_enemies_stay_within_travel_time() {
+        // enemy main at x=1900; our side of the map is 1.5+ km away, out of reach early (#144)
+        let inp = test_input(vec![]);
+        let early = evaluate(&inp, 90.0);
+        assert!(mass_near(&early, 300.0, 1000.0, 200.0) < 0.01, "early far {}", mass_near(&early, 300.0, 1000.0, 200.0));
+        assert!(mass_near(&early, 1800.0, 1000.0, 300.0) > 10.0, "early near {}", mass_near(&early, 1800.0, 1000.0, 300.0));
+        assert!((early.total - inp.cfg.enemy_count).abs() < 1.0, "total {}", early.total);
+        let late = evaluate(&inp, 900.0);
+        assert!(mass_near(&late, 300.0, 1000.0, 200.0) > 0.1, "late far {}", mass_near(&late, 300.0, 1000.0, 200.0));
+    }
+
+    #[test]
+    fn arrival_is_foot_or_vehicle_from_the_main() {
+        let inp = test_input(vec![]);
+        let a = arrival_times(&inp, &[], 10_000.0).unwrap();
+        let g = &inp.grid;
+        // 1 km from the main: by truck 45 s + 1000/12, sooner than 250 s on foot
+        let at = a[g.cell_of(900.0, 1000.0)];
+        let by_truck = inp.cfg.mount_delay + 1000.0 / inp.cfg.drive_speed;
+        assert!((at - by_truck).abs() < 25.0, "arrival {at} vs {by_truck}");
+        // a sighting there 30 s in makes its surroundings reachable from then
+        let m = Mark::new(1, MarkKind::Seen, 400.0, 1000.0, 30.0);
+        let a = arrival_times(&inp, &[&m], 10_000.0).unwrap();
+        assert!(a[g.cell_of(400.0, 1000.0)] < 40.0);
     }
 
     #[test]
