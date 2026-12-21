@@ -16,6 +16,21 @@ fn row(label: &'static str, text: String) -> TipRow {
     TipRow { label, text, color: style::TEXT }
 }
 
+/// Radius the heat readouts count enemies in (m): about a squad's spread, and a distance players
+/// think in, unlike a hectare (#145).
+pub(super) const NEAR_R: f32 = 50.0;
+
+/// A small expected count, readable: "≈0" below 0.05, one decimal below 10, whole numbers above.
+pub(super) fn near_count(v: f32) -> String {
+    if v < 0.05 {
+        "≈0".into()
+    } else if v < 10.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.0}")
+    }
+}
+
 /// "NE 047°" from a world offset (x east, y south).
 fn bearing_text(dx: f32, dy: f32) -> String {
     let b = radial::bearing_of_heading(dy.atan2(dx));
@@ -63,18 +78,38 @@ impl Live {
             rows.push(row("Ground", ground));
         }
 
-        // heat at the viewed time, per hectare (the buffers hold the blended frame for view_t)
+        // heat at the viewed time: expected enemies within NEAR_R of the point and the chance of at
+        // least one (#145); the buffers hold the blended frame for view_t
         if self.exp_buf.len() == g.w * g.h && cell < self.exp_buf.len() {
-            let per_ha = 10000.0 / (g.cell * g.cell);
-            let veh = self.veh_buf.get(cell).copied().unwrap_or(0.0);
-            // the heat buffer counts a vehicle as 3 infantry when vehicles are shown; take that back out
-            let inf = (self.exp_buf[cell] - if settings.show_vehicles { 3.0 * veh } else { 0.0 }).max(0.0);
-            let mut text = format!("{:.2} enemies/ha", inf * per_ha);
-            if veh * per_ha >= 0.005 {
-                text += &format!("  ·  {:.2} veh/ha", veh * per_ha);
+            let (mut inf, mut veh) = (0f32, 0f32);
+            let span = (NEAR_R / g.cell).ceil() as isize;
+            let (ci, cj) = ((cell % g.w) as isize, (cell / g.w) as isize);
+            for dj in -span..=span {
+                for di in -span..=span {
+                    let (i, j) = (ci + di, cj + dj);
+                    if i < 0 || j < 0 || i >= g.w as isize || j >= g.h as isize {
+                        continue;
+                    }
+                    let c = j as usize * g.w + i as usize;
+                    let (cx, cy) = g.center(c);
+                    if (cx - x).hypot(cy - y) > NEAR_R {
+                        continue;
+                    }
+                    let v = self.veh_buf.get(c).copied().unwrap_or(0.0);
+                    // the heat buffer counts a vehicle as 3 infantry when vehicles are shown; take that back out
+                    inf += (self.exp_buf[c] - if settings.show_vehicles { 3.0 * v } else { 0.0 }).max(0.0);
+                    veh += v;
+                }
+            }
+            let chance = (1.0 - (-inf).exp()) * 100.0;
+            let pct = if chance < 1.0 { "<1%".to_string() } else { format!("{chance:.0}%") };
+            let mut text = format!("{} enemies within {NEAR_R:.0} m  ·  {pct} chance of any", near_count(inf));
+            if veh >= 0.05 {
+                text += &format!("  ·  {} veh", near_count(veh));
             }
             if settings.heat_mode == HeatMode::Relative && self.heat_peak > 0.0 {
-                let shown = self.exp_buf[cell] * per_ha;
+                let per_near = std::f32::consts::PI * NEAR_R * NEAR_R / (g.cell * g.cell);
+                let shown = self.exp_buf[cell] * per_near;
                 text += &format!("  ·  {:.0}% of top", (shown / self.heat_peak * 100.0).min(999.0));
             }
             rows.push(row("Heat", text));

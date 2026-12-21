@@ -77,7 +77,7 @@ pub enum HeatMode {
     /// Normalised to the hottest cell in view.
     #[default]
     Relative,
-    /// Absolute expected enemies per hectare.
+    /// Absolute expected enemies within 50 m.
     Headcount,
 }
 
