@@ -208,75 +208,176 @@ const NEAR_M: f32 = 3.0;
 /// A line may graze an obstacle by this much (heightmap noise).
 const CLEARANCE_M: f32 = 0.5;
 
+/// The steepest obstacle angle along rays cast out from one eye: what hides the ground around it.
+struct Horizon {
+    at: (f32, f32),
+    eye: f32,
+    rays: usize,
+    steps: usize,
+    step: f32,
+    near: usize,
+    /// slope[r * steps + k]: steepest obstacle slope (dh / d) on ray r up to and including step k.
+    slope: Vec<f32>,
+}
+
+impl Horizon {
+    /// Cast rays from `at` (eye `eye_m` above the ground) out to `range`, enough that neighbouring
+    /// rays are about `spacing` apart at the far end. Parallel over rays when `par`.
+    fn cast(s: &Surface, at: (f32, f32), eye_m: f32, range: f32, spacing: f32, step: f32, par: bool) -> Horizon {
+        let eye = s.ground_at(at.0, at.1) + eye_m;
+        let rays = ((std::f32::consts::TAU * range / spacing).ceil() as usize).clamp(360, 16384);
+        let steps = (range / step).ceil() as usize + 1;
+        let near = (NEAR_M / step).ceil() as usize;
+        let mut slope = vec![f32::NEG_INFINITY; rays * steps];
+        let ray = |(r, row): (usize, &mut [f32])| {
+            let a = r as f32 / rays as f32 * std::f32::consts::TAU;
+            let (dx, dy) = (a.cos(), a.sin());
+            let mut best = f32::NEG_INFINITY;
+            for (k, out) in row.iter_mut().enumerate() {
+                if k > near {
+                    let d = k as f32 * step;
+                    let (x, y) = (at.0 + dx * d, at.1 + dy * d);
+                    // off the map nothing blocks; the horizon so far still holds
+                    if x >= 0.0 && y >= 0.0 && x < s.width && y < s.height {
+                        let v = (s.top_at(x, y) - CLEARANCE_M - eye) / d;
+                        if v > best {
+                            best = v;
+                        }
+                    }
+                }
+                *out = best;
+            }
+        };
+        if par {
+            slope.par_chunks_mut(steps).enumerate().for_each(ray);
+        } else {
+            slope.chunks_mut(steps).enumerate().for_each(ray);
+        }
+        Horizon { at, eye, rays, steps, step, near, slope }
+    }
+
+    /// Whether an eye `eye_m` above the ground at (x, y) has a clear line to this eye. Within range only.
+    fn sees(&self, s: &Surface, x: f32, y: f32, eye_m: f32) -> bool {
+        let (dx, dy) = (x - self.at.0, y - self.at.1);
+        let d = (dx * dx + dy * dy).sqrt();
+        // the last obstacle sample that counts sits NEAR_M short of the other end
+        let lim = ((d - NEAR_M) / self.step).floor();
+        if lim <= self.near as f32 {
+            return true;
+        }
+        let a = dy.atan2(dx).rem_euclid(std::f32::consts::TAU);
+        let r = ((a / std::f32::consts::TAU * self.rays as f32).round() as usize) % self.rays;
+        let k = (lim as usize).min(self.steps - 1);
+        (s.ground_at(x, y) + eye_m - self.eye) / d >= self.slope[r * self.steps + k]
+    }
+}
+
 /// Where `at` can be seen from: radial sweep. Rays go out from the point; along each the steepest
 /// obstacle angle so far is kept, and an observer is in sight when the line to their eye rises
 /// above every obstacle between.
 pub fn viewshed(s: &Surface, at: (f32, f32), p: &ViewParams) -> Viewshed {
     let range = p.range.max(p.cell);
     let cell = p.cell.max(0.5);
-    let step = p.step.max(0.5);
     let x0 = (at.0 - range).max(0.0);
     let y0 = (at.1 - range).max(0.0);
     let x1 = (at.0 + range).min(s.width);
     let y1 = (at.1 + range).min(s.height);
     let w = (((x1 - x0) / cell).ceil() as usize).max(1);
     let h = (((y1 - y0) / cell).ceil() as usize).max(1);
-    let eye = s.ground_at(at.0, at.1) + p.eye_ref;
-    // enough rays that neighbouring rays are about one output cell apart at the far edge
-    let rays = ((std::f32::consts::TAU * range / cell).ceil() as usize).clamp(360, 16384);
-    let steps = (range / step).ceil() as usize + 1;
-    // horizon[r * steps + k]: steepest obstacle slope (dh / d) on ray r up to and including step k
-    let mut horizon = vec![f32::NEG_INFINITY; rays * steps];
-    let near = (NEAR_M / step).ceil() as usize;
-    horizon.par_chunks_mut(steps).enumerate().for_each(|(r, row)| {
-        let a = r as f32 / rays as f32 * std::f32::consts::TAU;
-        let (dx, dy) = (a.cos(), a.sin());
-        let mut best = f32::NEG_INFINITY;
-        for (k, out) in row.iter_mut().enumerate() {
-            if k > near {
-                let d = k as f32 * step;
-                let (x, y) = (at.0 + dx * d, at.1 + dy * d);
-                if x < 0.0 || y < 0.0 || x >= s.width || y >= s.height {
-                    // off the map nothing blocks; keep the horizon for the rest of the ray
-                    *out = best;
-                    continue;
-                }
-                let slope = (s.top_at(x, y) - CLEARANCE_M - eye) / d;
-                if slope > best {
-                    best = slope;
-                }
-            }
-            *out = best;
-        }
-    });
+    let hz = Horizon::cast(s, at, p.eye_ref, range, cell, p.step.max(0.5), true);
     let r2 = range * range;
     let mut seen = vec![0u8; w * h];
     seen.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
         let y = y0 + (j as f32 + 0.5) * cell;
         for (i, out) in row.iter_mut().enumerate() {
             let x = x0 + (i as f32 + 0.5) * cell;
-            let (dx, dy) = (x - at.0, y - at.1);
-            let d2 = dx * dx + dy * dy;
-            if d2 > r2 || x >= s.width || y >= s.height {
-                continue;
-            }
-            let d = d2.sqrt();
-            // the last obstacle sample that counts sits NEAR_M short of the observer
-            let lim = ((d - NEAR_M) / step).floor();
-            if lim <= near as f32 {
-                *out = 1;
-                continue;
-            }
-            let a = dy.atan2(dx).rem_euclid(std::f32::consts::TAU);
-            let r = ((a / std::f32::consts::TAU * rays as f32).round() as usize) % rays;
-            let k = (lim as usize).min(steps - 1);
-            let target = (s.ground_at(x, y) + p.eye_obs - eye) / d;
-            if target >= horizon[r * steps + k] {
+            let d2 = (x - at.0).powi(2) + (y - at.1).powi(2);
+            if d2 <= r2 && x < s.width && y < s.height && hz.sees(s, x, y, p.eye_obs) {
                 *out = 1;
             }
         }
     });
     Viewshed { x0, y0, cell, w, h, seen, at, range }
+}
+
+/// Settings for [`exposure_grid`]: the same meaning as the homeserver's precomputed grid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridParams {
+    /// Cells per side.
+    pub res: usize,
+    pub range_m: f32,
+    pub observer_spacing_m: f32,
+    pub eye_m: f32,
+    pub target_m: f32,
+}
+
+impl Default for GridParams {
+    fn default() -> Self {
+        GridParams { res: 256, range_m: 800.0, observer_spacing_m: 75.0, eye_m: 1.8, target_m: 1.0 }
+    }
+}
+
+/// How exposed each spot is, over this surface (so buildings and trees block sight as solids): the
+/// share of ground observers within range (on a regular lattice, eyes `eye_m` up) with a clear line
+/// to a target `target_m` up there. Observers where `skip` says so (deep water) are left out.
+/// `res * res` bytes, 0 hidden .. 255 seen by every observer in range, row-major, y south.
+pub fn exposure_grid(s: &Surface, p: &GridParams, skip: impl Fn(f32, f32) -> bool + Sync) -> Vec<u8> {
+    let res = p.res.max(2);
+    let (cw, ch) = (s.width / res as f32, s.height / res as f32);
+    let spacing = p.observer_spacing_m.max(cw.min(ch));
+    let mut observers = Vec::new();
+    let mut y = spacing * 0.5;
+    while y < s.height {
+        let mut x = spacing * 0.5;
+        while x < s.width {
+            if !skip(x, y) {
+                observers.push((x, y));
+            }
+            x += spacing;
+        }
+        y += spacing;
+    }
+    let range = p.range_m.max(cw);
+    let r2 = range * range;
+    let step = s.cell.max(cw.min(ch) * 0.25);
+    let (seen, n) = observers
+        .par_iter()
+        .fold(
+            || (vec![0u32; res * res], vec![0u32; res * res]),
+            |(mut seen, mut n), &at| {
+                let hz = Horizon::cast(s, at, p.eye_m, range, cw.min(ch), step, false);
+                let i0 = ((at.0 - range) / cw).floor().max(0.0) as usize;
+                let i1 = (((at.0 + range) / cw).ceil() as usize).min(res);
+                let j0 = ((at.1 - range) / ch).floor().max(0.0) as usize;
+                let j1 = (((at.1 + range) / ch).ceil() as usize).min(res);
+                for j in j0..j1 {
+                    let ty = (j as f32 + 0.5) * ch;
+                    for i in i0..i1 {
+                        let tx = (i as f32 + 0.5) * cw;
+                        if (tx - at.0).powi(2) + (ty - at.1).powi(2) > r2 {
+                            continue;
+                        }
+                        let c = j * res + i;
+                        n[c] += 1;
+                        if hz.sees(s, tx, ty, p.target_m) {
+                            seen[c] += 1;
+                        }
+                    }
+                }
+                (seen, n)
+            },
+        )
+        .reduce(
+            || (vec![0u32; res * res], vec![0u32; res * res]),
+            |(mut a, mut an), (b, bn)| {
+                for c in 0..a.len() {
+                    a[c] += b[c];
+                    an[c] += bn[c];
+                }
+                (a, an)
+            },
+        );
+    seen.iter().zip(&n).map(|(&k, &m)| if m == 0 { 0 } else { ((k as f32 / m as f32) * 255.0).round() as u8 }).collect()
 }
 
 #[cfg(test)]
@@ -333,6 +434,37 @@ mod tests {
         assert!((s.ground_at(51.0, 10.0) - 5.1).abs() < 0.01);
         assert_eq!(s.top_at(51.0, 10.0), s.ground_at(51.0, 10.0));
         assert_eq!(s.base, 5.0);
+    }
+
+    #[test]
+    fn exposure_grid_is_lower_behind_a_hill() {
+        // a ridge 60 m high across x = 500; observers everywhere
+        let n = 200usize;
+        let hs: Vec<f32> = (0..n * n).map(|k| (60.0 - ((k % n) as f32 * 5.0 - 500.0).abs() * 0.5).max(0.0)).collect();
+        let s = Surface::new(1000.0, 1000.0, Some((&hs, n, n)), 2.0);
+        let p = GridParams { res: 50, range_m: 400.0, observer_spacing_m: 50.0, ..Default::default() };
+        let g = exposure_grid(&s, &p, |_, _| false);
+        let at = |x: f32, y: f32| g[(y / 20.0) as usize * 50 + (x / 20.0) as usize];
+        // just past the ridge's foot only the near side sees you; far out on open flat ground most do
+        assert!(at(650.0, 500.0) + 40 < at(100.0, 500.0), "behind {} open {}", at(650.0, 500.0), at(100.0, 500.0));
+        // flat ground far from the ridge sees most observers in range
+        assert!(at(100.0, 500.0) > 150);
+    }
+
+    #[test]
+    fn exposure_grid_counts_buildings() {
+        let mut a = flat(600.0);
+        let p = GridParams { res: 30, range_m: 250.0, observer_spacing_m: 40.0, ..Default::default() };
+        let open = exposure_grid(&a, &p, |_, _| false);
+        // a ring of 20 m buildings around (300, 300)
+        for k in 0..72 {
+            let t = k as f32 / 72.0 * std::f32::consts::TAU;
+            let (x, y) = (300.0 + 30.0 * t.cos(), 300.0 + 30.0 * t.sin());
+            a.raise_footprint([(x - 3.0, y - 3.0), (x + 3.0, y - 3.0), (x + 3.0, y + 3.0), (x - 3.0, y + 3.0)], 20.0, false);
+        }
+        let walled = exposure_grid(&a, &p, |_, _| false);
+        let c = 15 * 30 + 15;
+        assert!(walled[c] < open[c] / 2, "walled {} open {}", walled[c], open[c]);
     }
 
     #[test]

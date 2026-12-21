@@ -34,7 +34,7 @@ The next tag build signs both exes, and the "Check version info" step prints the
 
 ## Checking a download
 
-Each release ships `*.sha256` files. In PowerShell:
+Each release lists the SHA-256 checksums in its description. In PowerShell:
 
     Get-FileHash .\squadprob.exe -Algorithm SHA256
     Get-AuthenticodeSignature .\squadprob.exe
