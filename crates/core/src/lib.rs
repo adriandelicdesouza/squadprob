@@ -12,5 +12,6 @@ pub mod mortar;
 pub mod precomputed;
 pub mod rules;
 pub mod session;
+pub mod stamina;
 pub mod terrain;
 pub mod viewshed;

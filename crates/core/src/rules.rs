@@ -141,6 +141,7 @@ pub struct Config {
     pub sight_forest: f32,
     pub sight_urban: f32,
     /// Sustained on-foot pace over a long run (m/s, flat open ground; terrain slows it per cell).
+    /// Short runs are quicker: see `stamina`.
     pub foot_speed: f32,
     /// Average ground vehicle pace cross-country (m/s; a logi truck tops out at 86 km/h on road).
     pub drive_speed: f32,
