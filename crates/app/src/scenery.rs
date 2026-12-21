@@ -68,16 +68,14 @@ pub struct Built {
     /// Building parts and placed structures, and tree/bush instances, on the map.
     pub buildings: usize,
     pub trees: usize,
-    /// SquadCalc's 3D ground for this map (#116): heights from its landscape.png over the map
-    /// (GROUND_N x GROUND_N) and its full-size basemap cropped to the map, when they loaded.
-    pub ground: Option<Vec<f32>>,
+    /// SquadCalc's 3D ground for this map (#116): its landscape.png over the map at full detail
+    /// (#156) and its full-size basemap cropped to the map, when they loaded.
+    pub ground: Option<Ground>,
     pub texture: Option<egui::ColorImage>,
     /// Why the scenery or the ground is missing, if one is.
     pub note: Option<String>,
 }
 
-/// Height samples per side of the ground taken from landscape.png (the 3D view keeps <= 512 vertices).
-pub const GROUND_N: usize = 513;
 /// Largest ground picture side uploaded (wgpu's default texture limit).
 const TEX_MAX: u32 = 8192;
 
@@ -133,8 +131,9 @@ pub fn load(
         }
         None => (None, None),
     };
+    let has_sc = sc_heights.is_some();
     let ground = match &sc_heights {
-        Some(v) => Ground::new(width, height, Some((v.as_slice(), GROUND_N, GROUND_N))),
+        Some((v, w, h)) => Ground::new(width, height, Some((v.as_slice(), *w, *h))),
         None => Ground::new(width, height, heights.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h))),
     };
     let scenery = (|| {
@@ -146,22 +145,27 @@ pub fn load(
     })();
     let mut b = match scenery {
         Ok(b) => b,
-        Err(e) if sc_heights.is_some() || texture.is_some() => {
+        Err(e) if has_sc || texture.is_some() => {
             notes.push(e);
             Built { solid: vec![], solid_idx: vec![], groups: vec![], buildings: 0, trees: 0, ground: None, texture: None, note: None }
         }
         Err(e) => return Err(e),
     };
-    b.ground = sc_heights;
+    if has_sc {
+        // worked out here, off the UI thread
+        ground.normal_mips();
+        b.ground = Some(ground);
+    }
     b.texture = texture;
     b.note = (!notes.is_empty()).then(|| notes.join("; "));
     Ok(b)
 }
 
-/// Heights over the map (GROUND_N x GROUND_N, metres) from SquadCalc's landscape.png, decoded as
-/// SquadCalc decodes it ((255 + r - b) * heightScale), sampled bilinearly. The picture covers
-/// corner0 .. corner0 + size; outside it the edge is held.
-pub fn landscape_heights(png: &[u8], f: &Sc3dFrame, width: f32, height: f32, corners: [f32; 4]) -> Result<Vec<f32>, String> {
+/// Heights over the map (metres; row-major with its width and height) from SquadCalc's landscape.png,
+/// decoded as SquadCalc decodes it ((255 + r - b) * heightScale), sampled bilinearly at the picture's
+/// own spacing (about 1 m on most maps). The picture covers corner0 .. corner0 + size; outside it the
+/// edge is held. The steps of its 8-bit encoding are smoothed out.
+pub fn landscape_heights(png: &[u8], f: &Sc3dFrame, width: f32, height: f32, corners: [f32; 4]) -> Result<(Vec<f32>, usize, usize), String> {
     let img = image::load_from_memory(png).map_err(|e| format!("landscape.png: {e}"))?.to_rgb8();
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w < 2 || h < 2 {
@@ -172,10 +176,11 @@ pub fn landscape_heights(png: &[u8], f: &Sc3dFrame, width: f32, height: f32, cor
         let i = (y.min(h - 1) * w + x.min(w - 1)) * 3;
         (255.0 + raw[i] as f32 - raw[i + 2] as f32) * f.height_scale
     };
-    let n = GROUND_N;
-    let mut out = vec![0f32; n * n];
-    for j in 0..n {
-        let gy = corners[1] + j as f32 / (n - 1) as f32 * height;
+    let count = |metres: f32, px: usize| ((metres / f.size * (px - 1) as f32).round() as usize + 1).clamp(2, crate::terrain3d::GRID_MAX);
+    let (n, m) = (count(width, w), count(height, h));
+    let mut out = vec![0f32; n * m];
+    for j in 0..m {
+        let gy = corners[1] + j as f32 / (m - 1) as f32 * height;
         let fy = ((gy - f.corner0[1]) / f.size * (h - 1) as f32).clamp(0.0, (h - 1) as f32);
         let (y0, ty) = (fy.floor() as usize, fy.fract());
         for i in 0..n {
@@ -187,7 +192,7 @@ pub fn landscape_heights(png: &[u8], f: &Sc3dFrame, width: f32, height: f32, cor
             out[j * n + i] = a * (1.0 - ty) + b * ty;
         }
     }
-    Ok(out)
+    Ok((crate::terrain3d::smooth_steps(out, n, m, f.height_scale), n, m))
 }
 
 /// SquadCalc's full-size basemap cropped to the map's corners, for the 3D ground.
@@ -537,11 +542,12 @@ mod tests {
         let f = Sc3dFrame { corner0: [-500.0, -500.0], size: 1000.0, height_scale: 0.5, z_offset: 0.0 };
         let p = png(101, 101, |x, _| [x as u8, 0, 255]);
         // our map: the east half, x from 0 to 500
-        let hs = landscape_heights(&p, &f, 500.0, 1000.0, [0.0, -500.0, 500.0, 500.0]).unwrap();
-        let n = GROUND_N;
-        assert!((hs[0] - 25.0).abs() < 1e-3, "{}", hs[0]); // x = 0 m -> pixel 50
-        assert!((hs[n - 1] - 50.0).abs() < 1e-3); // x = 500 m -> pixel 100
-        assert!((hs[(n / 2) * n + n / 2] - 37.5).abs() < 0.1);
+        let (hs, n, m) = landscape_heights(&p, &f, 500.0, 1000.0, [0.0, -500.0, 500.0, 500.0]).unwrap();
+        assert_eq!((n, m), (51, 101), "one sample per picture pixel");
+        // smoothing moves a height by at most half an encoding step (0.25 m)
+        assert!((hs[0] - 25.0).abs() <= 0.251, "{}", hs[0]); // x = 0 m -> pixel 50
+        assert!((hs[n - 1] - 50.0).abs() <= 0.251); // x = 500 m -> pixel 100
+        assert!((hs[(m / 2) * n + n / 2] - 37.5).abs() < 0.01);
     }
 
     #[test]

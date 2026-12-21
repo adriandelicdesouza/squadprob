@@ -16,7 +16,7 @@ fn main() {
     let vdir = dir.join("variants").join(&layer.variant);
     let meta: VariantMeta = serde_json::from_slice(&std::fs::read(vdir.join("meta.json")).unwrap()).unwrap();
     let t0 = Instant::now();
-    let img = image::open(vdir.join("minimap.webp")).unwrap().resize_exact(512, 512, image::imageops::FilterType::Triangle).to_rgb8();
+    let img = image::open(vdir.join(&meta.image.as_ref().expect("variant has a map picture").file)).unwrap().resize_exact(512, 512, image::imageops::FilterType::Triangle).to_rgb8();
     let terr = terrain::classify(img.as_raw(), None);
     let cfg = Config::default();
     let grid = Grid::build(&meta, None, &terr, &layer.border, &cfg);

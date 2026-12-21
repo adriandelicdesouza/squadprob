@@ -63,9 +63,10 @@ class SyncTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_sync(self, api, *args):
+    def run_sync(self, api, *args, picture=lambda url, since: (None, None)):
         argv = ["squadcalc_sync.py", "--dir", str(self.dir), "--interval", "0", *args]
         with mock.patch.object(sync, "http_json", api), mock.patch.object(sys, "argv", argv), \
+                mock.patch.object(sync.Scenery, "_http", picture), \
                 mock.patch.object(sync, "SQUADCALC_MAPS", ["Narva", "Belaya", "Harju"]):
             return sync.main()
 
@@ -107,6 +108,34 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.run_sync(fake_api(), "--maps-js", str(f)), 0)
         self.assertTrue((self.dir / "layers" / "oskilriver_raas_v1.json").exists())
         self.assertFalse((self.dir / "layers" / "harju_raas_v1.json").exists())
+
+    def test_pictures_are_fetched_and_kept_current(self):
+        js = self.dir / "maps.js"
+        js.write_text(MAPS_JS)
+        img, hm = self.dir / "images" / "narva_basemap.webp", self.dir / "heightmaps" / "narva" / "heightmap.png"
+        img.parent.mkdir()
+        img.write_bytes(b"RIFF old small picture")
+        asked = []
+
+        def picture(url, since):
+            asked.append(url)
+            return (b"RIFF 4096" if url.endswith(".webp") else b"\x89PNG heights"), "image"
+
+        self.assertEqual(self.run_sync(fake_api(), "--maps-js", str(js), picture=picture), 0)
+        self.assertIn("https://squadcalc.app/api/img/maps/narva/basemap.webp", asked)
+        self.assertEqual((img.read_bytes(), hm.read_bytes()), (b"RIFF 4096", b"\x89PNG heights"))
+        self.assertTrue((self.dir / "images" / "oskilriver_basemap.webp").exists())
+        # same content again: nothing changed
+        self.assertEqual(self.run_sync(fake_api(), "--maps-js", str(js), "--force", picture=picture), 3)
+
+        # a page instead of a picture, or an error, leaves our copy alone and is retried next week
+        def bad(url, since):
+            if url.endswith(".png"):
+                raise FeedError("HTTP 500", 502)
+            return b"<html>", "text/plain"
+
+        self.assertEqual(self.run_sync(fake_api(), "--maps-js", str(js), "--force", picture=bad), 3)
+        self.assertEqual(img.read_bytes(), b"RIFF 4096")
 
 
 if __name__ == "__main__":

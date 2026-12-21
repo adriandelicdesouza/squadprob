@@ -2,6 +2,7 @@
 """Refresh the SquadCalc layer cache from SquadCalc's public API (https://squadcalc.app, by
 Maxime "sharkman" Boussard, MIT Non-Commercial; game data from the Squad SDK, (c) Offworld Industries).
 
+With --maps-js it also fetches each map's picture (basemap.webp, 4096 px) and heightmap when they are new.
 build_data.py prefers these layers over the Squad Wiki pipeline (Oct 2024), so a refresh brings in new
 layers, capture zones, lanes, factions and vehicles after a game update. Runs on the homeserver only.
 
@@ -20,31 +21,72 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
-from feeds import SQUADCALC, SQUADCALC_MAPS, FeedError, http_json  # noqa: E402
+from feeds import SQUADCALC, SQUADCALC_MAPS, FeedError, Scenery, http_json  # noqa: E402
 
 
-def maps_from_js(path: Path) -> list[str]:
-    """Vanilla map names from SquadCalc's src/data/maps.js: entries that are not commented out and whose
+def map_urls(path: Path) -> dict[str, str]:
+    """Vanilla map names and their picture folders (mapURL) from SquadCalc's src/data/maps.js: entries that are not commented out and whose
     mapURL is not under /img/maps/MODS/. Empty when the file can't be read."""
     try:
         src = path.read_text()
     except OSError:
-        return []
+        return {}
     src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)  # block comments
     src = re.sub(r"(^|\s)//.*$", r"\1", src, flags=re.M)  # line comments (not the // in a URL)
-    names = []
+    urls: dict[str, str] = {}
     for m in re.finditer(r"\bname:\s*[\"'`]([^\"'`]+)[\"'`]\s*,\s*mapURL:\s*[\"'`]([^\"'`]+)[\"'`]", src):
         name, url = m.group(1), m.group(2)
-        if "/MODS/" in url or name in names:
+        if "/MODS/" in url or name in urls:
             continue
-        names.append(name)
-    return names
+        urls[name] = url
+    return urls
+
+
+def maps_from_js(path: Path) -> list[str]:
+    return list(map_urls(path))
+
+
+# what build_data.py reads per map: the 4096 px map picture and the heightmap that goes with maps.js's scale
+PICTURES = (("basemap.webp", "images/{}_basemap.webp", b"RIFF"), ("heightmap.png", "heightmaps/{}/heightmap.png", b"\x89PNG"))
+
+
+def sync_pictures(root: Path, url: str, fetch) -> tuple[int, int]:
+    """Fetch one map's picture and heightmap where they are missing or newer than ours.
+    Returns (files written, files that failed). A failed one keeps the copy we have."""
+    base = url.strip("/").split("/")[-1]
+    new = failed = 0
+    for name, rel, magic in PICTURES:
+        f = root / rel.format(base)
+        try:
+            since = f.stat().st_mtime
+        except OSError:
+            since = None
+        try:
+            body, _ = fetch(f"{SQUADCALC}/api/{url.strip('/')}/{name}", since)
+            if body is not None and not body.startswith(magic):
+                raise FeedError("not a picture")
+        except FeedError as e:
+            print(f"  {base}/{name}: {e}", file=sys.stderr)
+            failed += 1
+            continue
+        if body is None or (since is not None and f.read_bytes() == body):
+            if since is not None:
+                os.utime(f)
+            continue
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_bytes(body)
+        tmp.replace(f)
+        new += 1
+        print(f"  {'new' if since is None else 'updated'} {f.relative_to(root)}")
+    return new, failed
 
 
 def main():
@@ -52,7 +94,7 @@ def main():
     ap.add_argument("--dir", required=True, help="SquadCalc cache dir (layers/ is written under it)")
     ap.add_argument("--force", action="store_true", help="fetch every layer even if the game version is unchanged")
     ap.add_argument("--maps", help="comma-separated SquadCalc map names (default: all)")
-    ap.add_argument("--maps-js", help="SquadCalc src/data/maps.js: take the map list from it (vanilla maps)")
+    ap.add_argument("--maps-js", help="SquadCalc src/data/maps.js: take the map list from it (vanilla maps), and fetch map pictures and heightmaps")
     ap.add_argument("--interval", type=float, default=1.0, help="seconds between requests")
     a = ap.parse_args()
 
@@ -75,6 +117,10 @@ def main():
         q = "&".join(f"{k}={v}" for k, v in params.items())
         return http_json(f"{SQUADCALC}{path}" + (f"?{q}" if q else ""))
 
+    def picture(url, since):
+        time.sleep(a.interval)
+        return Scenery._http(url, since)
+
     try:
         health = get("/api/health")
     except FeedError as e:
@@ -92,6 +138,8 @@ def main():
         if a.maps_js and not maps:
             print(f"no maps found in {a.maps_js}; using the built-in list", file=sys.stderr)
         maps = maps or SQUADCALC_MAPS
+    urls = map_urls(Path(a.maps_js)) if a.maps_js else {}
+    pictures = pictures_failed = 0
     changed = added = same = failed = maps_failed = 0
     skipped = []
     for m in maps:
@@ -138,15 +186,19 @@ def main():
                 changed += 1
             print(f"  {'new' if old is None else 'updated'} {L['rawName']}")
         print(f"{m}: {len(layers or [])} layers")
+        if m in urls:
+            n, bad = sync_pictures(root, urls[m], picture)
+            pictures += n
+            pictures_failed += bad
     # skipped (404) maps don't block saving the version; real failures do, so next week retries them
-    if not a.maps and failed == 0 and maps_failed == 0:
+    if not a.maps and failed == 0 and maps_failed == 0 and pictures_failed == 0:
         state = {"version": version, "synced": time.strftime("%Y-%m-%d %H:%M:%S"), "skipped": skipped}
         state_f.write_text(json.dumps(state))
     print(f"SquadCalc {version}: {added} new, {changed} updated, {same} unchanged, {failed} layers failed, "
-          f"{maps_failed} maps failed, {len(skipped)} maps skipped" + (f" ({', '.join(skipped)})" if skipped else ""))
+          f"{pictures} pictures updated, {pictures_failed} failed, {maps_failed} maps failed, {len(skipped)} maps skipped" + (f" ({', '.join(skipped)})" if skipped else ""))
     if maps_failed and maps_failed + len(skipped) >= len(maps):
         return 1
-    return 0 if (added or changed) else 3
+    return 0 if (added or changed or pictures) else 3
 
 
 if __name__ == "__main__":

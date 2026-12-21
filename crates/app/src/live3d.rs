@@ -219,9 +219,8 @@ impl Live {
             let own = hs.clone();
             let b = crate::scenery::load(&remote, &map, w, h, corners, hs, frame)?;
             // the same ground the 3D view will draw: SquadCalc's when it came, else our heightmap
-            let n = crate::scenery::GROUND_N;
             let mut s = match &b.ground {
-                Some(g) => super::exposure::surface_3d(w, h, Some((g.as_slice(), n, n))),
+                Some(g) => super::exposure::surface_of(g),
                 None => super::exposure::surface_3d(w, h, own.as_ref().map(|(v, a, c)| (v.as_slice(), *a, *c))),
             };
             crate::scenery::raise_obstacles(&b, &mut s);
