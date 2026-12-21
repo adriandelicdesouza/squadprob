@@ -2,8 +2,8 @@
 //! the enemy is likely heading (objectives to attack and defend, and the lane corridor between them).
 
 use crate::data::{Layer, Slot};
-use crate::session::{point_key, FlagState};
-use std::collections::BTreeMap;
+use crate::session::{point_key, EditState, FlagEvent, FlagState};
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Target {
@@ -60,6 +60,175 @@ pub fn point_ruled_out(slot: &Slot, idx: usize, flags: &BTreeMap<String, FlagSta
         Some(l) => l != idx,
         None => false,
     }
+}
+
+/// The physical capture zones of a layer: each entry lists every (slot, point) that stands for the
+/// same zone on the ground. RAAS layers repeat a zone in every lane that can use it (Manicouagan
+/// RAAS lists Diefenbunker in four lanes), so one zone is often several points (#155).
+pub fn places(layer: &Layer) -> Vec<Vec<(usize, usize)>> {
+    let mut out: Vec<Vec<(usize, usize)>> = Vec::new();
+    for (si, s) in layer.slots.iter().enumerate().filter(|(_, s)| s.team.is_none()) {
+        for (pi, p) in s.points.iter().enumerate() {
+            let same = |&(a, b): &(usize, usize)| {
+                let q = &layer.slots[a].points[b];
+                let d = (p.x - q.x).hypot(p.y - q.y);
+                d < 5.0 || (d < 30.0 && p.name == q.name)
+            };
+            match out.iter_mut().find(|z| same(&z[0])) {
+                Some(z) => z.push((si, pi)),
+                None => out.push(vec![(si, pi)]),
+            }
+        }
+    }
+    out
+}
+
+/// The keys of every copy of the zone `key` names, itself included.
+pub fn copies_of(layer: &Layer, key: &str) -> Vec<String> {
+    let name = |&(s, p): &(usize, usize)| point_key(&layer.slots[s].id, &layer.slots[s].points[p].name);
+    let zone = places(layer).into_iter().find(|z| z.iter().any(|c| name(c) == key));
+    zone.map_or_else(|| vec![key.to_string()], |z| z.iter().map(name).collect())
+}
+
+/// The session's flag events with each one repeated for every copy of its zone, in time order.
+pub fn flag_events(layer: &Layer, state: &EditState) -> Vec<FlagEvent> {
+    if state.flag_events.is_empty() {
+        return Vec::new();
+    }
+    let mut copies: HashMap<String, Vec<String>> = HashMap::new();
+    for z in places(layer).iter().filter(|z| z.len() > 1) {
+        let mut keys: Vec<String> = z.iter().map(|&(s, p)| point_key(&layer.slots[s].id, &layer.slots[s].points[p].name)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        for k in &keys {
+            copies.insert(k.clone(), keys.clone());
+        }
+    }
+    let mut evs: Vec<&FlagEvent> = state.flag_events.iter().collect();
+    evs.sort_by(|a, b| a.t.total_cmp(&b.t));
+    evs.into_iter()
+        .flat_map(|e| {
+            let keys = copies.get(&e.key).cloned().unwrap_or_else(|| vec![e.key.clone()]);
+            keys.into_iter().map(|key| FlagEvent { t: e.t, key, state: e.state })
+        })
+        .collect()
+}
+
+/// Flag states at time `t`, the same for every copy of a zone. Read flags through this, not
+/// `EditState::flags_at`, wherever the layer is at hand.
+pub fn flags_at(layer: &Layer, state: &EditState, t: f32) -> BTreeMap<String, FlagState> {
+    let mut out: BTreeMap<String, FlagState> = flag_events(layer, state).into_iter().filter(|e| e.t <= t).map(|e| (e.key, e.state)).collect();
+    out.retain(|_, s| *s != FlagState::Neutral);
+    out
+}
+
+/// Which lanes the confirmed zones leave possible.
+struct LaneFit {
+    /// Per confirmed zone that sits on some lane: the lane slots it can be.
+    picks: Vec<Vec<usize>>,
+    on_lane: Vec<bool>,
+    ok: Vec<usize>,
+    /// The picks need two zones of one cluster, so `ok` only asks that a lane has them all.
+    loose: bool,
+    split: bool,
+}
+
+/// True when every pick can take its own slot of the lane (a cluster has one live zone), leaving
+/// out slot `skip`.
+fn lane_fits(lane: &[usize], picks: &[Vec<usize>], skip: Option<usize>) -> bool {
+    fn go(lane: &[usize], picks: &[Vec<usize>], used: &mut Vec<usize>) -> bool {
+        let Some((first, rest)) = picks.split_first() else { return true };
+        for &s in first {
+            if lane.contains(&s) && !used.contains(&s) {
+                used.push(s);
+                if go(lane, rest, used) {
+                    return true;
+                }
+                used.pop();
+            }
+        }
+        false
+    }
+    go(lane, picks, &mut skip.into_iter().collect())
+}
+
+fn lane_fit(layer: &Layer, flags: &BTreeMap<String, FlagState>, seqs: &[Vec<usize>]) -> LaneFit {
+    // only flags that sit on a lane are evidence for which lane is live; a pick off every lane says nothing
+    let on_lane: Vec<bool> = (0..layer.slots.len()).map(|i| seqs.iter().any(|q| q.contains(&i))).collect();
+    let set = |&(s, p): &(usize, usize)| flags.get(&point_key(&layer.slots[s].id, &layer.slots[s].points[p].name)).is_some_and(|f| f.confirms());
+    let mut picks: Vec<Vec<usize>> = Vec::new();
+    if !flags.is_empty() {
+        for z in places(layer).iter().filter(|z| z.iter().any(set)) {
+            let mut slots: Vec<usize> = z.iter().map(|&(s, _)| s).filter(|&s| on_lane[s]).collect();
+            slots.dedup();
+            if !slots.is_empty() {
+                picks.push(slots);
+            }
+        }
+    }
+    let mut ok: Vec<usize> = (0..seqs.len()).filter(|&l| lane_fits(&seqs[l], &picks, None)).collect();
+    let loose = ok.is_empty() && !picks.is_empty();
+    if loose {
+        ok = (0..seqs.len()).filter(|&l| picks.iter().all(|p| p.iter().any(|s| seqs[l].contains(s)))).collect();
+    }
+    let split = ok.is_empty() && !picks.is_empty();
+    LaneFit { picks, on_lane, ok, loose, split }
+}
+
+/// One capture zone as the map shows it: a single flag however many lanes list it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Zone {
+    /// The point that stands for the zone (its lowest-numbered copy still possible).
+    pub slot: usize,
+    pub point: usize,
+    /// Every (slot, point) that is this zone.
+    pub copies: Vec<(usize, usize)>,
+    /// Still in play. The map draws the open zones and only those can be clicked.
+    pub open: bool,
+    /// The state the user set, Neutral if none.
+    pub state: FlagState,
+    /// The state the other picks imply, when the user set none.
+    pub implied: Option<FlagState>,
+    /// Its number in the capture sequence from our main.
+    pub number: Option<usize>,
+}
+
+/// The layer's capture zones, each listed once. Drawing and hit testing both go through this list,
+/// so a zone that is drawn can always be picked and a hidden one can't take the click (#155).
+pub fn zones(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> Vec<Zone> {
+    let seqs = lane_seqs(layer, if my_team == 1 { 2 } else { 1 });
+    let fit = lane_fit(layer, flags, &seqs);
+    let sit = situation(layer, flags, my_team, 1.0, 0.4);
+    let sn = snap(layer, flags, my_team);
+    // a slot can still hold another zone when some possible lane fits the picks without it
+    let free: Vec<bool> = (0..layer.slots.len())
+        .map(|si| {
+            if !fit.on_lane[si] || fit.loose {
+                return sit.candidates[si] && slot_view(&layer.slots[si], flags).live.is_none();
+            }
+            fit.ok.iter().any(|&l| seqs[l].contains(&si) && lane_fits(&seqs[l], &fit.picks, Some(si)))
+        })
+        .collect();
+    places(layer)
+        .into_iter()
+        .map(|copies| {
+            let state = copies
+                .iter()
+                .filter_map(|&(s, p)| flags.get(&point_key(&layer.slots[s].id, &layer.slots[s].points[p].name)).copied())
+                .max_by_key(|&s| rank(s))
+                .unwrap_or_default();
+            // a zone the user set always stays, so it can be changed back
+            let mut live: Vec<(usize, usize)> = copies.iter().copied().filter(|&(s, _)| if state.confirms() { sit.candidates[s] } else { free[s] }).collect();
+            let open = state.confirms() || !live.is_empty();
+            if live.is_empty() {
+                live = copies.clone();
+            }
+            let (slot, point) = live.iter().copied().min_by_key(|&(s, _)| sn.numbers[s].unwrap_or(usize::MAX)).unwrap_or(copies[0]);
+            let first = sn.implied.get(&slot).copied();
+            let implied = first.filter(|_| !state.confirms() && live.iter().all(|(s, _)| sn.implied.get(s).copied() == first));
+            Zone { slot, point, copies, open, state, implied, number: sn.numbers[slot] }
+        })
+        .collect()
 }
 
 pub struct Situation {
@@ -203,19 +372,13 @@ pub fn situation(
     let enemy_team = if my_team == 1 { 2 } else { 1 };
     let slots: Vec<SlotView> = layer.slots.iter().map(|s| slot_view(s, flags)).collect();
     let seqs = lane_seqs(layer, enemy_team);
-    // a lane is ruled out when a slot off it has a confirmed point
-    // only flags that sit on a lane are evidence for which lane is live; a pick off every lane says nothing
-    let on_lane: Vec<bool> = (0..layer.slots.len()).map(|i| seqs.iter().any(|q| q.contains(&i))).collect();
-    let confirmed: Vec<usize> = (0..slots.len())
-        .filter(|&i| slots[i].live.is_some() && layer.slots[i].team.is_none() && on_lane[i])
-        .collect();
-    let mut ok: Vec<usize> = (0..seqs.len()).filter(|&l| confirmed.iter().all(|c| seqs[l].contains(c))).collect();
-    let split = ok.is_empty() && !confirmed.is_empty();
+    // a lane is ruled out when it can't hold every confirmed zone
+    let LaneFit { picks, on_lane, mut ok, split, .. } = lane_fit(layer, flags, &seqs);
     let lanes: Vec<(usize, f32)> = if split {
         // picks that no single lane explains: the lane that explains the most picks wins outright,
         // and only a tie between lanes shares the weight
         ok = (0..seqs.len()).collect();
-        let hits: Vec<usize> = ok.iter().map(|&l| confirmed.iter().filter(|c| seqs[l].contains(c)).count()).collect();
+        let hits: Vec<usize> = ok.iter().map(|&l| picks.iter().filter(|p| p.iter().any(|s| seqs[l].contains(s))).count()).collect();
         let best = hits.iter().copied().max().unwrap_or(0);
         let winners: Vec<usize> = ok.iter().zip(&hits).filter(|(_, &h)| h == best).map(|(&l, _)| l).collect();
         let w = 1.0 / winners.len() as f32;
@@ -455,7 +618,8 @@ pub fn flag_sets(layer: &Layer) -> Vec<Option<usize>> {
 
 /// The flags to mark ours along with point `key` when the user sets it ours: the undecided flags
 /// behind it that every lane still possible runs through. Branches that only some lanes take
-/// (alternatives for one step) are left implied, not marked, since only one of them is in play.
+/// (alternatives for one step) are left implied, not marked, since only one of them is in play. So
+/// is a cluster with several zones: marking one would be a guess that hides the others (#155).
 pub fn chain_before(layer: &Layer, flags: &BTreeMap<String, FlagState>, key: &str, my_team: u8) -> Vec<usize> {
     let enemy_team = if my_team == 1 { 2 } else { 1 };
     let mut f = flags.clone();
@@ -465,7 +629,7 @@ pub fn chain_before(layer: &Layer, flags: &BTreeMap<String, FlagState>, key: &st
     snap(layer, &f, my_team)
         .implied
         .into_iter()
-        .filter(|&(q, s)| s == FlagState::Ours && live.iter().all(|&l| seqs[l].contains(&q)))
+        .filter(|&(q, s)| s == FlagState::Ours && layer.slots[q].points.len() == 1 && live.iter().all(|&l| seqs[l].contains(&q)))
         .map(|(q, _)| q)
         .collect()
 }
@@ -604,10 +768,10 @@ mod tests {
             slot("00-M1", Some(1), 0.0, &[("Main", 0.0)]),
             slot("A", None, 1000.0, &[("A", 1000.0)]),
             slot("B1", None, 2000.0, &[("B1", 2000.0)]),
-            slot("B2", None, 2000.0, &[("B2", 2000.0)]),
+            slot("B2", None, 2200.0, &[("B2", 2200.0)]),
             slot("C", None, 3000.0, &[("C", 3000.0)]),
             slot("D1", None, 4000.0, &[("D1", 4000.0)]),
-            slot("D2", None, 4000.0, &[("D2", 4000.0)]),
+            slot("D2", None, 4200.0, &[("D2", 4200.0)]),
             slot("100-M2", Some(2), 5000.0, &[("Main", 5000.0)]),
         ];
         let e = |a: &str, b: &str| (a.to_string(), b.to_string());
@@ -727,5 +891,111 @@ mod tests {
             std::mem::swap(&mut e.0, &mut e.1);
         }
         assert_eq!(graph_lanes(&l).len(), 4);
+    }
+
+    /// Manicouagan RAAS in small: every lane lists its own copy of the zones it shares with others.
+    fn shared_layer() -> Layer {
+        let mut l = layer();
+        let main = |id: &str, t, x| slot(id, Some(t), x, &[("Main", x)]);
+        l.slots = vec![
+            main("M1", 1, 0.0),
+            slot("A1", None, 1000.0, &[("Diefenbunker", 1000.0), ("Logging Camp", 1300.0)]),
+            slot("A2", None, 2000.0, &[("Lost Reservists", 2000.0), ("Garrison", 2300.0)]),
+            slot("B1", None, 1000.0, &[("Gold Mine", 1100.0), ("Diefenbunker", 1000.0)]),
+            slot("B2", None, 2000.0, &[("Cannabis Farm", 2100.0), ("Lost Reservists", 2000.0)]),
+            slot("C1", None, 1000.0, &[("Gold Mine", 1100.0), ("Diefenbunker", 1000.0)]),
+            slot("C2", None, 2000.0, &[("Cannabis Farm", 2100.0), ("Warehouses", 2200.0)]),
+            main("M2", 2, 3000.0),
+        ];
+        let lane = |n: &str| Lane { name: n.into(), slots: vec!["M1".into(), format!("{n}1"), format!("{n}2"), "M2".into()] };
+        l.lanes = vec![lane("A"), lane("B"), lane("C")];
+        l
+    }
+
+    fn pick(l: &Layer, st: &mut EditState, name: &str, state: FlagState, my_team: u8) {
+        let z = zones(l, &flags_at(l, st, 1e9), my_team);
+        let z = z.iter().find(|z| z.open && l.slots[z.slot].points[z.point].name == name).unwrap_or_else(|| panic!("{name} can't be picked"));
+        let t = st.flag_events.len() as f32;
+        st.flag_events.push(FlagEvent { t, key: point_key(&l.slots[z.slot].id, name), state });
+    }
+
+    fn open_names(l: &Layer, st: &EditState) -> Vec<String> {
+        let mut v: Vec<String> = zones(l, &flags_at(l, st, 1e9), 1).iter().filter(|z| z.open).map(|z| l.slots[z.slot].points[z.point].name.clone()).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_zone_in_several_lanes_is_one_flag() {
+        let l = shared_layer();
+        let mut st = EditState::default();
+        assert_eq!(open_names(&l, &st), ["Cannabis Farm", "Diefenbunker", "Garrison", "Gold Mine", "Logging Camp", "Lost Reservists", "Warehouses"]);
+        // every lane has Diefenbunker: all three stay possible, with all of their second flags
+        pick(&l, &mut st, "Diefenbunker", FlagState::Ours, 1);
+        let s = situation(&l, &flags_at(&l, &st, 1e9), 1, 1.0, 0.4);
+        assert_eq!((s.lanes.len(), s.split), (3, false));
+        assert_eq!(open_names(&l, &st), ["Cannabis Farm", "Diefenbunker", "Garrison", "Lost Reservists", "Warehouses"]);
+        // lanes B and C are left; a hidden copy in lane A takes no part
+        pick(&l, &mut st, "Cannabis Farm", FlagState::Theirs, 1);
+        let s = situation(&l, &flags_at(&l, &st, 1e9), 1, 1.0, 0.4);
+        assert_eq!(s.lanes.iter().map(|l| l.0).collect::<Vec<_>>(), [1, 2]);
+        assert!(!s.split);
+        assert_eq!(open_names(&l, &st), ["Cannabis Farm", "Diefenbunker"]);
+        // setting it back to unknown clears every copy
+        pick(&l, &mut st, "Cannabis Farm", FlagState::Neutral, 1);
+        pick(&l, &mut st, "Diefenbunker", FlagState::Neutral, 1);
+        assert!(flags_at(&l, &st, 1e9).is_empty());
+    }
+
+    /// Walk every pair of zones a lane can have, on either side: whatever was picked first, the
+    /// lane's next zone is on the map and can be picked, and the picks never contradict (#155).
+    #[test]
+    fn every_zone_of_a_possible_lane_can_be_picked() {
+        for l in [shared_layer(), layer(), graph_layer("RAAS"), graph_layer("Invasion")] {
+            for team in [1, 2] {
+                for seq in lane_seqs(&l, 3 - team) {
+                    let steps: Vec<usize> = seq.into_iter().filter(|&s| l.slots[s].team.is_none()).collect();
+                    for (&a, &b) in steps.iter().zip(&steps[1..]) {
+                        for (first, second) in [(a, b), (b, a)] {
+                            for p in &l.slots[first].points {
+                                for q in &l.slots[second].points {
+                                    let mut st = EditState::default();
+                                    pick(&l, &mut st, &p.name, FlagState::Ours, team);
+                                    pick(&l, &mut st, &q.name, FlagState::Active, team);
+                                    assert!(!situation(&l, &flags_at(&l, &st, 1e9), team, 1.0, 0.4).split);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ours_does_not_guess_the_point_of_an_earlier_cluster() {
+        // A has two points: B ours implies A ours, but which point is live is still open
+        let l = layer();
+        assert!(chain_before(&l, &BTreeMap::new(), &point_key("B", "B1"), 1).is_empty());
+        let f = BTreeMap::from([(point_key("B", "B1"), FlagState::Ours)]);
+        let open: Vec<Zone> = zones(&l, &f, 1).into_iter().filter(|z| z.open && z.slot == 1).collect();
+        assert_eq!(open.len(), 2);
+        assert!(open.iter().all(|z| z.implied == Some(FlagState::Ours)));
+    }
+
+    #[test]
+    fn a_zone_in_two_clusters_of_one_lane_leaves_the_other_cluster_open() {
+        // C1 and C2 both list X: once X is live in one, the other's Y must still be there to pick
+        let mut l = layer();
+        l.slots = vec![
+            slot("M1", Some(1), 0.0, &[("Main", 0.0)]),
+            slot("C1", None, 1000.0, &[("X", 1000.0), ("Y", 1200.0)]),
+            slot("C2", None, 1000.0, &[("X", 1000.0), ("Y", 1200.0)]),
+            slot("M2", Some(2), 3000.0, &[("Main", 3000.0)]),
+        ];
+        l.lanes = vec![Lane { name: "L".into(), slots: l.slots.iter().map(|s| s.id.clone()).collect() }];
+        let mut st = EditState::default();
+        pick(&l, &mut st, "X", FlagState::Ours, 1);
+        assert_eq!(open_names(&l, &st), ["X", "Y"]);
     }
 }
