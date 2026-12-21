@@ -21,6 +21,8 @@ use std::sync::Arc;
 mod live3d;
 #[path = "exposure.rs"]
 mod exposure;
+#[path = "hunt.rs"]
+mod hunt;
 #[path = "coordtip.rs"]
 mod coordtip;
 
@@ -143,9 +145,6 @@ enum MOp {
 /// Marks this close to a logged outcome's place belong to its encounter (m).
 const ENCOUNTER_RADIUS: f32 = 300.0;
 
-/// HABs and deployables go within this of a FOB radio (m); v1's fobBuildRadius.
-const FOB_BUILD_RADIUS: f32 = 150.0;
-
 /// Speed a radial or default-placed contact gets (m/s): infantry on foot, vehicles.
 fn default_speed(kind: MarkKind) -> f32 {
     if kind == MarkKind::Vehicle {
@@ -229,6 +228,14 @@ pub struct Live {
     mortar_auto: bool,
     /// Show the FOB probability field learned from this session's FOB marks (#62).
     show_fob_field: bool,
+    /// Search areas for the radios of enemy HABs with no FOB mark in range (#157).
+    hunts: Vec<squadprob_core::fobhunt::Search>,
+    hunt_key: Option<(u64, i64, u64)>,
+    show_hunts: bool,
+    /// A HAB of ours that can't go down until our FOB is marked.
+    own_hab: Option<hunt::OwnHab>,
+    /// A message for the next toast.
+    notice: Option<String>,
     mortar_charge: usize,
     /// Copy of Settings.mortar_charges, so the map can draw the impact ellipse.
     mortar_speed_cache: Vec<f32>,
@@ -321,6 +328,11 @@ impl Live {
             mortar_dh: 0.0,
             mortar_auto: true,
             show_fob_field: false,
+            hunts: Vec::new(),
+            hunt_key: None,
+            show_hunts: true,
+            own_hab: None,
+            notice: None,
             map_rect: Rect::NOTHING,
             mortar_charge: 0,
             mortar_speed_cache: vec![110.0],
@@ -382,6 +394,7 @@ impl Live {
         let before = self.session.state.clone();
         let mut next = self.session.next_id.max(1);
         f(&mut self.session.state, &mut next);
+        squadprob_core::fobhunt::relink(&mut self.session.state.marks);
         self.session.next_id = next;
         if self.session.state == before {
             return;
@@ -408,30 +421,8 @@ impl Live {
         if !self.intel.emplacements_due(key) {
             return;
         }
-        use squadprob_core::session::{FriendlyKind, MarkKind};
         let flags = self.flags_at(t);
-        let (mut enemy_fobs, mut seen, mut ours) = (Vec::new(), Vec::new(), Vec::new());
-        for m in self.session.state.marks.iter().filter(|m| m.active_at(t)) {
-            match m.kind {
-                MarkKind::Fob | MarkKind::Hab => enemy_fobs.push((m.x, m.y)),
-                MarkKind::Weapon => seen.push((m.x, m.y)),
-                MarkKind::Friendly if m.friendly != Some(FriendlyKind::Player) => ours.push((m.x, m.y)),
-                _ => {}
-            }
-        }
-        let g = &self.data.grid;
-        let inp = squadprob_core::emplacement::Inputs {
-            width: self.data.meta.width,
-            height: self.data.meta.height,
-            layer: &self.data.layer,
-            flags: &flags,
-            my_team: self.session.my_team,
-            enemy_fobs,
-            seen,
-            ours,
-            exposure: self.data.exposure.as_ref().map(|(e, r)| (e.as_slice(), *r)),
-            blocked: Some((g.water.as_slice(), g.w, g.h, g.cell)),
-        };
+        let inp = hunt::emplacement_inputs(&self.data, &self.session, &flags, &self.hunts, t);
         self.intel.update_emplacements(key, &inp);
     }
 
@@ -490,6 +481,11 @@ impl Live {
     ) -> MarkId {
         let t = self.stamp_t();
         let fk = friendly.unwrap_or(self.friendly_kind);
+        if kind == MarkKind::Friendly && fk == FriendlyKind::Hab && !self.own_hab_ok(x, y) {
+            // our HAB needs our FOB: offer to mark it instead (#157)
+            self.own_hab = Some(hunt::OwnHab { x, y, picking: false });
+            return 0;
+        }
         let n_friendly = self.session.state.marks.iter().filter(|m| m.kind == MarkKind::Friendly).count();
         let mut new_id = 0;
         self.edit(|st, next| {
@@ -520,17 +516,6 @@ impl Live {
             if let Some((raw, class)) = veh {
                 m.vehicle = Some(raw);
                 m.vclass = Some(class);
-            }
-            // a HAB is built at a FOB radio: link the nearest one in build range
-            if kind == MarkKind::Hab {
-                m.fob = st
-                    .marks
-                    .iter()
-                    .filter(|f| f.kind == MarkKind::Fob && f.active_at(t))
-                    .map(|f| (((f.x - x).powi(2) + (f.y - y).powi(2)).sqrt(), f.id))
-                    .filter(|(d, _)| *d <= FOB_BUILD_RADIUS)
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .map(|(_, id)| id);
             }
             st.marks.push(m);
         });
@@ -584,6 +569,8 @@ impl Live {
                 Action::Select => {
                     if self.picker.is_some() {
                         self.picker = None;
+                    } else if self.own_hab.is_some() {
+                        self.own_hab = None;
                     } else if self.pending_outcome.is_some() {
                         self.pending_outcome = None;
                     } else if self.radial.is_some() {
@@ -718,6 +705,8 @@ impl Live {
         let end = self.timeline_span(settings.future_span);
         self.view_t = self.view_t.clamp(0.0, end);
         self.cache.set_focus(self.view_t, now, end);
+        self.intel.poll_jobs();
+        self.update_hunts();
 
         egui::Panel::left("sidebar").resizable(true).default_size(310.0).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -742,6 +731,12 @@ impl Live {
             ev = e;
         }
         self.picker_ui(&ctx, settings);
+        self.own_hab_ui(&ctx);
+        if let Some(n) = self.notice.take() {
+            if matches!(ev, LiveEvent::None) {
+                ev = LiveEvent::Toast(n);
+            }
+        }
 
         // keep the clock, playback and incoming frames moving
         if self.session.clock.running() || self.playing {
@@ -839,6 +834,8 @@ impl Live {
             ui.checkbox(&mut settings.show_grid, "Grid and keypads");
             ui.checkbox(&mut self.mortar_open, "Mortar calculator");
             ui.checkbox(&mut self.show_fob_field, "FOB probability from your FOB marks");
+            ui.checkbox(&mut self.show_hunts, "Search areas for hidden FOBs")
+                .on_hover_text("An enemy HAB with no FOB mark within 150 m means a radio nearby that nobody found: shade where it could be");
             // Map style: Base (minimap only), Terrain (shaded heightmap), Topo (contour lines).
             let mut style = if !settings.show_elevation { 0 } else if settings.elevation_topo { 2 } else { 1 };
             let has_heights = self.data.elevation.is_some();
@@ -974,11 +971,12 @@ impl Live {
             let sel = self.selected == Some(id);
             let future = t > now;
             let txt = format!(
-                "{}  {}{}{}",
+                "{}  {}{}{}{}",
                 fmt_clock(t),
                 if kind == MarkKind::Friendly { fk.unwrap_or_default().label() } else { kind.label() },
                 if count > 1 && kind != MarkKind::Cleared { format!(" ×{count}") } else { String::new() },
-                if lbl.is_empty() { String::new() } else { format!(" {lbl}") }
+                if lbl.is_empty() { String::new() } else { format!(" {lbl}") },
+                if self.hunt_of(id).is_some() { " · FOB not found" } else { "" }
             );
             let r = ui.selectable_label(sel, RichText::new(txt).size(12.0).color(if future { style::TEXT_DIM } else { style::mark_color(kind) }));
             if r.clicked() {
@@ -1061,6 +1059,7 @@ impl Live {
                     ui.label(RichText::new(format!("Area with {} points (drag the corners to edit)", e.poly.len())).size(11.0).color(style::TEXT_DIM));
                 }
             }
+            MarkKind::Hab => self.hunt_ui(ui, &m),
             _ => {}
         }
         if m.kind.is_contact() {
@@ -1116,6 +1115,10 @@ impl Live {
                 }
             }
         });
+        if e.friendly == Some(FriendlyKind::Hab) && m.friendly != e.friendly && !self.own_hab_ok(m.x, m.y) {
+            e.friendly = m.friendly;
+            self.notice = Some("A HAB needs a FOB of ours within 150 m. Mark the FOB first.".into());
+        }
         crate::widgets::field(ui, &mut e.note, false, |t| t.hint_text("Note").desired_width(f32::INFINITY));
         if e.id == u64::MAX {
             self.selected = None;
@@ -1940,6 +1943,14 @@ impl Live {
         if self.show_fob_field {
             self.draw_fob_field(&painter, rect);
         }
+        self.draw_hunts(
+            &painter,
+            |x, y| Some(self.to_screen(rect, x, y)),
+            |c, r| {
+                let p = |k: usize| (k as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
+                vec![(0..=64).map(|k| self.to_screen(rect, c.0 + r * p(k).1, c.1 + r * p(k).0)).collect()]
+            },
+        );
         self.draw_marks(&painter, rect);
         // mortar calculator: firing point, target and the line between
         if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
@@ -2053,7 +2064,9 @@ impl Live {
         }
         if resp.clicked_by(PointerButton::Primary) {
             if let Some(pp) = resp.interact_pointer_pos() {
-                if let Some(is_from) = self.mortar_pick.take() {
+                if self.own_fob_click(self.to_world(rect, pp)) {
+                    // our FOB for a HAB waiting on it (#157)
+                } else if let Some(is_from) = self.mortar_pick.take() {
                     // the mortar calculator takes the click as a point
                     let w = self.to_world(rect, pp);
                     if is_from {
@@ -2295,6 +2308,10 @@ impl Live {
         let now = self.now();
         let Some(m) = self.session.mark(id).cloned() else { return };
         if (m.x - to.0).hypot(m.y - to.1) < 0.5 {
+            return;
+        }
+        if m.friendly == Some(FriendlyKind::Hab) && !self.own_hab_ok(to.0, to.1) {
+            self.notice = Some("Our HAB has to stay within 150 m of our FOB.".into());
             return;
         }
         // moving one of our units during the match starts a new position, keeping its history

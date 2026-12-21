@@ -7,6 +7,7 @@ use crate::flags::{flag_events, flags_at, invasion_attacker, situation, Route, T
 use crate::grid::{Grid, Mobility};
 use crate::rules::{Config, Rules};
 use crate::session::{point_key, EditState, FlagState, FriendlyKind, Mark, MarkId, MarkKind};
+use crate::stamina::{sprint_distance, sprint_time};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -92,7 +93,11 @@ fn compute_chains(marks: &[&Mark], cfg: &Config) -> HashMap<MarkId, ChainInfo> {
                 continue;
             }
             let d = (m.x - p.x).hypot(m.y - p.y);
-            let lim = 60.0 + cfg.chain_speed * dt;
+            let mut run = cfg.chain_speed * dt;
+            if m.kind != MarkKind::Vehicle {
+                run = run.max(sprint_distance(dt));
+            }
+            let lim = 60.0 + run;
             if d > lim {
                 continue;
             }
@@ -158,6 +163,15 @@ struct Ctx<'a> {
     corridor: Option<&'a [f32]>,
 }
 
+/// Infantry spread faster right after a contact or spawn, while they still have stamina (#154):
+/// their average pace so far against the pace over `PACE_REF` seconds, which leaves the learned
+/// spread weight meaning the same thing it did.
+fn opening_pace(age: f32) -> f32 {
+    const PACE_REF: f32 = 240.0;
+    let age = age.max(1.0);
+    (sprint_distance(age) / age) / (sprint_distance(PACE_REF) / PACE_REF)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32, mass: f32, vx: f32, vy: f32, o: &KernelOpts) {
     if mass <= 1e-4 {
@@ -170,9 +184,14 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
     let age = age.max(0.0);
     let sp = vx.hypot(vy);
     let manual = o.manual && sp > 0.05;
-    let vmax = o.max_speed;
-    let spread = o.spread_speed * age * if manual { 0.55 } else { 1.0 } / (1.0 + age / cfg.spread_sat.max(60.0));
-    let mut travel = if manual { (sp * age).min(vmax * age) } else { 0.0 };
+    // the furthest anyone could have gone, and how the spread opens up
+    let (furthest, pace) = if o.mode == Mobility::Infantry {
+        (sprint_distance(age), opening_pace(age))
+    } else {
+        (o.max_speed * age, 1.0)
+    };
+    let spread = o.spread_speed * pace * age * if manual { 0.55 } else { 1.0 } / (1.0 + age / cfg.spread_sat.max(60.0));
+    let mut travel = if manual { (sp * age).min(furthest) } else { 0.0 };
     if travel > 0.0 {
         // walk the heading until the budget is spent or terrain blocks it
         let (ux0, uy0) = (vx / sp, vy / sp);
@@ -203,7 +222,7 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
         None => sigma0,
     };
     let r = (s0 * s0 + spread * spread).sqrt().max(1.0);
-    let reach = ring_c + 3.0 * s0 + (vmax * age).min(3.0 * r + spread);
+    let reach = ring_c + 3.0 * s0 + furthest.min(3.0 * r + spread);
     let dist = g.geodesic(x, y, o.mode);
     let fade = (-age / 240.0).exp().max(0.35);
     let kh = if sp > 0.05 {
@@ -383,6 +402,9 @@ pub fn arrival_times(inp: &ModelInput, marks: &[&Mark], t: f32) -> Option<Vec<f3
     let main = layer.main_of(enemy)?;
     let n = g.w * g.h;
     let foot = cfg.foot_speed.max(0.5);
+    // the sooner of a sprint from full stamina (#154) and the sustained pace, so nowhere they could
+    // really have reached is ruled out
+    let on_foot = |d: f32| sprint_time(d).min(d / foot);
     let drive = cfg.drive_speed.max(foot);
     let mut out = vec![f32::INFINITY; n];
     let mut add = |x: f32, y: f32, t0: f32, mode: Option<Mobility>| {
@@ -391,7 +413,7 @@ pub fn arrival_times(inp: &ModelInput, marks: &[&Mark], t: f32) -> Option<Vec<f3
         }
         let d = g.geodesic(x, y, Mobility::Infantry);
         for (o, d) in out.iter_mut().zip(d.iter()) {
-            *o = o.min(t0 + d / foot);
+            *o = o.min(t0 + on_foot(*d));
         }
         if let Some(mode) = mode {
             let sp = if mode == Mobility::Air { drive * 3.0 } else { drive };
@@ -431,9 +453,9 @@ pub fn arrival_times(inp: &ModelInput, marks: &[&Mark], t: f32) -> Option<Vec<f3
 
     for m in marks {
         let lead = match m.kind {
-            MarkKind::Seen => cfg.sigma_seen / foot,
-            MarkKind::Sound => cfg.sigma_sound / foot,
-            MarkKind::Death => cfg.ring_max / foot,
+            MarkKind::Seen => on_foot(cfg.sigma_seen),
+            MarkKind::Sound => on_foot(cfg.sigma_sound),
+            MarkKind::Death => on_foot(cfg.ring_max),
             MarkKind::Rally | MarkKind::Hab | MarkKind::Fob | MarkKind::Vehicle => 0.0,
             _ => continue,
         };
@@ -852,6 +874,18 @@ mod tests {
         let m = Mark::new(1, MarkKind::Seen, 400.0, 1000.0, 30.0);
         let a = arrival_times(&inp, &[&m], 10_000.0).unwrap();
         assert!(a[g.cell_of(400.0, 1000.0)] < 40.0);
+    }
+
+    #[test]
+    fn a_short_dash_arrives_sooner_than_the_sustained_pace() {
+        let inp = test_input(vec![]);
+        let rally = Mark::new(1, MarkKind::Rally, 410.0, 1010.0, 0.0);
+        let a = arrival_times(&inp, &[&rally], 10_000.0).unwrap();
+        let g = &inp.grid;
+        // 200 m: sprinting beats 4 m/s; the map is flat and empty
+        let at = a[g.cell_of(610.0, 1010.0)];
+        assert!((at - sprint_time(200.0)).abs() < 3.0 && at < 200.0 / inp.cfg.foot_speed, "dash {at}");
+        assert!(opening_pace(20.0) > 1.2 && (opening_pace(240.0) - 1.0).abs() < 1e-4);
     }
 
     #[test]
