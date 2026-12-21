@@ -3,7 +3,7 @@
 //! Ported from v1's model.ts and evaluated at any match time, past or future.
 
 use crate::data::{is_air, vehicle_speed, Layer, Vehicle};
-use crate::flags::{invasion_attacker, situation, Route, Target};
+use crate::flags::{flag_events, flags_at, invasion_attacker, situation, Route, Target};
 use crate::grid::{Grid, Mobility};
 use crate::rules::{Config, Rules};
 use crate::session::{point_key, EditState, FlagState, FriendlyKind, Mark, MarkId, MarkKind};
@@ -404,7 +404,8 @@ pub fn arrival_times(inp: &ModelInput, marks: &[&Mark], t: f32) -> Option<Vec<f3
     add(main.x, main.y, 0.0, Some(Mobility::Vehicle));
 
     // flags they hold: from the first time they were marked theirs
-    let flags = inp.state.flags_at(t);
+    let flags = flags_at(&inp.layer, &inp.state, t);
+    let events = flag_events(layer, &inp.state);
     let defending = invasion_attacker(layer).is_some_and(|a| a != enemy);
     for s in &layer.slots {
         if s.team.is_some() {
@@ -419,9 +420,7 @@ pub fn arrival_times(inp: &ModelInput, marks: &[&Mark], t: f32) -> Option<Vec<f3
             if flags.get(&key) != Some(&FlagState::Theirs) {
                 continue;
             }
-            let since = inp
-                .state
-                .flag_events
+            let since = events
                 .iter()
                 .filter(|e| e.key == key && e.state == FlagState::Theirs && e.t <= t)
                 .map(|e| e.t)
@@ -470,7 +469,7 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
     let mut vacc = vec![0f32; n];
     let marks: Vec<&Mark> = inp.state.marks.iter().filter(|m| m.t <= t).collect();
     let chains = compute_chains(&marks, cfg);
-    let flags = inp.state.flags_at(t);
+    let flags = flags_at(&inp.layer, &inp.state, t);
     let sit = situation(&inp.layer, &flags, inp.my_team, rules.objective, rules.defend);
     let corridor = route_corridor(g, &sit.routes, rules.lane, cfg.route_sigma.max(30.0));
 
