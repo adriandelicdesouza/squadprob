@@ -54,6 +54,15 @@ impl Live {
         }
         self.draw3d_layer(&v3, &painter);
         self.draw3d_exposure(&v3, &painter);
+        self.draw_hunts(
+            &painter,
+            |x, y| v3.project(v3.on_ground(x, y, 1.5)),
+            |c, r| {
+                let mut pts = Self::ground_ring(&v3, c, r);
+                pts.extend(pts.first().copied());
+                Self::draped(&v3, &pts, false, 2.0)
+            },
+        );
         self.draw3d_marks(&v3, &painter);
         self.draw3d_mortar(&v3, &painter);
 
@@ -81,7 +90,9 @@ impl Live {
                     ROut::Act(op) => self.apply_rop(op),
                 }
             } else if let (Some(w), Some(p)) = (hit, pp) {
-                if let Some(is_from) = self.mortar_pick.take() {
+                if self.own_fob_click(w) {
+                    // our FOB for a HAB waiting on it (#157)
+                } else if let Some(is_from) = self.mortar_pick.take() {
                     if is_from { self.mortar_from = Some(w) } else { self.mortar_to = Some(w) }
                 } else if let Some(kind) = self.pending_outcome.take() {
                     let t = self.stamp_t();

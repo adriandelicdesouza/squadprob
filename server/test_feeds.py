@@ -418,13 +418,15 @@ class RouteTests(unittest.TestCase):
         md = server.Handler.store / "v2" / "matches"
         md.mkdir(parents=True)
         marks = [{"kind": "hab", "x": 500, "y": 500, "count": 1}, {"kind": "seen", "x": 1500, "y": 1500, "count": 3},
-                 {"kind": "friendly", "x": 100, "y": 100}, {"kind": "fob", "x": 99999, "y": 0}]
+                 {"kind": "friendly", "x": 100, "y": 100}, {"kind": "fob", "x": 99999, "y": 0},
+                 {"kind": "fob", "x": 510, "y": 520}]
         (md / "a.json").write_text(json.dumps({"id": "a", "layer": "Narva_RAAS_v1", "my_team": 1, "marks": marks}))
         (md / "b.json").write_text(json.dumps({"id": "b", "layer": "Narva_RAAS_v1", "my_team": 2, "marks": marks}))
         code, body = self.get("/api/v2/history?layer=Narva_RAAS_v1&enemy_team=2&res=16")
         self.assertEqual(code, 200)
         self.assertEqual(body["matches"], 1)
-        self.assertEqual(body["spawns"]["count"], 1)
+        self.assertEqual(body["spawns"]["count"], 2)
+        self.assertEqual(body["fobs"], [{"match": "a", "x": 510.0, "y": 520.0}])
         self.assertEqual(body["contacts"]["count"], 1)
         g = body["spawns"]["grid"]
         self.assertEqual(max(range(256), key=lambda i: g[i]), 4 * 16 + 4)
