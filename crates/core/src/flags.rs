@@ -120,35 +120,41 @@ fn lane_seqs(layer: &Layer, enemy_team: u8) -> Vec<Vec<usize>> {
 }
 
 /// Most lanes read from a layer's link graph; more paths than this are cut off.
-const MAX_GRAPH_LANES: usize = 256;
+const MAX_GRAPH_LANES: usize = 1024;
 
 /// Lanes for a layer that only has links between flags (no lane list): every path from Team 1's
-/// main to Team 2's that moves one link further from Team 1's main at each step. In Squad a team
-/// captures flags in order along its lane, so each such path is one lane the layer can roll.
+/// main to Team 2's along the links that visits no flag twice. Squad rolls a RAAS graph lane by
+/// walking the layer's links from one main to the other without revisiting a cluster, so a lane
+/// can take a cross link or a shortcut (Yehorivka RAAS: the quarry straight to the airfield), not
+/// only steps one link further out. The links run from Team 1's side to Team 2's (nodeA to nodeB),
+/// as squadlanes reads them; where that gives no path, the links are read both ways.
 fn graph_lanes(layer: &Layer) -> Vec<Vec<usize>> {
     let n = layer.slots.len();
     let idx: BTreeMap<&str, usize> = layer.slots.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (a, b) in &layer.edges {
-        let (Some(&ia), Some(&ib)) = (idx.get(a.as_str()), idx.get(b.as_str())) else { continue };
-        if ia != ib {
-            adj[ia].push(ib);
-            adj[ib].push(ia);
-        }
-    }
     let (Some(m1), Some(m2)) = (
         layer.slots.iter().position(|s| s.team == Some(1)),
         layer.slots.iter().position(|s| s.team == Some(2)),
     ) else {
         return Vec::new();
     };
-    let depth = hops_from(&adj, m1);
-    if depth[m2].is_none() {
-        return Vec::new();
-    }
-    let mut out: Vec<Vec<usize>> = Vec::new();
-    let mut path = vec![m1];
-    fn walk(adj: &[Vec<usize>], depth: &[Option<usize>], m2: usize, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+    let build = |both_ways: bool| {
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (a, b) in &layer.edges {
+            let (Some(&ia), Some(&ib)) = (idx.get(a.as_str()), idx.get(b.as_str())) else { continue };
+            if ia != ib {
+                adj[ia].push(ib);
+                if both_ways {
+                    adj[ib].push(ia);
+                }
+            }
+        }
+        for v in &mut adj {
+            v.sort_unstable();
+            v.dedup();
+        }
+        adj
+    };
+    fn walk(layer: &Layer, adj: &[Vec<usize>], m2: usize, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
         if out.len() >= MAX_GRAPH_LANES {
             return;
         }
@@ -157,37 +163,26 @@ fn graph_lanes(layer: &Layer) -> Vec<Vec<usize>> {
             out.push(path.clone());
             return;
         }
-        let d = depth[at].unwrap_or(0);
-        let mut next: Vec<usize> = adj[at].iter().copied().filter(|&q| depth[q] == Some(d + 1)).collect();
-        next.sort_unstable();
-        next.dedup();
-        for q in next {
+        for &q in &adj[at] {
+            // mains are the ends of a lane, never a step on it
+            if path.contains(&q) || (q != m2 && layer.slots[q].team.is_some()) {
+                continue;
+            }
             path.push(q);
-            walk(adj, depth, m2, path, out);
+            walk(layer, adj, m2, path, out);
             path.pop();
         }
     }
-    walk(&adj, &depth, m2, &mut path, &mut out);
-    // a path must not run through the other main on the way (mains are ends, not steps)
-    out.retain(|p| p.len() >= 3 && p[1..p.len() - 1].iter().all(|&i| layer.slots[i].team.is_none()));
-    out
-}
-
-/// Links from `from` to every slot (breadth first), None where unreachable.
-fn hops_from(adj: &[Vec<usize>], from: usize) -> Vec<Option<usize>> {
-    let mut depth = vec![None; adj.len()];
-    depth[from] = Some(0);
-    let mut q = std::collections::VecDeque::from([from]);
-    while let Some(a) = q.pop_front() {
-        let d = depth[a].unwrap();
-        for &b in &adj[a] {
-            if depth[b].is_none() {
-                depth[b] = Some(d + 1);
-                q.push_back(b);
-            }
+    for both_ways in [false, true] {
+        let adj = build(both_ways);
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        walk(layer, &adj, m2, &mut vec![m1], &mut out);
+        out.retain(|p| p.len() >= 3);
+        if !out.is_empty() {
+            return out;
         }
     }
-    depth
+    Vec::new()
 }
 
 /// The team that attacks on an Invasion layer, None on other modes. Invasion attackers capture the
@@ -697,5 +692,40 @@ mod tests {
         let sn = snap(&l, &BTreeMap::new(), 1);
         assert_eq!(sn.next, None);
         let _ = flag_sets(&l);
+    }
+
+    #[test]
+    fn graph_lanes_take_cross_links() {
+        // M1 - A - (B | C) - M2 with a cross link B -> C, as on Yehorivka RAAS (the quarry links
+        // straight to the airfield): a lane can run A - B - C, so after C (first from Team 2's
+        // main) the next flag can be B
+        let mut l = layer();
+        l.lanes = vec![];
+        l.slots = vec![
+            slot("M1", Some(1), 0.0, &[("Main", 0.0)]),
+            slot("A", None, 1000.0, &[("A", 1000.0)]),
+            slot("B", None, 2000.0, &[("B", 2000.0)]),
+            slot("C", None, 2000.0, &[("C", 2050.0)]),
+            slot("M2", Some(2), 3000.0, &[("Main", 3000.0)]),
+        ];
+        let e = |a: &str, b: &str| (a.to_string(), b.to_string());
+        l.edges = vec![e("M1", "A"), e("A", "B"), e("A", "C"), e("B", "C"), e("B", "M2"), e("C", "M2")];
+        assert_eq!(graph_lanes(&l).len(), 3);
+        let mut f = BTreeMap::new();
+        f.insert(point_key("C", "C"), FlagState::Ours);
+        let s = situation(&l, &f, 2, 1.0, 0.4);
+        assert!(s.candidates[2], "B is still possible after C");
+        let sn = snap(&l, &f, 2);
+        assert_eq!(sn.lanes, 2);
+        assert!(sn.order.contains(&2));
+    }
+
+    #[test]
+    fn graph_lanes_read_links_both_ways_when_their_direction_gives_no_path() {
+        let mut l = graph_layer("RAAS");
+        for e in &mut l.edges {
+            std::mem::swap(&mut e.0, &mut e.1);
+        }
+        assert_eq!(graph_lanes(&l).len(), 4);
     }
 }
