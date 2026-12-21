@@ -282,7 +282,7 @@ class Handler(BaseHTTPRequestHandler):
             res = max(16, min(128, int(res)))
         except ValueError:
             res = 64
-        spawns, contacts, matches = [], [], 0
+        spawns, contacts, fobs, matches = [], [], [], 0
         for m in self.v2_matches():
             if m.get("layer") != rec["raw_name"] or str(3 - int(m.get("my_team") or 0)) != enemy_team:
                 continue
@@ -296,6 +296,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not (0 <= u <= 1 and 0 <= v <= 1):
                     continue
                 wt = max(1.0, float(k.get("count") or 1))
+                if kind == "fob":
+                    # single positions too, for the hidden-FOB search (#157)
+                    fobs.append({"match": m.get("id"), "x": round(float(k["x"]), 1), "y": round(float(k["y"]), 1)})
                 if kind in self.SPAWN_KINDS:
                     spawns.append((u, v, wt))
                 elif kind in self.CONTACT_KINDS:
@@ -304,6 +307,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({"layer": rec["raw_name"], "variant": rec["variant"], "enemy_team": int(enemy_team),
                                "matches": matches, "res": res, "coords": "u,v fractions of the minimap (u east, v south)",
                                "spawns": {"count": len(spawns), "grid": grid(spawns)},
+                               "fobs": fobs,
                                "contacts": {"count": len(contacts), "grid": grid(contacts)}})
 
     IMPACT_KINDS = {"impact", "weapon"}

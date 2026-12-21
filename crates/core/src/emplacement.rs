@@ -7,13 +7,15 @@
 //!   * it should sit on the enemy's side of the front, read from the flags each team holds;
 //!   * it should reach what the enemy shells: the flag they attack or defend, and our marked units,
 //!     within the weapon's real range;
-//!   * emplacements are built at a FOB (150 m radius), so known enemy FOBs pull it in hard;
+//!   * emplacements are built at a FOB (150 m radius), so known enemy FOBs pull it in hard, and a
+//!     HAB whose radio is still hidden pulls it in by how likely that radio is in range (#157);
 //!   * crews prefer cover, so very exposed spots lose some weight;
 //!   * an emplacement seen this match counts most of all.
 //!
 //! The survivors are splatted with a tight blur and the strongest clusters are reported as spots.
 
 use crate::data::{Layer, Shape};
+use crate::fobhunt::Search;
 use crate::flags::{situation, slot_view, snap};
 use crate::mortar::{self, GRAVITY};
 use crate::session::FlagState;
@@ -50,8 +52,10 @@ pub struct Inputs<'a> {
     pub layer: &'a Layer,
     pub flags: &'a BTreeMap<String, FlagState>,
     pub my_team: u8,
-    /// Enemy FOB radios (and HABs, which stand at one) alive now.
+    /// Enemy FOB radios marked and alive now.
     pub enemy_fobs: Vec<(f32, f32)>,
+    /// Search areas for radios we know exist from their HABs but haven't found (#157).
+    pub hidden: &'a [Search],
     /// Emplacements seen this match (Weapon marks) still standing.
     pub seen: Vec<(f32, f32)>,
     /// Our marked units and FOBs: things the enemy shells.
@@ -84,10 +88,11 @@ fn in_shapes(shapes: &[Shape], x: f32, y: f32) -> bool {
     shapes.iter().any(|s| s.contains(x, y))
 }
 
-/// Whether an enemy emplacement can't be built at (x, y).
-fn forbidden(inp: &Inputs, x: f32, y: f32) -> bool {
-    for z in &inp.layer.protection_zones {
-        let ours = z.team == inp.my_team;
+/// Whether the enemy of `my_team` can build (a radio, an emplacement) at (x, y). `blocked` is 1
+/// where nothing can be built (water, no-go), on a w x h grid of `cell` metres.
+pub fn buildable(layer: &Layer, my_team: u8, blocked: Option<(&[u8], usize, usize, f32)>, x: f32, y: f32) -> bool {
+    for z in &layer.protection_zones {
+        let ours = z.team == my_team;
         let pad = if ours { z.lock_distance.max(0.0) } else { 0.0 };
         let inside = if z.shapes.is_empty() {
             (x - z.x).hypot(y - z.y) <= z.r + pad
@@ -95,22 +100,22 @@ fn forbidden(inp: &Inputs, x: f32, y: f32) -> bool {
             in_shapes(&z.shapes, x, y) || (pad > 0.0 && (x - z.x).hypot(y - z.y) <= z.r + pad)
         };
         if inside {
-            return true;
+            return false;
         }
     }
-    if inp.layer.no_deploy_zones.iter().any(|z| in_shapes(&z.shapes, x, y)) {
-        return true;
+    if layer.no_deploy_zones.iter().any(|z| in_shapes(&z.shapes, x, y)) {
+        return false;
     }
-    if let Some((b, w, h, cell)) = inp.blocked {
+    if let Some((b, w, h, cell)) = blocked {
         if w > 0 && h > 0 && cell > 0.0 {
             let i = ((x / cell) as isize).clamp(0, w as isize - 1) as usize;
             let j = ((y / cell) as isize).clamp(0, h as isize - 1) as usize;
             if b.get(j * w + i).copied().unwrap_or(0) != 0 {
-                return true;
+                return false;
             }
         }
     }
-    false
+    true
 }
 
 /// 1 inside [min, max], fading over 120 m past max, 0 inside the minimum range.
@@ -148,7 +153,7 @@ fn held(inp: &Inputs) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
 
 /// How well a logged spot fits the match (0..~3). 0 where it can't be.
 fn score(inp: &Inputs, ctx: &Ctx, l: &Logged) -> f32 {
-    if forbidden(inp, l.x, l.y) {
+    if !buildable(inp.layer, inp.my_team, inp.blocked, l.x, l.y) {
         return 0.0;
     }
     // enemy side of the front: nearer an enemy-held position than one of ours
@@ -168,17 +173,20 @@ fn score(inp: &Inputs, ctx: &Ctx, l: &Logged) -> f32 {
         0.04 + 0.96 * r
     };
     // a FOB to build at
-    let fob = if inp.enemy_fobs.is_empty() {
+    let fob = if inp.enemy_fobs.is_empty() && inp.hidden.is_empty() {
         1.0
     } else {
         let d = nearest(&inp.enemy_fobs, l.x, l.y);
-        if d <= FOB_RADIUS {
+        let known: f32 = if d <= FOB_RADIUS {
             3.0
         } else if d <= 2.0 * FOB_RADIUS {
             1.0
         } else {
             0.3
-        }
+        };
+        // a hidden radio counts by the chance that this spot is in its build range
+        let hidden = inp.hidden.iter().map(|s| s.within(l.x, l.y, FOB_RADIUS)).fold(0.0, f32::max);
+        known.max(0.3 + 2.7 * hidden)
     };
     // cover
     let cover = match inp.exposure {
@@ -201,9 +209,8 @@ struct Ctx {
     exp_peak: f32,
 }
 
-/// Score the logged spots against the match and build the sharpened picture.
-pub fn sharpen(logged: &[Logged], inp: &Inputs, res: usize) -> Sharpened {
-    let res = res.clamp(16, 256);
+/// The logged spots that can be used in this match, with their weight, and how many fit it well.
+pub fn fitted(logged: &[Logged], inp: &Inputs) -> (Vec<(f32, f32, f32)>, usize) {
     let (theirs, ours_held) = held(inp);
     let sit = situation(inp.layer, inp.flags, inp.my_team, 1.0, 0.4);
     let mut targets: Vec<(f32, f32, f32)> = sit.targets.iter().map(|t| (t.x, t.y, t.w)).collect();
@@ -218,7 +225,6 @@ pub fn sharpen(logged: &[Logged], inp: &Inputs, res: usize) -> Sharpened {
 
     let mut pts: Vec<(f32, f32, f32)> = Vec::with_capacity(logged.len() + inp.seen.len());
     let mut kept = 0;
-    let mut wmax = 0.0f32;
     for l in logged {
         if !(l.w > 0.0) {
             continue;
@@ -229,9 +235,16 @@ pub fn sharpen(logged: &[Logged], inp: &Inputs, res: usize) -> Sharpened {
         }
         if s > 0.0 {
             pts.push((l.x, l.y, l.w * s));
-            wmax = wmax.max(l.w * s);
         }
     }
+    (pts, kept)
+}
+
+/// Score the logged spots against the match and build the sharpened picture.
+pub fn sharpen(logged: &[Logged], inp: &Inputs, res: usize) -> Sharpened {
+    let res = res.clamp(16, 256);
+    let (mut pts, kept) = fitted(logged, inp);
+    let wmax = pts.iter().map(|p| p.2).fold(0.0, f32::max);
     // an emplacement seen this match outweighs anything logged
     for &(x, y) in &inp.seen {
         pts.push((x, y, (wmax * 4.0).max(1.0)));
@@ -329,7 +342,7 @@ mod tests {
     }
 
     fn inputs<'a>(l: &'a Layer, f: &'a BTreeMap<String, FlagState>) -> Inputs<'a> {
-        Inputs { width: 4000.0, height: 1000.0, layer: l, flags: f, my_team: 1, enemy_fobs: vec![], seen: vec![], ours: vec![], exposure: None, blocked: None }
+        Inputs { width: 4000.0, height: 1000.0, layer: l, flags: f, my_team: 1, enemy_fobs: vec![], hidden: &[], seen: vec![], ours: vec![], exposure: None, blocked: None }
     }
 
     fn at(x: f32) -> Logged {
@@ -389,6 +402,22 @@ mod tests {
         inp.enemy_fobs = vec![(2900.0, 500.0)];
         let s = sharpen(&[at(2950.0), at(2500.0)], &inp, 128);
         assert!(value(&s, 2950.0) > 5.0 * value(&s, 2500.0));
+    }
+
+    #[test]
+    fn a_hidden_fob_pulls_the_spots_in() {
+        use crate::session::{Mark, MarkKind};
+        let l = layer();
+        let f = BTreeMap::new();
+        let marks = [Mark::new(1, MarkKind::Hab, 2750.0, 500.0, 0.0)];
+        let hidden = crate::fobhunt::search(&crate::fobhunt::Inputs {
+            width: 4000.0, height: 1000.0, layer: &l, my_team: 1, t: 10.0, marks: &marks, fob_spacing: 400.0, past: &[], guns: &[], blocked: None,
+        });
+        let mut inp = inputs(&l, &f);
+        inp.hidden = &hidden;
+        let s = sharpen(&[at(2800.0), at(3200.0)], &inp, 128);
+// both 200 m from flag C, only one near the HAB
+        assert!(value(&s, 2800.0) > 4.0 * value(&s, 3200.0));
     }
 
     #[test]

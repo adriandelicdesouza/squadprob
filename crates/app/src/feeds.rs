@@ -164,6 +164,18 @@ struct HistoryResp {
     matches: u32,
     spawns: GridPart,
     contacts: GridPart,
+    /// Every enemy FOB marked in those matches (#157). Older servers don't send it.
+    #[serde(default)]
+    fobs: Vec<PastFob>,
+}
+
+/// An enemy FOB from a saved match, layer metres.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct PastFob {
+    #[serde(rename = "match")]
+    pub match_id: String,
+    pub x: f32,
+    pub y: f32,
 }
 
 /// One overlay: a res x res grid (0..1) drawn in one colour.
@@ -240,6 +252,11 @@ pub struct Intel {
     /// The likely emplacement spots right now, layer metres.
     pub spots: Vec<squadprob_core::emplacement::Spot>,
     map_size: (f32, f32),
+    /// Enemy FOBs from past matches on this layer with the enemy on this side (#157): from the
+    /// matches saved on this PC, joined by the homeserver's.
+    pub past_fobs: Vec<PastFob>,
+    /// Moves when the logged spots or past FOBs change.
+    pub data_rev: u64,
     pub overlays: Vec<Overlay>,
     pub opacity: f32,
     pub server: Option<ServerInfo>,
@@ -274,6 +291,8 @@ impl Default for Intel {
             sharp_key: None,
             spots: Vec::new(),
             map_size: (1.0, 1.0),
+            past_fobs: Vec::new(),
+            data_rev: 0,
             overlays: vec![
                 Overlay::new("Enemy mortar/emplacement spots (SquadCalc)", [70, 235, 120]).sharp(),
                 Overlay::new("Common artillery targets (SquadCalc)", [255, 90, 210]),
@@ -343,7 +362,24 @@ impl Intel {
         self.started = true;
     }
 
-    fn poll_jobs(&mut self) {
+    /// Add enemy FOBs from saved matches, skipping matches already covered.
+    pub fn add_past_fobs(&mut self, more: Vec<PastFob>) {
+        let have: std::collections::HashSet<String> = self.past_fobs.iter().map(|f| f.match_id.clone()).collect();
+        self.past_fobs.extend(more.into_iter().filter(|f| !have.contains(&f.match_id)));
+        self.data_rev += 1;
+    }
+
+    /// SquadCalc's logged emplacement spots that fit this match, with their weight (#157).
+    pub fn fitted_guns(&self, inp: &squadprob_core::emplacement::Inputs) -> Vec<(f32, f32, f32)> {
+        squadprob_core::emplacement::fitted(&self.logged_m(inp.width, inp.height), inp).0
+    }
+
+    fn logged_m(&self, w: f32, h: f32) -> Vec<squadprob_core::emplacement::Logged> {
+        self.logged.iter().map(|&(u, v, wt, gun)| squadprob_core::emplacement::Logged { x: u * w, y: v * h, w: wt, gun }).collect()
+    }
+
+    /// Take in finished downloads. Called every frame, so they arrive with the Intel section closed.
+    pub fn poll_jobs(&mut self) {
         if let Some(r) = self.impacts.as_mut().and_then(|j| j.take()) {
             self.impacts = None;
             match r {
@@ -381,6 +417,7 @@ impl Intel {
                     self.logged.extend(pts.iter().map(|p| (p[0], p[1], p[2], gun)));
                 }
                 self.sharp_key = None;
+                self.data_rev += 1;
                 if !self.logged.is_empty() && !self.overlays[IDX_WEAPONS].available() {
                     // the fitted picture is built once the overlay is on: make it switchable
                     self.overlays[IDX_WEAPONS].set(Some(vec![0.0; 16 * 16]), 16, "fitted to this match when switched on".into());
@@ -392,6 +429,7 @@ impl Intel {
             match r {
                 Ok(h) => {
                     let m = h.matches;
+                    self.add_past_fobs(h.fobs);
                     self.overlays[IDX_SPAWNS].set(h.spawns.grid, h.res, format!("{} marks from {m} match(es) with the enemy on this side", h.spawns.count));
                     self.overlays[IDX_CONTACTS].set(h.contacts.grid, h.res, format!("{} marks from {m} match(es)", h.contacts.count));
                 }
@@ -585,10 +623,10 @@ impl Intel {
 
     /// Rebuild the fitted emplacement picture from SquadCalc's logged spots and the match (#147).
     pub fn update_emplacements(&mut self, key: (u64, i64), inp: &squadprob_core::emplacement::Inputs) {
-        use squadprob_core::emplacement::{sharpen, Logged};
+        use squadprob_core::emplacement::sharpen;
         self.sharp_key = Some(key);
         self.map_size = (inp.width, inp.height);
-        let logged: Vec<Logged> = self.logged.iter().map(|&(u, v, w, gun)| Logged { x: u * inp.width, y: v * inp.height, w, gun }).collect();
+        let logged = self.logged_m(inp.width, inp.height);
         let s = sharpen(&logged, inp, 128);
         let names: Vec<String> = squadprob_core::emplacement::GUNS
             .iter()
@@ -622,6 +660,18 @@ mod tests {
         assert!(!valid_addr(""));
         assert!(!valid_addr("1.2.3.4/../x"));
         assert!(!valid_addr("a b"));
+    }
+
+    #[test]
+    fn past_fobs_join_by_match() {
+        let f = |m: &str, x: f32| PastFob { match_id: m.into(), x, y: 0.0 };
+        let mut i = Intel::default();
+        i.add_past_fobs(vec![f("a", 1.0), f("a", 2.0)]);
+        i.add_past_fobs(vec![f("a", 1.0), f("b", 3.0)]);
+        assert_eq!(i.past_fobs, vec![f("a", 1.0), f("a", 2.0), f("b", 3.0)]);
+        // a server from before #157 sends no FOB list
+        let h: HistoryResp = serde_json::from_str(r#"{"res": 16, "matches": 0, "spawns": {"count": 0, "grid": null}, "contacts": {"count": 0, "grid": null}}"#).unwrap();
+        assert!(h.fobs.is_empty());
     }
 
     #[test]
