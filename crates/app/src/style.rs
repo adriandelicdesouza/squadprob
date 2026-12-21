@@ -21,6 +21,8 @@ pub fn logo_font(size: f32) -> egui::FontId {
 pub const ACCENT: Color32 = Color32::from_rgb(178, 34, 34);
 pub const ENEMY: Color32 = Color32::from_rgb(230, 52, 53);
 pub const ENEMY_DARK: Color32 = Color32::from_rgb(110, 18, 16);
+/// Removing things (Delete, Remove): a muted red, so it doesn't shout like the enemy colour.
+pub const DANGER: Color32 = Color32::from_rgb(168, 72, 72);
 pub const FRIEND: Color32 = Color32::from_rgb(25, 96, 177);
 pub const FRIEND_DARK: Color32 = Color32::from_rgb(17, 68, 126);
 pub const CLEARED: Color32 = Color32::from_rgb(15, 161, 15);

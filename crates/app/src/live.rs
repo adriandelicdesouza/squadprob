@@ -84,6 +84,8 @@ enum ROp {
     Loss(VehicleLoss),
     /// A vehicle mark was destroyed: end it and log the loss from the enemy roster.
     LoseMark(MarkId),
+    /// Remove a placed exposure point (#142), or all of them (None).
+    Exposure(Option<usize>),
 }
 
 /// Rosters this long are split by vehicle class so the ring stays readable.
@@ -128,8 +130,6 @@ fn loss_ring(title: &str, team: u8, roster: &[Vehicle], t: f32, color: Color32) 
 #[derive(Debug, Clone)]
 enum MOp {
     Delete,
-    Plus,
-    Minus,
     /// Destroyed / left now (true) or back (false).
     SetEnd(bool),
     Kill(u32),
@@ -137,7 +137,6 @@ enum MOp {
     Count(u32),
     Heading(Option<f32>),
     Hold,
-    ClearHeading,
     Solo,
 }
 
@@ -1089,7 +1088,9 @@ impl Live {
         ui.horizontal(|ui| {
             let what = match m.kind {
                 MarkKind::Friendly => "Left position",
-                MarkKind::Vehicle | MarkKind::Rally | MarkKind::Hab | MarkKind::Fob => "Destroyed",
+                MarkKind::Rally => "Burned",
+                MarkKind::Vehicle | MarkKind::Hab | MarkKind::Fob => "Destroyed",
+                MarkKind::Seen | MarkKind::Sound => "Gone",
                 _ => "",
             };
             if !what.is_empty() {
@@ -1101,7 +1102,8 @@ impl Live {
                     ui.label(RichText::new(format!("at {}", fmt_clock(t))).color(style::TEXT_DIM));
                 }
             }
-            if matches!(m.kind, MarkKind::Seen | MarkKind::Sound | MarkKind::Death | MarkKind::Fob) {
+            // only enemy infantry can be killed (#143)
+            if matches!(m.kind, MarkKind::Seen | MarkKind::Sound) {
                 if ui.small_button("Killed 1").clicked() {
                     e.kills.push(Kill { t: self.stamp_t().max(e.t), n: 1 });
                 }
@@ -2092,6 +2094,8 @@ impl Live {
                                 self.radial = Some(Menu::new(pp, self.empty_menu(w)));
                             } else if let Some(id) = self.mark_hit(rect, pp) {
                                 self.selected = Some(id);
+                            } else if let Some(i) = self.exposure_hit(pp, |x, y| Some(self.to_screen(rect, x, y))) {
+                                self.radial = Some(Menu::new(pp, self.exposure_menu(i)));
                             } else if let Some((si, pi)) = self.flag_hit(rect, pp) {
                                 self.radial = Some(Menu::new(pp, self.flag_menu(si, pi)));
                             } else {
@@ -2111,6 +2115,8 @@ impl Live {
                 } else if let Some(id) = self.mark_hit(rect, pp) {
                     self.selected = Some(id);
                     self.mark_menu(id)
+                } else if let Some(i) = self.exposure_hit(pp, |x, y| Some(self.to_screen(rect, x, y))) {
+                    Some(self.exposure_menu(i))
                 } else if let Some((slot, point)) = self.flag_hit(rect, pp) {
                     Some(self.flag_menu(slot, point))
                 } else {
@@ -2659,6 +2665,16 @@ impl Live {
         Ring::new(self.data.layer.slots[slot].points[point].name.clone(), items)
     }
 
+    /// A placed exposure point's ring (#142): remove it, or every placed point.
+    fn exposure_menu(&self, i: usize) -> Ring<ROp> {
+        let n = self.session.state.exposure_points.len();
+        let mut items = vec![Node::leaf("Remove", style::DANGER, ROp::Exposure(Some(i))).titled("Remove this visibility point")];
+        if n > 1 {
+            items.push(Node::leaf(format!("Remove all {n}"), style::DANGER, ROp::Exposure(None)).titled("Remove every placed visibility point"));
+        }
+        Ring::new("Visibility point", items)
+    }
+
     fn empty_menu(&self, world: (f32, f32)) -> Ring<ROp> {
         let (x, y) = world;
         let place = move |kind, count, heading, radius, friendly| ROp::Place { kind, x, y, count, heading, radius, friendly, veh: None };
@@ -2677,16 +2693,15 @@ impl Live {
                 })
                 .collect();
             Node::sub(kind.label(), c, Ring::new(if kind == MarkKind::Seen { "How many seen" } else { "How many heard" }, items))
+                .titled(if kind == MarkKind::Seen { "Enemy infantry seen here" } else { "Enemy heard here" })
         };
         let mut items = vec![counted(MarkKind::Seen), counted(MarkKind::Sound)];
-        items.push(Node::leaf("Death", style::mark_color(MarkKind::Death), place(MarkKind::Death, None, None, None, None)).titled("Teammate killed here"));
         // Vehicle: the enemy team's vehicles for this layer (v1's list), each then a heading
         let veh_c = style::mark_color(MarkKind::Vehicle);
         let mut roster: Vec<&Vehicle> = self.enemy_vehicles.values().collect();
-        roster.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut veh_items: Vec<Node<ROp>> = roster
+        roster.sort_by(|a, b| a.veh_type.cmp(&b.veh_type).then_with(|| a.name.cmp(&b.name)));
+        let veh_nodes: Vec<(String, Node<ROp>)> = roster
             .iter()
-            .take(12)
             .map(|v| {
                 let raw = v.raw_type.clone();
                 let class = v.veh_type.clone();
@@ -2694,15 +2709,30 @@ impl Live {
                 let vp = move |heading: Option<f32>| ROp::Place { kind: MarkKind::Vehicle, x, y, count: None, heading, radius: None, friendly: None, veh: Some((r2.clone(), c2.clone())) };
                 let vp2 = vp.clone();
                 let heading = radial::heading_ring(&v.name, vp(None), move |h| vp2(Some(h)), veh_c);
-                Node::sub(v.name.clone(), veh_c, heading).titled(format!("{} ({})", v.name, class))
+                (class.clone(), Node::sub(v.name.clone(), veh_c, heading).titled(format!("{} ({})", v.name, class)))
             })
             .collect();
+        // a long list drills in by class first (MBT, IFV, ...), so every item has a number key
+        let mut veh_items: Vec<Node<ROp>> = if veh_nodes.len() < 9 {
+            veh_nodes.into_iter().map(|(_, n)| n).collect()
+        } else {
+            let mut classes: Vec<String> = veh_nodes.iter().map(|(c, _)| c.clone()).collect();
+            classes.dedup();
+            classes
+                .iter()
+                .map(|c| {
+                    let kids: Vec<Node<ROp>> = veh_nodes.iter().filter(|(k, _)| k == c).map(|(_, n)| n.clone()).collect();
+                    let label = if c.is_empty() { "Unknown".to_string() } else { c.clone() };
+                    if kids.len() == 1 { kids.into_iter().next().unwrap() } else { Node::sub(label.clone(), veh_c, Ring::new(format!("Enemy {label}"), kids)) }
+                })
+                .collect()
+        };
         veh_items.push(Node::sub(
             "Other",
             Color32::from_rgb(125, 135, 150),
             radial::heading_ring("Vehicle heading", place(MarkKind::Vehicle, None, None, None, None), move |h| place(MarkKind::Vehicle, None, Some(h), None, None), veh_c),
         ));
-        items.push(Node::sub("Vehicle", veh_c, Ring::new(if roster.is_empty() { "Vehicle" } else { "Vehicle (enemy list)" }, veh_items)));
+        items.push(Node::sub("Vehicle", veh_c, Ring::new(if roster.is_empty() { "Vehicle" } else { "Vehicle (enemy list)" }, veh_items)).titled("Enemy vehicle here"));
         let fob_c = style::mark_color(MarkKind::Fob);
         items.push(Node::sub(
             "FOB",
@@ -2711,8 +2741,7 @@ impl Live {
                 "Enemy FOB",
                 [MarkKind::Rally, MarkKind::Hab, MarkKind::Fob].iter().map(|&k| Node::leaf(k.label(), style::mark_color(k), place(k, None, None, None, None))).collect(),
             ),
-        ));
-        items.push(Node::leaf("Cleared", style::mark_color(MarkKind::Cleared), place(MarkKind::Cleared, None, None, None, None)).titled("We checked here: nobody"));
+        ).titled("Enemy spawn: rally, HAB or FOB"));
         // Vehicle lost (#33): whose, then which one from that team's roster
         let lost_c = style::ENEMY;
         let t = self.stamp_t();
@@ -2726,6 +2755,10 @@ impl Live {
         if !sides.is_empty() {
             items.push(Node::sub("Lost", lost_c, Ring::new("Vehicle lost", sides)).titled("Vehicle lost: tickets and respawn timer"));
         }
+        // clockwise from the top: what the enemy has on the right, then what happened and ours
+        // on the left (#142)
+        items.push(Node::leaf("Cleared", style::mark_color(MarkKind::Cleared), place(MarkKind::Cleared, None, None, None, None)).titled("We checked here: nobody"));
+        items.push(Node::leaf("Death", style::mark_color(MarkKind::Death), place(MarkKind::Death, None, None, None, None)).titled("Teammate killed here"));
         let fr = style::FRIEND;
         let mut ours: Vec<Node<ROp>> = vec![{
             let squad_counts: [u32; 8] = [1, 2, 3, 4, 5, 6, 8, 9];
@@ -2748,6 +2781,9 @@ impl Live {
         Ring::new("", items)
     }
 
+    /// A mark's ring (#143): only the actions that make sense for its kind. "Killed" is for
+    /// enemy infantry only; a Death mark is one of ours, spawns burn or get destroyed, and a
+    /// cleared area can only be deleted. Delete always sits at the bottom.
     fn mark_menu(&self, id: MarkId) -> Option<Ring<ROp>> {
         let m = self.session.mark(id)?;
         let mk = |op: MOp| ROp::Mark { id, op };
@@ -2755,60 +2791,77 @@ impl Live {
         let grey = Color32::from_rgb(139, 152, 168);
         let t = self.view_t;
         let mut items: Vec<Node<ROp>> = Vec::new();
-        let infantry = matches!(m.kind, MarkKind::Seen | MarkKind::Sound | MarkKind::Death);
-        if infantry {
+        let counts = |title: &str| {
+            let c = [1u32, 2, 3, 4, 5, 6, 8, 10].iter().map(|&n| Node::leaf(n.to_string(), grey, mk(MOp::Count(n))).titled(format!("{n} in total"))).collect();
+            Node::sub("Count", grey, Ring::new(title, c)).titled(format!("Set how many ({} now)", m.count))
+        };
+        let enemy_infantry = matches!(m.kind, MarkKind::Seen | MarkKind::Sound);
+        let open = m.end.is_none_or(|e| e > t);
+        if enemy_infantry {
             let alive = m.alive(t);
-            if alive > 0 {
+            if alive > 0 && open {
                 let kills = (1..=alive.min(8))
-                    .map(|n| Node::leaf(if n == alive { format!("All {n}") } else { n.to_string() }, red, mk(MOp::Kill(n))))
+                    .map(|n| Node::leaf(if n == alive { format!("All {n}") } else { n.to_string() }, red, mk(MOp::Kill(n))).titled(format!("We killed {n} of {alive} now")))
                     .collect();
                 items.push(Node::sub("Killed", red, Ring::new(format!("Killed of {alive}"), kills)).titled("We killed some of them now"));
             }
             if !m.kills.is_empty() {
-                items.push(Node::leaf("Undo kill", grey, mk(MOp::UndoKill)));
+                items.push(Node::leaf("Undo kill", grey, mk(MOp::UndoKill)).titled("Take back the last kill"));
             }
-            let counts = [1u32, 2, 3, 4, 5, 6, 8, 10].iter().map(|&n| Node::leaf(n.to_string(), grey, mk(MOp::Count(n)))).collect();
-            items.push(Node::sub("Count", grey, Ring::new("How many", counts)));
-        }
-        if m.kind.is_contact() || m.kind == MarkKind::Vehicle {
-            items.push(Node::sub("Heading", grey, radial::heading_ring("Heading", mk(MOp::Heading(None)), move |h| mk(MOp::Heading(Some(h))), grey)));
-            items.push(Node::leaf("Holding", grey, mk(MOp::Hold)));
-            if m.heading.is_some() {
-                items.push(Node::leaf("Clear heading", grey, mk(MOp::ClearHeading)));
-            }
-        }
-        if m.kind.is_contact() {
-            items.push(Node::leaf(if m.solo { "Link again" } else { "Separate" }, grey, mk(MOp::Solo)).titled("Never auto-link with nearby marks"));
         }
         match m.kind {
+            MarkKind::Seen | MarkKind::Sound | MarkKind::Vehicle => {
+                items.push(counts(if m.kind == MarkKind::Vehicle { "How many vehicles" } else { "How many" }));
+                items.push(Node::sub("Heading", grey, radial::heading_ring("Heading", mk(MOp::Heading(None)), move |h| mk(MOp::Heading(Some(h))), grey)).titled("Which way they're going (? clears it)"));
+                if m.speed != Some(0.0) {
+                    items.push(Node::leaf("Holding", grey, mk(MOp::Hold)).titled("Not moving: holding this spot"));
+                }
+                items.push(Node::leaf(if m.solo { "Link again" } else { "Separate" }, grey, mk(MOp::Solo)).titled("Never auto-link with nearby marks"));
+                if open {
+                    if m.kind == MarkKind::Vehicle {
+                        items.push(Node::leaf("Destroyed", red, mk(MOp::SetEnd(true))).titled("The vehicle is gone"));
+                        if self.mark_roster_vehicle(m).is_some() {
+                            items.push(Node::leaf("Lost", red, ROp::LoseMark(id)).titled("Destroyed: log the vehicle lost (tickets, respawn)"));
+                        }
+                    } else {
+                        items.push(Node::leaf("Gone", grey, mk(MOp::SetEnd(true))).titled("They left: end this mark now"));
+                    }
+                } else {
+                    items.push(Node::leaf("Restore", grey, mk(MOp::SetEnd(false))).titled("Bring the mark back"));
+                }
+            }
+            MarkKind::Death => {
+                // one of ours died here: no kills, no heading, nothing to destroy
+                items.push(counts("How many of us died"));
+                items.push(Node::leaf(if m.solo { "Link again" } else { "Separate" }, grey, mk(MOp::Solo)).titled("Never auto-link with nearby marks"));
+            }
+            MarkKind::Rally | MarkKind::Hab | MarkKind::Fob | MarkKind::Weapon => {
+                if open {
+                    // a rally is burned (its enemies' spawn is gone), not destroyed
+                    let (label, tip) = if m.kind == MarkKind::Rally { ("Burned", "The rally is gone") } else { ("Destroyed", "Taken down") };
+                    items.push(Node::leaf(label, red, mk(MOp::SetEnd(true))).titled(tip));
+                } else {
+                    items.push(Node::leaf("Restore", grey, mk(MOp::SetEnd(false))).titled("It's back"));
+                }
+            }
             MarkKind::Friendly => {
+                if m.friendly == Some(FriendlyKind::Squad) {
+                    let c = [1u32, 2, 3, 4, 5, 6, 8, 9].iter().map(|&n| Node::leaf(n.to_string(), style::FRIEND, mk(MOp::Count(n)))).collect();
+                    items.push(Node::sub("Count", style::FRIEND, Ring::new("How many of us", c)).titled(format!("Set how many ({} now)", m.count)));
+                }
                 if m.end.is_none() {
-                    items.push(Node::leaf("Left now", style::FRIEND, mk(MOp::SetEnd(true))));
+                    items.push(Node::leaf("Left now", style::FRIEND, mk(MOp::SetEnd(true))).titled("We left this spot"));
                     if self.mark_roster_vehicle(m).is_some() {
                         items.push(Node::leaf("Lost", style::ENEMY, ROp::LoseMark(id)).titled("Destroyed: log our vehicle lost (tickets, respawn)"));
                     }
                 } else {
-                    items.push(Node::leaf("Back here", style::FRIEND, mk(MOp::SetEnd(false))));
+                    items.push(Node::leaf("Back here", style::FRIEND, mk(MOp::SetEnd(false))).titled("We're back at this spot"));
                 }
             }
-            MarkKind::Cleared => {}
-            _ => {
-                // open (not yet ended, or a rally still within its lifetime): end it; otherwise bring it back
-                if m.end.is_none_or(|e| e > self.view_t) {
-                    // a rally is burned (its enemies' spawn is gone), not destroyed
-                    let end_label = if m.kind == MarkKind::Rally { "Burned" } else { "Destroyed" };
-                    items.push(Node::leaf(end_label, red, mk(MOp::SetEnd(true))));
-                    if m.kind == MarkKind::Vehicle && self.mark_roster_vehicle(m).is_some() {
-                        items.push(Node::leaf("Lost", red, ROp::LoseMark(id)).titled("Destroyed: log the vehicle lost (tickets, respawn)"));
-                    }
-                } else {
-                    items.push(Node::leaf("Restore", grey, mk(MOp::SetEnd(false))));
-                }
-            }
+            // a cleared area or a recorded impact can only be deleted
+            MarkKind::Cleared | MarkKind::Impact => {}
         }
-        items.push(Node::leaf("Plus one", grey, mk(MOp::Plus)));
-        items.push(Node::leaf("Minus one", grey, mk(MOp::Minus)));
-        items.push(Node::leaf("Delete", Color32::from_rgb(85, 85, 85), mk(MOp::Delete)));
+        items.push(Node::leaf("Delete", style::DANGER, mk(MOp::Delete)).titled("Remove this mark").at_bottom());
         let title = format!("{}{}", m.kind.label(), if m.count > 1 { format!(" ×{}", m.count) } else { String::new() });
         Some(Ring::new(title, items))
     }
@@ -2826,6 +2879,12 @@ impl Live {
             }
             ROp::Mark { id, op } => self.apply_mop(id, op),
             ROp::Loss(loss) => self.edit(|st, _| st.losses.push(loss)),
+            ROp::Exposure(Some(i)) => self.edit(|st, _| {
+                if i < st.exposure_points.len() {
+                    st.exposure_points.remove(i);
+                }
+            }),
+            ROp::Exposure(None) => self.edit(|st, _| st.exposure_points.clear()),
             ROp::LoseMark(id) => {
                 let t = self.stamp_t();
                 let Some((team, v)) = self.session.mark(id).and_then(|m| self.mark_roster_vehicle(m)) else { return };
@@ -2850,8 +2909,6 @@ impl Live {
             let Some(m) = st.marks.iter_mut().find(|m| m.id == id) else { return };
             match op {
                 MOp::Delete => {}
-                MOp::Plus => m.count += 1,
-                MOp::Minus => m.count = m.count.saturating_sub(1).max(1),
                 MOp::SetEnd(true) => m.end = Some(t.max(m.t)),
                 MOp::SetEnd(false) => m.end = None,
                 MOp::Kill(n) => m.kills.push(Kill { t: t.max(m.t), n }),
@@ -2866,10 +2923,6 @@ impl Live {
                 MOp::Hold => {
                     m.speed = Some(0.0);
                     m.heading.get_or_insert(0.0);
-                }
-                MOp::ClearHeading => {
-                    m.heading = None;
-                    m.speed = None;
                 }
                 MOp::Solo => m.solo = !m.solo,
             }
