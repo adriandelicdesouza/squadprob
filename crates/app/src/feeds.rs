@@ -218,6 +218,8 @@ impl Overlay {
 /// Intel overlays and the live server link for one match.
 pub struct Intel {
     remote: Option<Remote>,
+    /// The Exposure overlay comes from the app's 3D sightlines (#159), not the precomputed grid.
+    exposure_3d: bool,
     started: bool,
     priors: Option<Job<PriorsResp>>,
     history: Option<Job<HistoryResp>>,
@@ -286,6 +288,7 @@ impl Default for Intel {
             last_poll: None,
             layer: String::new(),
             addr_edit: String::new(),
+            exposure_3d: false,
         }
     }
 }
@@ -333,14 +336,8 @@ impl Intel {
             let b = r.api_get(&format!("history/impacts?layer={l}&res=64&all_variant=1"))?;
             serde_json::from_slice(&b).map_err(|e| e.to_string())
         }));
-        match exposure {
-            Some((e, res)) => {
-                // stretch to the map's own most exposed spot (real maps top out well below 255)
-                let peak = e.iter().copied().max().unwrap_or(0).max(1) as f32;
-                let g = e.iter().map(|v| *v as f32 / peak).collect();
-                self.overlays[IDX_EXPOSURE].set(Some(g), res, "line of sight from the ground within 800 m, thinned by trees and buildings".into());
-            }
-            None => self.overlays[IDX_EXPOSURE].set(None, 0, "not precomputed for this map yet".into()),
+        if !self.exposure_3d {
+            self.set_exposure(exposure, false, false);
         }
         self.remote = Some(remote);
         self.started = true;
@@ -557,6 +554,31 @@ impl Intel {
     }
 
     /// Whether the fitted emplacement picture needs a rebuild for this key (#147).
+    /// The exposure grid (0..255 per cell) behind the Exposure overlay: the homeserver's
+    /// precomputed one, or (`from_3d`) the app's own over the 3D scene (#159), which then sticks.
+    pub fn set_exposure(&mut self, exposure: Option<(Vec<u8>, usize)>, from_3d: bool, scenery: bool) {
+        self.exposure_3d |= from_3d;
+        match exposure {
+            Some((e, res)) => {
+                // stretch to the map's own most exposed spot (real maps top out well below 255)
+                let peak = e.iter().copied().max().unwrap_or(0).max(1) as f32;
+                let g = e.iter().map(|v| *v as f32 / peak).collect();
+                let detail = match (from_3d, scenery) {
+                    (true, true) => "line of sight within 800 m over the 3D scene: terrain, buildings and trees",
+                    (true, false) => "line of sight within 800 m over the 3D terrain (no buildings or trees for this map)",
+                    _ => "line of sight from the ground within 800 m, thinned by trees and buildings (until the 3D scene loads)",
+                };
+                self.overlays[IDX_EXPOSURE].set(Some(g), res, detail.into());
+            }
+            None => self.overlays[IDX_EXPOSURE].set(None, 0, "waiting for the 3D scene".into()),
+        }
+    }
+
+    /// Fit the emplacement spots again on the next frame (an input changed).
+    pub fn refit_emplacements(&mut self) {
+        self.sharp_key = None;
+    }
+
     pub fn emplacements_due(&self, key: (u64, i64)) -> bool {
         self.overlays[IDX_WEAPONS].show && !self.show_raw && !self.logged.is_empty() && self.sharp_key != Some(key)
     }

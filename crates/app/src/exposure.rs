@@ -36,6 +36,9 @@ pub struct Exposure {
     pub with_scenery: bool,
     /// Waiting for the 3D buildings and trees before anything is shaded.
     pub loading: bool,
+    /// The exposure grid over the 3D scene (#159): being computed, and the surface it was made from.
+    grid_job: Option<crate::assets::Job<Vec<u8>>>,
+    grid_rev: u64,
     placed: Vec<Viewshed>,
     placed_key: Option<(Vec<(f32, f32)>, u32, u64)>,
     hover: Option<Viewshed>,
@@ -57,6 +60,8 @@ impl Default for Exposure {
             surface_rev: 0,
             with_scenery: false,
             loading: false,
+            grid_job: None,
+            grid_rev: 0,
             placed: Vec::new(),
             placed_key: None,
             hover: None,
@@ -174,6 +179,12 @@ impl Live {
     /// Keep the exposure shading current: the placed points' viewsheds when they or the range
     /// change, and the hovered point's while the tool is armed.
     pub(super) fn update_exposure(&mut self, ctx: &egui::Context) {
+        // sight comes from the 3D scene, in 2D too (#159): its terrain mesh plus its buildings and
+        // trees, loaded from match start. Nothing is shaded until they are in.
+        self.start_scenery(ctx);
+        self.poll_scenery_job();
+        let surface = self.sight_surface();
+        self.update_exposure_grid(ctx, surface.as_ref());
         let active = self.tool == Tool::Exposure;
         if !active && self.session.state.exposure_points.is_empty() {
             self.exposure.placed.clear();
@@ -183,23 +194,11 @@ impl Live {
             self.exposure.clear_image();
             return;
         }
-        // sight comes from the 3D scene: its terrain mesh plus its buildings and trees. Load them
-        // now if the 3D view hasn't yet, and show nothing until they are in.
-        self.start_scenery(ctx);
-        self.poll_scenery_job();
-        if self.exposure.surface.is_none() {
-            if self.scenery_job.is_some() {
-                self.exposure.loading = true;
-                return;
-            }
-            // this map has no buildings or trees: the 3D terrain alone
-            let m = &self.data.meta;
-            let hs = self.data.heights.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h));
-            self.exposure.surface = Some(Arc::new(surface_3d(m.width, m.height, hs)));
-            self.exposure.surface_rev += 1;
-        }
+        let Some(s) = surface else {
+            self.exposure.loading = true;
+            return;
+        };
         self.exposure.loading = false;
-        let s = self.exposure.surface.clone().unwrap();
         let mut changed = false;
         let key = (self.session.state.exposure_points.clone(), self.exposure.range.to_bits(), self.exposure.surface_rev);
         if self.exposure.placed_key.as_ref() != Some(&key) {
@@ -230,6 +229,51 @@ impl Live {
         if changed {
             self.exposure.compose();
         }
+    }
+
+    /// The 3D scene's sight surface, once it can be had: with the buildings and trees when they
+    /// loaded, the 3D terrain alone when the map has none. None while they are still loading.
+    fn sight_surface(&mut self) -> Option<Arc<Surface>> {
+        if self.exposure.surface.is_none() {
+            if self.scenery_job.is_some() {
+                return None;
+            }
+            let m = &self.data.meta;
+            let hs = self.data.heights.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h));
+            self.exposure.surface = Some(Arc::new(surface_3d(m.width, m.height, hs)));
+            self.exposure.surface_rev += 1;
+        }
+        self.exposure.surface.clone()
+    }
+
+    /// The map's exposure grid ("how visible a spot is", the Intel overlay and the emplacement
+    /// fit) recomputed over the 3D scene in the background (#159), replacing the homeserver's
+    /// precomputed one, which only knew the 2D heightmap and the minimap's colours.
+    fn update_exposure_grid(&mut self, ctx: &egui::Context, surface: Option<&Arc<Surface>>) {
+        if let Some(r) = self.exposure.grid_job.as_mut().and_then(|j| j.take()) {
+            self.exposure.grid_job = None;
+            if let Ok(g) = r {
+                let res = squadprob_core::viewshed::GridParams::default().res;
+                self.data.exposure = Some((g.clone(), res));
+                self.intel.set_exposure(Some((g, res)), true, self.exposure.with_scenery);
+                self.intel.refit_emplacements();
+            }
+        }
+        let Some(s) = surface else { return };
+        if self.exposure.grid_rev == self.exposure.surface_rev || self.exposure.grid_job.is_some() {
+            return;
+        }
+        self.exposure.grid_rev = self.exposure.surface_rev;
+        let s = s.clone();
+        let g = self.data.grid.clone();
+        self.exposure.grid_job = Some(crate::assets::Job::spawn("exposure", ctx, move || {
+            // no observers in deep water
+            let skip = |x: f32, y: f32| {
+                let (i, j) = ((x / g.cell) as usize, (y / g.cell) as usize);
+                i < g.w && j < g.h && g.water.get(j * g.w + i).is_some_and(|w| *w != 0)
+            };
+            Ok(squadprob_core::viewshed::exposure_grid(&s, &squadprob_core::viewshed::GridParams::default(), skip))
+        }));
     }
 
     /// Place a reference point, or remove the placed one under the click.
