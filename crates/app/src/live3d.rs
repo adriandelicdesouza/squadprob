@@ -54,6 +54,15 @@ impl Live {
         }
         self.draw3d_layer(&v3, &painter);
         self.draw3d_exposure(&v3, &painter);
+        self.draw_hunts(
+            &painter,
+            |x, y| v3.project(v3.on_ground(x, y, 1.5)),
+            |c, r| {
+                let mut pts = Self::ground_ring(&v3, c, r);
+                pts.extend(pts.first().copied());
+                Self::draped(&v3, &pts, false, 2.0)
+            },
+        );
         self.draw3d_marks(&v3, &painter);
         self.draw3d_mortar(&v3, &painter);
 
@@ -81,7 +90,9 @@ impl Live {
                     ROut::Act(op) => self.apply_rop(op),
                 }
             } else if let (Some(w), Some(p)) = (hit, pp) {
-                if let Some(is_from) = self.mortar_pick.take() {
+                if self.own_fob_click(w) {
+                    // our FOB for a HAB waiting on it (#157)
+                } else if let Some(is_from) = self.mortar_pick.take() {
                     if is_from { self.mortar_from = Some(w) } else { self.mortar_to = Some(w) }
                 } else if let Some(kind) = self.pending_outcome.take() {
                     let t = self.stamp_t();
@@ -307,37 +318,25 @@ impl Live {
     /// game's shape at its real height, coloured by flag state like the outlines.
     fn zone_volumes(&self, v3: &View3d) -> Vec<crate::scenery::SVertex> {
         let layer = &self.data.layer;
-        let flags = self.session.state.flags_at(self.view_t);
-        let sit = squadprob_core::flags::situation(layer, &flags, self.session.my_team, 1.0, 0.4);
-        let sn = squadprob_core::flags::snap(layer, &flags, self.session.my_team);
+        let flags = self.flags_at(self.view_t);
         // one datum for the whole layer, from every capture point's pieces
         let all: Vec<&squadprob_core::data::Shape> = layer.slots.iter().filter(|s| s.team.is_none()).flat_map(|s| s.points.iter().flat_map(|p| p.shapes.iter())).collect();
         let datum = crate::zones3d::datum(&v3.ground, &all);
         let mut out = Vec::new();
-        for (slot_ix, slot) in layer.slots.iter().enumerate() {
-            if slot.team.is_some() || !sit.candidates.get(slot_ix).copied().unwrap_or(true) {
-                continue;
+        for z in self.zones(&flags).iter().filter(|z| z.open) {
+            let (pt, st) = (&layer.slots[z.slot].points[z.point], z.state);
+            let (col, alpha) = match z.implied {
+                Some(imp) => (style::flag_color(imp), 0.12),
+                None if st == FlagState::Active => (style::flag_color(st), 0.30),
+                None => (style::flag_color(st), 0.18),
+            };
+            let color = [col.r(), col.g(), col.b(), (alpha * 255.0) as u8];
+            if pt.shapes.is_empty() {
+                let s = squadprob_core::data::Shape::Circle { x: pt.x, y: pt.y, r: pt.r.max(10.0), z: None };
+                crate::zones3d::piece(&v3.ground, &s, datum, color, &mut out);
             }
-            let decided = squadprob_core::flags::slot_view(slot, &flags).live.is_some();
-            let implied = sn.implied.get(&slot_ix).copied().filter(|_| !decided);
-            for (pi, pt) in slot.points.iter().enumerate() {
-                if point_ruled_out(slot, pi, &flags) {
-                    continue;
-                }
-                let st = flags.get(&point_key(&slot.id, &pt.name)).copied().unwrap_or_default();
-                let (col, alpha) = match implied {
-                    Some(imp) => (style::flag_color(imp), 0.12),
-                    None if st == FlagState::Active => (style::flag_color(st), 0.30),
-                    None => (style::flag_color(st), 0.18),
-                };
-                let color = [col.r(), col.g(), col.b(), (alpha * 255.0) as u8];
-                if pt.shapes.is_empty() {
-                    let s = squadprob_core::data::Shape::Circle { x: pt.x, y: pt.y, r: pt.r.max(10.0), z: None };
-                    crate::zones3d::piece(&v3.ground, &s, datum, color, &mut out);
-                }
-                for s in &pt.shapes {
-                    crate::zones3d::piece(&v3.ground, s, datum, color, &mut out);
-                }
+            for s in &pt.shapes {
+                crate::zones3d::piece(&v3.ground, s, datum, color, &mut out);
             }
         }
         out
@@ -373,42 +372,33 @@ impl Live {
                 }
             }
         }
-        let flags = self.session.state.flags_at(self.view_t);
-        let sit = squadprob_core::flags::situation(layer, &flags, self.session.my_team, 1.0, 0.4);
-        let sn = squadprob_core::flags::snap(layer, &flags, self.session.my_team);
-        for (slot_ix, slot) in layer.slots.iter().enumerate() {
-            if !sit.candidates.get(slot_ix).copied().unwrap_or(true) {
-                continue;
+        let flags = self.flags_at(self.view_t);
+        // the mains, then each zone in play once, however many lanes list it (#155)
+        let mains = layer.slots.iter().filter(|s| s.team.is_some()).flat_map(|s| s.points.iter().map(|p| (p, FlagState::Neutral, None, None)));
+        let zones = self.zones(&flags);
+        let open = zones.iter().filter(|z| z.open).map(|z| (&layer.slots[z.slot].points[z.point], z.state, z.implied, z.number));
+        for (pt, st, implied, number) in mains.chain(open) {
+            let col = match implied {
+                Some(imp) => style::flag_color(imp).gamma_multiply(0.7),
+                None => style::flag_color(st),
+            };
+            let width = if st == FlagState::Active { 3.5 } else { 2.0 };
+            for ring in Self::zone_rings(v3, pt) {
+                for run in Self::draped(v3, &ring, true, 1.5) {
+                    painter.add(Shape::line(run, Stroke::new(width, col)));
+                }
             }
-            let decided = squadprob_core::flags::slot_view(slot, &flags).live.is_some();
-            let implied = sn.implied.get(&slot_ix).copied().filter(|_| !decided);
-            for (pi, pt) in slot.points.iter().enumerate() {
-                if point_ruled_out(slot, pi, &flags) {
-                    continue;
-                }
-                let st = flags.get(&point_key(&slot.id, &pt.name)).copied().unwrap_or_default();
-                let col = match implied {
-                    Some(imp) => style::flag_color(imp).gamma_multiply(0.7),
-                    None => style::flag_color(st),
+            // a pole with the name on top
+            let foot = v3.on_ground(pt.x, pt.y, 0.0);
+            let top = foot + glam::Vec3::new(0.0, 40.0, 0.0);
+            if let (Some(a), Some(b)) = (v3.project(foot), v3.project(top)) {
+                painter.line_segment([a, b], Stroke::new(2.0, col));
+                // the flag's number in the capture sequence from our main, as on the 2D map (#118)
+                let name = match number {
+                    Some(n) => format!("{n}  {}", pt.name),
+                    None => pt.name.clone(),
                 };
-                let width = if st == FlagState::Active { 3.5 } else { 2.0 };
-                for ring in Self::zone_rings(v3, pt) {
-                    for run in Self::draped(v3, &ring, true, 1.5) {
-                        painter.add(Shape::line(run, Stroke::new(width, col)));
-                    }
-                }
-                // a pole with the name on top
-                let foot = v3.on_ground(pt.x, pt.y, 0.0);
-                let top = foot + glam::Vec3::new(0.0, 40.0, 0.0);
-                if let (Some(a), Some(b)) = (v3.project(foot), v3.project(top)) {
-                    painter.line_segment([a, b], Stroke::new(2.0, col));
-                    // the flag's number in the capture sequence from our main, as on the 2D map (#118)
-                    let name = match sn.numbers.get(slot_ix).copied().flatten() {
-                        Some(n) => format!("{n}  {}", pt.name),
-                        None => pt.name.clone(),
-                    };
-                    style::label(painter, b + Vec2::new(0.0, -2.0), Align2::CENTER_BOTTOM, &name, 12.0, style::TEXT);
-                }
+                style::label(painter, b + Vec2::new(0.0, -2.0), Align2::CENTER_BOTTOM, &name, 12.0, style::TEXT);
             }
         }
     }
@@ -446,28 +436,20 @@ impl Live {
     /// The flag under the pointer: its pole and name label, for flags still in play.
     fn flag_hit3d(&self, v3: &View3d, p: Pos2) -> Option<(usize, usize)> {
         let layer = &self.data.layer;
-        let flags = self.session.state.flags_at(self.view_t);
-        let sit = squadprob_core::flags::situation(layer, &flags, self.session.my_team, 1.0, 0.4);
+        let flags = self.flags_at(self.view_t);
         let mut best: Option<(f32, (usize, usize))> = None;
-        for (si, slot) in layer.slots.iter().enumerate() {
-            if slot.team.is_some() || !sit.candidates.get(si).copied().unwrap_or(true) {
-                continue;
-            }
-            for (pi, pt) in slot.points.iter().enumerate() {
-                if point_ruled_out(slot, pi, &flags) {
-                    continue;
-                }
-                let foot = v3.on_ground(pt.x, pt.y, 0.0);
-                let (Some(a), Some(b)) = (v3.project(foot), v3.project(foot + glam::Vec3::new(0.0, 40.0, 0.0))) else { continue };
-                // distance to the pole, or to the name above it
-                let ab = b - a;
-                let t = ((p - a).dot(ab) / ab.length_sq().max(1.0)).clamp(0.0, 1.0);
-                let pole = p.distance(a + ab * t);
-                let label = p.distance(b + Vec2::new(0.0, -9.0)) - pt.name.chars().count() as f32 * 3.5;
-                let d = pole.min(label.max(0.0));
-                if d < 10.0 && best.is_none_or(|q| d < q.0) {
-                    best = Some((d, (si, pi)));
-                }
+        for z in self.zones(&flags).iter().filter(|z| z.open) {
+            let pt = &layer.slots[z.slot].points[z.point];
+            let foot = v3.on_ground(pt.x, pt.y, 0.0);
+            let (Some(a), Some(b)) = (v3.project(foot), v3.project(foot + glam::Vec3::new(0.0, 40.0, 0.0))) else { continue };
+            // distance to the pole, or to the name above it
+            let ab = b - a;
+            let t = ((p - a).dot(ab) / ab.length_sq().max(1.0)).clamp(0.0, 1.0);
+            let pole = p.distance(a + ab * t);
+            let label = p.distance(b + Vec2::new(0.0, -9.0)) - pt.name.chars().count() as f32 * 3.5;
+            let d = pole.min(label.max(0.0));
+            if d < 10.0 && best.is_none_or(|q| d < q.0) {
+                best = Some((d, (z.slot, z.point)));
             }
         }
         best.map(|b| b.1)

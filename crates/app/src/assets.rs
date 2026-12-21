@@ -62,7 +62,9 @@ pub fn load_catalog(remote: &Remote) -> Result<Catalog, String> {
 
 pub fn load_layer(remote: &Remote, raw: &str) -> Result<Layer, String> {
     let b = remote.data(&format!("layers/{raw}.json"), false)?;
-    serde_json::from_slice(&b).map_err(|e| format!("layer {raw}: {e}"))
+    let mut layer: Layer = serde_json::from_slice(&b).map_err(|e| format!("layer {raw}: {e}"))?;
+    layer.name_points_apart();
+    Ok(layer)
 }
 
 fn decode_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {

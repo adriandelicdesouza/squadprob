@@ -118,36 +118,27 @@ impl Live {
         // zones: capture zone (with its flag state), main protection, no-deploy, playable border
         let layer = &self.data.layer;
         let mut zones: Vec<(String, Color32)> = Vec::new();
-        let flags = self.session.state.flags_at(self.view_t);
-        let sn = squadprob_core::flags::snap(layer, &flags, self.session.my_team);
-        for (si, s) in layer.slots.iter().enumerate() {
-            if s.team.is_some() {
+        let flags = self.flags_at(self.view_t);
+        for z in self.zones(&flags) {
+            let (p, st) = (&layer.slots[z.slot].points[z.point], z.state);
+            let inside = if p.shapes.is_empty() { (x - p.x).hypot(y - p.y) <= p.r } else { p.shapes.iter().any(|sh| sh.contains(x, y)) };
+            if !inside {
                 continue;
             }
             // its number in the capture sequence from our main, as on the map (#118)
-            let num = sn.numbers[si].map(|n| format!("{n}. ")).unwrap_or_default();
-            let implied = sn.implied.get(&si).copied();
-            for p in &s.points {
-                let inside = if p.shapes.is_empty() { (x - p.x).hypot(y - p.y) <= p.r } else { p.shapes.iter().any(|sh| sh.contains(x, y)) };
-                if inside {
-                    let st = flags.get(&point_key(&s.id, &p.name)).copied().unwrap_or_default();
-                    let c = match st {
-                        FlagState::Ours => style::FRIEND,
-                        FlagState::Theirs => style::ENEMY,
-                        FlagState::Active => style::ACTIVE,
-                        _ => style::TEXT,
-                    };
-                    let text = match (st, implied) {
-                        (FlagState::Neutral, Some(imp)) => format!("{num}{} capzone  ·  implied {}", p.name, imp.label().to_lowercase()),
-                        (FlagState::Neutral, None) => format!("{num}{} capzone", p.name),
-                        _ => format!("{num}{} capzone  ·  {}", p.name, st.label().to_lowercase()),
-                    };
-                    // the same point can sit in several lanes' slots: list it once
-                    if !zones.iter().any(|z| z.0 == text) {
-                        zones.push((text, c));
-                    }
-                }
-            }
+            let num = z.number.map(|n| format!("{n}. ")).unwrap_or_default();
+            let c = match st {
+                FlagState::Ours => style::FRIEND,
+                FlagState::Theirs => style::ENEMY,
+                FlagState::Active => style::ACTIVE,
+                _ => style::TEXT,
+            };
+            let text = match (st, z.implied) {
+                (FlagState::Neutral, Some(imp)) => format!("{num}{} capzone  ·  implied {}", p.name, imp.label().to_lowercase()),
+                (FlagState::Neutral, None) => format!("{num}{} capzone", p.name),
+                _ => format!("{num}{} capzone  ·  {}", p.name, st.label().to_lowercase()),
+            };
+            zones.push((text, c));
         }
         for z in &layer.protection_zones {
             let mine = z.team == self.session.my_team;

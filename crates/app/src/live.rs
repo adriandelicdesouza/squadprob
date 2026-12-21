@@ -10,7 +10,7 @@ use crate::style;
 use egui::{Align2, Color32, CornerRadius, Key, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
 use squadprob_core::data::{Units, Vehicle};
 use squadprob_core::field::ModelInput;
-use squadprob_core::flags::{point_ruled_out, slot_view};
+use squadprob_core::flags::slot_view;
 use squadprob_core::frames::{blend_into, FrameCache, STEP};
 use squadprob_core::rules::{Config, Rules};
 use squadprob_core::session::*;
@@ -21,6 +21,8 @@ use std::sync::Arc;
 mod live3d;
 #[path = "exposure.rs"]
 mod exposure;
+#[path = "hunt.rs"]
+mod hunt;
 #[path = "coordtip.rs"]
 mod coordtip;
 
@@ -143,9 +145,6 @@ enum MOp {
 /// Marks this close to a logged outcome's place belong to its encounter (m).
 const ENCOUNTER_RADIUS: f32 = 300.0;
 
-/// HABs and deployables go within this of a FOB radio (m); v1's fobBuildRadius.
-const FOB_BUILD_RADIUS: f32 = 150.0;
-
 /// Speed a radial or default-placed contact gets (m/s): infantry on foot, vehicles.
 fn default_speed(kind: MarkKind) -> f32 {
     if kind == MarkKind::Vehicle {
@@ -229,6 +228,14 @@ pub struct Live {
     mortar_auto: bool,
     /// Show the FOB probability field learned from this session's FOB marks (#62).
     show_fob_field: bool,
+    /// Search areas for the radios of enemy HABs with no FOB mark in range (#157).
+    hunts: Vec<squadprob_core::fobhunt::Search>,
+    hunt_key: Option<(u64, i64, u64)>,
+    show_hunts: bool,
+    /// A HAB of ours that can't go down until our FOB is marked.
+    own_hab: Option<hunt::OwnHab>,
+    /// A message for the next toast.
+    notice: Option<String>,
     mortar_charge: usize,
     /// Copy of Settings.mortar_charges, so the map can draw the impact ellipse.
     mortar_speed_cache: Vec<f32>,
@@ -321,6 +328,11 @@ impl Live {
             mortar_dh: 0.0,
             mortar_auto: true,
             show_fob_field: false,
+            hunts: Vec::new(),
+            hunt_key: None,
+            show_hunts: true,
+            own_hab: None,
+            notice: None,
             map_rect: Rect::NOTHING,
             mortar_charge: 0,
             mortar_speed_cache: vec![110.0],
@@ -382,6 +394,7 @@ impl Live {
         let before = self.session.state.clone();
         let mut next = self.session.next_id.max(1);
         f(&mut self.session.state, &mut next);
+        squadprob_core::fobhunt::relink(&mut self.session.state.marks);
         self.session.next_id = next;
         if self.session.state == before {
             return;
@@ -408,30 +421,8 @@ impl Live {
         if !self.intel.emplacements_due(key) {
             return;
         }
-        use squadprob_core::session::{FriendlyKind, MarkKind};
-        let flags = self.session.state.flags_at(t);
-        let (mut enemy_fobs, mut seen, mut ours) = (Vec::new(), Vec::new(), Vec::new());
-        for m in self.session.state.marks.iter().filter(|m| m.active_at(t)) {
-            match m.kind {
-                MarkKind::Fob | MarkKind::Hab => enemy_fobs.push((m.x, m.y)),
-                MarkKind::Weapon => seen.push((m.x, m.y)),
-                MarkKind::Friendly if m.friendly != Some(FriendlyKind::Player) => ours.push((m.x, m.y)),
-                _ => {}
-            }
-        }
-        let g = &self.data.grid;
-        let inp = squadprob_core::emplacement::Inputs {
-            width: self.data.meta.width,
-            height: self.data.meta.height,
-            layer: &self.data.layer,
-            flags: &flags,
-            my_team: self.session.my_team,
-            enemy_fobs,
-            seen,
-            ours,
-            exposure: self.data.exposure.as_ref().map(|(e, r)| (e.as_slice(), *r)),
-            blocked: Some((g.water.as_slice(), g.w, g.h, g.cell)),
-        };
+        let flags = self.flags_at(t);
+        let inp = hunt::emplacement_inputs(&self.data, &self.session, &flags, &self.hunts, t);
         self.intel.update_emplacements(key, &inp);
     }
 
@@ -490,6 +481,11 @@ impl Live {
     ) -> MarkId {
         let t = self.stamp_t();
         let fk = friendly.unwrap_or(self.friendly_kind);
+        if kind == MarkKind::Friendly && fk == FriendlyKind::Hab && !self.own_hab_ok(x, y) {
+            // our HAB needs our FOB: offer to mark it instead (#157)
+            self.own_hab = Some(hunt::OwnHab { x, y, picking: false });
+            return 0;
+        }
         let n_friendly = self.session.state.marks.iter().filter(|m| m.kind == MarkKind::Friendly).count();
         let mut new_id = 0;
         self.edit(|st, next| {
@@ -520,17 +516,6 @@ impl Live {
             if let Some((raw, class)) = veh {
                 m.vehicle = Some(raw);
                 m.vclass = Some(class);
-            }
-            // a HAB is built at a FOB radio: link the nearest one in build range
-            if kind == MarkKind::Hab {
-                m.fob = st
-                    .marks
-                    .iter()
-                    .filter(|f| f.kind == MarkKind::Fob && f.active_at(t))
-                    .map(|f| (((f.x - x).powi(2) + (f.y - y).powi(2)).sqrt(), f.id))
-                    .filter(|(d, _)| *d <= FOB_BUILD_RADIUS)
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .map(|(_, id)| id);
             }
             st.marks.push(m);
         });
@@ -584,6 +569,8 @@ impl Live {
                 Action::Select => {
                     if self.picker.is_some() {
                         self.picker = None;
+                    } else if self.own_hab.is_some() {
+                        self.own_hab = None;
                     } else if self.pending_outcome.is_some() {
                         self.pending_outcome = None;
                     } else if self.radial.is_some() {
@@ -718,6 +705,8 @@ impl Live {
         let end = self.timeline_span(settings.future_span);
         self.view_t = self.view_t.clamp(0.0, end);
         self.cache.set_focus(self.view_t, now, end);
+        self.intel.poll_jobs();
+        self.update_hunts();
 
         egui::Panel::left("sidebar").resizable(true).default_size(310.0).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -742,6 +731,12 @@ impl Live {
             ev = e;
         }
         self.picker_ui(&ctx, settings);
+        self.own_hab_ui(&ctx);
+        if let Some(n) = self.notice.take() {
+            if matches!(ev, LiveEvent::None) {
+                ev = LiveEvent::Toast(n);
+            }
+        }
 
         // keep the clock, playback and incoming frames moving
         if self.session.clock.running() || self.playing {
@@ -839,6 +834,8 @@ impl Live {
             ui.checkbox(&mut settings.show_grid, "Grid and keypads");
             ui.checkbox(&mut self.mortar_open, "Mortar calculator");
             ui.checkbox(&mut self.show_fob_field, "FOB probability from your FOB marks");
+            ui.checkbox(&mut self.show_hunts, "Search areas for hidden FOBs")
+                .on_hover_text("An enemy HAB with no FOB mark within 150 m means a radio nearby that nobody found: shade where it could be");
             // Map style: Base (minimap only), Terrain (shaded heightmap), Topo (contour lines).
             let mut style = if !settings.show_elevation { 0 } else if settings.elevation_topo { 2 } else { 1 };
             let has_heights = self.data.elevation.is_some();
@@ -974,11 +971,12 @@ impl Live {
             let sel = self.selected == Some(id);
             let future = t > now;
             let txt = format!(
-                "{}  {}{}{}",
+                "{}  {}{}{}{}",
                 fmt_clock(t),
                 if kind == MarkKind::Friendly { fk.unwrap_or_default().label() } else { kind.label() },
                 if count > 1 && kind != MarkKind::Cleared { format!(" ×{count}") } else { String::new() },
-                if lbl.is_empty() { String::new() } else { format!(" {lbl}") }
+                if lbl.is_empty() { String::new() } else { format!(" {lbl}") },
+                if self.hunt_of(id).is_some() { " · FOB not found" } else { "" }
             );
             let r = ui.selectable_label(sel, RichText::new(txt).size(12.0).color(if future { style::TEXT_DIM } else { style::mark_color(kind) }));
             if r.clicked() {
@@ -1061,6 +1059,7 @@ impl Live {
                     ui.label(RichText::new(format!("Area with {} points (drag the corners to edit)", e.poly.len())).size(11.0).color(style::TEXT_DIM));
                 }
             }
+            MarkKind::Hab => self.hunt_ui(ui, &m),
             _ => {}
         }
         if m.kind.is_contact() {
@@ -1116,6 +1115,10 @@ impl Live {
                 }
             }
         });
+        if e.friendly == Some(FriendlyKind::Hab) && m.friendly != e.friendly && !self.own_hab_ok(m.x, m.y) {
+            e.friendly = m.friendly;
+            self.notice = Some("A HAB needs a FOB of ours within 150 m. Mark the FOB first.".into());
+        }
         crate::widgets::field(ui, &mut e.note, false, |t| t.hint_text("Note").desired_width(f32::INFINITY));
         if e.id == u64::MAX {
             self.selected = None;
@@ -1138,9 +1141,18 @@ impl Live {
         }
     }
 
+    /// Flag states at time `t`, the same for every lane's copy of a zone (#155).
+    fn flags_at(&self, t: f32) -> std::collections::BTreeMap<String, FlagState> {
+        squadprob_core::flags::flags_at(&self.data.layer, &self.session.state, t)
+    }
+
+    fn zones(&self, flags: &std::collections::BTreeMap<String, FlagState>) -> Vec<squadprob_core::flags::Zone> {
+        squadprob_core::flags::zones(&self.data.layer, flags, self.session.my_team)
+    }
+
     fn flags_section(&mut self, ui: &mut egui::Ui) {
         let layer = self.data.layer.clone();
-        let flags = self.session.state.flags_at(self.view_t);
+        let flags = self.flags_at(self.view_t);
         ui.label(RichText::new("Click a flag on the map to pick its state.").size(10.5).color(style::TEXT_DIM));
         // lane weights from the confirmed flags (v1's lane inference)
         let sit = squadprob_core::flags::situation(&layer, &flags, self.session.my_team, 1.0, 0.4);
@@ -1183,33 +1195,32 @@ impl Live {
             }
         }
         let mut set: Option<(String, FlagState)> = None;
-        for (si, slot) in layer.slots.iter().enumerate().filter(|(_, s)| s.team.is_none()) {
-            let sv = slot_view(slot, &flags);
-            if sv.state == FlagState::Neutral {
-                if let Some(imp) = sn.implied.get(&si) {
-                    ui.label(RichText::new(format!("{}: implied {}", slot.name, imp.label())).size(11.0).color(style::flag_color(*imp)));
+        // each zone once, however many lanes list it, in capture order
+        let mut zones = self.zones(&flags);
+        zones.sort_by_key(|z| z.number.unwrap_or(usize::MAX));
+        for z in &zones {
+            let slot = &layer.slots[z.slot];
+            let p = &slot.points[z.point];
+            let key = point_key(&slot.id, &p.name);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 5.0, if z.open { style::flag_color(z.implied.unwrap_or(z.state)) } else { style::TEXT_DIM });
+                let name = RichText::new(&p.name).size(12.0);
+                ui.label(if z.open { name } else { name.strikethrough().color(style::TEXT_DIM) });
+                if let Some(imp) = z.implied.filter(|_| z.open) {
+                    ui.label(RichText::new(format!("implied {}", imp.label())).size(11.0).color(style::flag_color(imp)));
                 }
-            }
-            for (pi, p) in slot.points.iter().enumerate() {
-                let key = point_key(&slot.id, &p.name);
-                let st = flags.get(&key).copied().unwrap_or_default();
-                let out = point_ruled_out(slot, pi, &flags);
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 5.0, if out { style::TEXT_DIM } else { style::flag_color(sv.state.max_with(st)) });
-                    let name = RichText::new(&p.name).size(12.0);
-                    ui.label(if out { name.strikethrough().color(style::TEXT_DIM) } else { name });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::ComboBox::from_id_salt(("flag", &key)).width(110.0).selected_text(st.label()).show_ui(ui, |ui| {
-                            for s in FlagState::CYCLE {
-                                if ui.selectable_label(st == s, s.label()).clicked() {
-                                    set = Some((key.clone(), s));
-                                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // the id is the zone's first copy, which stays put while its shown copy can change
+                    egui::ComboBox::from_id_salt(("flag", z.copies[0])).width(110.0).selected_text(z.state.label()).show_ui(ui, |ui| {
+                        for s in FlagState::CYCLE {
+                            if ui.selectable_label(z.state == s, s.label()).clicked() {
+                                set = Some((key.clone(), s));
                             }
-                        });
+                        }
                     });
                 });
-            }
+            });
         }
         if let Some((k, s)) = set {
             self.set_flag(k, s);
@@ -1218,12 +1229,13 @@ impl Live {
 
     fn set_flag(&mut self, key: String, state: FlagState) {
         let t = self.stamp_t();
+        let copies = squadprob_core::flags::copies_of(&self.data.layer, &key);
         // marking a flag ours also marks the undecided flags before it on its lane as ours (#59)
         let mut extra: Vec<String> = Vec::new();
         if state == FlagState::Ours {
             let slot_id = key.split('/').next().unwrap_or("").to_string();
             let layer = self.data.layer.clone();
-            let flags = self.session.state.flags_at(self.view_t);
+            let flags = self.flags_at(self.view_t);
             if layer.slots.iter().any(|s| s.id == slot_id) {
                 for q in squadprob_core::flags::chain_before(&layer, &flags, &key, self.session.my_team) {
                     let qs = &layer.slots[q];
@@ -1237,8 +1249,8 @@ impl Live {
             }
         }
         self.edit(|st, _| {
-            // a second change at the same moment replaces the first
-            st.flag_events.retain(|e| !(e.key == key && (e.t - t).abs() < 0.5));
+            // a second change at the same moment replaces the first, on any lane's copy of the zone
+            st.flag_events.retain(|e| !(copies.contains(&e.key) && (e.t - t).abs() < 0.5));
             st.flag_events.push(FlagEvent { t, key, state });
             for k in extra {
                 st.flag_events.retain(|e| !(e.key == k && (e.t - t).abs() < 0.5));
@@ -1848,21 +1860,18 @@ impl Live {
         m.poly.iter().enumerate().find(|(_, q)| self.to_screen(rect, q.0, q.1).distance(pos) <= 10.0).map(|(i, _)| (id, i))
     }
 
+    /// The capture zone whose icon is nearest the pointer, among the zones the map draws.
     fn flag_hit(&self, rect: Rect, pos: Pos2) -> Option<(usize, usize)> {
-        for (si, s) in self.data.layer.slots.iter().enumerate() {
-            if s.team.is_some() {
-                continue;
-            }
-            for (pi, p) in s.points.iter().enumerate() {
-                let c = self.to_screen(rect, p.x, p.y);
-                let r = (p.r * self.view.zoom).max(12.0);
-                // the icon only: a point's hit area must not swallow the ground around it
-                if c.distance(pos) <= r.min(12.0) {
-                    return Some((si, pi));
-                }
+        let mut best: Option<(f32, (usize, usize))> = None;
+        for z in self.zones(&self.flags_at(self.view_t)).iter().filter(|z| z.open) {
+            let p = &self.data.layer.slots[z.slot].points[z.point];
+            // the icon only: a point's hit area must not swallow the ground around it
+            let d = self.to_screen(rect, p.x, p.y).distance(pos);
+            if d <= 12.0 && best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, (z.slot, z.point)));
             }
         }
-        None
+        best.map(|b| b.1)
     }
 
     fn map(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap) {
@@ -1934,6 +1943,14 @@ impl Live {
         if self.show_fob_field {
             self.draw_fob_field(&painter, rect);
         }
+        self.draw_hunts(
+            &painter,
+            |x, y| Some(self.to_screen(rect, x, y)),
+            |c, r| {
+                let p = |k: usize| (k as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
+                vec![(0..=64).map(|k| self.to_screen(rect, c.0 + r * p(k).1, c.1 + r * p(k).0)).collect()]
+            },
+        );
         self.draw_marks(&painter, rect);
         // mortar calculator: firing point, target and the line between
         if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
@@ -2047,7 +2064,9 @@ impl Live {
         }
         if resp.clicked_by(PointerButton::Primary) {
             if let Some(pp) = resp.interact_pointer_pos() {
-                if let Some(is_from) = self.mortar_pick.take() {
+                if self.own_fob_click(self.to_world(rect, pp)) {
+                    // our FOB for a HAB waiting on it (#157)
+                } else if let Some(is_from) = self.mortar_pick.take() {
                     // the mortar calculator takes the click as a point
                     let w = self.to_world(rect, pp);
                     if is_from {
@@ -2291,6 +2310,10 @@ impl Live {
         if (m.x - to.0).hypot(m.y - to.1) < 0.5 {
             return;
         }
+        if m.friendly == Some(FriendlyKind::Hab) && !self.own_hab_ok(to.0, to.1) {
+            self.notice = Some("Our HAB has to stay within 150 m of our FOB.".into());
+            return;
+        }
         // moving one of our units during the match starts a new position, keeping its history
         if m.kind == MarkKind::Friendly && self.follow && now - m.t > 5.0 && m.end.is_none() {
             let mut new_id = 0;
@@ -2370,7 +2393,7 @@ impl Live {
 
     fn draw_layer(&self, painter: &egui::Painter, rect: Rect) {
         let layer = &self.data.layer;
-        let flags = self.session.state.flags_at(self.view_t);
+        let flags = self.flags_at(self.view_t);
         // playable border
         if layer.border.len() >= 3 {
             let mut pts: Vec<Pos2> = layer.border.iter().map(|(x, y)| self.to_screen(rect, *x, *y)).collect();
@@ -2433,8 +2456,6 @@ impl Live {
         // eliminated lanes and resolved clusters are hidden, not greyed (#flag-lanes).
         let sit = squadprob_core::flags::situation(&layer, &flags, self.session.my_team, 1.0, 0.4);
         let is_candidate = |id: &str| layer.slots.iter().position(|s| s.id == id).map_or(true, |i| sit.candidates[i]);
-        let mut order: Vec<&squadprob_core::data::Slot> = layer.slots.iter().collect();
-        order.sort_by_key(|s| s.order);
         for (a, b) in &layer.edges {
             if !is_candidate(a) || !is_candidate(b) {
                 continue;
@@ -2444,68 +2465,60 @@ impl Live {
             painter.line_segment([self.to_screen(rect, va.x, va.y), self.to_screen(rect, vb.x, vb.y)], Stroke::new(1.0, Color32::from_white_alpha(40)));
         }
         let set_of = squadprob_core::flags::flag_sets(&layer);
-        let sn = squadprob_core::flags::snap(&layer, &flags, self.session.my_team);
-        for slot in order {
-            let slot_ix = layer.slots.iter().position(|s| s.id == slot.id).unwrap_or(0);
+        for slot in &layer.slots {
             if let Some(t) = slot.team {
                 let p = self.to_screen(rect, slot.x, slot.y);
                 let c = if t == self.session.my_team { style::FRIEND } else { style::ENEMY };
                 painter.rect_filled(Rect::from_center_size(p, Vec2::splat(16.0)), 3.0, c);
                 painter.rect_stroke(Rect::from_center_size(p, Vec2::splat(16.0)), 3.0, Stroke::new(1.5, Color32::BLACK), StrokeKind::Outside);
                 style::label(painter, p + Vec2::new(0.0, 12.0), Align2::CENTER_TOP, "MAIN", 11.0, c);
-                continue;
             }
-            if !sit.candidates[slot_ix] {
-                continue;
-            }
-            let sv = slot_view(slot, &flags);
+        }
+        // each zone once, however many lanes list it; the same list takes the clicks (#155)
+        for z in self.zones(&flags).iter().filter(|z| z.open) {
+            let pt = &layer.slots[z.slot].points[z.point];
+            let st = z.state;
             // the flag's number in the capture sequence from our main (#118)
-            let tag = sn.numbers[slot_ix].map(|n| n.to_string()).unwrap_or_default();
+            let tag = z.number.map(|n| n.to_string()).unwrap_or_default();
+            let p = self.to_screen(rect, pt.x, pt.y);
+            let r = (pt.r * self.view.zoom).clamp(9.0, 60.0);
             // a flag the picks decide (one they hold beyond a flag of theirs, say) shows that state
-            let implied = sn.implied.get(&slot_ix).copied().filter(|_| sv.live.is_none());
-            for (pi, pt) in slot.points.iter().enumerate() {
-                let key = point_key(&slot.id, &pt.name);
-                let st = flags.get(&key).copied().unwrap_or_default();
-                let out = point_ruled_out(slot, pi, &flags);
-                if out {
-                    // the cluster is resolved: this point can't be the flag any more
-                    continue;
-                }
-                let p = self.to_screen(rect, pt.x, pt.y);
-                let r = (pt.r * self.view.zoom).clamp(9.0, 60.0);
-                let col = if out { Color32::from_gray(110) } else { style::flag_color(implied.unwrap_or(st)) };
-                let alpha = if out { 0.35 } else if implied.is_some() { 0.7 } else { 1.0 };
-                let fill = if st == FlagState::Active { 0.35 } else { 0.18 };
-                if pt.shapes.is_empty() {
-                    painter.circle_filled(p, r, col.gamma_multiply(fill * alpha));
-                    painter.circle_stroke(p, r, Stroke::new(if st == FlagState::Active { 4.0 } else { 2.0 }, col.gamma_multiply(alpha)));
-                } else {
-                    // real capture-zone outline from SquadCalc's layer data (#29)
-                    let stroke = Stroke::new(if st == FlagState::Active { 4.0 } else { 2.0 }, col.gamma_multiply(alpha));
-                    for sh in &pt.shapes {
-                        for ring in sh.outlines() {
-                            let pts: Vec<egui::Pos2> = ring.iter().map(|&(x, y)| self.to_screen(rect, x, y)).collect();
-                            painter.add(egui::epaint::PathShape::convex_polygon(pts, col.gamma_multiply(fill * alpha), stroke));
-                        }
+            let col = style::flag_color(z.implied.unwrap_or(st));
+            let alpha = if z.implied.is_some() { 0.7 } else { 1.0 };
+            let fill = if st == FlagState::Active { 0.35 } else { 0.18 };
+            if pt.shapes.is_empty() {
+                painter.circle_filled(p, r, col.gamma_multiply(fill * alpha));
+                painter.circle_stroke(p, r, Stroke::new(if st == FlagState::Active { 4.0 } else { 2.0 }, col.gamma_multiply(alpha)));
+            } else {
+                // real capture-zone outline from SquadCalc's layer data (#29)
+                let stroke = Stroke::new(if st == FlagState::Active { 4.0 } else { 2.0 }, col.gamma_multiply(alpha));
+                for sh in &pt.shapes {
+                    for ring in sh.outlines() {
+                        let pts: Vec<egui::Pos2> = ring.iter().map(|&(x, y)| self.to_screen(rect, x, y)).collect();
+                        painter.add(egui::epaint::PathShape::convex_polygon(pts, col.gamma_multiply(fill * alpha), stroke));
                     }
                 }
-                if st == FlagState::ConfirmedNeutral {
-                    painter.circle_stroke(p, r + 3.0, Stroke::new(1.0, col));
+            }
+            if st == FlagState::ConfirmedNeutral {
+                painter.circle_stroke(p, r + 3.0, Stroke::new(1.0, col));
+            }
+            if !tag.is_empty() {
+                let badge = Rect::from_center_size(p, Vec2::splat(18.0));
+                painter.rect_filled(badge, CornerRadius::same(3), Color32::from_black_alpha((200.0 * alpha) as u8));
+                painter.text(p, Align2::CENTER_CENTER, &tag, egui::FontId::proportional(12.0), col.gamma_multiply(alpha));
+            }
+            if self.view.zoom > 0.2 {
+                let mut sets: Vec<usize> = z.copies.iter().filter(|c| c.1 == 0).filter_map(|c| set_of[c.0]).collect();
+                sets.sort_unstable();
+                sets.dedup();
+                if !sets.is_empty() {
+                    let sets: Vec<String> = sets.iter().map(|n| n.to_string()).collect();
+                    style::label(painter, p + Vec2::new(0.0, -r - 2.0), Align2::CENTER_BOTTOM, &format!("Set {}", sets.join("/")), 11.0, style::ACCENT);
                 }
-                if !tag.is_empty() {
-                    let badge = Rect::from_center_size(p, Vec2::splat(18.0));
-                    painter.rect_filled(badge, CornerRadius::same(3), Color32::from_black_alpha((200.0 * alpha) as u8));
-                    painter.text(p, Align2::CENTER_CENTER, &tag, egui::FontId::proportional(12.0), col.gamma_multiply(alpha));
-                }
-                if pi == 0 && self.view.zoom > 0.2 {
-                    if let Some(Some(n)) = set_of.get(slot_ix) {
-                        style::label(painter, p + Vec2::new(0.0, -r - 2.0), Align2::CENTER_BOTTOM, &format!("Set {n}"), 11.0, style::ACCENT);
-                    }
-                }
-                let show_name = self.view.zoom > 0.35 || (sv.live == Some(pi) && st != FlagState::Neutral);
-                if show_name && !out {
-                    style::label(painter, p + Vec2::new(0.0, r + 2.0), Align2::CENTER_TOP, &pt.name, 11.5, style::TEXT);
-                }
+            }
+            let show_name = self.view.zoom > 0.35 || st != FlagState::Neutral;
+            if show_name {
+                style::label(painter, p + Vec2::new(0.0, r + 2.0), Align2::CENTER_TOP, &pt.name, 11.5, style::TEXT);
             }
         }
     }
@@ -3326,19 +3339,6 @@ fn map_style(settings: &Settings) -> usize {
         (false, _) => 0,
         (true, false) => 1,
         (true, true) => 2,
-    }
-}
-
-trait MaxWith {
-    fn max_with(self, o: FlagState) -> FlagState;
-}
-impl MaxWith for FlagState {
-    fn max_with(self, o: FlagState) -> FlagState {
-        if self == FlagState::Neutral {
-            o
-        } else {
-            self
-        }
     }
 }
 

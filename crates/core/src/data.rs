@@ -265,6 +265,18 @@ mod shape_tests {
     }
 
     #[test]
+    fn points_of_a_cluster_get_their_own_names() {
+        let mut l: Layer = serde_json::from_str(
+            r#"{"rawName":"L","name":"L","gamemode":"RAAS","variant":"v","slots":[{"id":"A","name":"A","x":0,"y":0,"points":[
+                {"name":"Hill","x":0,"y":0},{"name":"Hill","x":0,"y":0},{"name":"Hill","x":200,"y":0},{"name":"Farm","x":0,"y":90}]}]}"#,
+        )
+        .unwrap();
+        l.name_points_apart();
+        let names: Vec<&str> = l.slots[0].points.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Hill", "Hill (2)", "Farm"]);
+    }
+
+    #[test]
     fn points_without_shapes_still_parse() {
         let p: Point = serde_json::from_str(r#"{"name":"A","x":1,"y":2}"#).unwrap();
         assert!(p.shapes.is_empty());
@@ -477,4 +489,29 @@ pub fn decode_heights(bytes: &[u8], w: usize, h: usize) -> Option<Vec<f32>> {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect(),
     )
+}
+
+impl Layer {
+    /// Give every capture point of a cluster its own name. Flag states are stored by slot and point
+    /// name, and some layers name two zones of a cluster alike (Fool's Road "Hill 123"), so picking
+    /// one picked the other too. A repeat of the same spot is dropped; another spot gets a number.
+    pub fn name_points_apart(&mut self) {
+        for s in &mut self.slots {
+            let mut out: Vec<Point> = Vec::with_capacity(s.points.len());
+            let mut seen: Vec<(String, f32, f32)> = Vec::new();
+            for mut p in std::mem::take(&mut s.points) {
+                let same: Vec<&(String, f32, f32)> = seen.iter().filter(|q| q.0 == p.name).collect();
+                if same.iter().any(|q| (p.x - q.1).hypot(p.y - q.2) < 5.0) {
+                    continue;
+                }
+                let n = same.len();
+                seen.push((p.name.clone(), p.x, p.y));
+                if n > 0 {
+                    p.name = format!("{} ({})", p.name, n + 1);
+                }
+                out.push(p);
+            }
+            s.points = out;
+        }
+    }
 }

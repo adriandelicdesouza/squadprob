@@ -511,6 +511,8 @@ impl EditState {
         for (id, m) in &a {
             match b.get(id) {
                 Some(n) if n == m => {}
+                // a HAB's link to its radio doesn't move anyone (#157)
+                Some(n) if n.fob != m.fob && Mark { fob: m.fob, ..(*n).clone() } == **m => {}
                 Some(n) => t = t.min(m.t_min()).min(n.t_min()),
                 None => t = t.min(m.t_min()),
             }
