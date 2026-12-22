@@ -5,3 +5,6 @@ data/
 __pycache__/
 /target
 *.whl
+
+# Agent worktrees and their per-worktree build output (see tools/prune_agent_worktrees.sh)
+/.claude/
