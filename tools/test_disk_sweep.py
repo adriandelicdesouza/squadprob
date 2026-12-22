@@ -78,12 +78,13 @@ class Sweep(unittest.TestCase):
 
     def test_build_with_a_running_program_stays(self):
         build = make_build(self.copy)
-        program = build / "deps" / "app"
+        program = build / "deps" / "sleep"  # keeps its name: some systems ship one binary for many tools
         shutil.copy2(shutil.which("sleep"), program)
         os.utime(program, (0, 0))
         proc = subprocess.Popen([str(program), "60"])
         try:
             self.assertEqual(self.sweep(), 0)
+            self.assertIsNone(proc.poll(), "the test program should still be running")
             self.assertTrue(program.exists())
         finally:
             proc.kill()
