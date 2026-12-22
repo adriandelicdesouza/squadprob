@@ -36,6 +36,24 @@ hand still works if it matches the version in `Cargo.toml`.
 
 To fix a bad release, fix it on `main` and release the next patch version. Tags are never moved.
 
+## Disk space
+A build folder is several gigabytes and every work copy has its own, which has filled the homeserver before.
+So on any of our machines (the homeserver, the Surface, the desktop):
+
+- **Build elsewhere if you can.** CI builds every PR, and Claude's cloud sessions have their own disk.
+- **Check first.** Run `df -h .` before building or copying anything large. Under 25 GB free, clear idle
+  builds before starting (`python3 tools/disk_sweep.py --idle-hours 0.3`). Under 10 GB, don't build.
+- **Clean up in the same session.** Finished, paused or abandoned, run `cargo clean` in the work copy, and
+  delete the archives, downloads and scratch data the work made. Once the PR is merged, remove the work copy
+  too: `git worktree remove <path>`.
+- **Only remove what is yours.** Never remove uncommitted work, another session's work copy, map data, or
+  Docker volumes.
+
+The homeserver enforces the build part itself, for `~/squadprob` and its worktrees: a timer clears build
+output that has been idle for 6 hours (20 minutes when less than 25 GB is free), and builds stop with an
+error when less than 10 GB is free. Worktrees must be inside `~/squadprob` for the stop to work.
+`bash deploy/install_disk_guard.sh` installs or updates it, and `--uninstall` removes it.
+
 ## Homeserver
 `~/squadprob` on the homeserver is a checkout of `main`. After a merge that touches `server/`, `tools/` or
 `deploy/`:

@@ -1,0 +1,7 @@
+[Unit]
+Description=Clear idle squadprob build output so it can't fill the disk
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/squadprob-disk-guard/disk_sweep.py --repo %h/squadprob
+Nice=10
