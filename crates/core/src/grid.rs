@@ -35,6 +35,8 @@ pub struct Grid {
     pub water: Vec<u8>,
     /// 1 where a road runs through the cell (#95). Empty until [`Grid::apply_roads`].
     pub road: Vec<u8>,
+    /// Steepness per cell (rise over run from the heightmap; 0 where there is none).
+    pub slope: Vec<f32>,
     geo_cache: Mutex<HashMap<(Mobility, usize), Arc<Vec<f32>>>>,
 }
 
@@ -82,6 +84,7 @@ impl Grid {
             cover: vec![0; n],
             water: vec![0; n],
             road: Vec::new(),
+            slope: vec![0.0; n],
             geo_cache: Mutex::new(HashMap::new()),
         };
         let use_border = border.len() >= 3;
@@ -103,6 +106,7 @@ impl Grid {
                     let gx = (a - b) / (2.0 * cell);
                     let gy = (cc - d) / (2.0 * cell);
                     let slope = (gx * gx + gy * gy).sqrt();
+                    g.slope[c] = slope;
                     f *= (1.0 - slope / cfg.slope_limit).max(0.05);
                     fv *= if slope >= cfg.veh_slope_limit { 0.0 } else { (1.0 - slope / cfg.veh_slope_limit).max(0.05) };
                 }

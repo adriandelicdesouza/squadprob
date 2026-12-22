@@ -11,6 +11,7 @@ pub mod fobmodel;
 pub mod frames;
 pub mod grid;
 pub mod mortar;
+pub mod navmesh;
 pub mod precomputed;
 pub mod roads;
 pub mod route;
