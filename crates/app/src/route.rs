@@ -224,6 +224,12 @@ impl Live {
         });
     }
 
+    /// The drawn route's mode, or the one picked for the next route.
+    pub(super) fn route_mode(&self) -> RouteMode {
+        let r = &self.session.state.route;
+        if r.is_empty() { self.route.mode } else { r.mode }
+    }
+
     pub(super) fn set_route_mode(&mut self, mode: RouteMode) {
         self.route.mode = mode;
         if !self.session.state.route.is_empty() {
@@ -279,7 +285,7 @@ impl Live {
             }
         };
         let armed = self.tool == Tool::Route;
-        if armed && self.route.mode == RouteMode::Drive {
+        if armed && self.route_mode() == RouteMode::Drive {
             // the roads it can follow, while drawing
             for l in &self.data.roads.lines {
                 stroke(l, 1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 110));
@@ -344,7 +350,7 @@ impl Live {
     /// One line for the HUD while the tool is armed.
     pub(super) fn route_hud(&self) -> String {
         let r = &self.session.state.route;
-        let mode = mode_name(if r.is_empty() { self.route.mode } else { r.mode });
+        let mode = mode_name(self.route_mode());
         let Some(way) = self.route.way() else {
             let hint = match r.pts.len() {
                 0 => "click where it starts",

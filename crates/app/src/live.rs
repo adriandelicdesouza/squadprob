@@ -2956,7 +2956,7 @@ impl Live {
             }
             Picker::Route => {
                 let on = self.tool == Tool::Route;
-                let is = |m| on && self.route.mode == m;
+                let is = |m| on && self.route_mode() == m;
                 (
                     "Route",
                     vec![
