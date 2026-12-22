@@ -107,7 +107,7 @@ def clear(build):
             lock.close()
 
 
-def sweep(repo, idle_hours=6, low_gb=25, low_idle_minutes=20, dry_run=False, free=None, now=None):
+def sweep(repo, idle_hours=2, low_gb=25, low_idle_minutes=20, dry_run=False, free=None, now=None):
     """Clears idle builds, returns the bytes freed (or that would be)."""
     free = shutil.disk_usage(repo).free if free is None else free
     now = time.time() if now is None else now
@@ -140,7 +140,7 @@ def sweep(repo, idle_hours=6, low_gb=25, low_idle_minutes=20, dry_run=False, fre
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
-    ap.add_argument("--idle-hours", type=float, default=6)
+    ap.add_argument("--idle-hours", type=float, default=2)
     ap.add_argument("--low-gb", type=float, default=25)
     ap.add_argument("--low-idle-minutes", type=float, default=20)
     ap.add_argument("--dry-run", action="store_true")
