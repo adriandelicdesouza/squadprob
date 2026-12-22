@@ -4,19 +4,23 @@ An intelligence layer for *Squad*, kept open on a second monitor. You enter what
 match goes (contacts, flags, spawns, your own units) and it shows where the enemy probably is now
 and where they are likely to be next. Every input is manual: no screen capture, no game API.
 
-**v2** is a native Windows app written in Rust ([spec](SPEC.md) for v1; the v2 spec lives in the
-project files). v1, the web version, is retired: its code and the build that ran on the homeserver are kept in
-the `v1.0.0` release, and squad.delicsouza.com now serves only the v2 data endpoint.
+`squadprob` (currently **v3.4.0**) is a native Windows app written in Rust. `v1`, the retired web version,
+is preserved in the `v1.0.0` release, and `squad.delicsouza.com` now serves only the native app's
+data endpoint (`/api/v2`).
 
-## v2 milestone 1: Live mode
+## Live mode & map features (v3.4.0)
+- **Map-first layout**: the map fills the window; Contacts, Flags, Losses, Intel, View and Settings
+  open as floating panels, mark tools sit at the bottom, and selecting a mark opens an editable card.
+  `Ctrl+K` searches flags, marks, commands and grid squares (such as `C4-5`).
 - **Picker**: searchable maps with thumbnails, layers grouped by game mode with a flag preview,
   then side, faction and unit per team. The last five combinations are one click away. Mouse or
   arrows / Enter / Esc.
-- **Map styles** (layers button on the map): the redrawn topographic map, light or dark, or the game's own
-  picture. The redraw is made in the app from the game's data: relief and contours from the 1 m heights,
-  every tree and building at its place, the roads read off the picture, and water with the picture's own
-  shoreline. Where water is on each map is marked by hand in `crates/core/src/water/places.rs`; a new map
-  needs an entry there. `topocheck.rs` draws every map and measures it against the real picture.
+- **Map styles & 3D view** (layers button on the map): Topographic (default), Topographic dark, or
+  the game's own picture, in both 2D and 3D. The redraw is made in the app from the game's data:
+  relief and contours from the 1 m heights, every tree and building at its place, roads read off the
+  picture, and water with the picture's own shoreline (`crates/core/src/water/places.rs`, checked by
+  `topocheck.rs`). In 3D, FOB and HAB marks also show attack-direction cones, and **Height ×** adjusts
+  vertical exaggeration.
 - **Squad-style map**: minimap, lettered 300 m grid with keypads, flags with their cluster logic
   (confirming a point rules out the rest of its cluster), mains and protection zones.
 - **Marks**: seen, sound, teammate death, rally/HAB, FOB, vehicle, cleared (circle or polygon),
@@ -38,8 +42,10 @@ the `v1.0.0` release, and squad.delicsouza.com now serves only the v2 data endpo
   that an enemy sees it there, with the worst spot marked. On foot, it goes cross-country instead.
 - **Movement**: enemies spread at travel speed over the terrain: vehicles are faster along roads, and
   everyone goes round water and over bridges. Your squads only clear ground they can see.
-- **Outcome log**: squads, vehicles and FOBs lost (ours or theirs) and the match result, each saved
-  with the full map state at that moment so the model can learn from it (refinement is milestone 3).
+- **Outcome log & weight refinement**: squads, vehicles and FOBs lost (ours or theirs) and the match
+  result, each saved with the full map state at that moment so enemy rule weights can be refined from
+  logged outcomes (with bounded fit and undo).
+- **Plan mode (first step)**: `P` forks the live match at that moment into a plan, and `L` returns to live.
 - **Saving**: every change is written to a local cache first and synced to the homeserver in the
   background, so a dropped connection loses nothing. Export a match with the save button on the map; import by
   dropping a `.json` onto the window.
@@ -48,7 +54,7 @@ the `v1.0.0` release, and squad.delicsouza.com now serves only the v2 data endpo
 S seen · H sound · D death · R rally (again to pick rally or HAB) · F FOB · V vehicle · C cleared · G friendly
 (again to pick the kind) · Esc select / cancel · 1–9 count of the selected mark · Del delete ·
 Space play/pause · N now · ←/→ scrub 10 s · M likelihood/headcount · K grid · O outcomes · U route ·
-Ctrl+Z / Ctrl+Y undo/redo · P plan (milestone 2) · L back to live.
+Ctrl+K quick find · Ctrl+Z / Ctrl+Y undo/redo · P plan · L back to live.
 
 Mouse: left click places or selects, left drag moves a mark (or pans on empty map), right or
 middle drag pans, wheel zooms, right click opens the radial menu.
