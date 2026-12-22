@@ -7,6 +7,7 @@ pub mod factions;
 pub mod field;
 pub mod flags;
 pub mod fobhunt;
+pub mod fobmodel;
 pub mod frames;
 pub mod grid;
 pub mod mortar;

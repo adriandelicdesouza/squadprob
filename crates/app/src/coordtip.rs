@@ -115,6 +115,10 @@ impl Live {
             rows.push(row("Heat", text));
         }
 
+        if let Some(t) = self.fob_tip(x, y) {
+            rows.push(row("FOB", t));
+        }
+
         // zones: capture zone (with its flag state), main protection, no-deploy, playable border
         let layer = &self.data.layer;
         let mut zones: Vec<(String, Color32)> = Vec::new();

@@ -432,6 +432,24 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(max(range(256), key=lambda i: g[i]), 4 * 16 + 4)
         self.assertEqual(self.get("/api/v2/history?layer=Narva_RAAS_v1")[0], 400)
 
+    def test_history_fobs(self):
+        md = server.Handler.store / "v2" / "matches"
+        md.mkdir(parents=True, exist_ok=True)
+        marks = [{"kind": "fob", "x": 1, "y": 2, "t": 3}, {"kind": "friendly", "friendly": "fob", "x": 4, "y": 5, "t": 6},
+                 {"kind": "friendly", "friendly": "squad", "x": 7, "y": 8, "t": 9}, {"kind": "seen", "x": 1, "y": 1, "t": 1}]
+        rec = {"layer": "Narva_RAAS_v1", "my_team": 2, "team1": {"unit": "u1"}, "team2": {"unit": None}, "updated": 5,
+               "flag_events": [{"t": 1, "key": "a/b", "state": "ours"}], "outcomes": [1]}
+        (md / "f1.json").write_text(json.dumps({"id": "f1", "marks": marks, **rec}))
+        (md / "f2.json").write_text(json.dumps({"id": "f2", "marks": marks[2:], **rec}))
+        code, body = self.get("/api/v2/history/fobs")
+        self.assertEqual(code, 200)
+        got = {m["id"]: m for m in body["matches"]}
+        self.assertNotIn("f2", got)
+        self.assertEqual(got["f1"]["marks"], marks[:2])
+        self.assertEqual(got["f1"]["flag_events"], rec["flag_events"])
+        self.assertEqual(got["f1"]["team1"], {"unit": "u1"})
+        self.assertNotIn("outcomes", got["f1"])
+
     def test_impacts(self):
         root = server.Handler.data
         (root / "variants" / "narvamain").mkdir(parents=True, exist_ok=True)

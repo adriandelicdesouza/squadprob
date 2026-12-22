@@ -23,6 +23,7 @@ Outside data, fetched by this server only, cached under <store>/feeds and rate l
   GET  /api/v2/history?layer=<raw>&enemy_team=<1|2>    where the enemy spawned and was seen in past matches
   GET  /api/v2/history/impacts?layer=<raw>[&weapon=&kind=impact|weapon&res=]
                                                        every recorded weapon impact / emplacement mark, all matches
+  GET  /api/v2/history/fobs                            FOB and HAB marks, flags and factions of every match, both teams
   GET  /api/v2/assets/<vehicle|flag|unit|vehicle-icon>/<name>[?mod=vanilla]
                                                        game art cached from SquadCalc's site (never in git)
   GET  /api/v2/scenery/<mapId>/<props|trees>.<json|bin>, landscape.png, <basemap|terrainmap|topomap>.webp
@@ -167,6 +168,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.v2_precomputed(layer)
         if p == ["history", "impacts"]:
             return self.v2_impacts(layer, q)
+        if p == ["history", "fobs"]:
+            return self.v2_fobs()
         if p == ["history"]:
             return self.v2_history(layer, (q.get("enemy_team") or [""])[0], (q.get("res") or ["64"])[0])
         if p == ["credits"]:
@@ -309,6 +312,20 @@ class Handler(BaseHTTPRequestHandler):
                                "spawns": {"count": len(spawns), "grid": grid(spawns)},
                                "fobs": fobs,
                                "contacts": {"count": len(contacts), "grid": grid(contacts)}})
+
+    def v2_fobs(self):
+        """What the app's FOB model learns from (#62): every match with a FOB or HAB marked, on any
+        layer, ours and the enemy's, cut down to those marks and what gives them their context."""
+        out = []
+        for m in self.v2_matches():
+            marks = [k for k in m.get("marks", []) if k.get("kind") in ("fob", "hab")
+                     or (k.get("kind") == "friendly" and k.get("friendly") in ("fob", "hab"))]
+            if marks and m.get("layer") and m.get("my_team") in (1, 2):
+                out.append({"id": m.get("id"), "layer": m["layer"], "my_team": m["my_team"], "team1": m.get("team1") or {},
+                            "team2": m.get("team2") or {}, "updated": m.get("updated", 0), "marks": marks,
+                            "flag_events": m.get("flag_events", [])})
+        out.sort(key=lambda m: m["updated"] or 0)
+        return self.send_json({"matches": out})
 
     IMPACT_KINDS = {"impact", "weapon"}
 

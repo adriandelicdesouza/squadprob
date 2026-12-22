@@ -54,15 +54,14 @@ impl Live {
         }
         self.draw3d_layer(&v3, &painter);
         self.draw3d_exposure(&v3, &painter);
-        self.draw_hunts(
-            &painter,
-            |x, y| v3.project(v3.on_ground(x, y, 1.5)),
-            |c, r| {
-                let mut pts = Self::ground_ring(&v3, c, r);
-                pts.extend(pts.first().copied());
-                Self::draped(&v3, &pts, false, 2.0)
-            },
-        );
+        let at = |x: f32, y: f32| v3.project(v3.on_ground(x, y, 1.5));
+        let ring = |c: (f32, f32), r: f32| {
+            let mut pts = Self::ground_ring(&v3, c, r);
+            pts.extend(pts.first().copied());
+            Self::draped(&v3, &pts, false, 2.0)
+        };
+        self.draw_fobs(&painter, at, ring);
+        self.draw_hunts(&painter, at, ring);
         self.draw3d_marks(&v3, &painter);
         self.draw3d_mortar(&v3, &painter);
 
