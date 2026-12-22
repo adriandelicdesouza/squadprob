@@ -1,0 +1,9 @@
+[Unit]
+Description=Clear idle squadprob build output every 10 minutes
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

@@ -20,8 +20,12 @@ lto = "thin"
 codegen-units = 4
 strip = true
 
+# Full debug info makes every target folder gigabytes larger. Line tables still give file and line in a
+# backtrace; for a debugger session, build with CARGO_PROFILE_DEV_DEBUG=full.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
