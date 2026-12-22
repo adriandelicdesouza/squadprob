@@ -50,7 +50,7 @@ So on any of our machines (the homeserver, the Surface, the desktop):
   Docker volumes.
 
 The homeserver enforces the build part itself, for `~/squadprob` and its worktrees: a timer clears build
-output that has been idle for 6 hours (20 minutes when less than 25 GB is free), and builds stop with an
+output that has been idle for 2 hours (20 minutes when less than 25 GB is free), and builds stop with an
 error when less than 10 GB is free. Worktrees must be inside `~/squadprob` for the stop to work.
 `bash deploy/install_disk_guard.sh` installs or updates it, and `--uninstall` removes it.
 
