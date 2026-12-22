@@ -23,6 +23,8 @@ mod live3d;
 mod exposure;
 #[path = "hunt.rs"]
 mod hunt;
+#[path = "fobspots.rs"]
+mod fobspots;
 #[path = "coordtip.rs"]
 mod coordtip;
 
@@ -54,6 +56,7 @@ enum Picker {
     RallyHab = 2,
     Friendly = 3,
     Exposure = 4,
+    Fobs = 5,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -216,7 +219,7 @@ pub struct Live {
     mortar_open: bool,
     /// The open option list, if any, and where each picker's button was drawn last frame.
     picker: Option<Picker>,
-    picker_anchor: [Rect; 5],
+    picker_anchor: [Rect; 6],
     /// The next map click sets the firing point (true) or the target (false).
     mortar_pick: Option<bool>,
     mortar_from: Option<(f32, f32)>,
@@ -226,8 +229,8 @@ pub struct Live {
     mortar_dh: f32,
     /// Take the height difference from the heightmap at the two points (SquadCalc's method).
     mortar_auto: bool,
-    /// Show the FOB probability field learned from this session's FOB marks (#62).
-    show_fob_field: bool,
+    /// The FOB probability field learned from past matches (#62).
+    fobs: fobspots::FobSpots,
     /// Search areas for the radios of enemy HABs with no FOB mark in range (#157).
     hunts: Vec<squadprob_core::fobhunt::Search>,
     hunt_key: Option<(u64, i64, u64)>,
@@ -320,14 +323,14 @@ impl Live {
             pending_outcome: None,
             mortar_open: false,
             picker: None,
-            picker_anchor: [Rect::NOTHING; 5],
+            picker_anchor: [Rect::NOTHING; 6],
             mortar_pick: None,
             mortar_missions: Vec::new(),
             mortar_from: None,
             mortar_to: None,
             mortar_dh: 0.0,
             mortar_auto: true,
-            show_fob_field: false,
+            fobs: fobspots::FobSpots::default(),
             hunts: Vec::new(),
             hunt_key: None,
             show_hunts: true,
@@ -707,6 +710,7 @@ impl Live {
         self.cache.set_focus(self.view_t, now, end);
         self.intel.poll_jobs();
         self.update_hunts();
+        self.update_fobs(&ctx);
 
         egui::Panel::left("sidebar").resizable(true).default_size(310.0).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -823,6 +827,9 @@ impl Live {
         if intel_changed {
             self.push_input(None);
         }
+        egui::CollapsingHeader::new(RichText::new("FOB spots").strong()).id_salt("sec-fobs").show(ui, |ui| {
+            self.fobs_section(ui);
+        });
         egui::CollapsingHeader::new(RichText::new("View").strong()).id_salt("sec-view").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Heat");
@@ -833,7 +840,6 @@ impl Live {
             ui.checkbox(&mut settings.show_vehicles, "Include enemy vehicles in heat");
             ui.checkbox(&mut settings.show_grid, "Grid and keypads");
             ui.checkbox(&mut self.mortar_open, "Mortar calculator");
-            ui.checkbox(&mut self.show_fob_field, "FOB probability from your FOB marks");
             ui.checkbox(&mut self.show_hunts, "Search areas for hidden FOBs")
                 .on_hover_text("An enemy HAB with no FOB mark within 150 m means a radio nearby that nobody found: shade where it could be");
             // Map style: Base (minimap only), Terrain (shaded heightmap), Topo (contour lines).
@@ -1940,17 +1946,13 @@ impl Live {
         }
         self.draw_exposure(&ctx, &painter, rect);
         self.draw_layer(&painter, rect);
-        if self.show_fob_field {
-            self.draw_fob_field(&painter, rect);
-        }
-        self.draw_hunts(
-            &painter,
-            |x, y| Some(self.to_screen(rect, x, y)),
-            |c, r| {
-                let p = |k: usize| (k as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
-                vec![(0..=64).map(|k| self.to_screen(rect, c.0 + r * p(k).1, c.1 + r * p(k).0)).collect()]
-            },
-        );
+        let at = |x: f32, y: f32| Some(self.to_screen(rect, x, y));
+        let ring = |c: (f32, f32), r: f32| {
+            let p = |k: usize| (k as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
+            vec![(0..=64).map(|k| self.to_screen(rect, c.0 + r * p(k).1, c.1 + r * p(k).0)).collect()]
+        };
+        self.draw_fobs(&painter, at, ring);
+        self.draw_hunts(&painter, at, ring);
         self.draw_marks(&painter, rect);
         // mortar calculator: firing point, target and the line between
         if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
@@ -2523,31 +2525,6 @@ impl Live {
         }
     }
 
-    /// FOB probability field: a soft heat grid from every FOB mark this session (#62). Cross-match
-    /// learning from the homeserver history is not wired yet; this covers the marks in view.
-    fn draw_fob_field(&self, painter: &egui::Painter, rect: Rect) {
-        let fobs: Vec<(f32, f32)> = self.session.state.marks.iter().filter(|m| m.kind == MarkKind::Fob).map(|m| (m.x, m.y)).collect();
-        if fobs.is_empty() {
-            return;
-        }
-        let (w, h) = (self.data.meta.width, self.data.meta.height);
-        let (cols, rows) = (48usize, 48usize);
-        let g = squadprob_core::field::fob_field(&fobs, w, h, cols, rows, 400.0);
-        let (cw, ch) = (w / cols as f32, h / rows as f32);
-        for r in 0..rows {
-            for c in 0..cols {
-                let v = g[r * cols + c];
-                if v < 0.05 {
-                    continue;
-                }
-                let a = (v * 140.0) as u8;
-                let p0 = self.to_screen(rect, c as f32 * cw, r as f32 * ch);
-                let p1 = self.to_screen(rect, (c + 1) as f32 * cw, (r + 1) as f32 * ch);
-                painter.rect_filled(Rect::from_two_pos(p0, p1), 0.0, Color32::from_rgba_unmultiplied(230, 90, 40, a));
-            }
-        }
-    }
-
     fn draw_marks(&self, painter: &egui::Painter, rect: Rect) {
         let t = self.view_t;
         let z = self.view.zoom;
@@ -2982,8 +2959,10 @@ impl Live {
                 if style::map_button(ui, style::ToolIcon::Crosshair, self.mortar_open, "Mortar calculator").clicked() {
                     self.mortar_open = !self.mortar_open;
                 }
-                if style::map_button(ui, style::ToolIcon::FobRadius, self.show_fob_field, "FOB probability from your FOB marks").clicked() {
-                    self.show_fob_field = !self.show_fob_field;
+                let r = style::map_button(ui, style::ToolIcon::FobRadius, self.fobs.show.is_some() || self.picker == Some(Picker::Fobs), "Likely FOB spots, learned from past matches");
+                self.picker_anchor[Picker::Fobs as usize] = r.rect;
+                if r.clicked() {
+                    self.toggle_picker(Picker::Fobs);
                 }
                 let tip = format!("Exposure: where a spot can be seen from ({})", keymap.text(Action::Exposure));
                 let r = style::map_button(ui, style::ToolIcon::Eye, self.tool == Tool::Exposure || self.picker == Some(Picker::Exposure), &tip);
@@ -3046,6 +3025,10 @@ impl Live {
                 o.push(("Clear placed points", Icon::None, false, !self.session.state.exposure_points.is_empty()));
                 ("Exposure range (standing eye)", o)
             }
+            Picker::Fobs => (
+                "Likely FOB spots",
+                fobspots::VIEWS.iter().map(|(n, v)| (*n, Icon::None, self.fobs.show == *v, true)).collect(),
+            ),
             Picker::MapStyle => {
                 let cur = map_style(settings);
                 (
@@ -3111,7 +3094,7 @@ impl Live {
         };
         // map buttons sit on the right edge, so their list opens to the left; sidebar ones open right
         let (pos, pivot) = match p {
-            Picker::MapStyle | Picker::Heat | Picker::Exposure => {
+            Picker::MapStyle | Picker::Heat | Picker::Exposure | Picker::Fobs => {
                 (anchor.left_top() - Vec2::new(6.0, 0.0), Align2::RIGHT_TOP)
             }
             _ => (anchor.right_top() + Vec2::new(6.0, 0.0), Align2::LEFT_TOP),
@@ -3239,6 +3222,7 @@ impl Live {
                         HeatMode::Headcount
                     }
                 }
+                Picker::Fobs => self.fobs.show = fobspots::VIEWS[i].1,
                 Picker::RallyHab => {
                     self.tool = Tool::Place(if i == 0 {
                         MarkKind::Rally

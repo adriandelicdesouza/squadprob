@@ -60,8 +60,9 @@ pub fn load_catalog(remote: &Remote) -> Result<Catalog, String> {
     Ok(Catalog { maps, units: Arc::new(units) })
 }
 
-pub fn load_layer(remote: &Remote, raw: &str) -> Result<Layer, String> {
-    let b = remote.data(&format!("layers/{raw}.json"), false)?;
+/// `cached` takes the copy on disk when there is one, without asking the server for a newer one.
+pub fn load_layer(remote: &Remote, raw: &str, cached: bool) -> Result<Layer, String> {
+    let b = remote.data(&format!("layers/{raw}.json"), cached)?;
     let mut layer: Layer = serde_json::from_slice(&b).map_err(|e| format!("layer {raw}: {e}"))?;
     layer.name_points_apart();
     Ok(layer)
@@ -198,7 +199,7 @@ impl MatchData {
 
 pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<MatchData, String> {
     let t0 = std::time::Instant::now();
-    let layer = load_layer(remote, layer_raw)?;
+    let layer = load_layer(remote, layer_raw, false)?;
     let vid = layer.variant.clone();
     let meta: VariantMeta = serde_json::from_slice(&remote.data(&format!("variants/{vid}/meta.json"), false)?)
         .map_err(|e| format!("meta {vid}: {e}"))?;

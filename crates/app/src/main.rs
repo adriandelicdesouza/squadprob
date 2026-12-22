@@ -312,17 +312,21 @@ impl eframe::App for App {
                         let enemy = live.session.enemy_team();
                         let layer = live.session.layer.clone();
                         let exposure = live.data.exposure.clone();
-                        // enemy FOBs from this PC's own matches on this layer, for the hidden-FOB search (#157)
-                        let id = live.session.id.clone();
+                        // every match on this PC teaches the FOB model (#62)
                         let past = store::list_sessions_local(&self.paths)
                             .into_iter()
-                            .filter(|s| s.id != id && s.layer == layer && s.enemy_team() == enemy)
-                            .flat_map(|s| {
-                                let fobs: Vec<_> = s.state.marks.iter().filter(|m| m.kind == squadprob_core::session::MarkKind::Fob).map(|m| (m.x, m.y)).collect();
-                                fobs.into_iter().map(move |(x, y)| feeds::PastFob { match_id: s.id.clone(), x, y })
+                            .rev()
+                            .map(|s| squadprob_core::fobmodel::PastMatch {
+                                id: s.id,
+                                layer: s.layer,
+                                my_team: s.my_team,
+                                team1: squadprob_core::fobmodel::Pick { unit: s.team1.unit },
+                                team2: squadprob_core::fobmodel::Pick { unit: s.team2.unit },
+                                marks: s.state.marks,
+                                flag_events: s.state.flag_events,
                             })
                             .collect();
-                        live.intel.add_past_fobs(past);
+                        live.learn_fobs(&ctx, self.remote.read().clone(), past);
                         live.intel.start(&ctx, self.remote.read().clone(), &layer, enemy, exposure, &self.settings);
                         let _ = store::save_session_local(&self.paths, &live.session);
                         self.sync.push(&live.session);
