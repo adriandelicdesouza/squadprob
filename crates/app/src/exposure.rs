@@ -4,6 +4,7 @@
 //! Placed points are saved with the match; the shading is the same in 2D and 3D.
 
 use super::*;
+use squadprob_core::sight::Sight;
 use squadprob_core::viewshed::{viewshed, Surface, ViewParams, Viewshed};
 
 /// Ranges offered in the tool's pick list (m).
@@ -86,6 +87,11 @@ impl Exposure {
         self.surface = Some(Arc::new(s));
         self.surface_rev += 1;
         self.with_scenery = true;
+    }
+
+    /// The sight surface and its revision, once it is in.
+    pub fn surface(&self) -> Option<(Arc<Surface>, u64)> {
+        self.surface.clone().map(|s| (s, self.surface_rev))
     }
 
     pub fn has_image(&self) -> bool {
@@ -189,6 +195,12 @@ impl Live {
         self.poll_scenery_job();
         let surface = self.sight_surface();
         self.update_exposure_grid(ctx, surface.as_ref());
+        // the enemy model takes its sightlines from the same scene (#95)
+        if let Some((s, rev)) = self.exposure.surface().filter(|s| s.1 != self.sight_rev) {
+            self.sight_rev = rev;
+            self.sight = Some(Arc::new(Sight::new(s, self.exposure.with_scenery)));
+            self.push_input(None);
+        }
         let active = self.tool == Tool::Exposure;
         if !active && self.session.state.exposure_points.is_empty() {
             self.exposure.placed.clear();

@@ -185,6 +185,13 @@ impl Viewshed {
         i < self.w && j < self.h && self.seen[j * self.w + i] != 0
     }
 
+    /// Share of a square of side `size` centred on (x, y) that sees the point, from 16 samples.
+    pub fn seen_share(&self, x: f32, y: f32, size: f32) -> f32 {
+        let at = |k: i32| (k as f32 + 0.5) / 4.0 * size - size * 0.5;
+        let n = (0..16).filter(|k| self.seen_at(x + at(k % 4), y + at(k / 4))).count();
+        n as f32 / 16.0
+    }
+
     /// Share of the in-range cells on the map that see the point (0..1).
     pub fn share(&self) -> f32 {
         let r2 = self.range * self.range;

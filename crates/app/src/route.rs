@@ -1,0 +1,385 @@
+//! Route tool (#121): click waypoints and the way between them follows roads and passable ground.
+//! The map shades where the route can be seen from (the exposure tool's viewshed over the 3D scene,
+//! taken along the way), and the line is coloured by the chance that an enemy sees each part of it,
+//! with the enemy field at the time we would be there.
+
+use super::*;
+use crate::assets::Job;
+use squadprob_core::field::evaluate;
+use squadprob_core::grid::Grid;
+use squadprob_core::route::{self, Plan, Risk, Sample};
+
+/// Where the route can be seen from.
+const ORIGIN_RGB: [u8; 3] = [186, 104, 255];
+/// Risk is worked out again when the start time has moved this far (s).
+const TIME_STEP: f32 = 10.0;
+
+/// A route worked out: the way, and what sees it (empty until the 3D scene has loaded).
+struct Way {
+    plan: Plan,
+    samples: Vec<Sample>,
+    /// Where it can be seen from: RGBA, size and extent on the map.
+    img: Option<(Vec<u8>, usize, usize, [f32; 4])>,
+}
+
+/// Route, view range and surface a way was worked out for.
+type WayKey = (Route, u32, Option<u64>);
+
+pub struct RouteTool {
+    /// How the next route is travelled; the drawn one keeps its own.
+    pub mode: RouteMode,
+    pub show_origins: bool,
+    grid: Option<Arc<Grid>>,
+    grid_job: Option<Job<Arc<Grid>>>,
+    way: Option<(Arc<Way>, WayKey)>,
+    way_job: Option<(Job<Arc<Way>>, WayKey)>,
+    /// Moves when `way` changes.
+    way_rev: u64,
+    risk: Option<Risk>,
+    risk_key: Option<(u64, u64, i64)>,
+    risk_job: Option<Job<Risk>>,
+    /// The way the running risk job is for.
+    risk_for: u64,
+    tex: Option<(egui::TextureHandle, u64)>,
+}
+
+impl Default for RouteTool {
+    fn default() -> Self {
+        RouteTool {
+            mode: RouteMode::Drive,
+            show_origins: true,
+            grid: None,
+            grid_job: None,
+            way: None,
+            way_job: None,
+            way_rev: 0,
+            risk: None,
+            risk_key: None,
+            risk_job: None,
+            risk_for: 0,
+            tex: None,
+        }
+    }
+}
+
+impl RouteTool {
+    fn way(&self) -> Option<&Arc<Way>> {
+        self.way.as_ref().map(|w| &w.0)
+    }
+
+    /// The shading for the 3D ground: pixels, size, a counter that moves on change, and the extent.
+    pub fn image(&self) -> Option<(&[u8], usize, usize, u64, [f32; 4])> {
+        let (px, w, h, r) = self.way()?.img.as_ref().filter(|_| self.show_origins)?;
+        // apart from the exposure tool's counter: both go into the same texture slot
+        Some((px, *w, *h, self.way_rev | 1 << 40, *r))
+    }
+
+    fn forget(&mut self) {
+        self.way = None;
+        self.way_job = None;
+        self.risk = None;
+        self.risk_key = None;
+        self.risk_job = None;
+        self.tex = None;
+    }
+}
+
+fn mode_name(m: RouteMode) -> &'static str {
+    match m {
+        RouteMode::Drive => "driving",
+        RouteMode::Foot => "on foot",
+    }
+}
+
+/// Green while nobody is likely to see it, through yellow, to red from about even odds.
+fn risk_color(p: f32) -> Color32 {
+    let t = (p / 0.6).clamp(0.0, 1.0);
+    let stops = [(70.0, 205.0, 95.0), (245.0, 205.0, 60.0), (235.0, 55.0, 45.0)];
+    let (a, b, f) = if t < 0.5 { (stops[0], stops[1], t * 2.0) } else { (stops[1], stops[2], t * 2.0 - 1.0) };
+    let mix = |x: f32, y: f32| (x + (y - x) * f) as u8;
+    Color32::from_rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+/// The part of the way between two distances from the start.
+fn piece(plan: &Plan, from: f32, to: f32) -> Vec<(f32, f32)> {
+    let inner = plan.line.iter().zip(&plan.dist).filter(|(_, d)| **d > from && **d < to).map(|(p, _)| *p);
+    plan.at(from).map(|p| p.0).into_iter().chain(inner).chain(plan.at(to).map(|p| p.0)).collect()
+}
+
+fn origins_image(samples: &[Sample]) -> Option<(Vec<u8>, usize, usize, [f32; 4])> {
+    let o = route::origins(samples)?;
+    let mut px = vec![0u8; o.w * o.h * 4];
+    for (c, s) in o.share.iter().enumerate().filter(|(_, s)| **s > 0.0) {
+        // a glimpse is faint, a spot that overlooks half the way is strong
+        let a = 45.0 + 150.0 * (s * 2.0).min(1.0).sqrt();
+        px[c * 4..c * 4 + 4].copy_from_slice(&[ORIGIN_RGB[0], ORIGIN_RGB[1], ORIGIN_RGB[2], a as u8]);
+    }
+    Some((px, o.w, o.h, [o.x0, o.y0, o.x0 + o.w as f32 * o.cell, o.y0 + o.h as f32 * o.cell]))
+}
+
+impl Live {
+    /// Keep the way, its shading and its risk in step with the waypoints, the 3D scene, the enemy
+    /// model and the viewed time. The work is done in the background.
+    pub(super) fn update_route(&mut self, ctx: &egui::Context) {
+        let armed = self.tool == Tool::Route;
+        let drawn = self.session.state.route.pts.len() >= 2;
+        if !drawn && self.route.way.is_some() {
+            self.route.forget();
+        }
+        if !armed && !drawn {
+            return;
+        }
+        if self.route.grid.is_none() {
+            match self.route.grid_job.as_mut().map(|j| j.take()) {
+                Some(Some(Ok(g))) => self.route.grid = Some(g),
+                Some(_) => return,
+                None => {
+                    let d = &self.data;
+                    let (meta, heights, terrain, layer, roads, cfg) = (d.meta.clone(), d.heights.clone(), d.terrain.clone(), d.layer.clone(), d.roads.clone(), self.cfg);
+                    self.route.grid_job = Some(Job::spawn("route-grid", ctx, move || {
+                        let hs = heights.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h));
+                        let mut g = Grid::build(&meta, hs, &terrain, &layer.border, &route::grid_config(&cfg));
+                        g.apply_roads(&roads, &cfg);
+                        Ok(Arc::new(g))
+                    }));
+                    return;
+                }
+            }
+        }
+        if let Some((job, _)) = self.route.way_job.as_mut() {
+            if let Some(r) = job.take() {
+                let key = self.route.way_job.take().unwrap().1;
+                if let Ok(w) = r {
+                    self.route.way = Some((w, key));
+                    self.route.way_rev += 1;
+                    self.route.risk = None;
+                }
+            }
+        }
+        if !drawn {
+            return;
+        }
+        let surface = self.exposure.surface();
+        let key: WayKey = (self.session.state.route.clone(), self.exposure.range.to_bits(), surface.as_ref().map(|s| s.1));
+        if self.route.way_job.is_none() && self.route.way.as_ref().is_none_or(|w| w.1 != key) {
+            let (Some(g), roads, cfg, range) = (self.route.grid.clone(), self.data.roads.clone(), self.cfg, self.exposure.range) else { return };
+            let r = key.0.clone();
+            let job = Job::spawn("route", ctx, move || {
+                let plan = route::plan(&g, &roads, &r, &cfg);
+                let samples = surface.map(|(s, _)| route::look(&s, &plan, r.mode, range)).unwrap_or_default();
+                let img = origins_image(&samples);
+                Ok(Arc::new(Way { plan, samples, img }))
+            });
+            self.route.way_job = Some((job, key));
+        }
+        self.update_risk(ctx);
+    }
+
+    fn update_risk(&mut self, ctx: &egui::Context) {
+        if let Some(r) = self.route.risk_job.as_mut().and_then(|j| j.take()) {
+            self.route.risk_job = None;
+            if self.route.risk_for == self.route.way_rev {
+                self.route.risk = r.ok();
+            }
+        }
+        let key = (self.route.way_rev, self.input_rev, (self.view_t / TIME_STEP) as i64);
+        let Some(way) = self.route.way().filter(|w| !w.samples.is_empty()).cloned() else { return };
+        if self.route.risk_job.is_some() || self.route.risk_key == Some(key) {
+            return;
+        }
+        self.route.risk_key = Some(key);
+        self.route.risk_for = self.route.way_rev;
+        let (inp, start) = (self.model_input(), self.view_t);
+        self.route.risk_job = Some(Job::spawn("route-risk", ctx, move || {
+            // the enemy at about thirty moments along the way
+            let step = (way.plan.duration() / 30.0).max(TIME_STEP);
+            let mut last: Option<(i64, Arc<squadprob_core::field::Field>)> = None;
+            Ok(route::risk(&way.samples, |t| {
+                let k = (t / step).round() as i64;
+                match &last {
+                    Some((i, f)) if *i == k => f.clone(),
+                    _ => {
+                        let f = Arc::new(evaluate(&inp, start + k as f32 * step));
+                        last = Some((k, f.clone()));
+                        f
+                    }
+                }
+            }))
+        }));
+    }
+
+    /// Add a waypoint, or take out the one under the click.
+    pub(super) fn route_click(&mut self, w: (f32, f32), hit: Option<usize>) {
+        let mode = self.route.mode;
+        self.edit(|st, _| match hit {
+            Some(i) if i < st.route.pts.len() => {
+                st.route.pts.remove(i);
+            }
+            _ => {
+                if st.route.is_empty() {
+                    st.route.mode = mode;
+                }
+                st.route.pts.push(w);
+            }
+        });
+    }
+
+    pub(super) fn set_route_mode(&mut self, mode: RouteMode) {
+        self.route.mode = mode;
+        if !self.session.state.route.is_empty() {
+            self.edit(|st, _| st.route.mode = mode);
+        }
+    }
+
+    /// The waypoint drawn nearest a screen point, within the exposure tool's click distance.
+    pub(super) fn route_hit(&self, pos: Pos2, to_screen: impl Fn(f32, f32) -> Option<Pos2>) -> Option<usize> {
+        let pts = self.session.state.route.pts.iter().enumerate();
+        pts.filter_map(|(i, p)| to_screen(p.0, p.1).map(|q| (i, q.distance(pos))))
+            .filter(|(_, d)| *d <= exposure::HIT_PX)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    /// A waypoint's ring: how the route is travelled, take the point out, or clear the route.
+    pub(super) fn route_menu(&self, i: usize) -> Ring<ROp> {
+        let r = &self.session.state.route;
+        let other = match r.mode {
+            RouteMode::Drive => (RouteMode::Foot, "On foot", "Walk this route instead"),
+            RouteMode::Foot => (RouteMode::Drive, "Drive", "Drive this route instead"),
+        };
+        let mut items = vec![
+            Node::leaf(other.1, style::ACCENT, ROp::RouteMode(other.0)).titled(other.2),
+            Node::leaf("Clear route", style::DANGER, ROp::Route(None)).titled("Remove the whole route"),
+        ];
+        if r.pts.len() > 1 {
+            items.push(Node::leaf("Remove", style::DANGER, ROp::Route(Some(i))).titled("Remove this waypoint").at_bottom());
+        }
+        Ring::new(format!("Waypoint {} of {}", i + 1, r.pts.len()), items)
+    }
+
+    /// The shading under the marks on the 2D map.
+    pub(super) fn draw_route_origins(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect) {
+        let rev = self.route.way_rev;
+        let Some((px, w, h, _, [x0, y0, x1, y1])) = self.route.image() else { return };
+        let r = Rect::from_min_max(self.to_screen(rect, x0, y0), self.to_screen(rect, x1, y1));
+        if self.route.tex.as_ref().is_none_or(|t| t.1 != rev) {
+            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], px);
+            self.route.tex = Some((ctx.load_texture("route-origins", img, egui::TextureOptions::LINEAR), rev));
+        }
+        if let Some((t, _)) = &self.route.tex {
+            painter.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+    }
+
+    /// The route itself, in 2D or 3D: `at` puts a map point on screen and `line` a polyline.
+    pub(super) fn draw_route(&self, painter: &egui::Painter, at: impl Fn(f32, f32) -> Option<Pos2>, line: impl Fn(&[(f32, f32)]) -> Vec<Vec<Pos2>>) {
+        let stroke = |pts: &[(f32, f32)], w: f32, c: Color32| {
+            for run in line(pts) {
+                painter.add(Shape::line(run, Stroke::new(w, c)));
+            }
+        };
+        let armed = self.tool == Tool::Route;
+        if armed && self.route.mode == RouteMode::Drive {
+            // the roads it can follow, while drawing
+            for l in &self.data.roads.lines {
+                stroke(l, 1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 110));
+            }
+        }
+        let pts = &self.session.state.route.pts;
+        if pts.is_empty() {
+            return;
+        }
+        // moving a waypoint: straight lines to where it goes, until it is dropped
+        let moving = match self.drag {
+            Drag::Waypoint { idx, to } => Some((idx, to)),
+            _ => None,
+        };
+        let point = |i: usize| moving.filter(|m| m.0 == i).map_or(pts[i], |m| m.1);
+        if let Some(way) = self.route.way() {
+            let plan = &way.plan;
+            stroke(&plan.line, 7.0, Color32::from_black_alpha(190));
+            let risk = self.route.risk.as_ref().filter(|r| r.at.len() == way.samples.len() && r.at.len() > 1);
+            match risk {
+                Some(r) => {
+                    for (k, s) in way.samples.windows(2).enumerate() {
+                        stroke(&piece(plan, s[0].dist, s[1].dist), 4.0, risk_color((r.at[k] + r.at[k + 1]) * 0.5));
+                    }
+                }
+                None => stroke(&plan.line, 4.0, Color32::from_gray(225)),
+            }
+            for &k in plan.blocked.iter().filter(|k| **k + 1 < pts.len()) {
+                stroke(&[pts[k], pts[k + 1]], 4.0, style::ENEMY);
+                let m = ((pts[k].0 + pts[k + 1].0) * 0.5, (pts[k].1 + pts[k + 1].1) * 0.5);
+                if let Some(p) = at(m.0, m.1) {
+                    style::label(painter, p, Align2::CENTER_CENTER, "no way through", 12.0, style::ENEMY);
+                }
+            }
+            // the worst spot, when it stands out at all
+            let worst = risk.and_then(|r| (0..r.at.len()).max_by(|a, b| r.at[*a].total_cmp(&r.at[*b])).map(|k| (k, r.at[k])));
+            if let Some((k, p)) = worst.filter(|w| w.1 >= 0.05) {
+                let s = &way.samples[k];
+                if let Some(q) = at(s.at.0, s.at.1) {
+                    painter.circle(q, 6.0, risk_color(p), Stroke::new(2.0, Color32::BLACK));
+                    let txt = format!("{:.0}% seen · {} in", p * 100.0, fmt_clock(s.time));
+                    style::label(painter, q + Vec2::new(11.0, 0.0), Align2::LEFT_CENTER, &txt, 12.0, style::TEXT);
+                }
+            }
+        }
+        if let Some((i, to)) = moving {
+            for j in [i.checked_sub(1), Some(i + 1).filter(|j| *j < pts.len())].into_iter().flatten() {
+                stroke(&[pts[j], to], 2.0, style::ACCENT);
+            }
+        } else if let (true, Some(h), true) = (armed, self.hover_world, self.radial.is_none()) {
+            stroke(&[pts[pts.len() - 1], h], 1.5, style::ACCENT.gamma_multiply(0.8));
+        }
+        for i in 0..pts.len() {
+            let w = point(i);
+            if let Some(p) = at(w.0, w.1) {
+                painter.circle(p, 8.0, Color32::from_rgb(24, 27, 32), Stroke::new(2.0, Color32::WHITE));
+                painter.text(p, Align2::CENTER_CENTER, (i + 1).to_string(), egui::FontId::proportional(11.0), Color32::WHITE);
+            }
+        }
+    }
+
+    /// One line for the HUD while the tool is armed.
+    pub(super) fn route_hud(&self) -> String {
+        let r = &self.session.state.route;
+        let mode = mode_name(if r.is_empty() { self.route.mode } else { r.mode });
+        let Some(way) = self.route.way() else {
+            let hint = match r.pts.len() {
+                0 => "click where it starts",
+                1 => "click the next waypoint",
+                _ => "finding the way…",
+            };
+            let roads = if self.data.roads.lines.is_empty() { " · no road data for this map, it follows the ground" } else { "" };
+            return format!("Route {mode} · {hint}{roads}");
+        };
+        let p = &way.plan;
+        let km = if p.length() < 1000.0 { format!("{:.0} m", p.length()) } else { format!("{:.1} km", p.length() / 1000.0) };
+        let road = if p.length() > 0.0 { p.on_road / p.length() * 100.0 } else { 0.0 };
+        let risk = match &self.route.risk {
+            Some(k) => format!("{:.0}% chance an enemy sees it", k.total * 100.0),
+            None if way.samples.is_empty() => "loading the 3D buildings and trees…".into(),
+            None => "working out the risk…".into(),
+        };
+        format!("Route {mode} · {km}, about {} · {road:.0}% on roads · {risk}", fmt_clock(p.duration()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pieces_join_up_along_the_way() {
+        let plan = Plan { line: vec![(0.0, 0.0), (100.0, 0.0), (100.0, 50.0)], dist: vec![0.0, 100.0, 150.0], time: vec![0.0, 10.0, 15.0], ..Plan::default() };
+        assert_eq!(piece(&plan, 50.0, 125.0), vec![(50.0, 0.0), (100.0, 0.0), (100.0, 25.0)]);
+        assert_eq!(piece(&plan, 125.0, 150.0), vec![(100.0, 25.0), (100.0, 50.0)]);
+    }
+
+    #[test]
+    fn risk_runs_green_to_red() {
+        let (lo, hi) = (risk_color(0.0), risk_color(0.9));
+        assert!(lo.g() > lo.r() && hi.r() > hi.g());
+    }
+}

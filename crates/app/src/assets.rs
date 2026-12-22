@@ -173,6 +173,9 @@ pub struct MatchData {
     pub layer: Arc<Layer>,
     pub minimap: Option<egui::ColorImage>,
     pub grid: Arc<Grid>,
+    pub terrain: Arc<terrain::TerrainMap>,
+    /// The road network (#95); no lines when the homeserver has none for this map.
+    pub roads: Arc<squadprob_core::roads::Roads>,
     pub has_heights: bool,
     /// Shaded elevation overlay (SquadMC-style colour ramp) from the heightmap.
     pub elevation: Option<egui::ColorImage>,
@@ -227,7 +230,11 @@ pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<Matc
         }
         (None, None) => terrain::TerrainMap::empty(),
     };
-    let grid = Grid::build(&meta, hs, &terr, &layer.border, cfg);
+    let mut grid = Grid::build(&meta, hs, &terr, &layer.border, cfg);
+    let roads = pre.roads.take();
+    if let Some(r) = &roads {
+        grid.apply_roads(r, cfg);
+    }
     let seeded = pre.seed(&grid);
     let minimap = img.map(|i| {
         let i = if i.width() > 4096 { i.resize(4096, 4096, image::imageops::FilterType::Triangle) } else { i };
@@ -239,6 +246,8 @@ pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<Matc
         layer: Arc::new(layer),
         minimap,
         grid: Arc::new(grid),
+        terrain: Arc::new(terr),
+        roads: Arc::new(roads.unwrap_or_default()),
         elevation: heights.as_ref().map(|(v, w, h)| elevation_image(v, *w, *h)),
         contours: heights.as_ref().map(|(v, w, h)| contour_image(v, *w, *h)),
         has_heights: heights.is_some(),

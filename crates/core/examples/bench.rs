@@ -39,6 +39,7 @@ fn main() {
         rules: Rules::default(),
         cfg,
         enemy_vehicles: Arc::new(Default::default()),
+        sight: None,
     };
     for t in [600.0, 610.0, 900.0, 1200.0] {
         let t1 = Instant::now();

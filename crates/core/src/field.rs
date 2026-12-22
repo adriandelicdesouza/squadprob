@@ -7,6 +7,7 @@ use crate::flags::{flag_events, flags_at, invasion_attacker, situation, Route, T
 use crate::grid::{Grid, Mobility};
 use crate::rules::{Config, Rules};
 use crate::session::{point_key, EditState, FlagState, FriendlyKind, Mark, MarkId, MarkKind};
+use crate::sight::{Sight, CLOSE_M};
 use crate::stamina::{sprint_distance, sprint_time};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,6 +23,19 @@ pub struct ModelInput {
     pub cfg: Config,
     /// rawType -> roster entry of the enemy unit.
     pub enemy_vehicles: Arc<HashMap<String, Vehicle>>,
+    /// Sightlines over the 3D scene (#95). None until it has loaded: then our squads see all of the
+    /// circle around them.
+    pub sight: Option<Arc<Sight>>,
+}
+
+/// How far a squad at (x, y) sees and clears (m). Ground cover shortens it only while there are no
+/// real trees and buildings to stand in the way.
+pub fn sight_range(g: &Grid, cfg: &Config, sight: Option<&Sight>, x: f32, y: f32) -> f32 {
+    if sight.is_some_and(|s| s.solid) {
+        cfg.sight_open
+    } else {
+        g.sight(x, y, cfg)
+    }
 }
 
 impl ModelInput {
@@ -181,6 +195,13 @@ struct Progress {
     /// Travel distance to the goal from every cell and from the source; None when the goal can't be
     /// reached, and then the straight direction decides.
     left: Option<(Arc<Vec<f32>>, f32)>,
+    /// How much of a detour the way there is, 0 to 1.
+    detour: f32,
+}
+
+/// 0 while a distance travelled is within 10 % of the straight line, 1 once it is 30 % off.
+fn off_straight(travelled: f32, straight: f32) -> f32 {
+    (((travelled / straight.max(1.0) - 1.0).abs() - 0.1) / 0.2).clamp(0.0, 1.0)
 }
 
 impl Progress {
@@ -189,7 +210,7 @@ impl Progress {
         let l = dx.hypot(dy).max(1.0);
         let d = g.geodesic(goal.0, goal.1, mode);
         let here = d[g.cell_of(from.0, from.1)];
-        Progress { from, dir: (dx / l, dy / l), left: here.is_finite().then_some((d, here)) }
+        Progress { from, dir: (dx / l, dy / l), left: here.is_finite().then_some((d, here)), detour: off_straight(here, l) }
     }
 
     /// `d`: travel distance from the source to cell `c`.
@@ -202,7 +223,7 @@ impl Progress {
             Some((left, here)) if left[c].is_finite() => {
                 // on open ground the direction itself is exact, while distances counted cell to cell
                 // run up to 8 % long: the way travelled takes over where it differs by more
-                let k = (((d / far - 1.0).abs() - 0.1) / 0.2).clamp(0.0, 1.0);
+                let k = off_straight(d, far).max(self.detour);
                 let along = ((here - left[c]) / d.max(g.cell)).clamp(-1.0, 1.0);
                 straight + (along - straight) * k
             }
@@ -219,7 +240,9 @@ fn heading_goal(g: &Grid, x: f32, y: f32, u: (f32, f32), far: f32, mode: Mobilit
     let step = g.cell;
     let mut last = None;
     let mut d = step;
-    while d <= far {
+    let mut blocked = false;
+    // when the line ends in water, on to the far shore: that is where they are going
+    while d <= far || blocked {
         let (px, py) = (x + u.0 * d, y + u.1 * d);
         if px < 0.0 || py < 0.0 || px >= g.width_m || py >= g.height_m {
             break;
@@ -228,7 +251,8 @@ fn heading_goal(g: &Grid, x: f32, y: f32, u: (f32, f32), far: f32, mode: Mobilit
         if g.speed_air[c] <= 0.0 {
             break;
         }
-        if speed[c] > 0.0 {
+        blocked = speed[c] <= 0.0;
+        if !blocked {
             last = Some((px, py));
         }
         d += step;
@@ -263,7 +287,16 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
     let spread = o.spread_speed * pace * age * if manual { 0.55 } else { 1.0 } / (1.0 + age / cfg.spread_sat.max(60.0));
     let dist = g.geodesic(x, y, o.mode);
     // where the heading leads, and how far along the way there each cell is
-    let ahead = if sp > 0.05 { heading_goal(g, x, y, (vx / sp, vy / sp), (sp * age).max(800.0) * 1.2, o.mode) } else { None };
+    let ahead = if sp > 0.05 {
+        // doubling steps, so a moving mark keeps its goal (and its cached distances) between frames
+        let mut far = 960.0;
+        while far < sp * age * 1.2 {
+            far *= 2.0;
+        }
+        heading_goal(g, x, y, (vx / sp, vy / sp), far, o.mode)
+    } else {
+        None
+    };
     let mut travel = if manual { (sp * age).min(furthest) } else { 0.0 };
     if let Some((hx, hy)) = ahead.filter(|_| travel > 0.0) {
         // not past the edge of the playable area
@@ -749,7 +782,8 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
             continue;
         }
         let poly = if !friendly && m.poly.len() >= 3 { Some(&m.poly) } else { None };
-        let r = if friendly { g.sight(m.x, m.y, cfg) } else { m.r.unwrap_or(75.0) };
+        let r = if friendly { sight_range(g, cfg, inp.sight.as_deref(), m.x, m.y) } else { m.r.unwrap_or(75.0) };
+        let view = inp.sight.as_ref().filter(|_| friendly).map(|s| s.from(m.x, m.y, r * 1.5));
         let (bx0, by0, bx1, by1) = match poly {
             Some(p) => {
                 let pad = 40.0;
@@ -783,7 +817,12 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
                         }
                     }
                 };
-                let f = 1.0 - strength * edge;
+                // what stands behind a hill, a wall or trees stays
+                let seen = match &view {
+                    Some(v) if edge > 0.0 && (x - m.x).hypot(y - m.y) > CLOSE_M => v.seen_share(x, y, cell),
+                    _ => 1.0,
+                };
+                let f = 1.0 - strength * edge * seen;
                 let c = j * w + i;
                 acc[c] *= f;
                 intel[c] *= f;
@@ -851,6 +890,7 @@ pub(crate) mod tests_support {
             rules: Rules::default(),
             cfg,
             enemy_vehicles: Arc::new(HashMap::new()),
+            sight: None,
         }
     }
 
@@ -988,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vehicle_follows_the_road_it_is_on() {
+    fn a_road_takes_a_vehicle_further_round_the_lake() {
         let mut m = Mark::new(1, MarkKind::Vehicle, 300.0, 1000.0, 0.0);
         m.heading = Some(0.0);
         m.speed = Some(10.0);
@@ -999,9 +1039,23 @@ mod tests {
             let g = &inp.grid;
             (0..f.w * f.h).filter(|&c| (g.center(c).0 - x).hypot(g.center(c).1 - y) < 120.0).map(|c| f.vehicles[c]).sum::<f32>()
         };
-        let with = near(&lake_input(vec![m.clone()], Some(road)), 850.0, 1400.0);
-        let without = near(&lake_input(vec![m], None), 850.0, 1400.0);
+        let with = near(&lake_input(vec![m.clone()], Some(road)), 1000.0, 1500.0);
+        let without = near(&lake_input(vec![m], None), 1000.0, 1500.0);
         assert!(with > 1.3 * without, "with {with} without {without}");
+    }
+
+    #[test]
+    fn a_squad_does_not_clear_behind_a_wall() {
+        let mut m = Mark::new(1, MarkKind::Friendly, 1000.0, 1000.0, 0.0);
+        m.friendly = Some(FriendlyKind::Squad);
+        let mut inp = test_input(vec![m]);
+        let mut s = crate::viewshed::Surface::new(2000.0, 2000.0, None, 2.0);
+        // 8 m high, 40 m east of the squad
+        s.raise_footprint([(1040.0, 900.0), (1046.0, 900.0), (1046.0, 1100.0), (1040.0, 1100.0)], 8.0, false);
+        inp.sight = Some(Arc::new(Sight::new(Arc::new(s), true)));
+        let f = evaluate(&inp, 600.0);
+        let (behind, open) = (mass_near(&f, 1090.0, 1000.0, 25.0), mass_near(&f, 910.0, 1000.0, 25.0));
+        assert!(behind > 5.0 * open.max(1e-6), "behind {behind} open {open}");
     }
 
     #[test]

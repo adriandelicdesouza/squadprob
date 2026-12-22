@@ -1,12 +1,14 @@
 //! squadprob-precompute: runs on the homeserver after `tools/build_data.py`. For every map variant in a
 //! built data directory it classifies terrain from the minimap and heightmap (the same code the app
-//! runs), computes an exposure grid and reads the roads off the minimap; for every layer it computes travel distances from each main.
+//! runs), computes an exposure grid and reads the roads off the minimap; for every layer it computes travel
+//! distances from each main.
 //! Output goes to `<data>/precomputed/` (format in `squadprob_core::precomputed`). Unchanged inputs are
 //! skipped unless `--force`.
 //!
 //!   squadprob-precompute --data ~/squadprob-data/build [--only narva,albasrah] [--force]
 
 mod detect;
+mod traced;
 
 use squadprob_core::data::{decode_heights, IndexEntry, Layer, VariantMeta};
 use squadprob_core::grid::{Grid, Mobility};
@@ -115,7 +117,7 @@ fn roads(a: &Args, meta: &VariantMeta, out: &Path, layers: &[String]) -> Result<
         .map_err(|e| format!("{}: {e}", p.display()))?
         .resize_exact(w as u32, h as u32, image::imageops::FilterType::Triangle)
         .to_rgb8();
-    let r = detect::detect(rgb.as_raw(), (w, h), (meta.width, meta.height), &borders, colours);
+    let r = detect::detect(rgb.as_raw(), (w, h), (meta.width, meta.height), &borders, colours, traced::traced(&meta.map_id));
     write(&out.join("roads.json"), &r.encode())?;
     m.roads = Some("roads.json".into());
     m.roads_inputs = inputs;
