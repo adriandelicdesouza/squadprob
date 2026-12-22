@@ -165,7 +165,7 @@ pub struct View3d {
     scenery_new: bool,
     /// SquadCalc's full-size ground picture (#116), used in place of the minimap when loaded.
     ground_tex: Option<egui::ColorImage>,
-    /// Multiplies the ground picture's brightness (1 = as SquadCalc draws it).
+    /// Multiplies the ground picture's brightness (1 = unchanged).
     pub brightness: f32,
 }
 

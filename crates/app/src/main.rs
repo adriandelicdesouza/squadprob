@@ -15,6 +15,7 @@ mod scshapes;
 mod store;
 mod style;
 mod terrain3d;
+mod tone;
 mod view3d;
 mod widgets;
 mod zones3d;
