@@ -170,6 +170,8 @@ pub struct Config {
     pub foot_speed: f32,
     /// Average ground vehicle pace cross-country (m/s; a logi truck tops out at 86 km/h on road).
     pub drive_speed: f32,
+    /// How much faster ground vehicles go on a road than on open ground beside it (#95).
+    pub road_factor: f32,
     /// Spawn, walk to a vehicle and fill it before it rolls (s).
     pub mount_delay: f32,
     /// Soft edge of the reachable area (s): cells this far past the earliest arrival fade in.
@@ -208,6 +210,7 @@ impl Default for Config {
             sight_urban: 40.0,
             foot_speed: 4.0,
             drive_speed: 12.0,
+            road_factor: 1.5,
             mount_delay: 45.0,
             reach_edge: 20.0,
             max_cells: 256,

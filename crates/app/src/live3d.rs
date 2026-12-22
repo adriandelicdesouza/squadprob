@@ -33,6 +33,7 @@ impl Live {
         let flying = v3.input(ui, &resp, keys);
         self.hover_world = v3.hover;
         self.update_exposure(&ctx);
+        self.update_route(&ctx);
         self.update_cones3d();
 
         let overlay = if settings.show_elevation {
@@ -44,7 +45,8 @@ impl Live {
         let g = &self.data.grid;
         let heat = (self.heat_dims.0 > 0).then(|| (self.rgba.as_slice(), self.heat_dims.0, self.heat_dims.1, self.heat_rev, (g.w as f32 * g.cell, g.h as f32 * g.cell)));
         let e = &self.exposure;
-        let exposure = e.has_image().then(|| (e.img.as_slice(), e.img_w, e.img_h, e.rev, e.img_rect));
+        // the exposure tool's shading, else where the route is seen from (#121)
+        let exposure = e.has_image().then(|| (e.img.as_slice(), e.img_w, e.img_h, e.rev, e.img_rect)).or(self.route.image());
         let zones = self.zone_volumes(&v3);
         let scene = Scene { minimap: self.data.minimap.as_ref(), overlay, heat, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, zones: &zones };
         v3.paint(ui, rect, rs, &scene);
@@ -64,6 +66,7 @@ impl Live {
         };
         self.draw_fobs(&painter, at, ring);
         self.draw_hunts(&painter, at, ring);
+        self.draw_route(&painter, at, |l| Self::draped(&v3, l, false, 1.5));
         self.draw3d_marks(&v3, &painter);
         self.draw3d_mortar(&v3, &painter);
 
@@ -102,6 +105,9 @@ impl Live {
                 } else if self.tool == Tool::Exposure {
                     let hit = self.exposure_hit(p, |x, y| v3.project(v3.on_ground(x, y, super::exposure::EYE_M)));
                     self.exposure_click(w, hit);
+                } else if self.tool == Tool::Route {
+                    let hit = self.route_hit(p, |x, y| v3.project(v3.on_ground(x, y, 1.5)));
+                    self.route_click(w, hit);
                 } else if let Tool::Place(kind) = self.tool {
                     // an armed mark tool places on the ground under the click (areas get a radius)
                     let r = (kind == MarkKind::Cleared).then_some(75.0);
@@ -117,6 +123,8 @@ impl Live {
                     self.selected = Some(id);
                 } else if let Some(i) = self.exposure_hit(p, |x, y| v3.project(v3.on_ground(x, y, super::exposure::EYE_M))) {
                     self.radial = Some(Menu::new(p, self.exposure_menu(i)).turned(turn));
+                } else if let Some(i) = self.route_hit(p, |x, y| v3.project(v3.on_ground(x, y, 1.5))) {
+                    self.radial = Some(Menu::new(p, self.route_menu(i)).turned(turn));
                 } else if let Some((si, pi)) = self.flag_hit3d(&v3, p) {
                     self.radial = Some(Menu::new(p, self.flag_menu(si, pi)).turned(turn));
                 } else {
@@ -134,7 +142,8 @@ impl Live {
                 let through = ui.input(|i| i.modifiers.alt);
                 let mark = if through { None } else { self.mark_hit3d(&v3, p) };
                 let expo = if through || mark.is_some() { None } else { self.exposure_hit(p, |x, y| v3.project(v3.on_ground(x, y, super::exposure::EYE_M))) };
-                let flag = if through || mark.is_some() || expo.is_some() { None } else { self.flag_hit3d(&v3, p) };
+                let way = if through || mark.is_some() || expo.is_some() { None } else { self.route_hit(p, |x, y| v3.project(v3.on_ground(x, y, 1.5))) };
+                let flag = if through || mark.is_some() || expo.is_some() || way.is_some() { None } else { self.flag_hit3d(&v3, p) };
                 let ring = if self.radial.take().is_some() {
                     None
                 } else if let Some(id) = mark {
@@ -142,6 +151,8 @@ impl Live {
                     self.mark_menu(id)
                 } else if let Some(i) = expo {
                     Some(self.exposure_menu(i))
+                } else if let Some(i) = way {
+                    Some(self.route_menu(i))
                 } else if let Some((si, pi)) = flag {
                     Some(self.flag_menu(si, pi))
                 } else {

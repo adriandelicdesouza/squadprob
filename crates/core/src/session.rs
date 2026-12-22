@@ -426,6 +426,32 @@ pub struct EditState {
     /// Reference points placed with the exposure tool (#120), map metres.
     #[serde(default)]
     pub exposure_points: Vec<(f32, f32)>,
+    /// The planned route (#121).
+    #[serde(default, skip_serializing_if = "Route::is_empty")]
+    pub route: Route,
+}
+
+/// A route as drawn (#121): its waypoints in map metres. The way between them follows the roads and
+/// the ground (`route::plan`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Route {
+    #[serde(default)]
+    pub mode: RouteMode,
+    #[serde(default)]
+    pub pts: Vec<(f32, f32)>,
+}
+
+impl Route {
+    pub fn is_empty(&self) -> bool {
+        self.pts.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RouteMode {
+    #[default]
+    Drive,
+    Foot,
 }
 
 /// One vehicle lost. `tickets` is its ticket cost; `respawn_min` is minutes until it can respawn.

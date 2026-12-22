@@ -335,6 +335,7 @@ impl Live {
             Tool::Place(MarkKind::Friendly) => format!("Click to place: Friendly {}", self.friendly_kind.label()),
             Tool::Place(k) => format!("Click to place: {}", k.label()),
             Tool::Exposure => self.exposure_hud(),
+            Tool::Route => self.route_hud(),
         };
         if !self.follow && self.view_t <= self.now() {
             if !hint.is_empty() {
@@ -453,6 +454,7 @@ impl Live {
         }
         add(if settings.show_grid { "Hide the grid" } else { "Show the grid" }.into(), keymap.text(Action::Grid), Do::Act(Action::Grid));
         add("Exposure tool".into(), keymap.text(Action::Exposure), Do::Act(Action::Exposure));
+        add("Route tool".into(), keymap.text(Action::Route), Do::Act(Action::Route));
         add("Mortar calculator".into(), String::new(), Do::Mortar);
         add("Fit the map to the window".into(), String::new(), Do::Fit);
         add("Jump to now".into(), keymap.text(Action::Now), Do::Act(Action::Now));

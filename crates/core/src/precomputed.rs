@@ -6,6 +6,7 @@
 //!   variants/<variant>/manifest.json   [`VariantManifest`]
 //!   variants/<variant>/terrain.bin     water then cover, `res * res` bytes each ([`encode_terrain`])
 //!   variants/<variant>/exposure.bin    u8 per cell: how visible a spot is from the ground around it
+//!   variants/<variant>/roads.json      the road network ([`crate::roads::Roads::encode`]), if known
 //!   layers/<raw>.json                  [`LayerManifest`]
 //!   layers/<raw>/main_t<team>_inf.u16  travel distance from a main, u16 little-endian, `scale` m per unit
 
@@ -43,6 +44,11 @@ pub struct VariantManifest {
     pub terrain: Option<FileGrid>,
     #[serde(default)]
     pub exposure: Option<ExposureInfo>,
+    /// Road file name, and what it was made from (detector version and playable borders).
+    #[serde(default)]
+    pub roads: Option<String>,
+    #[serde(default)]
+    pub roads_inputs: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -64,6 +70,9 @@ pub struct LayerManifest {
     pub h: usize,
     pub cell: f32,
     pub scale: f32,
+    /// The travel grids know the variant's roads (#95).
+    #[serde(default)]
+    pub roads: bool,
     pub travel: Vec<TravelFile>,
 }
 

@@ -1,0 +1,520 @@
+//! Roads read off the map picture (#95, #121). Nobody publishes Squad's road network, so this looks
+//! for what a road is on the picture: a ribbon a few metres wide, in the colour that map draws its
+//! roads in, that runs on for tens of metres, is even along its length, and differs from the ground
+//! on both sides in the same way. Shape alone also finds ridges, field edges and river banks, so a
+//! map whose road colours aren't in [`palette`] gets no roads rather than wrong ones.
+
+use squadprob_core::grid::point_in_poly;
+use squadprob_core::roads::Roads;
+use super::traced::Traced;
+use rayon::prelude::*;
+
+/// Picture scale the detector works at (m per pixel), and its largest side.
+pub const PX_M: f32 = 2.0;
+pub const MAX_SIDE: usize = 2048;
+const DIRS: usize = 16;
+/// Bump when a change here should rebuild every map's roads.
+pub const VERSION: u32 = 1;
+
+/// A map id without its punctuation and capitals.
+pub fn plain_id(map_id: &str) -> String {
+    map_id.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+/// The colours a map's picture draws its roads in, picked by eye from the September 2026 SquadCalc
+/// basemaps (Belaya: the wiki's). None for Jensen's Range, open desert
+/// with no roads on its picture, and for maps not looked at yet.
+pub fn palette(map_id: &str) -> Option<&'static [[u8; 3]]> {
+    let id = plain_id(map_id);
+    const MAPS: &[(&str, &[[u8; 3]])] = &[
+        ("albasrah", &[[79, 62, 47], [108, 83, 57]]),
+        ("anvil", &[[108, 107, 99], [78, 70, 60]]),
+        ("belaya", &[[42, 39, 33]]),
+        ("blackcoast", &[[131, 122, 109], [146, 85, 79]]),
+        ("chora", &[[80, 72, 62], [97, 90, 80]]),
+        ("fallujah", &[[159, 153, 148]]),
+        ("foolsroad", &[[134, 133, 121], [154, 153, 142]]),
+        ("goosebay", &[[125, 109, 95], [143, 72, 68]]),
+        ("gorodok", &[[153, 136, 120], [150, 84, 75]]),
+        ("harju", &[[151, 135, 126], [157, 134, 110], [184, 135, 82]]),
+        ("kamdesh", &[[210, 201, 195]]),
+        ("kohat", &[[126, 108, 84], [142, 122, 98]]),
+        ("kokan", &[[140, 116, 92]]),
+        ("lashkar", &[[172, 162, 151]]),
+        ("logar", &[[208, 193, 176]]),
+        ("manic", &[[88, 76, 66], [106, 88, 75]]),
+        ("mestia", &[[153, 151, 132]]),
+        ("mutaha", &[[213, 197, 173], [230, 215, 196], [69, 54, 35]]),
+        ("narva", &[[204, 193, 187], [187, 174, 164], [166, 147, 127]]),
+        ("oskil", &[[132, 126, 123]]),
+        ("pacific", &[[196, 174, 142]]),
+        ("sanxian", &[[113, 98, 72], [118, 97, 77]]),
+        ("skorpo", &[[183, 184, 168], [195, 192, 186], [160, 161, 141]]),
+        ("sumari", &[[142, 132, 121], [167, 157, 147], [186, 178, 170]]),
+        ("tallil", &[[105, 92, 74], [142, 126, 103]]),
+        ("yehorivka", &[[135, 121, 108], [141, 66, 58]]),
+    ];
+    MAPS.iter().find(|(k, _)| id.starts_with(k)).map(|(_, c)| *c)
+}
+
+/// How much a colour looks like one of the road colours, 0..1. Hue counts for more than brightness,
+/// which shading changes along a road.
+fn closeness(c: [f32; 3], roads: &[[u8; 3]]) -> f32 {
+    let split = |c: [f32; 3]| {
+        let l = (c[0] + c[1] + c[2]) / 3.0;
+        [(c[0] - l) * 2.0, (c[1] - l) * 2.0, (c[2] - l) * 2.0, l * 0.6]
+    };
+    let a = split(c);
+    let d2 = roads
+        .iter()
+        .map(|r| {
+            let b = split([r[0] as f32, r[1] as f32, r[2] as f32]);
+            (0..4).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>()
+        })
+        .fold(f32::MAX, f32::min);
+    (-d2 / (2.0 * 9.0 * 9.0)).exp()
+}
+
+/// The roads of a map `width` x `height` metres, from its picture resampled to [`working_size`]
+/// (RGB8). `borders` are the playable areas of the map's layers: roads are only looked for inside
+/// one, and the border line some pictures draw is left out.
+pub fn detect(rgb: &[u8], (w, h): (usize, usize), (width, height): (f32, f32), borders: &[Vec<(f32, f32)>], colours: &[[u8; 3]], by_hand: Option<&Traced>) -> Roads {
+    let (sx, sy) = (width / w as f32, height / h as f32);
+    let mut borders: Vec<Vec<(f32, f32)>> = borders.iter().filter(|b| b.len() >= 3).cloned().collect();
+    if borders.is_empty() {
+        // the layers name none (Fool's Road, for one, still draws it): a little in from the edge
+        let (a, b) = (width * 0.02, height * 0.02);
+        borders.push(vec![(a, b), (width - a, b), (width - a, height - b), (a, height - b)]);
+    }
+    let mut hand: Vec<Vec<(f32, f32)>> = Vec::new();
+    if let Some(t) = by_hand {
+        // short pieces of line: these roads wind, and their course is known roughly already
+        let (s, _) = ribbons(rgb, w, h, colours, 3);
+        let px = |p: (f32, f32)| (p.0 / 100.0 * w as f32, p.1 / 100.0 * h as f32);
+        hand = t.roads.iter().map(|r| follow(&s, w, h, &r.iter().map(|p| px(*p)).collect::<Vec<_>>())).collect();
+        hand.iter_mut().flatten().for_each(|p| *p = ((p.0 + 0.5) * sx, (p.1 + 0.5) * sy));
+        match t.keep {
+            Some(k) => borders = vec![k.iter().map(|p| (p.0 / 100.0 * width, p.1 / 100.0 * height)).collect()],
+            // only the hand-given ones
+            None => return Roads { lines: hand.iter().map(|l| simplify(l, 1.5)).collect() },
+        }
+    }
+    let without: Vec<Vec<(f32, f32)>> =
+        by_hand.map(|t| t.without.iter().map(|b| b.iter().map(|p| (p.0 / 100.0 * width, p.1 / 100.0 * height)).collect()).collect()).unwrap_or_default();
+    let (mut s, dir) = ribbons(rgb, w, h, colours, 10);
+    s.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
+        for (i, v) in row.iter_mut().enumerate() {
+            let inside = |b: &Vec<(f32, f32)>| point_in_poly((i as f32 + 0.5) * sx, (j as f32 + 0.5) * sy, b);
+            if *v > 0.0 && (!borders.iter().any(inside) || without.iter().any(inside)) {
+                *v = 0.0;
+            }
+        }
+    });
+    let lines = trace(&s, &dir, w, h, &Params::default())
+        .into_iter()
+        .map(|l| l.into_iter().map(|(x, y)| ((x + 0.5) * sx, (y + 0.5) * sy)).collect::<Vec<_>>())
+        .filter(|l| {
+            let along = l.iter().filter(|p| borders.iter().any(|b| edge_dist(**p, b) < 14.0)).count();
+            along * 2 < l.len()
+        })
+        .collect();
+    Roads { lines: connected(lines, 300.0).iter().chain(&hand).map(|l| simplify(l, 1.0)).collect() }
+}
+
+/// The likeliest course of a road through `points` (pixels): between each pair the path that stays
+/// on the most road-like pixels, without straying far from the straight line.
+fn follow(s: &[f32], w: usize, h: usize, points: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    // the points are rough: start from the most road-like pixel near each
+    let snap = |p: (f32, f32)| {
+        let (cx, cy) = (p.0.clamp(0.0, w as f32 - 1.0) as i32, p.1.clamp(0.0, h as f32 - 1.0) as i32);
+        let mut best = (0.0, (cx, cy));
+        for j in -9..=9i32 {
+            for i in -9..=9i32 {
+                let (x, y) = (cx + i, cy + j);
+                if x >= 0 && y >= 0 && x < w as i32 && y < h as i32 {
+                    let v = s[y as usize * w + x as usize].min(2.0) - 0.05 * (i as f32).hypot(j as f32);
+                    if v > best.0 {
+                        best = (v, (x, y));
+                    }
+                }
+            }
+        }
+        best.1
+    };
+    let pts: Vec<(i32, i32)> = points.iter().map(|p| snap(*p)).collect();
+    for q in pts.windows(2) {
+        let (a, b) = (q[0], q[1]);
+        let len = ((b.0 - a.0) as f32).hypot((b.1 - a.1) as f32).max(1.0);
+        let wide = (len * 0.4).max(12.0);
+        let pad = wide.ceil() as i32;
+        let (x0, y0) = ((a.0.min(b.0) - pad).max(0), (a.1.min(b.1) - pad).max(0));
+        let (x1, y1) = ((a.0.max(b.0) + pad).min(w as i32 - 1), (a.1.max(b.1) + pad).min(h as i32 - 1));
+        let bw = (x1 - x0 + 1) as usize;
+        let id = |x: i32, y: i32| (y - y0) as usize * bw + (x - x0) as usize;
+        let n = bw * (y1 - y0 + 1) as usize;
+        let (mut d, mut prev) = (vec![u32::MAX; n], vec![(0i32, 0i32); n]);
+        let mut heap = std::collections::BinaryHeap::new();
+        d[id(a.0, a.1)] = 0;
+        heap.push(std::cmp::Reverse((0u32, a)));
+        while let Some(std::cmp::Reverse((k, (x, y)))) = heap.pop() {
+            if (x, y) == b {
+                break;
+            }
+            if k > d[id(x, y)] {
+                continue;
+            }
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < x0 || ny < y0 || nx > x1 || ny > y1 {
+                    continue;
+                }
+                let off = ((nx - a.0) as f32 * (b.1 - a.1) as f32 - (ny - a.1) as f32 * (b.0 - a.0) as f32).abs() / len;
+                if off > wide {
+                    continue;
+                }
+                let step = if dx != 0 && dy != 0 { 1.414 } else { 1.0 };
+                let c = step * 100.0 / (0.12 + s[ny as usize * w + nx as usize].min(1.5));
+                let nd = k + c as u32;
+                if nd < d[id(nx, ny)] {
+                    d[id(nx, ny)] = nd;
+                    prev[id(nx, ny)] = (x, y);
+                    heap.push(std::cmp::Reverse((nd, (nx, ny))));
+                }
+            }
+        }
+        let mut leg = vec![b];
+        while *leg.last().unwrap() != a {
+            let c = *leg.last().unwrap();
+            leg.push(prev[id(c.0, c.1)]);
+        }
+        leg.reverse();
+        let skip = !out.is_empty() as usize;
+        for p in leg.iter().skip(skip).map(|p| (p.0 as f32, p.1 as f32)) {
+            // out to a point beside the road and back again: drop the spur
+            if let Some(i) = out.iter().rev().take(60).position(|q| (q.0 - p.0).abs() <= 1.0 && (q.1 - p.1).abs() <= 1.0).filter(|i| *i > 1) {
+                out.truncate(out.len() - i);
+            }
+            out.push(p);
+        }
+    }
+    // take the pixel stairs out
+    let n = out.len();
+    let mean = |i: usize| {
+        let k = 4.min(i).min(n - 1 - i);
+        let m = (2 * k + 1) as f32;
+        let t = out[i - k..=i + k].iter().fold((0.0, 0.0), |t, p| (t.0 + p.0, t.1 + p.1));
+        (t.0 / m, t.1 / m)
+    };
+    (0..n).map(mean).collect()
+}
+
+/// Drops groups of touching lines (within 16 m) that add up to less than `min` metres: a real road
+/// is part of a network, a look-alike ridge mostly isn't.
+fn connected(lines: Vec<Vec<(f32, f32)>>, min: f32) -> Vec<Vec<(f32, f32)>> {
+    const TOUCH: f32 = 16.0;
+    let mut group: Vec<usize> = (0..lines.len()).collect();
+    fn root(g: &mut [usize], mut i: usize) -> usize {
+        while g[i] != i {
+            g[i] = g[g[i]];
+            i = g[i];
+        }
+        i
+    }
+    let cell = |p: &(f32, f32)| ((p.0 / TOUCH) as i32, (p.1 / TOUCH) as i32);
+    let mut at: std::collections::HashMap<(i32, i32), Vec<usize>> = std::collections::HashMap::new();
+    for (i, l) in lines.iter().enumerate() {
+        for p in l {
+            let v = at.entry(cell(p)).or_default();
+            if v.last() != Some(&i) {
+                v.push(i);
+            }
+        }
+    }
+    for (i, l) in lines.iter().enumerate() {
+        for p in l {
+            let (cx, cy) = cell(p);
+            for k in 0..9 {
+                for &o in at.get(&(cx + k % 3 - 1, cy + k / 3 - 1)).into_iter().flatten() {
+                    let (a, b) = (root(&mut group, i), root(&mut group, o));
+                    group[a] = b;
+                }
+            }
+        }
+    }
+    let mut len = vec![0f32; lines.len()];
+    for (i, l) in lines.iter().enumerate() {
+        len[root(&mut group, i)] += l.windows(2).map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1)).sum::<f32>();
+    }
+    let keep: Vec<bool> = (0..lines.len()).map(|i| len[root(&mut group, i)] >= min).collect();
+    lines.into_iter().zip(keep).filter(|(_, k)| *k).map(|(l, _)| l).collect()
+}
+
+fn seg_dist(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let u = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+    (a.0 + u * dx - p.0).hypot(a.1 + u * dy - p.1)
+}
+
+fn edge_dist(p: (f32, f32), poly: &[(f32, f32)]) -> f32 {
+    (0..poly.len()).map(|i| seg_dist(p, poly[i], poly[(i + 1) % poly.len()])).fold(f32::MAX, f32::min)
+}
+
+/// Douglas-Peucker: drops points that lie within `tol` of the line without them.
+fn simplify(l: &[(f32, f32)], tol: f32) -> Vec<(f32, f32)> {
+    let mut keep = vec![false; l.len()];
+    let mut todo = vec![(0, l.len() - 1)];
+    while let Some((a, b)) = todo.pop() {
+        keep[a] = true;
+        keep[b] = true;
+        let far = (a + 1..b).map(|i| (seg_dist(l[i], l[a], l[b]), i)).max_by(|x, y| x.0.total_cmp(&y.0));
+        if let Some((d, i)) = far {
+            if d > tol {
+                todo.push((a, i));
+                todo.push((i, b));
+            }
+        }
+    }
+    l.iter().zip(keep).filter(|(_, k)| *k).map(|(p, _)| *p).collect()
+}
+
+/// Size to resample a map picture to before [`detect`], for a map of `width` x `height` metres.
+pub fn working_size(width: f32, height: f32) -> (usize, usize) {
+    let px = PX_M.max(width.max(height) / MAX_SIDE as f32);
+    (((width / px).round() as usize).max(16), ((height / px).round() as usize).max(16))
+}
+
+/// Ribbon strength per pixel, and which way it runs.
+fn ribbons(rgb: &[u8], w: usize, h: usize, colours: &[[u8; 3]], half: i32) -> (Vec<f32>, Vec<u8>) {
+    let n = w * h;
+    let offs = [3.0f32, 5.0, 8.0, 12.0];
+    let mut best = vec![0f32; n];
+    let mut dir = vec![0u8; n];
+    for k in 0..DIRS {
+        let a = k as f32 / DIRS as f32 * std::f32::consts::PI;
+        let (ux, uy) = (a.cos(), a.sin());
+        let steps: Vec<(i32, i32)> = (-half..=half).map(|s| ((ux * s as f32).round() as i32, (uy * s as f32).round() as i32)).collect();
+        // mean colour and spread along the line through each pixel
+        let mut line = vec![[0f32; 4]; n];
+        line.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            for (x, out) in row.iter_mut().enumerate() {
+                let (mut s, mut q) = ([0i32; 3], 0i32);
+                for &(dx, dy) in &steps {
+                    let xx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                    let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                    let p = &rgb[(yy * w + xx) * 3..(yy * w + xx) * 3 + 3];
+                    let l = p[0] as i32 + p[1] as i32 + p[2] as i32;
+                    q += l * l;
+                    for c in 0..3 {
+                        s[c] += p[c] as i32;
+                    }
+                }
+                let m = steps.len() as f32;
+                let l = (s[0] + s[1] + s[2]) as f32 / m;
+                let var = (q as f32 / m - l * l).max(0.0) / 9.0;
+                *out = [s[0] as f32 / m, s[1] as f32 / m, s[2] as f32 / m, var.sqrt()];
+            }
+        });
+        best.par_chunks_mut(w).zip(dir.par_chunks_mut(w)).enumerate().for_each(|(y, (row, drow))| {
+            for x in 0..w {
+                let c = line[y * w + x];
+                let gate = closeness([c[0], c[1], c[2]], colours);
+                if gate < 0.1 {
+                    continue;
+                }
+                for &o in &offs {
+                    let (ox, oy) = ((-uy * o).round() as i32, (ux * o).round() as i32);
+                    let at = |sx: i32| {
+                        let xx = (x as i32 + ox * sx).clamp(0, w as i32 - 1) as usize;
+                        let yy = (y as i32 + oy * sx).clamp(0, h as i32 - 1) as usize;
+                        line[yy * w + xx]
+                    };
+                    let (l, r) = (at(1), at(-1));
+                    let (mut dot, mut ll, mut rr) = (0f32, 0f32, 0f32);
+                    for k in 0..3 {
+                        let (a, b) = (c[k] - l[k], c[k] - r[k]);
+                        dot += a * b;
+                        ll += a * a;
+                        rr += b * b;
+                    }
+                    if dot <= 0.0 {
+                        continue;
+                    }
+                    let s = dot / ll.max(rr).sqrt() / (c[3] + 5.0) * gate;
+                    if s > row[x] {
+                        row[x] = s;
+                        drow[x] = k as u8;
+                    }
+                }
+            }
+        });
+    }
+    (best, dir)
+}
+
+/// How the ribbons are joined into roads.
+#[derive(Debug, Clone, Copy)]
+struct Params {
+    /// Ribbon strength a road starts from, may drop to, and must average.
+    seed: f32,
+    low: f32,
+    mean: f32,
+    /// Shortest road kept, and the longest break bridged (px).
+    min_len: f32,
+    gap: f32,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Params { seed: 1.6, low: 0.5, mean: 1.0, min_len: 45.0, gap: 14.0 }
+    }
+}
+
+fn turn(a: u8, b: u8) -> i32 {
+    let d = (a as i32 - b as i32).rem_euclid(DIRS as i32);
+    d.min(DIRS as i32 - d)
+}
+
+/// Joins ribbons into long smooth lines; the points of each kept line, in pixels.
+fn trace(s: &[f32], dir: &[u8], w: usize, h: usize, p: &Params) -> Vec<Vec<(f32, f32)>> {
+    let mut seeds: Vec<u32> = (0..(w * h) as u32).filter(|&c| s[c as usize] >= p.seed).collect();
+    seeds.sort_by(|a, b| s[*b as usize].total_cmp(&s[*a as usize]).then(a.cmp(b)));
+    // direction each pixel is already covered in (+1), so a line isn't traced twice
+    let mut used = vec![0u8; w * h];
+    let covered = |used: &[u8], c: usize, d: u8| used[c] != 0 && turn(used[c] - 1, d) <= 3;
+    const STEP: f32 = 3.0;
+    let mut out = Vec::new();
+    for c in seeds {
+        let c = c as usize;
+        if covered(&used, c, dir[c]) {
+            continue;
+        }
+        let mut sides: [Vec<(f32, f32, f32)>; 2] = [Vec::new(), Vec::new()];
+        for (k, side) in sides.iter_mut().enumerate() {
+            let (mut x, mut y) = ((c % w) as f32, (c / w) as f32);
+            let mut a = dir[c] as f32 / DIRS as f32 * std::f32::consts::PI + k as f32 * std::f32::consts::PI;
+            let mut weak = 0.0;
+            loop {
+                let mut best: Option<(f32, f32, f32, f32, f32)> = None;
+                for i in -4i32..=4 {
+                    let b = a + i as f32 * 0.09;
+                    let (nx, ny) = (x + b.cos() * STEP, y + b.sin() * STEP);
+                    if nx < 0.0 || ny < 0.0 || nx >= w as f32 - 1.0 || ny >= h as f32 - 1.0 {
+                        continue;
+                    }
+                    let q = ny.round() as usize * w + nx.round() as usize;
+                    let qa = dir[q] as f32 / DIRS as f32 * std::f32::consts::PI;
+                    let align = (qa - b).cos().abs();
+                    let v = s[q].min(3.0) * align.powi(4);
+                    let score = v - 0.12 * (i.abs() as f32);
+                    if best.is_none_or(|o| score > o.0) {
+                        best = Some((score, nx, ny, b, v));
+                    }
+                }
+                let Some((_, nx, ny, b, v)) = best else { break };
+                let q = ny.round() as usize * w + nx.round() as usize;
+                weak = if v < p.low { weak + STEP } else { 0.0 };
+                (x, y) = (nx, ny);
+                // through a break keep going straight
+                a = if v < p.low { a } else { a + (b - a) * 0.7 };
+                side.push((x, y, v));
+                if weak > p.gap || side.len() > 4000 || covered(&used, q, dir[q]) {
+                    break;
+                }
+            }
+            while side.last().is_some_and(|l| l.2 < p.low) {
+                side.pop();
+            }
+        }
+        let [f, b] = sides;
+        let pts: Vec<(f32, f32, f32)> =
+            b.into_iter().rev().chain(std::iter::once(((c % w) as f32, (c / w) as f32, s[c].min(3.0)))).chain(f).collect();
+        let len = pts.len() as f32 * STEP;
+        let mean = pts.iter().map(|q| q.2).sum::<f32>() / pts.len() as f32;
+        // long lines may be fainter: noise doesn't run on for hundreds of metres
+        let need = p.mean * (1.25 - 0.45 * ((len - p.min_len) / 250.0).clamp(0.0, 1.0));
+        if len < p.min_len || mean < need {
+            continue;
+        }
+        for q in &pts {
+            let (qx, qy) = (q.0.round() as i32, q.1.round() as i32);
+            for dy in -4..=4i32 {
+                for dx in -4..=4i32 {
+                    let (xx, yy) = (qx + dx, qy + dy);
+                    if xx >= 0 && yy >= 0 && xx < w as i32 && yy < h as i32 {
+                        let k = yy as usize * w + xx as usize;
+                        used[k] = dir[qy as usize * w + qx as usize] + 1;
+                    }
+                }
+            }
+        }
+        out.push(pts.into_iter().map(|q| (q.0, q.1)).collect());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 800 x 800 m at 2 m per pixel: grassland with some noise, a road (pale) curving across, and a
+    /// river (blue) beside it.
+    fn picture() -> (Vec<u8>, usize) {
+        let n = 400;
+        let mut rgb = Vec::with_capacity(n * n * 3);
+        for y in 0..n {
+            for x in 0..n {
+                let noise = ((x * 7919 + y * 104_729) % 17) as u8;
+                let road = 150.0 + 30.0 * (x as f32 / 90.0).sin();
+                let c = if (y as f32 - road).abs() < 3.0 {
+                    [180, 170, 150]
+                } else if (y as f32 - road - 60.0).abs() < 4.0 {
+                    [60, 90, 140]
+                } else {
+                    [80 + noise, 100 + noise, 50 + noise]
+                };
+                rgb.extend_from_slice(&c);
+            }
+        }
+        (rgb, n)
+    }
+
+    #[test]
+    fn finds_the_road_and_not_the_river() {
+        let (rgb, n) = picture();
+        let r = detect(&rgb, (n, n), (800.0, 800.0), &[], &[[180, 170, 150]], None);
+        let len: f32 = r.lines.iter().flat_map(|l| l.windows(2)).map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1)).sum();
+        assert!((650.0..950.0).contains(&len), "length {len}");
+        for (x, y) in r.lines.iter().flatten() {
+            let road = 2.0 * (150.0 + 30.0 * (x / 2.0 / 90.0).sin());
+            assert!((y - road).abs() < 12.0, "({x}, {y}) is off the road at {road}");
+        }
+    }
+
+    #[test]
+    fn rough_points_are_pulled_onto_the_road() {
+        // a road-like stripe along y = 50, and points up to 6 px off it
+        let (w, h) = (200, 100);
+        let s: Vec<f32> = (0..w * h).map(|c| if c / w == 50 { 1.5 } else { 0.0 }).collect();
+        let l = follow(&s, w, h, &[(10.0, 46.0), (100.0, 56.0), (190.0, 47.0)]);
+        assert!(l.iter().all(|p| (p.1 - 50.0).abs() < 1.5), "{l:?}");
+        assert!(l[0].0 < 15.0 && l[l.len() - 1].0 > 185.0);
+    }
+
+    #[test]
+    fn only_looks_inside_the_border() {
+        let (rgb, n) = picture();
+        let half = vec![(0.0, 0.0), (400.0, 0.0), (400.0, 800.0), (0.0, 800.0)];
+        let r = detect(&rgb, (n, n), (800.0, 800.0), &[half], &[[180, 170, 150]], None);
+        assert!(!r.lines.is_empty());
+        assert!(r.lines.iter().flatten().all(|p| p.0 < 440.0));
+    }
+
+    #[test]
+    fn map_ids_find_their_colours() {
+        for id in ["Narva_f", "Al Basrah", "AlBasrah", "Manicouagan", "OskilRiver", "FoolsRoad"] {
+            assert!(palette(id).is_some(), "{id}");
+        }
+        assert!(palette("JensensRange").is_none());
+    }
+}

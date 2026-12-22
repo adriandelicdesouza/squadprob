@@ -245,6 +245,8 @@ pub enum ToolIcon {
     Save,
     /// An eye: the exposure tool (#120).
     Eye,
+    /// A bent way between two points: the route tool (#121).
+    Route,
     Text(&'static str),
 }
 
@@ -334,6 +336,13 @@ pub fn draw_tool_icon(p: &egui::Painter, r: egui::Rect, icon: ToolIcon, col: Col
             let a = vec![Pos2::new(c.x - w * 0.26, r.bottom() - h * 0.5), Pos2::new(c.x + w * 0.26, r.bottom() - h * 0.5), Pos2::new(c.x, r.bottom() - h * 0.18)];
             p.add(Shape::convex_polygon(a, col, Stroke::NONE));
             p.line_segment([Pos2::new(r.left(), r.bottom()), Pos2::new(r.right(), r.bottom())], st);
+        }
+        ToolIcon::Route => {
+            let (a, b) = (Pos2::new(r.left() + w * 0.14, r.bottom() - h * 0.14), Pos2::new(r.right() - w * 0.14, r.top() + h * 0.14));
+            let way = vec![a, Pos2::new(a.x + w * 0.1, c.y + h * 0.02), Pos2::new(b.x - w * 0.1, c.y - h * 0.02), b];
+            p.add(Shape::line(way, st));
+            p.circle_filled(a, w * 0.14, col);
+            p.circle_filled(b, w * 0.14, col);
         }
         ToolIcon::Eye => {
             // almond outline with the pupil

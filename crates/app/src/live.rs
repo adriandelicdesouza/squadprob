@@ -9,11 +9,12 @@ use crate::store::{wall_ms, HeatMode, Settings};
 use crate::style;
 use egui::{Align2, Color32, CornerRadius, Key, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
 use squadprob_core::data::{Units, Vehicle};
-use squadprob_core::field::ModelInput;
+use squadprob_core::field::{sight_range, ModelInput};
 use squadprob_core::flags::slot_view;
 use squadprob_core::frames::{blend_into, FrameCache, STEP};
 use squadprob_core::rules::{Config, Rules};
 use squadprob_core::session::*;
+use squadprob_core::sight::Sight;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -21,6 +22,8 @@ use std::sync::Arc;
 mod live3d;
 #[path = "exposure.rs"]
 mod exposure;
+#[path = "route.rs"]
+mod route;
 #[path = "cones3d.rs"]
 mod cones3d;
 #[path = "hunt.rs"]
@@ -61,6 +64,7 @@ enum Picker {
     Friendly = 3,
     Exposure = 4,
     Fobs = 5,
+    Route = 6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,6 +73,8 @@ pub enum Tool {
     Place(MarkKind),
     /// Exposure tool (#120): hover previews, click places or removes a reference point.
     Exposure,
+    /// Route tool (#121): a click adds a waypoint or removes the one under it.
+    Route,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +83,8 @@ enum Drag {
     Move { id: MarkId, grab: Vec2, to: (f32, f32) },
     /// Moving one vertex of a cleared polygon.
     Vertex { id: MarkId, idx: usize, to: (f32, f32) },
+    /// Moving a waypoint of the route.
+    Waypoint { idx: usize, to: (f32, f32) },
     /// Placing a mark while dragging out its heading (or a cleared circle's radius).
     Place { kind: MarkKind, from: (f32, f32), to: (f32, f32) },
     Pan,
@@ -95,6 +103,9 @@ enum ROp {
     LoseMark(MarkId),
     /// Remove a placed exposure point (#142), or all of them (None).
     Exposure(Option<usize>),
+    /// Remove a waypoint of the route (#121), or the whole route (None).
+    Route(Option<usize>),
+    RouteMode(RouteMode),
 }
 
 /// Rosters this long are split by vehicle class so the ring stays readable.
@@ -225,7 +236,7 @@ pub struct Live {
     mortar_open: bool,
     /// The open option list, if any, and where each picker's button was drawn last frame.
     picker: Option<Picker>,
-    picker_anchor: [Rect; 6],
+    picker_anchor: [Rect; 7],
     /// The next map click sets the firing point (true) or the target (false).
     mortar_pick: Option<bool>,
     mortar_from: Option<(f32, f32)>,
@@ -270,6 +281,12 @@ pub struct Live {
     /// Scenery that arrived before the 3D view was opened.
     scenery_wait: Option<crate::scenery::Built>,
     exposure: exposure::Exposure,
+    route: route::RouteTool,
+    /// Sightlines over the 3D scene for the enemy model (#95), and the surface they are from.
+    sight: Option<Arc<Sight>>,
+    sight_rev: u64,
+    /// Moves whenever the enemy model's input does.
+    input_rev: u64,
     cones3d: cones3d::Cones3d,
     /// Vertical exaggeration of the 3D terrain.
     exag3d: f32,
@@ -334,7 +351,7 @@ impl Live {
             pending_outcome: None,
             mortar_open: false,
             picker: None,
-            picker_anchor: [Rect::NOTHING; 6],
+            picker_anchor: [Rect::NOTHING; 7],
             mortar_pick: None,
             mortar_missions: Vec::new(),
             mortar_from: None,
@@ -366,6 +383,10 @@ impl Live {
             scenery_note: None,
             scenery_wait: None,
             exposure: exposure::Exposure::default(),
+            route: route::RouteTool::default(),
+            sight: None,
+            sight_rev: 0,
+            input_rev: 0,
             cones3d: Default::default(),
             exag3d: 1.0,
             radial_3d: false,
@@ -392,10 +413,12 @@ impl Live {
             rules: self.rules,
             cfg: self.cfg,
             enemy_vehicles: self.enemy_vehicles.clone(),
+            sight: self.sight.clone(),
         }
     }
 
     fn push_input(&mut self, dirty_from: Option<f32>) {
+        self.input_rev += 1;
         self.cache.set_input(Arc::new(self.model_input()), dirty_from);
     }
 
@@ -658,6 +681,10 @@ impl Live {
                 Action::Command => self.toggle_find(),
                 Action::Exposure => {
                     self.tool = if self.tool == Tool::Exposure { Tool::Select } else { Tool::Exposure };
+                    self.poly.clear();
+                }
+                Action::Route => {
+                    self.tool = if self.tool == Tool::Route { Tool::Select } else { Tool::Route };
                     self.poly.clear();
                 }
             }
@@ -1793,7 +1820,7 @@ impl Live {
         }
         // pan with right or middle drag (and left drag on empty map in select mode)
         // a left drag only pans in Select mode: with a placing tool it sets the speed and heading vector (#61)
-        let left_pan = matches!(self.tool, Tool::Select | Tool::Exposure) && matches!(self.drag, Drag::Pan) && resp.dragged_by(PointerButton::Primary);
+        let left_pan = matches!(self.tool, Tool::Select | Tool::Exposure | Tool::Route) && matches!(self.drag, Drag::Pan) && resp.dragged_by(PointerButton::Primary);
         if resp.dragged_by(PointerButton::Secondary) || resp.dragged_by(PointerButton::Middle) || left_pan {
             let d = resp.drag_delta() / self.view.zoom;
             self.view.center.0 -= d.x;
@@ -1802,6 +1829,7 @@ impl Live {
 
         self.update_heat(&ctx, settings);
         self.update_exposure(&ctx);
+        self.update_route(&ctx);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, style::BG);
         let map_rect = Rect::from_min_max(self.to_screen(rect, 0.0, 0.0), self.to_screen(rect, mw, mh));
@@ -1828,6 +1856,7 @@ impl Live {
         if settings.show_grid {
             self.draw_grid(&painter, rect, map_rect);
         }
+        self.draw_route_origins(&ctx, &painter, rect);
         self.draw_exposure(&ctx, &painter, rect);
         self.draw_layer(&painter, rect);
         let at = |x: f32, y: f32| Some(self.to_screen(rect, x, y));
@@ -1837,6 +1866,7 @@ impl Live {
         };
         self.draw_fobs(&painter, at, ring);
         self.draw_hunts(&painter, at, ring);
+        self.draw_route(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);
         self.draw_marks(&painter, rect);
         // mortar calculator: firing point, target and the line between
         if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
@@ -1878,6 +1908,10 @@ impl Live {
                     Tool::Place(kind) if kind != MarkKind::Cleared || self.poly.is_empty() => Drag::Place { kind, from: w, to: w },
                     Tool::Place(_) => Drag::None,
                     Tool::Exposure => Drag::Pan,
+                    Tool::Route => match self.route_hit(start, |x, y| Some(self.to_screen(rect, x, y))) {
+                        Some(idx) => Drag::Waypoint { idx, to: w },
+                        None => Drag::Pan,
+                    },
                     Tool::Select => {
                         if let Some((id, idx)) = self.vertex_hit(rect, start) {
                             Drag::Vertex { id, idx, to: w }
@@ -1889,6 +1923,8 @@ impl Live {
                             } else {
                                 Drag::Move { id, grab: Vec2::new(w.0 - m.x, w.1 - m.y), to: (m.x, m.y) }
                             }
+                        } else if let Some(idx) = self.route_hit(start, |x, y| Some(self.to_screen(rect, x, y))) {
+                            Drag::Waypoint { idx, to: w }
                         } else {
                             Drag::Pan
                         }
@@ -1901,7 +1937,7 @@ impl Live {
                 let w = self.to_world(rect, pp);
                 match &mut self.drag {
                     Drag::Move { grab, to, .. } => *to = (w.0 - grab.x, w.1 - grab.y),
-                    Drag::Vertex { to, .. } => *to = w,
+                    Drag::Vertex { to, .. } | Drag::Waypoint { to, .. } => *to = w,
                     Drag::Place { to, .. } => *to = w,
                     _ => {}
                 }
@@ -1911,6 +1947,11 @@ impl Live {
             let d = std::mem::replace(&mut self.drag, Drag::None);
             match d {
                 Drag::Move { id, to, .. } => self.commit_move(id, to),
+                Drag::Waypoint { idx, to } => self.edit(|st, _| {
+                    if let Some(p) = st.route.pts.get_mut(idx) {
+                        *p = to;
+                    }
+                }),
                 Drag::Vertex { id, idx, to } => self.edit(|st, _| {
                     if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
                         if idx < m.poly.len() {
@@ -1990,6 +2031,10 @@ impl Live {
                             let hit = self.exposure_hit(pp, |x, y| Some(self.to_screen(rect, x, y)));
                             self.exposure_click(w, hit);
                         }
+                        Tool::Route => {
+                            let hit = self.route_hit(pp, |x, y| Some(self.to_screen(rect, x, y)));
+                            self.route_click(w, hit);
+                        }
                         Tool::Select => {
                             // left click: a flag or empty ground opens its ring (v1); a mark selects.
                             // Alt+click goes straight through markers and flags to the ground.
@@ -2001,6 +2046,8 @@ impl Live {
                                 self.selected = Some(id);
                             } else if let Some(i) = self.exposure_hit(pp, |x, y| Some(self.to_screen(rect, x, y))) {
                                 self.radial = Some(Menu::new(pp, self.exposure_menu(i)));
+                            } else if let Some(i) = self.route_hit(pp, |x, y| Some(self.to_screen(rect, x, y))) {
+                                self.radial = Some(Menu::new(pp, self.route_menu(i)));
                             } else if let Some((si, pi)) = self.flag_hit(rect, pp) {
                                 self.radial = Some(Menu::new(pp, self.flag_menu(si, pi)));
                             } else {
@@ -2022,6 +2069,8 @@ impl Live {
                     self.mark_menu(id)
                 } else if let Some(i) = self.exposure_hit(pp, |x, y| Some(self.to_screen(rect, x, y))) {
                     Some(self.exposure_menu(i))
+                } else if let Some(i) = self.route_hit(pp, |x, y| Some(self.to_screen(rect, x, y))) {
+                    Some(self.route_menu(i))
                 } else if let Some((slot, point)) = self.flag_hit(rect, pp) {
                     Some(self.flag_menu(slot, point))
                 } else {
@@ -2465,7 +2514,7 @@ impl Live {
             }
             // friendly sight / clearing radius
             if m.kind == MarkKind::Friendly && m.friendly.unwrap_or_default().observes() {
-                let r = self.data.grid.sight(m.x, m.y, &self.cfg) * z;
+                let r = sight_range(&self.data.grid, &self.cfg, self.sight.as_deref(), m.x, m.y) * z;
                 painter.circle_stroke(p, r, Stroke::new(1.0, style::FRIEND.gamma_multiply(0.5)));
             }
             style::draw_mark(painter, p, m.kind, m.friendly, s, fade, sel);
@@ -2759,6 +2808,13 @@ impl Live {
                 }
             }),
             ROp::Exposure(None) => self.edit(|st, _| st.exposure_points.clear()),
+            ROp::Route(Some(i)) => self.edit(|st, _| {
+                if i < st.route.pts.len() {
+                    st.route.pts.remove(i);
+                }
+            }),
+            ROp::Route(None) => self.edit(|st, _| st.route.pts.clear()),
+            ROp::RouteMode(m) => self.set_route_mode(m),
             ROp::LoseMark(id) => {
                 let t = self.stamp_t();
                 let Some((team, v)) = self.session.mark(id).and_then(|m| self.mark_roster_vehicle(m)) else { return };
@@ -2812,7 +2868,7 @@ impl Live {
             return ev;
         }
         let has_heights = self.data.elevation.is_some();
-        let groups_h = 30.0 * 11.0 + 2.0 * 13.0 + 12.0 * 3.0;
+        let groups_h = 30.0 * 12.0 + 2.0 * 14.0 + 12.0 * 3.0;
         let top = (rect.center().y - groups_h * 0.5).max(self.legend_at(rect, 0.0).y + 54.0).min(rect.bottom() - groups_h - 6.0);
         egui::Area::new(egui::Id::unique("map-tools"))
             .order(egui::Order::Foreground)
@@ -2853,6 +2909,12 @@ impl Live {
                 self.picker_anchor[Picker::Exposure as usize] = r.rect;
                 if r.clicked() {
                     self.toggle_picker(Picker::Exposure);
+                }
+                let tip = format!("Route along the roads, where it is seen from and its risk ({})", keymap.text(Action::Route));
+                let r = style::map_button(ui, style::ToolIcon::Route, self.tool == Tool::Route || self.picker == Some(Picker::Route), &tip);
+                self.picker_anchor[Picker::Route as usize] = r.rect;
+                if r.clicked() {
+                    self.toggle_picker(Picker::Route);
                 }
                 if style::map_button(ui, style::ToolIcon::Text("V"), settings.show_vehicles, "Include enemy vehicles in the heat").clicked() {
                     settings.show_vehicles = !settings.show_vehicles;
@@ -2908,6 +2970,20 @@ impl Live {
                 }
                 o.push(("Clear placed points", Icon::None, false, !self.session.state.exposure_points.is_empty()));
                 ("Exposure range (standing eye)", o)
+            }
+            Picker::Route => {
+                let on = self.tool == Tool::Route;
+                let is = |m| on && self.route_mode() == m;
+                (
+                    "Route",
+                    vec![
+                        ("Off", Icon::None, !on, true),
+                        ("Drive, along roads", Icon::None, is(RouteMode::Drive), true),
+                        ("On foot", Icon::None, is(RouteMode::Foot), true),
+                        (if self.route.show_origins { "Hide seen-from areas" } else { "Show seen-from areas" }, Icon::None, false, true),
+                        ("Clear route", Icon::None, false, !self.session.state.route.is_empty()),
+                    ],
+                )
             }
             Picker::Fobs => (
                 "Likely FOB spots",
@@ -2978,7 +3054,7 @@ impl Live {
         };
         // map buttons sit on the right edge, so their list opens to the left; the mark bar's open upward
         let (pos, pivot) = match p {
-            Picker::MapStyle | Picker::Heat | Picker::Exposure | Picker::Fobs => {
+            Picker::MapStyle | Picker::Heat | Picker::Exposure | Picker::Fobs | Picker::Route => {
                 (anchor.left_top() - Vec2::new(6.0, 0.0), Align2::RIGHT_TOP)
             }
             _ => (anchor.left_top() - Vec2::new(0.0, 10.0), Align2::LEFT_BOTTOM),
@@ -3057,7 +3133,11 @@ impl Live {
                             let resp = if *enabled {
                                 resp
                             } else {
-                                resp.on_hover_text(if p == Picker::Exposure { "No points placed" } else { "No heightmap for this map" })
+                                resp.on_hover_text(match p {
+                                    Picker::Exposure => "No points placed",
+                                    Picker::Route => "No route drawn",
+                                    _ => "No heightmap for this map",
+                                })
                             };
                             if resp.clicked() {
                                 pick = Some(i);
@@ -3119,6 +3199,20 @@ impl Live {
                     self.tool = Tool::Place(MarkKind::Friendly);
                     self.poly.clear();
                 }
+                Picker::Route => match i {
+                    0 => {
+                        if self.tool == Tool::Route {
+                            self.tool = Tool::Select;
+                        }
+                    }
+                    1 | 2 => {
+                        self.set_route_mode(if i == 1 { RouteMode::Drive } else { RouteMode::Foot });
+                        self.tool = Tool::Route;
+                        self.poly.clear();
+                    }
+                    3 => self.route.show_origins = !self.route.show_origins,
+                    _ => self.edit(|st, _| st.route.pts.clear()),
+                },
                 Picker::Exposure => {
                     if i == 0 {
                         if self.tool == Tool::Exposure {

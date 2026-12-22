@@ -16,6 +16,7 @@ use squadprob_core::data::{Layer, Units};
 use squadprob_core::fobmodel::{samples_of, Model, PastMatch};
 use squadprob_core::grid::{Grid, Mobility};
 use squadprob_core::precomputed::{decode_terrain, decode_travel, LayerManifest, VariantManifest, FORMAT};
+use squadprob_core::roads::Roads;
 use squadprob_core::rules::Config;
 use squadprob_core::terrain::TerrainMap;
 use std::collections::{HashMap, HashSet};
@@ -30,6 +31,10 @@ pub struct Precomputed {
     /// Exposure grid (0..255) and its side length.
     pub exposure: Option<(Vec<u8>, usize)>,
     travel: Vec<(f32, f32, Vec<f32>, usize, usize, f32)>,
+    /// The map's roads (#95).
+    pub roads: Option<Roads>,
+    /// The travel grids were built with the roads.
+    travel_roads: bool,
 }
 
 impl Precomputed {
@@ -44,6 +49,9 @@ impl Precomputed {
             if let Some(t) = &vm.terrain {
                 p.terrain = remote.data(&format!("{base}/{}", t.file), false).ok().and_then(|b| decode_terrain(&b, t.res));
             }
+            if let Some(f) = &vm.roads {
+                p.roads = remote.data(&format!("{base}/{f}"), false).ok().and_then(|b| Roads::decode(&b));
+            }
             if let Some(e) = &vm.exposure {
                 p.exposure = remote.data(&format!("{base}/{}", e.file), false).ok().filter(|b| b.len() == e.res * e.res).map(|b| (b, e.res));
             }
@@ -51,6 +59,7 @@ impl Precomputed {
         let lm: Option<LayerManifest> =
             remote.data(&format!("precomputed/layers/{raw}.json"), false).ok().and_then(|b| serde_json::from_slice(&b).ok());
         if let Some(lm) = lm.filter(|m| m.format == FORMAT) {
+            p.travel_roads = lm.roads;
             for t in lm.travel.iter().filter(|t| t.mode == "infantry") {
                 if let Some(d) = remote.data(&format!("precomputed/layers/{}", t.file), false).ok().and_then(|b| decode_travel(&b, lm.w * lm.h)) {
                     p.travel.push((t.x, t.y, d, lm.w, lm.h, lm.cell));
@@ -63,8 +72,9 @@ impl Precomputed {
     /// Hand the travel grids to the world grid, when they were built for the same grid.
     pub fn seed(&mut self, grid: &Grid) -> usize {
         let mut n = 0;
+        let same_roads = self.travel_roads != grid.road.is_empty();
         for (x, y, d, w, h, cell) in self.travel.drain(..) {
-            if w == grid.w && h == grid.h && (cell - grid.cell).abs() < 0.01 && grid.seed_geodesic(x, y, Mobility::Infantry, d) {
+            if same_roads && w == grid.w && h == grid.h && (cell - grid.cell).abs() < 0.01 && grid.seed_geodesic(x, y, Mobility::Infantry, d) {
                 n += 1;
             }
         }
