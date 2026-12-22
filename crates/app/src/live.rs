@@ -51,7 +51,6 @@ const KITS: [&str; 16] = [
 /// A button with several options opens one of these lists (#107) instead of cycling.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Picker {
-    MapStyle = 0,
     Heat = 1,
     RallyHab = 2,
     Friendly = 3,
@@ -190,10 +189,10 @@ pub struct Live {
     cfg: Config,
     cache: FrameCache,
     minimap_tex: Option<egui::TextureHandle>,
-    elevation_tex: Option<egui::TextureHandle>,
+    /// The topographic base map (#174): day, then night colours. The minimap is the fallback.
+    topo_tex: [Option<egui::TextureHandle>; 2],
     /// Mirrors Settings.show_no_deploy for the map draw (#30).
     no_deploy_on: bool,
-    contour_tex: Option<egui::TextureHandle>,
     heat_tex: Option<egui::TextureHandle>,
     heat_key: (u64, i64, HeatMode, u32, bool),
     heat_peak: f32,
@@ -298,8 +297,10 @@ impl Live {
             cache: FrameCache::new(threads),
             minimap_tex,
             no_deploy_on: false,
-            elevation_tex: data.elevation.clone().map(|img| ctx.load_texture("elevation", img, egui::TextureOptions::LINEAR)),
-            contour_tex: data.contours.clone().map(|img| ctx.load_texture("contours", img, egui::TextureOptions::LINEAR)),
+            topo_tex: [
+                data.topo.as_ref().map(|t| ctx.load_texture("topo-day", t.day.clone(), egui::TextureOptions::LINEAR)),
+                data.topo.as_ref().map(|t| ctx.load_texture("topo-night", t.night.clone(), egui::TextureOptions::LINEAR)),
+            ],
             heat_tex: None,
             heat_key: (u64::MAX, 0, HeatMode::Relative, 0, false),
             heat_peak: 0.0,
@@ -842,20 +843,6 @@ impl Live {
             ui.checkbox(&mut self.mortar_open, "Mortar calculator");
             ui.checkbox(&mut self.show_hunts, "Search areas for hidden FOBs")
                 .on_hover_text("An enemy HAB with no FOB mark within 150 m means a radio nearby that nobody found: shade where it could be");
-            // Map style: Base (minimap only), Terrain (shaded heightmap), Topo (contour lines).
-            let mut style = if !settings.show_elevation { 0 } else if settings.elevation_topo { 2 } else { 1 };
-            let has_heights = self.data.elevation.is_some();
-            ui.add_enabled_ui(has_heights, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Map style");
-                    ui.selectable_value(&mut style, 0, "Base");
-                    ui.selectable_value(&mut style, 1, "Terrain");
-                    ui.selectable_value(&mut style, 2, "Topo");
-                });
-            });
-            if !has_heights { style = 0; }
-            settings.show_elevation = style != 0;
-            settings.elevation_topo = style == 2;
             ui.add_enabled_ui(self.gpu.is_some(), |ui| {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.show_3d, "3D view");
@@ -879,9 +866,6 @@ impl Live {
                 if has_nd { "No-deploy zones (until a phase)" } else { "No-deploy zones (none on this layer)" }))
                 .on_disabled_hover_text("Only Destruction layers have no-deploy zones.");
             ui.checkbox(&mut settings.show_coord_tip, "Cursor tooltip (grid, height, heat, zone, mortar)");
-            ui.add_enabled_ui(settings.show_elevation, |ui| {
-                ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Terrain opacity"));
-            });
             ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
             ui.label(RichText::new(format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell,
                 if self.data.has_heights { "" } else { " · no heightmap for this map" })).size(11.0).color(style::TEXT_DIM));
@@ -1922,17 +1906,10 @@ impl Live {
         painter.rect_filled(rect, 0.0, style::BG);
         let map_rect = Rect::from_min_max(self.to_screen(rect, 0.0, 0.0), self.to_screen(rect, mw, mh));
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        if let Some(t) = &self.minimap_tex {
+        if let Some(t) = self.base_tex(settings.map_night) {
             painter.image(t.id(), map_rect, uv, Color32::WHITE);
         } else {
             painter.rect_filled(map_rect, 0.0, Color32::from_rgb(52, 58, 50));
-        }
-        if settings.show_elevation {
-            let tex = if settings.elevation_topo { &self.contour_tex } else { &self.elevation_tex };
-            if let Some(t) = tex {
-                let tint = Color32::from_white_alpha((settings.elevation_opacity.clamp(0.0, 1.0) * 255.0) as u8);
-                painter.image(t.id(), map_rect, uv, tint);
-            }
         }
         if let Some(t) = &self.heat_tex {
             let g = &self.data.grid;
@@ -2921,13 +2898,17 @@ impl Live {
 
     /// The right-hand column of square map buttons, laid out like SquadCalc's map bar
     /// (github.com/sh4rkman/SquadCalc): map style, grid and heat; tools; view and history; save.
+    /// The base picture: the redrawn topographic map (#174) in the chosen colours, else the minimap.
+    pub(crate) fn base_tex(&self, night: bool) -> Option<&egui::TextureHandle> {
+        self.topo_tex[night as usize].as_ref().or(self.minimap_tex.as_ref())
+    }
+
     fn map_tools(&mut self, ctx: &egui::Context, settings: &mut Settings, keymap: &Keymap) -> LiveEvent {
         let mut ev = LiveEvent::None;
         let rect = self.map_rect;
         if !rect.is_positive() {
             return ev;
         }
-        let has_heights = self.data.elevation.is_some();
         let groups_h = 30.0 * 11.0 + 2.0 * 6.0 + 12.0 * 3.0;
         let top = (rect.center().y - groups_h * 0.5).max(rect.top() + 84.0);
         egui::Area::new(egui::Id::unique("map-tools"))
@@ -2936,12 +2917,9 @@ impl Live {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
                 ui.set_width(30.0);
-                let style_name = MAP_STYLES[map_style(settings)];
-                let tip = if has_heights { format!("Map style: {style_name}") } else { "Map style: no heightmap for this map".to_string() };
-                let r = style::map_button_enabled(ui, style::ToolIcon::Layers, self.picker == Some(Picker::MapStyle), has_heights, &tip);
-                self.picker_anchor[Picker::MapStyle as usize] = r.rect;
-                if r.clicked() {
-                    self.toggle_picker(Picker::MapStyle);
+                let tip = if settings.map_night { "Map colours: night (click for day)" } else { "Map colours: day (click for night)" };
+                if style::map_button(ui, style::ToolIcon::Layers, settings.map_night, tip).clicked() {
+                    settings.map_night = !settings.map_night;
                 }
                 if style::map_button(ui, style::ToolIcon::Grid, settings.show_grid, "Grid and keypads").clicked() {
                     settings.show_grid = !settings.show_grid;
@@ -3013,7 +2991,6 @@ impl Live {
             Glyph(&'static str),
             Mark(MarkKind, Option<FriendlyKind>),
         }
-        let has_heights = self.data.elevation.is_some();
         // (label, icon, current, enabled)
         let (title, opts): (&str, Vec<(&str, Icon, bool, bool)>) = match p {
             Picker::Exposure => {
@@ -3029,17 +3006,6 @@ impl Live {
                 "Likely FOB spots",
                 fobspots::VIEWS.iter().map(|(n, v)| (*n, Icon::None, self.fobs.show == *v, true)).collect(),
             ),
-            Picker::MapStyle => {
-                let cur = map_style(settings);
-                (
-                    "Map style",
-                    MAP_STYLES
-                        .iter()
-                        .enumerate()
-                        .map(|(i, n)| (*n, Icon::None, i == cur, i == 0 || has_heights))
-                        .collect(),
-                )
-            }
             Picker::Heat => (
                 "Heat shows",
                 vec![
@@ -3094,7 +3060,7 @@ impl Live {
         };
         // map buttons sit on the right edge, so their list opens to the left; sidebar ones open right
         let (pos, pivot) = match p {
-            Picker::MapStyle | Picker::Heat | Picker::Exposure | Picker::Fobs => {
+            Picker::Heat | Picker::Exposure | Picker::Fobs => {
                 (anchor.left_top() - Vec2::new(6.0, 0.0), Align2::RIGHT_TOP)
             }
             _ => (anchor.right_top() + Vec2::new(6.0, 0.0), Align2::LEFT_TOP),
@@ -3211,10 +3177,6 @@ impl Live {
         });
         if let Some(i) = pick {
             match p {
-                Picker::MapStyle => {
-                    settings.show_elevation = i > 0;
-                    settings.elevation_topo = i == 2;
-                }
                 Picker::Heat => {
                     settings.heat_mode = if i == 0 {
                         HeatMode::Relative
@@ -3314,17 +3276,6 @@ impl Live {
 
 /// The exposure range list's labels, matching `exposure::RANGES`.
 const EXPOSURE_RANGE_LABELS: [&str; 5] = ["300 m", "600 m", "1 km", "1.5 km", "2.5 km"];
-
-/// SquadCalc's three map styles, in the order the map style list shows them.
-const MAP_STYLES: [&str; 3] = ["Base", "Terrain", "Topographic"];
-
-fn map_style(settings: &Settings) -> usize {
-    match (settings.show_elevation, settings.elevation_topo) {
-        (false, _) => 0,
-        (true, false) => 1,
-        (true, true) => 2,
-    }
-}
 
 fn vehicle_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, roster: &[Vehicle], vehicle: &mut Option<String>, vclass: &mut Option<String>) {
     let cur = vehicle

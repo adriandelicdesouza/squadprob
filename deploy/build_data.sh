@@ -14,5 +14,7 @@ python3 ~/squadprob/tools/build_data.py \
   --squadcalc-maps "$D/src/squadcalc/src/data/maps.js" \
   --squadcalc-dir "$D/squadcalc" \
   --out "$D/build.new"
+# the redrawn topographic base maps (#174), day and night, from the heightmap, minimap and the fetched 3D files
+python3 ~/squadprob/tools/topo_base.py --data-dir "$D/build.new" --scenery-root "$D/store/scenery"
 rm -rf "$D/build.old"; [ -d "$D/build" ] && mv "$D/build" "$D/build.old"; mv "$D/build.new" "$D/build"
 echo "data built at $D/build"

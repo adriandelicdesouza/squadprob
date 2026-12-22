@@ -360,8 +360,8 @@ impl eframe::App for App {
             // the live UI owns the view options; the settings panel owns the rest
             let s = &mut self.settings;
             // every view option the live UI edits must come back here, or the next frame's clone resets it
-            if (s.heat_mode, s.heat_opacity, s.show_grid, s.show_vehicles, s.show_elevation, s.future_span, s.elevation_topo, s.elevation_opacity, s.show_buildings, s.show_trees, s.ground_brightness, s.cam_collide)
-                != (view.heat_mode, view.heat_opacity, view.show_grid, view.show_vehicles, view.show_elevation, view.future_span, view.elevation_topo, view.elevation_opacity, view.show_buildings, view.show_trees, view.ground_brightness, view.cam_collide)
+            if (s.heat_mode, s.heat_opacity, s.show_grid, s.show_vehicles, s.map_night, s.future_span, s.show_buildings, s.show_trees, s.ground_brightness, s.cam_collide)
+                != (view.heat_mode, view.heat_opacity, view.show_grid, view.show_vehicles, view.map_night, view.future_span, view.show_buildings, view.show_trees, view.ground_brightness, view.cam_collide)
             {
                 s.show_buildings = view.show_buildings;
                 s.show_trees = view.show_trees;
@@ -371,9 +371,7 @@ impl eframe::App for App {
                 s.heat_opacity = view.heat_opacity;
                 s.show_grid = view.show_grid;
                 s.show_vehicles = view.show_vehicles;
-                s.show_elevation = view.show_elevation;
-                s.elevation_topo = view.elevation_topo;
-                s.elevation_opacity = view.elevation_opacity;
+                s.map_night = view.map_night;
                 s.future_span = view.future_span;
                 self.settings_dirty = true;
             }

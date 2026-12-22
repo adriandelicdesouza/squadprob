@@ -41,6 +41,13 @@ pub struct FileRef {
     pub source: String,
 }
 
+/// The redrawn topographic base map (#174), one picture per colour version.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopoRef {
+    pub day: String,
+    pub night: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeightRef {
     pub file: String,
@@ -62,6 +69,9 @@ pub struct VariantMeta {
     pub image: Option<FileRef>,
     #[serde(default)]
     pub heightmap: Option<HeightRef>,
+    /// The topographic base map (#174): drawn by tools/topo_base.py on the homeserver.
+    #[serde(default)]
+    pub topo: Option<TopoRef>,
     #[serde(default = "default_fob_exclusion")]
     pub fob_exclusion: f32,
     /// The map's corners in game metres (min x, min y, max x, max y): where map (0, 0) sits in the

@@ -264,6 +264,7 @@ mod tests {
             height: wm,
             image: None,
             heightmap: None,
+            topo: None,
             fob_exclusion: 400.0,
             world_corners: None,
             squadcalc3d: None,

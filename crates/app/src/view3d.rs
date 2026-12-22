@@ -1,5 +1,5 @@
 //! 3D map view (#6), drawn natively with wgpu: the layer heightmap as a lit surface, detailed near the
-//! camera and coarser far off (terrain3d.rs, #156), draped with the minimap, the Terrain or Topo overlay and the heat. The scene is rendered to an offscreen
+//! camera and coarser far off (terrain3d.rs, #156), draped with the topographic base map (#174) and the heat. The scene is rendered to an offscreen
 //! texture that egui shows as an image, so marks, shots and labels go on top with the egui painter,
 //! placed with `project`. Look and controls follow SquadCalc's 3D mode (sh4rkman/SquadCalc, credited).
 //!
@@ -133,8 +133,6 @@ pub type ExposureImage<'a> = (&'a [u8], usize, usize, u64, [f32; 4]);
 /// What the 3D view draws this frame.
 pub struct Scene<'a> {
     pub minimap: Option<&'a egui::ColorImage>,
-    /// Terrain or Topo overlay (premultiplied), its key (changes when the style changes) and opacity.
-    pub overlay: Option<(&'a egui::ColorImage, u8, f32)>,
     pub heat: Option<HeatImage<'a>>,
     pub exposure: Option<ExposureImage<'a>>,
     /// Draw the 300 m grid and 100 m keypads on the ground.
@@ -151,7 +149,6 @@ pub struct View3d {
     pub cam: Camera,
     pub exag: f32,
     gpu: Option<Gpu>,
-    overlay_key: Option<u8>,
     heat_key: Option<u64>,
     expo_key: Option<u64>,
     view_proj: Mat4,
@@ -184,7 +181,6 @@ impl View3d {
             ground,
             exag: 1.0,
             gpu: None,
-            overlay_key: None,
             heat_key: None,
             expo_key: None,
             view_proj: Mat4::IDENTITY,
@@ -211,7 +207,6 @@ impl View3d {
                 self.ground_tex = tex;
             }
             self.gpu = None;
-            self.overlay_key = None;
             self.heat_key = None;
             self.expo_key = None;
         }
@@ -406,19 +401,10 @@ impl View3d {
         self.view_proj = proj * view;
 
         if self.gpu.is_none() {
-            self.gpu = Some(Gpu::new(rs, &self.ground, self.ground_tex.as_ref().or(scene.minimap)));
+            self.gpu = Some(Gpu::new(rs, &self.ground, scene.minimap.or(self.ground_tex.as_ref())));
         }
         let gpu = self.gpu.as_mut().unwrap();
-        // overlay and heat textures follow the 2D view
-        let okey = scene.overlay.map(|o| o.1);
-        if okey != self.overlay_key {
-            gpu.overlay = match scene.overlay {
-                Some((img, _, _)) => upload_image(rs, "overlay", img, true),
-                None => blank(rs),
-            };
-            gpu.rebind(rs);
-            self.overlay_key = okey;
-        }
+        // the heat texture follows the 2D view
         let hkey = scene.heat.map(|h| h.3);
         if hkey != self.heat_key {
             if let Some((px, w, h, _, _)) = scene.heat {
@@ -450,10 +436,10 @@ impl View3d {
         let u = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             cam: [eye.x, eye.y, eye.z, self.exag],
-            sun: [-0.45, 0.75, 0.35, scene.overlay.map(|o| o.2).unwrap_or(0.0)],
+            sun: [-0.45, 0.75, 0.35, 0.0],
             fog: [0.55, 0.62, 0.70, self.brightness],
             map: [self.ground.w, self.ground.h, heat_ext.0, heat_ext.1],
-            flags: [(scene.minimap.is_some() || self.ground_tex.is_some()) as u32 as f32, scene.overlay.is_some() as u32 as f32, scene.heat.is_some() as u32 as f32, scene.grid as u32 as f32],
+            flags: [(scene.minimap.is_some() || self.ground_tex.is_some()) as u32 as f32, 0.0, scene.heat.is_some() as u32 as f32, scene.grid as u32 as f32],
             expo: scene.exposure.map(|e| e.4).unwrap_or([0.0; 4]),
         };
         rs.queue.write_buffer(&gpu.ubuf, 0, bytemuck::bytes_of(&u));
