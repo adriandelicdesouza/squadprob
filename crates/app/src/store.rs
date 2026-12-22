@@ -103,7 +103,9 @@ pub struct Settings {
     /// 3D view: draw buildings and trees (#102).
     pub show_buildings: bool,
     pub show_trees: bool,
-    /// 3D ground picture brightness (1 = as SquadCalc draws it; Manicouagan's picture is very dark).
+    /// 3D ground picture brightness, on top of the automatic lift (tone.rs). Saved under a new name, so
+    /// a value set to rescue a dark map before the lift existed starts again at 1.
+    #[serde(rename = "ground_brightness_extra")]
     pub ground_brightness: f32,
     /// 3D free cam (#138): keep the camera above the terrain.
     pub cam_collide: bool,

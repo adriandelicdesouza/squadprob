@@ -163,7 +163,8 @@ fn make_thumb(remote: &Remote, vid: &str) -> Option<(egui::ColorImage, f32, f32)
             t
         }
     };
-    let rgba = img.to_rgba8();
+    let mut rgba = img.to_rgba8();
+    crate::tone::brighten(&mut rgba);
     Some((egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()), meta.width, meta.height))
 }
 
@@ -245,7 +246,8 @@ pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<Matc
     });
     let minimap = img.map(|i| {
         let i = if i.width() > 4096 { i.resize(4096, 4096, image::imageops::FilterType::Triangle) } else { i };
-        let rgba = i.to_rgba8();
+        let mut rgba = i.to_rgba8();
+        crate::tone::brighten(&mut rgba);
         egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
     });
     Ok(MatchData {

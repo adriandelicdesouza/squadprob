@@ -26,12 +26,12 @@ the `v1.0.0` release, and squad.delicsouza.com now serves only the v2 data endpo
   invalidates frames at or after the time it touches.
 - **FOB spots**: learns where FOBs go from every saved match (yours and the enemy's, by side,
   objective and faction) and, with this match's contacts, emplacements and HABs, shades and ranks
-  where the enemy FOB is now. The ▲ button on the map or "FOB spots" in the sidebar; it reports how
+  where the enemy FOB is now. The ▲ button on the map or "FOB spots" under the **Intel** tab; it reports how
   often its top spots were right for past matches.
 - **Outcome log**: squads, vehicles and FOBs lost (ours or theirs) and the match result, each saved
   with the full map state at that moment so the model can learn from it (refinement is milestone 3).
 - **Saving**: every change is written to a local cache first and synced to the homeserver in the
-  background, so a dropped connection loses nothing. Export a match from the sidebar; import by
+  background, so a dropped connection loses nothing. Export a match with the save button on the map; import by
   dropping a `.json` onto the window.
 
 ## Keys (all rebindable in Settings)
@@ -65,7 +65,7 @@ middle drag pans, wheel zooms, right click opens the radial menu.
 
 ## Outside data (Intel)
 All of it goes through the homeserver, which caches it and keeps well under each source's limits.
-In Live mode the **Intel** sidebar section shows it; the picker has a **Game server** row.
+In Live mode the **Intel** tab shows it; the picker has a **Game server** row.
 - **SquadCalc** ([squadcalc.app](https://squadcalc.app), by sharkman, MIT Non-Commercial): newer
   layer data (capture zones, lanes, factions, vehicles) and crowdsourced mortar/emplacement and
   target positions, shown as overlays. squadprob is personal and non-commercial; SquadCalc is

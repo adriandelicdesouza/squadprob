@@ -33,6 +33,7 @@ impl Live {
         let flying = v3.input(ui, &resp, keys);
         self.hover_world = v3.hover;
         self.update_exposure(&ctx);
+        self.update_cones3d();
 
         let g = &self.data.grid;
         let heat = (self.heat_dims.0 > 0).then(|| (self.rgba.as_slice(), self.heat_dims.0, self.heat_dims.1, self.heat_rev, (g.w as f32 * g.cell, g.h as f32 * g.cell)));
@@ -49,6 +50,7 @@ impl Live {
         }
         self.draw3d_layer(&v3, &painter);
         self.draw3d_exposure(&v3, &painter);
+        self.draw3d_cones(&v3, &painter);
         let at = |x: f32, y: f32| v3.project(v3.on_ground(x, y, 1.5));
         let ring = |c: (f32, f32), r: f32| {
             let mut pts = Self::ground_ring(&v3, c, r);
@@ -262,7 +264,7 @@ impl Live {
     }
 
     /// A polyline that follows the ground, `up` metres above it, split every `step` metres.
-    fn draped(v3: &View3d, pts: &[(f32, f32)], closed: bool, up: f32) -> Vec<Vec<Pos2>> {
+    pub(super) fn draped(v3: &View3d, pts: &[(f32, f32)], closed: bool, up: f32) -> Vec<Vec<Pos2>> {
         let mut runs: Vec<Vec<Pos2>> = vec![Vec::new()];
         let n = pts.len();
         let segs = if closed { n } else { n.saturating_sub(1) };
@@ -566,20 +568,11 @@ impl Live {
     }
 
     fn hud3d(&self, v3: &View3d, painter: &egui::Painter, rect: Rect, corner_readout: bool, night: bool) {
-        let mut y = rect.top() + 8.0;
-        let mode = match self.tool {
-            Tool::Place(MarkKind::Friendly) => format!("3D  ·  click to place: Friendly {}", self.friendly_kind.label()),
-            Tool::Place(k) => format!("3D  ·  click to place: {}", k.label()),
-            Tool::Exposure => format!("3D  ·  {}", self.exposure_hud()),
-            Tool::Select if self.mortar_open => "3D  ·  click: mortar target  ·  Ctrl+click: firing point  ·  Alt+click: place menu".to_string(),
-            Tool::Select => "3D  ·  click the ground to place  ·  click a mark to select it".to_string(),
-        };
-        style::label(painter, Pos2::new(rect.left() + 10.0, y), Align2::LEFT_TOP, &mode, 13.0, style::TEXT);
-        y += 18.0;
-        if let (Some((x, yy)), true) = (self.hover_world, corner_readout) {
-            let h = v3.ground.at(x, yy) + v3.ground.base;
-            style::label(painter, Pos2::new(rect.left() + 10.0, y), Align2::LEFT_TOP, &format!("{}  ·  {h:.0} m", style::grid_ref(x, yy)), 13.0, style::ACCENT);
-        }
+        let readout = self.hover_world.filter(|_| corner_readout).map(|(x, y)| {
+            let h = v3.ground.at(x, y) + v3.ground.base;
+            format!("{}  ·  {h:.0} m", style::grid_ref(x, y))
+        });
+        self.draw_hint(painter, rect, readout);
         // controls, bottom left (SquadCalc's 3D mode lists its keys the same way)
         let help = [
             "WASD  fly where you look  ·  Shift faster",
@@ -593,7 +586,7 @@ impl Live {
             style::label(painter, Pos2::new(rect.left() + 10.0, rect.bottom() - 10.0 - i as f32 * 16.0), Align2::LEFT_BOTTOM, h, 11.5, style::TEXT_DIM);
         }
         // compass: which way north is on screen
-        let c = Pos2::new(rect.right() - 36.0, rect.top() + 70.0);
+        let c = Pos2::new(rect.right() - 36.0 - if rect.width() < 1100.0 { 42.0 } else { 0.0 }, self.legend_at(rect, 0.0).y + 26.0);
         {
             // north relative to the heading: screen up is straight ahead
             let (sy, cy) = v3.cam.yaw.sin_cos();
@@ -607,7 +600,9 @@ impl Live {
             let side = (rect.width().min(rect.height()) * 0.22).clamp(110.0, 220.0);
             let (mw, mh) = (self.data.meta.width, self.data.meta.height);
             let sz = if mw >= mh { Vec2::new(side, side * mh / mw) } else { Vec2::new(side * mw / mh, side) };
-            let r = Rect::from_min_size(rect.right_bottom() - sz - Vec2::splat(12.0), sz);
+            // in a low window the tool column comes down this far, so sit beside it
+            let beside = if rect.height() < 2.0 * side + 410.0 { 42.0 } else { 0.0 };
+            let r = Rect::from_min_size(rect.right_bottom() - sz - Vec2::new(12.0 + beside, 12.0), sz);
             painter.rect_filled(r.expand(2.0), 2.0, Color32::from_black_alpha(200));
             painter.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             let to = |x: f32, y: f32| Pos2::new(r.left() + x / mw * r.width(), r.top() + y / mh * r.height());
