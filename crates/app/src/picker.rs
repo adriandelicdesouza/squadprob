@@ -250,7 +250,7 @@ impl Picker {
         }
         let job = self.layers.entry(raw.to_string()).or_insert_with(|| {
             let (r, raw) = (remote.read().clone(), raw.to_string());
-            Job::spawn("layer", ctx, move || load_layer(&r, &raw))
+            Job::spawn("layer", ctx, move || load_layer(&r, &raw, false))
         });
         if let Some(Ok(l)) = job.take() {
             let l = Arc::new(l);

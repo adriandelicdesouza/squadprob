@@ -24,6 +24,10 @@ the `v1.0.0` release, and squad.delicsouza.com now serves only the v2 data endpo
 - **Smooth scrubbing**: the field is computed at 10 s steps on background threads, nearest to the
   cursor and to "now" first. Scrubbing blends cached frames and never waits; an edit only
   invalidates frames at or after the time it touches.
+- **FOB spots**: learns where FOBs go from every saved match (yours and the enemy's, by side,
+  objective and faction) and, with this match's contacts, emplacements and HABs, shades and ranks
+  where the enemy FOB is now. The ▲ button on the map or "FOB spots" in the sidebar; it reports how
+  often its top spots were right for past matches.
 - **Outcome log**: squads, vehicles and FOBs lost (ours or theirs) and the match result, each saved
   with the full map state at that moment so the model can learn from it (refinement is milestone 3).
 - **Saving**: every change is written to a local cache first and synced to the homeserver in the

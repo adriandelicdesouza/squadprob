@@ -1,0 +1,260 @@
+//! Likely FOB spots in Live mode (#62): the probability field `squadprob_core::fobmodel` learns from
+//! the FOBs of every saved match, narrowed down by what was seen in this one.
+
+use super::*;
+use squadprob_core::fobmodel::{self, Context, Located, Spot, SPOT_R};
+
+/// What the FOB layer shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Show {
+    /// Where the enemy FOB we haven't found is, from past matches and this one's sightings.
+    Enemy,
+    /// Where our side usually builds in this situation.
+    Ours,
+}
+
+pub(super) const VIEWS: [(&str, Option<Show>); 3] = [("Off", None), ("Enemy FOB now", Some(Show::Enemy)), ("Our usual spots", Some(Show::Ours))];
+
+#[derive(Default)]
+pub(super) struct FobSpots {
+    pub show: Option<Show>,
+    field: Option<Located>,
+    /// What the field was worked out for.
+    key: Option<Key>,
+    /// The field being worked out off the UI thread, and what for.
+    job: Option<(Key, crate::assets::Job<Located>)>,
+}
+
+/// Session revision, 5 s bucket, intel revision and view.
+type Key = (u64, i64, u64, Show);
+
+const ENEMY: Color32 = Color32::from_rgb(255, 140, 30);
+
+fn color(s: Show) -> Color32 {
+    match s {
+        Show::Enemy => ENEMY,
+        Show::Ours => style::FRIEND,
+    }
+}
+
+fn plural(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Why a spot is likely, in a few words.
+fn reasons(s: &Spot, show: Show) -> String {
+    let mut out = Vec::new();
+    if s.past_ours + s.past_enemy > 0 {
+        let whose = match (s.past_ours, s.past_enemy) {
+            (a, 0) => format!("{a} ours"),
+            (0, b) => format!("{b} enemy"),
+            (a, b) => format!("{a} ours, {b} enemy"),
+        };
+        out.push(format!("{} here from this side ({whose})", plural(s.past_ours + s.past_enemy, "past FOB")));
+    }
+    if s.past_other > 0 {
+        out.push(format!("{} here from the other side", plural(s.past_other, "past FOB")));
+    }
+    if s.contacts > 0 {
+        out.push(format!("{} back here", if s.contacts == 1 { "1 contact points".into() } else { format!("{} contacts point", s.contacts) }));
+    }
+    if s.built > 0 {
+        out.push(format!("{} in build range", plural(s.built, "emplacement or HAB")));
+    }
+    if out.is_empty() {
+        out.push("usual distance from the objective".into());
+    }
+    if show == Show::Enemy && (s.share - s.before).abs() >= 0.03 {
+        out.push(format!("{:.0}% before this match's sightings", s.before * 100.0));
+    }
+    out.join(" · ")
+}
+
+impl Live {
+    /// Learn from past matches in the background.
+    pub fn learn_fobs(&mut self, ctx: &egui::Context, remote: crate::net::Remote, past: Vec<fobmodel::PastMatch>) {
+        let size = (self.data.meta.width, self.data.meta.height);
+        self.intel.learn_fobs(ctx, remote, past, self.session.id.clone(), self.data.layer.clone(), size, self.units.clone());
+    }
+
+    /// What `team` is doing at time `t`, for matching past FOBs.
+    pub(super) fn fob_context(&self, team: u8, t: f32) -> Context {
+        let faction = self.session.unit_of(team).and_then(|u| self.units.get(u)).and_then(|u| u.faction.clone());
+        Context::at(&self.data.layer, &self.session.state, self.session.my_team, team, faction, t)
+    }
+
+    /// Work the field out again, in the background, when the match, the viewed time or the model changed.
+    pub(super) fn update_fobs(&mut self, ctx: &egui::Context) {
+        if let Some((key, job)) = &mut self.fobs.job {
+            let Some(r) = job.take() else { return };
+            if self.fobs.show == Some(key.3) {
+                self.fobs.key = Some(*key);
+                self.fobs.field = r.ok();
+            }
+            self.fobs.job = None;
+        }
+        let (Some(show), Some(model)) = (self.fobs.show, self.intel.fob_model.clone()) else { return };
+        let t = self.view_t;
+        let key = (self.session.revision, (t / 5.0).floor() as i64, self.intel.data_rev, show);
+        if self.fobs.key == Some(key) {
+            return;
+        }
+        if self.fobs.key.is_some_and(|k| k.3 != show) {
+            self.fobs.field = None;
+        }
+        let team = if show == Show::Enemy { self.session.enemy_team() } else { self.session.my_team };
+        let side = self.fob_context(team, t);
+        let (input, fob_spacing) = (self.model_input(), self.data.meta.fob_exclusion);
+        let job = crate::assets::Job::spawn("fob-field", ctx, move || {
+            let g = &input.grid;
+            let marks = &input.state.marks;
+            // a radio can only be where they have had time to get to (#144)
+            let on: Vec<&Mark> = marks.iter().filter(|m| m.t <= t).collect();
+            let arrival = if show == Show::Enemy { squadprob_core::field::arrival_times(&input, &on, t) } else { None };
+            let live = fobmodel::Live {
+                layer: &input.layer,
+                t,
+                marks,
+                fob_spacing,
+                blocked: Some((g.water.as_slice(), g.w, g.h, g.cell)),
+                arrival: arrival.as_deref(),
+            };
+            Ok(if show == Show::Enemy { model.locate(&side, &live) } else { model.prior(&side, &live) })
+        });
+        self.fobs.job = Some((key, job));
+    }
+
+    /// Shade the field and ring the best spots, in 2D and 3D alike (see `draw_hunts`).
+    pub(super) fn draw_fobs(&self, painter: &egui::Painter, at: impl Fn(f32, f32) -> Option<Pos2>, ring: impl Fn((f32, f32), f32) -> Vec<Vec<Pos2>>) {
+        let (Some(show), Some(f)) = (self.fobs.show, &self.fobs.field) else { return };
+        let col = color(show);
+        let mut mesh = egui::Mesh::default();
+        let mut idx = vec![u32::MAX; f.p.len()];
+        // faint cells are left clear; one ring of them stays, fully clear, so the shading fades out
+        let shade = |c: usize| (f.p[c] / f.peak.max(1e-12)).sqrt();
+        let on = |c: usize| shade(c) > 0.18;
+        for c in 0..f.p.len() {
+            let (i, j) = (c % f.w, c / f.w);
+            let near = (j.saturating_sub(1)..(j + 2).min(f.h)).any(|b| (i.saturating_sub(1)..(i + 2).min(f.w)).any(|a| on(b * f.w + a)));
+            if !near {
+                continue;
+            }
+            let (x, y) = f.at(c);
+            if let Some(p) = at(x, y) {
+                idx[c] = mesh.vertices.len() as u32;
+                let a = if on(c) { 190.0 * (shade(c) - 0.18) / 0.82 } else { 0.0 };
+                mesh.colored_vertex(p, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a as u8));
+            }
+        }
+        for j in 1..f.h {
+            for i in 1..f.w {
+                let q = [idx[(j - 1) * f.w + i - 1], idx[(j - 1) * f.w + i], idx[j * f.w + i - 1], idx[j * f.w + i]];
+                if q.iter().all(|k| *k != u32::MAX) {
+                    mesh.add_triangle(q[0], q[1], q[2]);
+                    mesh.add_triangle(q[1], q[2], q[3]);
+                }
+            }
+        }
+        painter.add(Shape::mesh(mesh));
+        for (n, s) in f.spots.iter().enumerate() {
+            // the label sits on top of the ring, clear of the marks inside
+            let mut top: Option<Pos2> = None;
+            for run in ring((s.x, s.y), SPOT_R) {
+                top = run.iter().copied().chain(top).min_by(|a, b| a.y.total_cmp(&b.y));
+                painter.add(Shape::line(run.clone(), Stroke::new(3.5, Color32::BLACK)));
+                painter.add(Shape::line(run, Stroke::new(2.0, col)));
+            }
+            if let Some(p) = top {
+                style::label(painter, p - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, &format!("{} · {:.0}%", n + 1, s.share * 100.0), 12.5, Color32::WHITE);
+            }
+        }
+    }
+
+    /// The pointer tooltip's line: the chance of the FOB near (x, y), while the layer is on.
+    pub(super) fn fob_tip(&self, x: f32, y: f32) -> Option<String> {
+        let (Some(show), Some(f)) = (self.fobs.show, &self.fobs.field) else { return None };
+        let p = f.within(x, y, SPOT_R) * 100.0;
+        let pct = if p < 1.0 { "<1%".to_string() } else { format!("{p:.0}%") };
+        let whose = if show == Show::Enemy { "enemy FOB" } else { "usual FOB spot of ours" };
+        Some(format!("{pct} chance of the {whose} within {SPOT_R:.0} m"))
+    }
+
+    /// The sidebar section: what is shown, the ranked spots and how far to trust them.
+    pub(super) fn fobs_section(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (n, v) in VIEWS {
+                ui.selectable_value(&mut self.fobs.show, v, n);
+            }
+        });
+        let dim = |s: String| RichText::new(s).size(11.0).color(style::TEXT_DIM);
+        let Some(m) = &self.intel.fob_model else {
+            ui.label(dim("Learning from your saved matches…".into()));
+            return;
+        };
+        let matches: std::collections::HashSet<&str> = m.here.iter().map(|s| s.match_id.as_str()).collect();
+        let ours = m.here.iter().filter(|s| s.ours).count();
+        ui.label(dim(format!(
+            "Learned from {} on this map in {} ({ours} ours, {} enemy), {} on all maps",
+            plural(m.here.len(), "FOB"),
+            if matches.len() == 1 { "1 match".into() } else { format!("{} matches", matches.len()) },
+            m.here.len() - ours,
+            m.total
+        )));
+        if let Some(e) = &self.intel.fob_err {
+            ui.label(dim(format!("Only matches on this PC: {e}")));
+        }
+        match &m.accuracy {
+            Some(a) => {
+                ui.label(RichText::new(format!("Top 3 spots were right for {:.0}% of {} past FOBs", a.top3 * 100.0, a.n)).size(11.0))
+                    .on_hover_text(format!(
+                        "Each past FOB predicted from the other matches, before any sightings: within {:.0} m of the top spot {:.0}% of the time, of one of the top three {:.0}%. By distance to the objective alone: {:.0}%.",
+                        fobmodel::HIT_R,
+                        a.top1 * 100.0,
+                        a.top3 * 100.0,
+                        a.habit3 * 100.0
+                    ));
+                let f = m.params.faction;
+                let factions: std::collections::HashSet<&String> = m.here.iter().filter_map(|s| s.ctx.faction.as_ref()).collect();
+                if factions.len() > 1 {
+                    ui.label(dim(if f >= 1.0 { "Faction makes no difference so far" } else if f > 0.5 { "Same-faction FOBs count somewhat more" } else { "Factions build in clearly different places" }.into()));
+                }
+            }
+            None => {
+                ui.label(dim(format!("Accuracy shows once {} FOBs from 3 matches are logged on this map", fobmodel::MIN_FIT)));
+            }
+        }
+        let (Some(show), Some(f)) = (self.fobs.show, &self.fobs.field) else { return };
+        if f.evidence < 1.0 {
+            ui.label(RichText::new("No past FOB from this side fits yet: this is mostly the usual distance from the objective").size(11.0).color(style::ACTIVE));
+        }
+        ui.add_space(4.0);
+        let (mut go, mut mark) = (None, None);
+        for (n, s) in f.spots.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let t = format!("{}. {}  {:.0}%", n + 1, style::grid_ref(s.x, s.y), s.share * 100.0);
+                if ui.add(egui::Button::new(RichText::new(t).strong().color(color(show))).frame(false)).on_hover_text("Go to this spot").clicked() {
+                    go = Some((s.x, s.y));
+                }
+                if show == Show::Enemy && ui.small_button("Found it").on_hover_text("Mark an enemy FOB here").clicked() {
+                    mark = Some((s.x, s.y));
+                }
+            });
+            ui.label(dim(reasons(s, show)));
+        }
+        if f.spots.is_empty() {
+            ui.label(dim("Nothing sets one place apart yet".into()));
+        }
+        if show == Show::Enemy {
+            ui.label(dim("Mark enemies with a heading (Ctrl+drag), emplacements and HABs to narrow it down".into()));
+        }
+        if let Some((x, y)) = go {
+            self.view.center = (x, y);
+            if let Some(v3) = self.view3d.as_mut() {
+                v3.look_at(x, y, 500.0);
+            }
+        }
+        if let Some((x, y)) = mark {
+            self.place_spec(MarkKind::Fob, x, y, None, None, None, None, None, None);
+        }
+    }
+}

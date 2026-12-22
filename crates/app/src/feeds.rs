@@ -6,16 +6,20 @@
 //!
 //! Live mode shows these in the "Intel" section of the sidebar.
 
-use crate::assets::Job;
+use crate::assets::{load_layer, Job};
 use crate::net::Remote;
 use crate::store::Settings;
 use crate::style;
 use egui::{Color32, Painter, Rect, RichText};
 use serde::Deserialize;
+use squadprob_core::data::{Layer, Units};
+use squadprob_core::fobmodel::{samples_of, Model, PastMatch};
 use squadprob_core::grid::{Grid, Mobility};
 use squadprob_core::precomputed::{decode_terrain, decode_travel, LayerManifest, VariantManifest, FORMAT};
 use squadprob_core::rules::Config;
 use squadprob_core::terrain::TerrainMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- precomputed grids
@@ -164,18 +168,39 @@ struct HistoryResp {
     matches: u32,
     spawns: GridPart,
     contacts: GridPart,
-    /// Every enemy FOB marked in those matches (#157). Older servers don't send it.
-    #[serde(default)]
-    fobs: Vec<PastFob>,
 }
 
-/// An enemy FOB from a saved match, layer metres.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct PastFob {
-    #[serde(rename = "match")]
-    pub match_id: String,
-    pub x: f32,
-    pub y: f32,
+/// Reply of /api/v2/history/fobs (#62).
+#[derive(Deserialize)]
+struct FobHistory {
+    matches: Vec<PastMatch>,
+}
+
+/// Learn where FOBs go from every saved match (#62): the ones on this PC joined by the homeserver's.
+/// `skip` is the match being played. Returns the model and, when the homeserver didn't answer, why.
+fn learn_fobs(remote: &Remote, local: Vec<PastMatch>, skip: &str, layer: &Layer, size: (f32, f32), units: &Units) -> (Model, Option<String>) {
+    let (theirs, err) = match remote.api_get("history/fobs").and_then(|b| serde_json::from_slice::<FobHistory>(&b).map_err(|e| e.to_string())) {
+        Ok(h) => (h.matches, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let have: HashSet<String> = local.iter().map(|m| m.id.clone()).collect();
+    let mut all: Vec<PastMatch> = theirs.into_iter().filter(|m| !have.contains(&m.id)).collect();
+    all.extend(local);
+    all.retain(|m| m.id != skip);
+    // a match on another layer needs that layer's flags to know what its FOBs were for
+    let mut layers: HashMap<String, Option<Layer>> = HashMap::new();
+    let mut samples = Vec::new();
+    for m in &all {
+        let other = if m.layer == layer.raw_name {
+            Some(layer)
+        } else {
+            layers.entry(m.layer.clone()).or_insert_with(|| load_layer(remote, &m.layer, true).ok()).as_ref()
+        };
+        if let Some(l) = other {
+            samples.extend(samples_of(m, l, |u| units.get(u).and_then(|u| u.faction.clone())));
+        }
+    }
+    (Model::fit(samples, &layer.variant, size.0, size.1), err)
 }
 
 /// One overlay: a res x res grid (0..1) drawn in one colour.
@@ -252,10 +277,12 @@ pub struct Intel {
     /// The likely emplacement spots right now, layer metres.
     pub spots: Vec<squadprob_core::emplacement::Spot>,
     map_size: (f32, f32),
-    /// Enemy FOBs from past matches on this layer with the enemy on this side (#157): from the
-    /// matches saved on this PC, joined by the homeserver's.
-    pub past_fobs: Vec<PastFob>,
-    /// Moves when the logged spots or past FOBs change.
+    /// Where FOBs go, learned from every saved match (#62). None until it is worked out.
+    fobs: Option<Job<(Model, Option<String>)>>,
+    pub fob_model: Option<Arc<Model>>,
+    /// Why the homeserver's matches are missing from the model.
+    pub fob_err: Option<String>,
+    /// Moves when the logged spots or the FOB model change.
     pub data_rev: u64,
     pub overlays: Vec<Overlay>,
     pub opacity: f32,
@@ -291,7 +318,9 @@ impl Default for Intel {
             sharp_key: None,
             spots: Vec::new(),
             map_size: (1.0, 1.0),
-            past_fobs: Vec::new(),
+            fobs: None,
+            fob_model: None,
+            fob_err: None,
             data_rev: 0,
             overlays: vec![
                 Overlay::new("Enemy mortar/emplacement spots (SquadCalc)", [70, 235, 120]).sharp(),
@@ -362,11 +391,9 @@ impl Intel {
         self.started = true;
     }
 
-    /// Add enemy FOBs from saved matches, skipping matches already covered.
-    pub fn add_past_fobs(&mut self, more: Vec<PastFob>) {
-        let have: std::collections::HashSet<String> = self.past_fobs.iter().map(|f| f.match_id.clone()).collect();
-        self.past_fobs.extend(more.into_iter().filter(|f| !have.contains(&f.match_id)));
-        self.data_rev += 1;
+    /// Learn the FOB model in the background (#62) from the matches on this PC and the homeserver.
+    pub fn learn_fobs(&mut self, ctx: &egui::Context, remote: Remote, local: Vec<PastMatch>, skip: String, layer: Arc<Layer>, size: (f32, f32), units: Arc<Units>) {
+        self.fobs = Some(Job::spawn("fob-model", ctx, move || Ok(learn_fobs(&remote, local, &skip, &layer, size, &units))));
     }
 
     /// SquadCalc's logged emplacement spots that fit this match, with their weight (#157).
@@ -380,6 +407,14 @@ impl Intel {
 
     /// Take in finished downloads. Called every frame, so they arrive with the Intel section closed.
     pub fn poll_jobs(&mut self) {
+        if let Some(r) = self.fobs.as_mut().and_then(|j| j.take()) {
+            self.fobs = None;
+            if let Ok((m, err)) = r {
+                self.fob_model = Some(Arc::new(m));
+                self.fob_err = err;
+                self.data_rev += 1;
+            }
+        }
         if let Some(r) = self.impacts.as_mut().and_then(|j| j.take()) {
             self.impacts = None;
             match r {
@@ -429,7 +464,6 @@ impl Intel {
             match r {
                 Ok(h) => {
                     let m = h.matches;
-                    self.add_past_fobs(h.fobs);
                     self.overlays[IDX_SPAWNS].set(h.spawns.grid, h.res, format!("{} marks from {m} match(es) with the enemy on this side", h.spawns.count));
                     self.overlays[IDX_CONTACTS].set(h.contacts.grid, h.res, format!("{} marks from {m} match(es)", h.contacts.count));
                 }
@@ -663,15 +697,28 @@ mod tests {
     }
 
     #[test]
-    fn past_fobs_join_by_match() {
-        let f = |m: &str, x: f32| PastFob { match_id: m.into(), x, y: 0.0 };
-        let mut i = Intel::default();
-        i.add_past_fobs(vec![f("a", 1.0), f("a", 2.0)]);
-        i.add_past_fobs(vec![f("a", 1.0), f("b", 3.0)]);
-        assert_eq!(i.past_fobs, vec![f("a", 1.0), f("a", 2.0), f("b", 3.0)]);
-        // a server from before #157 sends no FOB list
-        let h: HistoryResp = serde_json::from_str(r#"{"res": 16, "matches": 0, "spawns": {"count": 0, "grid": null}, "contacts": {"count": 0, "grid": null}}"#).unwrap();
-        assert!(h.fobs.is_empty());
+    fn fob_model_learns_from_matches_on_this_pc_without_a_server() {
+        let dir = std::env::temp_dir().join(format!("squadprob-fobs-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("layers")).unwrap();
+        let layer = |raw: &str, variant: &str| {
+            serde_json::json!({"rawName": raw, "name": raw, "gamemode": "AAS", "variant": variant, "slots": [
+                {"id": "1", "name": "1", "team": 1, "x": 0, "y": 0}, {"id": "A", "name": "A", "x": 500, "y": 0, "points": [{"name": "A", "x": 500, "y": 0}]},
+                {"id": "2", "name": "2", "team": 2, "x": 1000, "y": 0}]})
+        };
+        for (raw, v) in [("L2", "v"), ("Far", "w")] {
+            std::fs::write(dir.join(format!("layers/{raw}.json")), layer(raw, v).to_string()).unwrap();
+        }
+        let r = Remote::new("", Default::default(), Some(dir.clone()), &crate::store::Paths { root: dir.clone() });
+        let m = |id: &str, raw: &str| -> PastMatch {
+            serde_json::from_value(serde_json::json!({"id": id, "layer": raw, "my_team": 1, "marks": [{"id": 1, "kind": "fob", "x": 700, "y": 50, "t": 5}]})).unwrap()
+        };
+        let l: Layer = serde_json::from_value(layer("L1", "v")).unwrap();
+        let games = vec![m("now", "L1"), m("a", "L1"), m("b", "L2"), m("c", "Far"), m("d", "Gone")];
+        let (model, err) = learn_fobs(&r, games, "now", &l, (1000.0, 1000.0), &Units::new());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.is_some());
+        // not the match being played, nor one whose layer is unknown; "Far" is another map
+        assert_eq!((model.here.len(), model.total), (2, 3));
     }
 
     #[test]

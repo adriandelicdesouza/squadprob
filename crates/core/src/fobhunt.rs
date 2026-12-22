@@ -7,7 +7,7 @@
 //!     map's FOB spacing allows;
 //!   * emplacements need the radio within the same range, so ones seen this match and the likely
 //!     spots (`emplacement`) pull it towards them;
-//!   * enemy FOBs from past matches on this layer mark ground they like;
+//!   * FOBs from past matches, ours and theirs, mark ground people like (`fobmodel`);
 //!   * one radio may serve several HABs, and HABs too close together for two radios must share one;
 //!   * ground we cleared is unlikely, less so the longer before the HAB was seen we checked it.
 //!
@@ -82,8 +82,8 @@ pub struct Inputs<'a> {
     pub marks: &'a [Mark],
     /// Least distance between two FOB radios of one team on this map (m).
     pub fob_spacing: f32,
-    /// Enemy FOBs from past matches on this layer.
-    pub past: &'a [(f32, f32)],
+    /// FOBs from past matches with how well each fits this one (`fobmodel::Model::weighted`).
+    pub past: &'a [(f32, f32, f32)],
     /// Likely emplacement spots with their weight (`emplacement::fitted`).
     pub guns: &'a [(f32, f32, f32)],
     /// 1 where nothing can be built (water, no-go), on a w x h grid of `cell` metres.
@@ -196,7 +196,7 @@ fn search_group(inp: &Inputs, habs: &[(MarkId, f32, f32, f32)]) -> Search {
         let g: f32 = guns.iter().map(|g| ((g.0 - x).hypot(g.1 - y), g.2)).filter(|(d, _)| *d <= FOB_RADIUS).map(|(d, gw)| gw / gmax * gauss(d, 60.0)).sum();
         v *= 1.0 + 4.0 * g / (g + 1.0);
         // a radio on the same spot as in a past match; marks are rarely better than 40 m
-        let o: f32 = past.iter().map(|p| gauss((p.0 - x).hypot(p.1 - y), 40.0)).sum();
+        let o: f32 = past.iter().map(|p| p.2 * gauss((p.0 - x).hypot(p.1 - y), 40.0)).sum();
         v *= 1.0 + 3.0 * o.min(4.0);
         for m in &seen {
             if (m.x - x).hypot(m.y - y) <= FOB_RADIUS {
@@ -377,7 +377,7 @@ mod tests {
     fn past_fobs_and_guns_shift_the_weight() {
         let l = layer();
         let m = [mark(1, MarkKind::Hab, 1000.0, 1000.0, 100.0)];
-        let past = [(1080.0, 1000.0), (1085.0, 1005.0)];
+        let past = [(1080.0, 1000.0, 1.0), (1085.0, 1005.0, 1.0)];
         let mut i = inputs(&l, &m);
         i.past = &past;
         let s = &search(&i)[0];

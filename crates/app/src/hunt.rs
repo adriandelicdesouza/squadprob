@@ -64,7 +64,7 @@ impl Live {
         } else {
             let flags = self.flags_at(t);
             let guns = self.intel.fitted_guns(&emplacement_inputs(&self.data, &self.session, &flags, &[], t));
-            let past: Vec<(f32, f32)> = self.intel.past_fobs.iter().map(|f| (f.x, f.y)).collect();
+            let past = self.intel.fob_model.as_ref().map(|m| m.weighted(&self.fob_context(self.session.enemy_team(), t))).unwrap_or_default();
             let g = &self.data.grid;
             fobhunt::search(&fobhunt::Inputs {
                 width: self.data.meta.width,
