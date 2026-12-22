@@ -29,10 +29,11 @@ pub enum Action {
     LogOutcome,
     View3d,
     Exposure,
+    Command,
 }
 
 impl Action {
-    pub const ALL: [Action; 23] = [
+    pub const ALL: [Action; 24] = [
         Action::Seen,
         Action::Sound,
         Action::Death,
@@ -56,6 +57,7 @@ impl Action {
         Action::LogOutcome,
         Action::View3d,
         Action::Exposure,
+        Action::Command,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -82,6 +84,7 @@ impl Action {
             Action::LogOutcome => "Log an outcome",
             Action::View3d => "Map: 2D / 3D",
             Action::Exposure => "Exposure tool on/off",
+            Action::Command => "Find a place or a command",
         }
     }
 }
@@ -160,6 +163,7 @@ impl Default for Keymap {
             (LogOutcome, Chord::new(Key::O)),
             (View3d, Chord::new(Key::T)),
             (Exposure, Chord::new(Key::X)),
+            (Command, Chord::ctrl(Key::K)),
         ] {
             b.insert(a, c);
         }
