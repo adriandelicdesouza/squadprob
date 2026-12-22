@@ -6,6 +6,7 @@
 //! The picture is drawn in square tiles on all cores; each tile carries a margin, so the blurs in it
 //! don't show at its edges.
 
+use crate::roads::{RoadKind, Roads};
 use rayon::prelude::*;
 
 /// What there is to draw. Anything missing is left out of the picture.
@@ -25,6 +26,8 @@ pub struct Scene<'a> {
     /// Buildings seen from above, as triangles (metres).
     pub buildings: &'a [[[f32; 2]; 3]],
     pub roads: &'a [Road],
+    /// Large paved areas (e.g. parking lots), as polygons in metres.
+    pub paved: &'a [Vec<(f32, f32)>],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,31 +37,69 @@ pub struct Road {
     pub width: f32,
     /// A main road, drawn in its own colour.
     pub main: bool,
+    /// Roadway classification (#198).
+    pub kind: RoadKind,
+}
+
+fn is_red_road(l: &[(f32, f32)], picture: Option<(&[u8], usize, usize)>, width: f32, height: f32) -> bool {
+    let Some(p) = picture else { return false };
+    // points along the line, so a long straight counts for its length
+    let on = l.windows(2).flat_map(|s| {
+        (0..8).map(move |k| k as f32 / 8.0).map(move |t| {
+            (s[0].0 + (s[1].0 - s[0].0) * t, s[0].1 + (s[1].1 - s[0].1) * t, (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1))
+        })
+    });
+    let (mut hit, mut all) = (0.0, 0.0);
+    for (x, y, len) in on {
+        let c = picture_at(p, x / width, y / height);
+        all += len;
+        if c[0] - (c[1] + c[2]) * 0.5 > 0.32 * c[0].max(0.2) && (c[1] - c[2]).abs() < 0.16 * c[0] {
+            hit += len;
+        }
+    }
+    hit > all * 0.5
+}
+
+fn default_width(kind: RoadKind) -> f32 {
+    match kind {
+        RoadKind::Highway => 9.0,
+        RoadKind::Secondary => 5.0,
+        RoadKind::Minor => 3.5,
+        RoadKind::Railroad => 3.0,
+    }
 }
 
 /// Turns traced centre lines into roads. The pictures paint main roads red on the maps that tell them
 /// apart, so a line that runs on red is one.
 pub fn roads(lines: &[Vec<(f32, f32)>], picture: Option<(&[u8], usize, usize)>, width: f32, height: f32) -> Vec<Road> {
-    let red = |l: &[(f32, f32)]| {
-        let Some(p) = picture else { return false };
-        // points along the line, so a long straight counts for its length
-        let on = l.windows(2).flat_map(|s| (0..8).map(move |k| k as f32 / 8.0).map(move |t| (s[0].0 + (s[1].0 - s[0].0) * t, s[0].1 + (s[1].1 - s[0].1) * t, (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1))));
-        let (mut hit, mut all) = (0.0, 0.0);
-        for (x, y, len) in on {
-            let c = picture_at(p, x / width, y / height);
-            all += len;
-            if c[0] - (c[1] + c[2]) * 0.5 > 0.32 * c[0].max(0.2) && (c[1] - c[2]).abs() < 0.16 * c[0] {
-                hit += len;
-            }
-        }
-        hit > all * 0.5
-    };
     lines
         .iter()
         .filter(|l| l.len() > 1)
         .map(|l| {
-            let main = red(l);
-            Road { points: l.clone(), width: if main { 9.0 } else { 5.0 }, main }
+            let main = is_red_road(l, picture, width, height);
+            let kind = if main { RoadKind::Highway } else { RoadKind::Secondary };
+            Road { points: l.clone(), width: default_width(kind), main, kind }
+        })
+        .collect()
+}
+
+/// Turns a [`Roads`] network (with optional classifications and widths) into renderable [`Road`]s.
+pub fn roads_from(net: &Roads, picture: Option<(&[u8], usize, usize)>, width: f32, height: f32) -> Vec<Road> {
+    net.lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.len() > 1)
+        .map(|(i, l)| {
+            let mut kind = if net.kinds.is_empty() {
+                if is_red_road(l, picture, width, height) { RoadKind::Highway } else { RoadKind::Secondary }
+            } else {
+                net.kind(i)
+            };
+            if kind == RoadKind::Secondary && is_red_road(l, picture, width, height) {
+                kind = RoadKind::Highway;
+            }
+            let w = net.width(i).unwrap_or_else(|| default_width(kind));
+            Road { points: l.clone(), width: w, main: kind == RoadKind::Highway, kind }
         })
         .collect()
 }
@@ -82,7 +123,10 @@ pub struct Theme {
     water: Rgb,
     shore: Rgb,
     road: Rgb,
+    minor_road: Rgb,
     main_road: Rgb,
+    rail: Rgb,
+    paved: Rgb,
     casing: Rgb,
     building: Rgb,
     outline: Rgb,
@@ -100,7 +144,10 @@ pub const DAY: Theme = Theme {
     water: hex(0x9fd0ea),
     shore: hex(0x3f8bb5),
     road: hex(0xffffff),
+    minor_road: hex(0xf3ead7),
     main_road: hex(0xf7b267),
+    rail: hex(0x4a4642),
+    paved: hex(0xd5d0c8),
     casing: hex(0x6d6358),
     building: hex(0x5a4b43),
     outline: hex(0x332a26),
@@ -117,7 +164,10 @@ pub const NIGHT: Theme = Theme {
     water: hex(0x1d4a68),
     shore: hex(0x57a0c6),
     road: hex(0xb4bac0),
+    minor_road: hex(0x8c877c),
     main_road: hex(0xd9924a),
+    rail: hex(0x9aa0a6),
+    paved: hex(0x3a3e44),
     casing: hex(0x14171b),
     building: hex(0xdcd6c8),
     outline: hex(0x14171b),
@@ -387,15 +437,30 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
         let f = |a: usize, g: fn(f32, f32) -> f32| g(g(t[0][a], t[1][a]), t[2][a]) * k;
         [f(0, f32::min), f(1, f32::min), f(0, f32::max), f(1, f32::max)]
     });
-    let pieces: Vec<([f32; 2], [f32; 2], f32, bool)> = scene
+    let pieces: Vec<([f32; 2], [f32; 2], f32, RoadKind)> = scene
         .roads
         .iter()
-        .flat_map(|r| r.points.windows(2).map(|p| ([p[0].0 * k, p[0].1 * k], [p[1].0 * k, p[1].1 * k], (r.width * 0.5 * k).max(0.9), r.main)))
+        .flat_map(|r| {
+            let kind = if r.main && r.kind == RoadKind::Secondary { RoadKind::Highway } else { r.kind };
+            r.points.windows(2).map(move |p| ([p[0].0 * k, p[0].1 * k], [p[1].0 * k, p[1].1 * k], (r.width * 0.5 * k).max(0.9), kind))
+        })
         .collect();
     let roads = bucket(pieces.len(), nx, ny, |i| {
         let (a, b, r, _) = pieces[i];
         let r = r + PAINT * k;
         [a[0].min(b[0]) - r, a[1].min(b[1]) - r, a[0].max(b[0]) + r, a[1].max(b[1]) + r]
+    });
+    let paved_px: Vec<Vec<[f32; 2]>> = scene.paved.iter().map(|poly| poly.iter().map(|p| [p.0 * k, p.1 * k]).collect()).collect();
+    let paved = bucket(paved_px.len(), nx, ny, |i| {
+        let poly = &paved_px[i];
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for &[x, y] in poly {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        [x0, y0, x1, y1]
     });
 
     // share of the ground under crowns, smoothed: where it is high the ground is drawn as woods
@@ -438,13 +503,46 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
             let mut tmp = Vec::new();
             let mut px: Vec<Rgb> = vec![[theme.ground; 3]; n * n];
             let mut wet = vec![0f32; n * n];
-            // pixels to the edge of the nearest road, and of the nearest main road
-            let mut to_road = [vec![f32::MAX; if roads[ti].is_empty() { 0 } else { n * n }], vec![f32::MAX; if roads[ti].is_empty() { 0 } else { n * n }]];
+            // pixels to the edge of the nearest road by kind: [Minor, Secondary, Highway]
+            let empty_road = || vec![f32::MAX; if roads[ti].is_empty() { 0 } else { n * n }];
+            let mut to_road = [empty_road(), empty_road(), empty_road()];
+            let mut rail_ink = vec![0f32; if roads[ti].is_empty() { 0 } else { n * n }];
+            let tie_step = (6.0 * k).max(4.0);
+            let tie_half = (0.9 * k).max(0.65);
             for &r in &roads[ti] {
-                let (a, b, half, main) = pieces[r as usize];
-                let m = half + PAINT * k;
+                let (a, b, half, kind) = pieces[r as usize];
                 let lim = |v: f32, o: isize| (v - o as f32).clamp(0.0, n as f32) as usize;
-                let d = &mut to_road[main as usize];
+                if kind == RoadKind::Railroad {
+                    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                    let slen = dx.hypot(dy).max(1e-6);
+                    let (ux, uy) = (dx / slen, dy / slen);
+                    let m = half * 1.4 + 2.0;
+                    for j in lim(a[1].min(b[1]) - m, oy)..lim(a[1].max(b[1]) + m + 1.0, oy) {
+                        for i in lim(a[0].min(b[0]) - m, ox)..lim(a[0].max(b[0]) + m + 1.0, ox) {
+                            let q = j * n + i;
+                            let (x, y) = at(q);
+                            let d = to_segment([x, y], a, b);
+                            let rail_line = ((half * 0.45).max(0.65) + 0.5 - d).clamp(0.0, 1.0);
+                            let along = (x - a[0]) * ux + (y - a[1]) * uy;
+                            let tie_pos = (along.rem_euclid(tie_step) - tie_step * 0.5).abs();
+                            let tie = if d <= (half * 1.25).max(1.8) && along >= -tie_half && along <= slen + tie_half {
+                                (tie_half + 0.4 - tie_pos).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            rail_ink[q] = rail_ink[q].max(rail_line.max(tie * 0.9));
+                        }
+                    }
+                    continue;
+                }
+                let idx = match kind {
+                    RoadKind::Minor => 0,
+                    RoadKind::Secondary => 1,
+                    RoadKind::Highway => 2,
+                    RoadKind::Railroad => unreachable!(),
+                };
+                let m = half + PAINT * k;
+                let d = &mut to_road[idx];
                 for j in lim(a[1].min(b[1]) - m, oy)..lim(a[1].max(b[1]) + m + 1.0, oy) {
                     for i in lim(a[0].min(b[0]) - m, ox)..lim(a[0].max(b[0]) + m + 1.0, ox) {
                         let q = j * n + i;
@@ -482,7 +580,7 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                     let keep = theme.chroma * 0.5 / y.max(tone.mid);
                     px[i] = std::array::from_fn(|c| (theme.ground + d * theme.spread + ((smooth[i][c] - y) * keep).clamp(-0.2, 0.2)).clamp(0.0, 1.0));
                     if !roads[ti].is_empty() {
-                        let near = 1.0 - smoothstep(PAINT * 0.45, PAINT, to_road[0][i].min(to_road[1][i]) / k);
+                        let near = 1.0 - smoothstep(PAINT * 0.45, PAINT, to_road[0][i].min(to_road[1][i]).min(to_road[2][i]) / k);
                         let plain = std::array::from_fn(|c| theme.ground + tone.tint[c] * theme.chroma * 0.5 / tone.mid);
                         mix(&mut px[i], plain, near);
                     }
@@ -568,12 +666,48 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                 }
             }
 
+            if !paved[ti].is_empty() {
+                for &pi in &paved[ti] {
+                    let poly = &paved_px[pi as usize];
+                    if poly.len() < 3 {
+                        continue;
+                    }
+                    let y0 = poly.iter().map(|p| p[1]).fold(f32::MAX, f32::min);
+                    let y1 = poly.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
+                    let j0 = (y0 - oy as f32).floor().clamp(0.0, n as f32) as usize;
+                    let j1 = (y1 - oy as f32).ceil().clamp(0.0, n as f32) as usize;
+                    for j in j0..j1 {
+                        let fy = oy as f32 + j as f32 + 0.5;
+                        let mut xs = Vec::new();
+                        for e in 0..poly.len() {
+                            let (a, b) = (poly[e], poly[(e + 1) % poly.len()]);
+                            if (a[1] <= fy) != (b[1] <= fy) {
+                                xs.push(a[0] + (fy - a[1]) / (b[1] - a[1]) * (b[0] - a[0]));
+                            }
+                        }
+                        xs.sort_by(|a, b| a.total_cmp(b));
+                        for pair in xs.chunks_exact(2) {
+                            let i0 = (pair[0] - ox as f32).ceil().clamp(0.0, n as f32) as usize;
+                            let i1 = (pair[1] - ox as f32).floor().clamp(0.0, n as f32) as usize;
+                            for i in i0..i1 {
+                                mix(&mut px[j * n + i], theme.paved, 0.85);
+                            }
+                        }
+                    }
+                }
+            }
+
             if !roads[ti].is_empty() {
-                let [small, main] = &to_road;
+                let [minor, sec, hwy] = &to_road;
                 for i in 0..n * n {
-                    mix(&mut px[i], theme.casing, (1.5 - small[i].min(main[i])).clamp(0.0, 1.0));
-                    mix(&mut px[i], theme.road, (0.5 - small[i]).clamp(0.0, 1.0));
-                    mix(&mut px[i], theme.main_road, (0.5 - main[i]).clamp(0.0, 1.0));
+                    if rail_ink[i] > 0.0 {
+                        mix(&mut px[i], theme.rail, rail_ink[i]);
+                    }
+                    let any_road = minor[i].min(sec[i]).min(hwy[i]);
+                    mix(&mut px[i], theme.casing, (1.5 - any_road).clamp(0.0, 1.0));
+                    mix(&mut px[i], theme.minor_road, (0.5 - minor[i]).clamp(0.0, 1.0));
+                    mix(&mut px[i], theme.road, (0.5 - sec[i]).clamp(0.0, 1.0));
+                    mix(&mut px[i], theme.main_road, (0.5 - hwy[i]).clamp(0.0, 1.0));
                 }
             }
 
@@ -654,7 +788,7 @@ mod tests {
     fn buildings_and_roads_land_where_they_are() {
         // a 40 x 20 m block with its corner at (300, 500), across a tile border, and a road along y = 100
         let b = [[[300.0, 500.0], [340.0, 500.0], [340.0, 520.0]], [[300.0, 500.0], [340.0, 520.0], [300.0, 520.0]]];
-        let roads = [Road { points: vec![(0.0, 100.0), (1000.0, 100.0)], width: 6.0, main: false }];
+        let roads = [Road { points: vec![(0.0, 100.0), (1000.0, 100.0)], width: 6.0, main: false, kind: RoadKind::Secondary }];
         let s = Scene { width: 1000.0, height: 1000.0, buildings: &b, roads: &roads, ..Default::default() };
         let img = render(&s, 1000, &DAY);
         assert_eq!((img.1, img.2), (1000, 1000));
@@ -687,6 +821,24 @@ mod tests {
             assert!(row[x] < row[x + 20] && row[x] < row[x - 20], "no line at {x}");
         }
         assert_eq!(row[170], row[180]);
+    }
+
+    #[test]
+    fn renders_railroads_minor_roads_and_paved_lots() {
+        let roads = [
+            Road { points: vec![(0.0, 100.0), (1000.0, 100.0)], width: 3.0, main: false, kind: RoadKind::Railroad },
+            Road { points: vec![(0.0, 300.0), (1000.0, 300.0)], width: 3.5, main: false, kind: RoadKind::Minor },
+            Road { points: vec![(0.0, 500.0), (1000.0, 500.0)], width: 9.0, main: true, kind: RoadKind::Highway },
+        ];
+        let paved = [vec![(200.0, 700.0), (300.0, 700.0), (300.0, 800.0), (200.0, 800.0)]];
+        let s = Scene { width: 1000.0, height: 1000.0, roads: &roads, paved: &paved, ..Default::default() };
+        let img = render(&s, 1000, &DAY);
+        // Railroad at y=100 is dark rail ink, distinct from ground.
+        assert!(px(&img, 500, 100)[0] < 120);
+        // Highway at y=500 is main_road (warm orange).
+        assert!(px(&img, 500, 500)[0] > 230 && px(&img, 500, 500)[2] < 130);
+        // Paved lot at (250, 750) differs from open ground at (50, 750).
+        assert_ne!(px(&img, 250, 750), px(&img, 50, 750));
     }
 
     #[test]

@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn a_drive_follows_the_road_and_a_walk_goes_straight() {
-        let roads = Roads { lines: vec![vec![(200.0, 1000.0), (600.0, 850.0), (1400.0, 850.0), (1800.0, 1000.0)]] };
+        let roads = Roads { lines: vec![vec![(200.0, 1000.0), (600.0, 850.0), (1400.0, 850.0), (1800.0, 1000.0)]], ..Default::default() };
         let (g, cfg) = grid(&roads);
         let r = Route { mode: RouteMode::Drive, pts: vec![(210.0, 1020.0), (1790.0, 1020.0)] };
         let p = plan(&g, &roads, &r, &cfg);
@@ -351,7 +351,7 @@ mod tests {
 
     #[test]
     fn risk_peaks_beside_the_enemy_unless_a_wall_hides_the_road() {
-        let roads = Roads { lines: vec![vec![(200.0, 1000.0), (1800.0, 1000.0)]] };
+        let roads = Roads { lines: vec![vec![(200.0, 1000.0), (1800.0, 1000.0)]], ..Default::default() };
         let (g, cfg) = grid(&roads);
         let p = plan(&g, &roads, &Route { mode: RouteMode::Drive, pts: vec![(200.0, 1000.0), (1800.0, 1000.0)] }, &cfg);
         // four enemies 150 m north of the road at x = 1300

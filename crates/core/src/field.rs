@@ -1006,7 +1006,7 @@ mod tests {
         };
         let mut g = Grid::build(&meta, None, &t, &[], &inp.cfg);
         if let Some(l) = road {
-            g.apply_roads(&crate::roads::Roads { lines: vec![l] }, &inp.cfg);
+            g.apply_roads(&crate::roads::Roads { lines: vec![l], ..Default::default() }, &inp.cfg);
         }
         inp.grid = Arc::new(g);
         inp
