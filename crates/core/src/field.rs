@@ -172,6 +172,76 @@ fn opening_pace(age: f32) -> f32 {
     (sprint_distance(age) / age) / (sprint_distance(PACE_REF) / PACE_REF)
 }
 
+/// How far each cell is on the way from a source to a goal (#95): 1 when all the travel to the cell
+/// brought it closer to the goal, -1 when it all led away. Measured along the ground, so the way
+/// round a lake or down a road counts as progress even where it doesn't point at the goal.
+struct Progress {
+    from: (f32, f32),
+    dir: (f32, f32),
+    /// Travel distance to the goal from every cell and from the source; None when the goal can't be
+    /// reached, and then the straight direction decides.
+    left: Option<(Arc<Vec<f32>>, f32)>,
+}
+
+impl Progress {
+    fn new(g: &Grid, mode: Mobility, from: (f32, f32), goal: (f32, f32)) -> Progress {
+        let (dx, dy) = (goal.0 - from.0, goal.1 - from.1);
+        let l = dx.hypot(dy).max(1.0);
+        let d = g.geodesic(goal.0, goal.1, mode);
+        let here = d[g.cell_of(from.0, from.1)];
+        Progress { from, dir: (dx / l, dy / l), left: here.is_finite().then_some((d, here)) }
+    }
+
+    /// `d`: travel distance from the source to cell `c`.
+    fn at(&self, g: &Grid, c: usize, d: f32) -> f32 {
+        let (cx, cy) = g.center(c);
+        let (px, py) = (cx - self.from.0, cy - self.from.1);
+        let far = px.hypot(py).max(1.0);
+        let straight = (px * self.dir.0 + py * self.dir.1) / far.max(d);
+        match &self.left {
+            Some((left, here)) if left[c].is_finite() => {
+                // on open ground the direction itself is exact, while distances counted cell to cell
+                // run up to 8 % long: the way travelled takes over where it differs by more
+                let k = (((d / far - 1.0).abs() - 0.1) / 0.2).clamp(0.0, 1.0);
+                let along = ((here - left[c]) / d.max(g.cell)).clamp(-1.0, 1.0);
+                straight + (along - straight) * k
+            }
+            _ => straight,
+        }
+    }
+}
+
+/// The spot a mover on this heading is making for: `far` metres ahead, or the last place before the
+/// playable area ends. A vehicle's is moved onto a road running close by, since that is what it is
+/// most likely following.
+fn heading_goal(g: &Grid, x: f32, y: f32, u: (f32, f32), far: f32, mode: Mobility) -> Option<(f32, f32)> {
+    let speed = g.speed(mode);
+    let step = g.cell;
+    let mut last = None;
+    let mut d = step;
+    while d <= far {
+        let (px, py) = (x + u.0 * d, y + u.1 * d);
+        if px < 0.0 || py < 0.0 || px >= g.width_m || py >= g.height_m {
+            break;
+        }
+        let c = g.cell_of(px, py);
+        if g.speed_air[c] <= 0.0 {
+            break;
+        }
+        if speed[c] > 0.0 {
+            last = Some((px, py));
+        }
+        d += step;
+    }
+    let (px, py) = last?;
+    if mode == Mobility::Vehicle {
+        if let Some(c) = g.road_near(px, py, 120.0) {
+            return Some(g.center(c));
+        }
+    }
+    Some((px, py))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32, mass: f32, vx: f32, vy: f32, o: &KernelOpts) {
     if mass <= 1e-4 {
@@ -191,27 +261,18 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
         (o.max_speed * age, 1.0)
     };
     let spread = o.spread_speed * pace * age * if manual { 0.55 } else { 1.0 } / (1.0 + age / cfg.spread_sat.max(60.0));
+    let dist = g.geodesic(x, y, o.mode);
+    // where the heading leads, and how far along the way there each cell is
+    let ahead = if sp > 0.05 { heading_goal(g, x, y, (vx / sp, vy / sp), (sp * age).max(800.0) * 1.2, o.mode) } else { None };
     let mut travel = if manual { (sp * age).min(furthest) } else { 0.0 };
-    if travel > 0.0 {
-        // walk the heading until the budget is spent or terrain blocks it
-        let (ux0, uy0) = (vx / sp, vy / sp);
-        let (mut used, mut dist) = (0.0f32, 0.0f32);
-        let step = cell * 0.5;
-        while used < travel {
-            let nx = x + ux0 * (dist + step);
-            let ny = y + uy0 * (dist + step);
-            if nx < 0.0 || ny < 0.0 || nx >= w as f32 * cell || ny >= h as f32 * cell {
-                break;
-            }
-            let f = speed[g.cell_of(nx, ny)];
-            if f <= 0.0 {
-                break;
-            }
-            used += step / f;
-            dist += step;
+    if let Some((hx, hy)) = ahead.filter(|_| travel > 0.0) {
+        // not past the edge of the playable area
+        let d = dist[g.cell_of(hx, hy)];
+        if d.is_finite() {
+            travel = travel.min(d);
         }
-        travel = travel.min(used);
     }
+    let ahead = ahead.map(|(hx, hy)| Progress::new(g, o.mode, (x, y), (hx, hy)));
     let ring = o.ring.or(if manual { Some((0.0, 0.0)) } else { None });
     let ring_c = match o.ring {
         Some((a, b)) => (a + b) * 0.5,
@@ -223,7 +284,6 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
     };
     let r = (s0 * s0 + spread * spread).sqrt().max(1.0);
     let reach = ring_c + 3.0 * s0 + furthest.min(3.0 * r + spread);
-    let dist = g.geodesic(x, y, o.mode);
     let fade = (-age / 240.0).exp().max(0.35);
     let kh = if sp > 0.05 {
         fade * if manual {
@@ -234,8 +294,7 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
     } else {
         0.0
     };
-    let (ux, uy) = if sp > 0.05 { (vx / sp, vy / sp) } else { (0.0, 0.0) };
-    let (mut ox, mut oy, mut ko) = (0.0, 0.0, 0.0);
+    let (mut goal, mut ko) = (None, 0.0);
     if !ctx.targets.is_empty() {
         let mut bd = f32::INFINITY;
         let mut bt = ctx.targets[0];
@@ -255,15 +314,16 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
         }
         let d = (bt.x - x).hypot(bt.y - y);
         if d > 30.0 && bd.is_finite() {
-            ox = (bt.x - x) / d;
-            oy = (bt.y - y) / d;
+            goal = Some(Progress::new(g, o.mode, (x, y), (bt.x, bt.y)));
             ko = bt.w.min(2.0) * (spread / d).min(1.0);
         }
     }
-    let i0 = ((x - reach) / cell).floor().max(0.0) as usize;
-    let i1 = (((x + reach) / cell).ceil() as usize).min(w - 1);
-    let j0 = ((y - reach) / cell).floor().max(0.0) as usize;
-    let j1 = (((y + reach) / cell).ceil() as usize).min(h - 1);
+    // effective metres never fall short of real ones by more than the best speed factor
+    let span = reach * if matches!(o.mode, Mobility::Vehicle | Mobility::Amphibious) { cfg.road_factor.max(1.0) } else { 1.0 };
+    let i0 = ((x - span) / cell).floor().max(0.0) as usize;
+    let i1 = (((x + span) / cell).ceil() as usize).min(w - 1);
+    let j0 = ((y - span) / cell).floor().max(0.0) as usize;
+    let j1 = (((y + span) / cell).ceil() as usize).min(h - 1);
     let inv2r2 = 1.0 / (2.0 * r * r);
     let corr = if o.mode == Mobility::Infantry && !manual { ctx.corridor } else { None };
     let mut tmp: Vec<(usize, f32)> = Vec::with_capacity(1024);
@@ -277,17 +337,11 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
             }
             let e = if ring.is_some() { d - ring_c } else { d };
             let mut v = (-e * e * inv2r2).exp();
-            if kh != 0.0 || ko != 0.0 {
-                let px = (i as f32 + 0.5) * cell - x;
-                let py = (j as f32 + 0.5) * cell - y;
-                let pl = px.hypot(py).max(1.0);
-                let dl = pl.max(d);
-                if kh != 0.0 {
-                    v *= (kh * ((px * ux + py * uy) / dl - 1.0)).exp();
-                }
-                if ko != 0.0 {
-                    v *= (ko * ((px * ox + py * oy) / dl - 1.0)).exp();
-                }
+            if let Some(p) = ahead.as_ref().filter(|_| kh != 0.0) {
+                v *= (kh * (p.at(g, c, d) - 1.0)).exp();
+            }
+            if let Some(p) = goal.as_ref().filter(|_| ko != 0.0) {
+                v *= (ko * (p.at(g, c, d) - 1.0)).exp();
             }
             if let Some(cr) = corr {
                 v *= cr[c];
@@ -886,6 +940,68 @@ mod tests {
         let at = a[g.cell_of(610.0, 1010.0)];
         assert!((at - sprint_time(200.0)).abs() < 3.0 && at < 200.0 / inp.cfg.foot_speed, "dash {at}");
         assert!(opening_pace(20.0) > 1.2 && (opening_pace(240.0) - 1.0).abs() < 1e-4);
+    }
+
+    /// The 2 km test map with a lake across the way east, open only at the bottom, and optionally a
+    /// road.
+    fn lake_input(marks: Vec<Mark>, road: Option<Vec<(f32, f32)>>) -> ModelInput {
+        let mut inp = test_input(marks);
+        let mut t = crate::terrain::TerrainMap::empty();
+        for j in 0..t.res * 7 / 10 {
+            for i in t.res * 5 / 10..t.res * 6 / 10 {
+                t.water[j * t.res + i] = crate::terrain::WATER_DEEP;
+            }
+        }
+        let meta = crate::data::VariantMeta {
+            id: "v".into(),
+            map_id: "m".into(),
+            map_name: "m".into(),
+            width: 2000.0,
+            height: 2000.0,
+            image: None,
+            heightmap: None,
+            fob_exclusion: 400.0,
+            world_corners: None,
+            squadcalc3d: None,
+        };
+        let mut g = Grid::build(&meta, None, &t, &[], &inp.cfg);
+        if let Some(l) = road {
+            g.apply_roads(&crate::roads::Roads { lines: vec![l] }, &inp.cfg);
+        }
+        inp.grid = Arc::new(g);
+        inp
+    }
+
+    #[test]
+    fn a_heading_blocked_by_water_leads_round_it() {
+        // moving east at (850, 1000), 150 m from a lake whose southern end is at y = 1400
+        let mut m = Mark::new(1, MarkKind::Seen, 850.0, 1000.0, 0.0);
+        m.count = 6;
+        m.heading = Some(0.0);
+        m.speed = Some(3.0);
+        let mut inp = lake_input(vec![m], None);
+        inp.cfg.enemy_count = 6.0;
+        inp.rules.main_spawn = 0.0;
+        let f = evaluate(&inp, 150.0);
+        let (south, north) = (mass_near(&f, 950.0, 1450.0, 150.0), mass_near(&f, 950.0, 550.0, 150.0));
+        assert!(south > 1.5 * north, "south {south} north {north}");
+    }
+
+    #[test]
+    fn a_vehicle_follows_the_road_it_is_on() {
+        let mut m = Mark::new(1, MarkKind::Vehicle, 300.0, 1000.0, 0.0);
+        m.heading = Some(0.0);
+        m.speed = Some(10.0);
+        // the road runs east, turns south past the lake's end and carries on east
+        let road = vec![(200.0, 1000.0), (700.0, 1000.0), (900.0, 1500.0), (1900.0, 1500.0)];
+        let near = |inp: &ModelInput, x: f32, y: f32| {
+            let f = evaluate(inp, 60.0);
+            let g = &inp.grid;
+            (0..f.w * f.h).filter(|&c| (g.center(c).0 - x).hypot(g.center(c).1 - y) < 120.0).map(|c| f.vehicles[c]).sum::<f32>()
+        };
+        let with = near(&lake_input(vec![m.clone()], Some(road)), 850.0, 1400.0);
+        let without = near(&lake_input(vec![m], None), 850.0, 1400.0);
+        assert!(with > 1.3 * without, "with {with} without {without}");
     }
 
     #[test]

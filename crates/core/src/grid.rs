@@ -2,6 +2,7 @@
 //! cached geodesic (terrain-aware travel) distances.
 
 use crate::data::VariantMeta;
+use crate::roads::Roads;
 use crate::rules::Config;
 use crate::terrain::{TerrainMap, COVER_FOREST, COVER_URBAN, WATER_DEEP, WATER_SHALLOW};
 use parking_lot::Mutex;
@@ -32,6 +33,8 @@ pub struct Grid {
     pub cover: Vec<u8>,
     /// 1 where FOBs can't go (water, no-go).
     pub water: Vec<u8>,
+    /// 1 where a road runs through the cell (#95). Empty until [`Grid::apply_roads`].
+    pub road: Vec<u8>,
     geo_cache: Mutex<HashMap<(Mobility, usize), Arc<Vec<f32>>>>,
 }
 
@@ -78,6 +81,7 @@ impl Grid {
             speed_air: vec![1.0; n],
             cover: vec![0; n],
             water: vec![0; n],
+            road: Vec::new(),
             geo_cache: Mutex::new(HashMap::new()),
         };
         let use_border = border.len() >= 3;
@@ -143,6 +147,94 @@ impl Grid {
         g
     }
 
+    /// Lay the road network over the cells (#95): vehicles are faster on it than off it, forest
+    /// doesn't slow anyone on it, and where it crosses water there is a bridge. Call before the
+    /// first [`Grid::geodesic`], and before seeding travel grids.
+    pub fn apply_roads(&mut self, roads: &Roads, cfg: &Config) {
+        self.road = vec![0; self.w * self.h];
+        for l in &roads.lines {
+            for s in l.windows(2) {
+                let len = (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1);
+                let k = (len / (self.cell * 0.4)).ceil().max(1.0) as usize;
+                for i in 0..=k {
+                    let f = i as f32 / k as f32;
+                    let (x, y) = (s[0].0 + (s[1].0 - s[0].0) * f, s[0].1 + (s[1].1 - s[0].1) * f);
+                    if x >= 0.0 && y >= 0.0 && x < self.width_m && y < self.height_m {
+                        let c = self.cell_of(x, y);
+                        self.road[c] = 1;
+                    }
+                }
+            }
+        }
+        for c in 0..self.road.len() {
+            // outside the playable border a road helps nobody
+            if self.road[c] == 0 || self.speed_air[c] <= 0.0 {
+                continue;
+            }
+            if self.water[c] != 0 {
+                // a bridge: level, and the cell still can't hold a FOB
+                self.speed_inf[c] = 1.0;
+                self.speed_veh[c] = cfg.road_factor;
+                self.speed_amph[c] = cfg.road_factor;
+                continue;
+            }
+            if self.cover[c] == COVER_FOREST && cfg.forest_factor > 0.0 {
+                self.speed_inf[c] /= cfg.forest_factor;
+            }
+            // roads are graded: the heights beside one overstate how steep it is
+            let v = cfg.road_factor * self.speed_veh[c].max(0.6).min(1.0);
+            self.speed_veh[c] = v;
+            self.speed_amph[c] = self.speed_amph[c].max(v);
+        }
+    }
+
+    pub fn is_road(&self, c: usize) -> bool {
+        self.road.get(c).is_some_and(|r| *r != 0)
+    }
+
+    /// The road cell nearest a point, within `r` metres.
+    pub fn road_near(&self, x: f32, y: f32, r: f32) -> Option<usize> {
+        if self.road.is_empty() {
+            return None;
+        }
+        let k = (r / self.cell).ceil() as i32;
+        let (ci, cj) = ((x / self.cell) as i32, (y / self.cell) as i32);
+        let mut best: Option<(f32, usize)> = None;
+        for j in (cj - k).max(0)..=(cj + k).min(self.h as i32 - 1) {
+            for i in (ci - k).max(0)..=(ci + k).min(self.w as i32 - 1) {
+                let c = j as usize * self.w + i as usize;
+                if self.road[c] == 0 || self.speed_veh[c] <= 0.0 {
+                    continue;
+                }
+                let (px, py) = self.center(c);
+                let d = (px - x).hypot(py - y);
+                if d <= r && best.is_none_or(|b| d < b.0) {
+                    best = Some((d, c));
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// The quickest way between two points: the cells passed, start first, and the effective
+    /// (flat open ground) metres. None when there is no way through for this mobility.
+    pub fn path(&self, from: (f32, f32), to: (f32, f32), mode: Mobility) -> Option<(Vec<usize>, f32)> {
+        let (s, goal) = (self.cell_of(from.0, from.1), self.cell_of(to.0, to.1));
+        let mut prev = vec![u32::MAX; self.w * self.h];
+        let d = self.search(s, mode, Some(goal), Some(&mut prev));
+        if !d[goal].is_finite() {
+            return None;
+        }
+        let mut out = vec![goal];
+        let mut c = goal;
+        while c != s {
+            c = prev[c] as usize;
+            out.push(c);
+        }
+        out.reverse();
+        Some((out, d[goal]))
+    }
+
     pub fn speed(&self, m: Mobility) -> &[f32] {
         match m {
             Mobility::Infantry => &self.speed_inf,
@@ -199,6 +291,12 @@ impl Grid {
     }
 
     fn dijkstra(&self, s: usize, mode: Mobility) -> Vec<f32> {
+        self.search(s, mode, None, None)
+    }
+
+    /// Dijkstra over the cells from `s`: to every cell, or until `goal` is settled. `prev` gets the
+    /// cell each one is reached from.
+    fn search(&self, s: usize, mode: Mobility, goal: Option<usize>, mut prev: Option<&mut Vec<u32>>) -> Vec<f32> {
         #[derive(PartialEq)]
         struct Item(f32, usize);
         impl Eq for Item {}
@@ -227,6 +325,9 @@ impl Grid {
                 continue;
             }
             done[c] = true;
+            if goal == Some(c) {
+                break;
+            }
             let ci = (c % self.w) as i32;
             let cj = (c / self.w) as i32;
             let fc = speed[c].max(0.02); // allow leaving a blocked start cell
@@ -243,6 +344,9 @@ impl Grid {
                 let nd = k + dl * cell * (1.0 / fc + 1.0 / fnb) * 0.5;
                 if nd < d[nc] {
                     d[nc] = nd;
+                    if let Some(p) = prev.as_deref_mut() {
+                        p[nc] = c as u32;
+                    }
                     heap.push(Item(nd, nc));
                 }
             }
@@ -288,5 +392,44 @@ mod tests {
         assert!(across > straight * 3.0, "should detour, got {across}");
         let same_side = d[g.cell_of(1000.0, 760.0)];
         assert!((same_side - straight).abs() < 40.0, "{same_side}");
+    }
+
+    /// A lake across the map with a road bridge over it at y = 300.
+    fn lake_with_bridge() -> Grid {
+        let mut t = TerrainMap::empty();
+        for j in 0..t.res {
+            for i in (t.res / 2 - 10)..(t.res / 2 + 10) {
+                t.water[j * t.res + i] = WATER_DEEP;
+            }
+        }
+        let cfg = Config::default();
+        let mut g = Grid::build(&meta(2560.0), None, &t, &[], &cfg);
+        g.apply_roads(&Roads { lines: vec![vec![(200.0, 300.0), (2400.0, 300.0)]] }, &cfg);
+        g
+    }
+
+    #[test]
+    fn a_road_over_water_is_a_bridge() {
+        let g = lake_with_bridge();
+        for mode in [Mobility::Infantry, Mobility::Vehicle] {
+            let (p, d) = g.path((600.0, 1500.0), (2000.0, 1500.0), mode).expect("a way over");
+            assert!(p.iter().any(|&c| g.water[c] != 0 && (g.center(c).1 - 300.0).abs() < 15.0), "crosses on the bridge");
+            assert!((d - g.geodesic(600.0, 1500.0, mode)[g.cell_of(2000.0, 1500.0)]).abs() < 1.0);
+        }
+    }
+
+    #[test]
+    fn vehicles_detour_onto_a_road_and_soldiers_do_not() {
+        let cfg = Config::default();
+        let mut g = Grid::build(&meta(2560.0), None, &TerrainMap::empty(), &[], &cfg);
+        g.apply_roads(&Roads { lines: vec![vec![(100.0, 1100.0), (2400.0, 1100.0)]] }, &cfg);
+        let on_road = |mode| {
+            let (p, _) = g.path((200.0, 1000.0), (2300.0, 1000.0), mode).unwrap();
+            p.iter().filter(|&&c| g.is_road(c)).count() as f32 / p.len() as f32
+        };
+        assert!(on_road(Mobility::Vehicle) > 0.7, "vehicle {}", on_road(Mobility::Vehicle));
+        assert!(on_road(Mobility::Infantry) < 0.1, "infantry {}", on_road(Mobility::Infantry));
+        assert_eq!(g.road_near(505.0, 1150.0, 80.0), Some(g.cell_of(505.0, 1100.0)));
+        assert_eq!(g.road_near(500.0, 1500.0, 80.0), None);
     }
 }

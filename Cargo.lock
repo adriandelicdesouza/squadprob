@@ -3428,6 +3428,7 @@ name = "squadprob-precompute"
 version = "3.3.0"
 dependencies = [
  "image",
+ "rayon",
  "serde",
  "serde_json",
  "squadprob-core",

@@ -1,14 +1,17 @@
 //! squadprob-precompute: runs on the homeserver after `tools/build_data.py`. For every map variant in a
 //! built data directory it classifies terrain from the minimap and heightmap (the same code the app
-//! runs) and computes an exposure grid; for every layer it computes travel distances from each main.
+//! runs), computes an exposure grid and reads the roads off the minimap; for every layer it computes travel distances from each main.
 //! Output goes to `<data>/precomputed/` (format in `squadprob_core::precomputed`). Unchanged inputs are
 //! skipped unless `--force`.
 //!
 //!   squadprob-precompute --data ~/squadprob-data/build [--only narva,albasrah] [--force]
 
+mod detect;
+
 use squadprob_core::data::{decode_heights, IndexEntry, Layer, VariantMeta};
 use squadprob_core::grid::{Grid, Mobility};
 use squadprob_core::precomputed::*;
+use squadprob_core::roads::Roads;
 use squadprob_core::rules::Config;
 use squadprob_core::terrain::{self, TerrainMap};
 use std::path::{Path, PathBuf};
@@ -83,6 +86,43 @@ fn classify(data: &Path, meta: &VariantMeta, heights: Option<(&[f32], usize, usi
     }
 }
 
+/// The variant's roads, read again only when the picture, the borders or the detector changed.
+fn roads(a: &Args, meta: &VariantMeta, out: &Path, layers: &[String]) -> Result<(Option<Roads>, bool), String> {
+    let mpath = out.join("manifest.json");
+    let mut m: VariantManifest = std::fs::read(&mpath)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
+        .map_err(|e| format!("{}: {e}", mpath.display()))?;
+    let (Some(img), Some(colours)) = (&meta.image, detect::palette(&meta.map_id)) else {
+        return Ok((None, false));
+    };
+    let mut borders: Vec<Vec<(f32, f32)>> = Vec::new();
+    for raw in layers {
+        let l = std::fs::read(a.data.join("layers").join(format!("{raw}.json"))).ok().and_then(|b| serde_json::from_slice::<Layer>(&b).ok());
+        if let Some(l) = l.filter(|l| l.border.len() >= 3 && !borders.contains(&l.border)) {
+            borders.push(l.border);
+        }
+    }
+    let inputs = format!("v{} {} {colours:?} {borders:?}", detect::VERSION, m.inputs);
+    if !a.force && m.roads_inputs == inputs {
+        if let Some(r) = std::fs::read(out.join("roads.json")).ok().and_then(|b| Roads::decode(&b)) {
+            return Ok((Some(r), false));
+        }
+    }
+    let p = a.data.join("variants").join(&meta.id).join(&img.file);
+    let (w, h) = detect::working_size(meta.width, meta.height);
+    let rgb = image::open(&p)
+        .map_err(|e| format!("{}: {e}", p.display()))?
+        .resize_exact(w as u32, h as u32, image::imageops::FilterType::Triangle)
+        .to_rgb8();
+    let r = detect::detect(rgb.as_raw(), (w, h), (meta.width, meta.height), &borders, colours);
+    write(&out.join("roads.json"), &r.encode())?;
+    m.roads = Some("roads.json".into());
+    m.roads_inputs = inputs;
+    write(&mpath, serde_json::to_string_pretty(&m).unwrap().as_bytes())?;
+    Ok((Some(r), true))
+}
+
 fn variant(a: &Args, vid: &str, layers: &[String]) -> Result<(usize, usize), String> {
     let vdir = a.data.join("variants").join(vid);
     let meta: VariantMeta = serde_json::from_slice(&std::fs::read(vdir.join("meta.json")).map_err(|e| format!("{vid} meta: {e}"))?)
@@ -132,11 +172,15 @@ fn variant(a: &Args, vid: &str, layers: &[String]) -> Result<(usize, usize), Str
                 inputs: inputs.clone(),
                 terrain: Some(FileGrid { file: "terrain.bin".into(), res: terrain::RES }),
                 exposure,
+                roads: None,
+                roads_inputs: String::new(),
             };
             write(&out.join("manifest.json"), serde_json::to_string_pretty(&m).unwrap().as_bytes())?;
             (t, true)
         }
     };
+    let (roads, roads_built) = roads(a, &meta, &out, layers)?;
+    let variant_built = variant_built || roads_built;
     // layers: travel distance from each main, on the app's default grid
     let cfg = Config::default();
     let mut built = 0;
@@ -158,7 +202,10 @@ fn variant(a: &Args, vid: &str, layers: &[String]) -> Result<(usize, usize), Str
                 continue;
             }
         };
-        let grid = Grid::build(&meta, hs, &terr, &layer.border, &cfg);
+        let mut grid = Grid::build(&meta, hs, &terr, &layer.border, &cfg);
+        if let Some(r) = &roads {
+            grid.apply_roads(r, &cfg);
+        }
         let mut travel = Vec::new();
         for team in [1u8, 2] {
             let Some(main) = layer.main_of(team) else { continue };
@@ -176,6 +223,7 @@ fn variant(a: &Args, vid: &str, layers: &[String]) -> Result<(usize, usize), Str
             h: grid.h,
             cell: grid.cell,
             scale: TRAVEL_SCALE,
+            roads: roads.is_some(),
             travel,
         };
         let mut v = serde_json::to_value(&m).unwrap();
