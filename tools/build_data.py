@@ -120,6 +120,14 @@ def covers(src, dst, need=0.9):
     return ix > 0 and iy > 0 and area > 0 and ix * iy >= need * area
 
 
+def square_frame(c0, c1):
+    """World corners (x0, y0, x1, y1) of a SquadCalc map picture. The pictures are square, but Skorpo's
+    corners are 6849 x 6869 m, which put everything on it up to 20 m off: the longer side is the true one."""
+    x, y = min(c0[0], c1[0]), min(c0[1], c1[1])
+    side = max(abs(c1[0] - c0[0]), abs(c1[1] - c0[1]))
+    return x, y, x + side, y + side
+
+
 def padded(im: Image.Image, box, size, resample):
     """im.resize(size, box=box) where the box may run past the image: the edge pixels are stretched out."""
     w, h = im.size
@@ -471,10 +479,10 @@ def main():
             if m.get("radiusExclusion"):
                 fob_excl[slug(m["name"])] = m["radiusExclusion"]
             c0, c1 = m["SDK_data"]["minimap"]["corner0"], m["SDK_data"]["minimap"]["corner1"]
-            cc = (min(c0[0], c1[0]), min(c0[1], c1[1]), max(c0[0], c1[0]), max(c0[1], c1[1]))
+            cc = square_frame(c0, c1)
             l3 = m["SDK_data"].get("landscape3D") or {}
             sc3d.append((slug(m["name"]), cc, {
-                "dir": base, "corner0": c0, "size": abs(c1[0] - c0[0]),
+                "dir": base, "corner0": c0, "size": cc[2] - cc[0],
                 "heightScale": (l3.get("landscapeScale") or m["SDK_data"]["landscapeScale"])[2],
                 "zOffset": l3.get("zOffset", m["SDK_data"].get("zOffset", 0.0))}))
             p = scdir / "heightmaps" / base / "heightmap.png"

@@ -94,6 +94,11 @@ class Zones(unittest.TestCase):
         self.assertEqual(out.getpixel((5, 5)), 200)  # the edge pixel is stretched outward
         self.assertEqual(out.getpixel((0, 0)), 0)
 
+    def test_map_frames_are_square(self):
+        # Skorpo's corners as SquadCalc has them, and a square map given from its other corner
+        self.assertEqual(build_data.square_frame((-3611, -3293), (3238, 3576)), (-3611, -3293, 3258, 3576))
+        self.assertEqual(build_data.square_frame((100, 100), (-100, -100)), (-100, -100, 100, 100))
+
     def test_wiki_aliases(self):
         self.assertEqual(list(build_data.wiki_names("Manicouagan_AAS_v1")), ["manicouagan_aas_v1.jpg", "manic_aas_v1.jpg"])
         self.assertEqual(list(build_data.wiki_names("Narva_RAAS_v1")), ["narva_raas_v1.jpg"])
