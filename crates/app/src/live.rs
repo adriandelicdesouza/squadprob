@@ -21,6 +21,8 @@ use std::sync::Arc;
 mod live3d;
 #[path = "exposure.rs"]
 mod exposure;
+#[path = "cones3d.rs"]
+mod cones3d;
 #[path = "hunt.rs"]
 mod hunt;
 #[path = "fobspots.rs"]
@@ -264,6 +266,7 @@ pub struct Live {
     /// Scenery that arrived before the 3D view was opened.
     scenery_wait: Option<crate::scenery::Built>,
     exposure: exposure::Exposure,
+    cones3d: cones3d::Cones3d,
     /// Vertical exaggeration of the 3D terrain.
     exag3d: f32,
     /// Which view the open radial menu belongs to.
@@ -353,6 +356,7 @@ impl Live {
             scenery_note: None,
             scenery_wait: None,
             exposure: exposure::Exposure::default(),
+            cones3d: Default::default(),
             exag3d: 1.0,
             radial_3d: false,
             heat_dims: (0, 0),
