@@ -24,6 +24,9 @@ pub const ENEMY_DARK: Color32 = Color32::from_rgb(110, 18, 16);
 /// Removing things (Delete, Remove): a muted red, so it doesn't shout like the enemy colour.
 pub const DANGER: Color32 = Color32::from_rgb(168, 72, 72);
 pub const FRIEND: Color32 = Color32::from_rgb(25, 96, 177);
+/// The two sides' colours for words on the dark panels, where the map colours are too dark to read.
+pub const FRIEND_TEXT: Color32 = Color32::from_rgb(96, 172, 255);
+pub const ENEMY_TEXT: Color32 = Color32::from_rgb(255, 104, 96);
 pub const FRIEND_DARK: Color32 = Color32::from_rgb(17, 68, 126);
 pub const CLEARED: Color32 = Color32::from_rgb(15, 161, 15);
 pub const ACTIVE: Color32 = Color32::from_rgb(250, 214, 80);
@@ -33,9 +36,12 @@ pub const FUTURE: Color32 = Color32::from_rgb(70, 54, 110);
 pub fn apply(ctx: &egui::Context) {
     // Montserrat (SIL Open Font License, see assets/fonts/OFL-Montserrat.txt), SquadCalc's UI font
     let mut fonts = egui::FontDefinitions::default();
+    let mut montserrat = egui::FontData::from_static(include_bytes!("../assets/fonts/Montserrat-Variable.ttf"));
+    // the variable font starts at Thin, which is hairlines at our sizes
+    montserrat.tweak.coords = egui::epaint::text::VariationCoords::new([(b"wght", 500.0)]);
     fonts.font_data.insert(
         "montserrat".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Montserrat-Variable.ttf"))),
+        std::sync::Arc::new(montserrat),
     );
     for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         fonts.families.entry(fam).or_default().insert(0, "montserrat".to_owned());
@@ -52,8 +58,9 @@ pub fn apply(ctx: &egui::Context) {
     v.window_fill = PANEL;
     v.extreme_bg_color = Color32::from_rgb(12, 14, 17);
     v.faint_bg_color = PANEL_2;
-    v.selection.bg_fill = Color32::from_rgb(150, 105, 25);
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    // neutral, so red and blue names stay readable when their row is picked
+    v.selection.bg_fill = Color32::from_rgb(66, 70, 78);
+    v.selection.stroke = Stroke::new(1.0, TEXT);
     v.hyperlink_color = ACCENT;
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
     v.widgets.inactive.bg_fill = PANEL_2;
@@ -82,6 +89,15 @@ pub fn mark_color(k: MarkKind) -> Color32 {
         MarkKind::Friendly => FRIEND,
         MarkKind::Cleared => CLEARED,
         _ => ENEMY,
+    }
+}
+
+/// `mark_color` for words on the dark panels.
+pub fn mark_text(k: MarkKind) -> Color32 {
+    match k {
+        MarkKind::Friendly => FRIEND_TEXT,
+        MarkKind::Cleared => Color32::from_rgb(80, 200, 80),
+        _ => ENEMY_TEXT,
     }
 }
 

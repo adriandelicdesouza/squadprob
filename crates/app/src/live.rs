@@ -1,5 +1,5 @@
 //! Live mode (spec §6): the Squad-style map with marks, flags and the enemy heatmap, the timeline
-//! with smooth scrubbing into the past and the forecast, the sidebar, and the outcome log.
+//! with smooth scrubbing into the past and the forecast, the panels, and the outcome log.
 
 use crate::assets::MatchData;
 use crate::keys::{Action, Keymap};
@@ -30,6 +30,8 @@ mod hunt;
 mod fobspots;
 #[path = "coordtip.rs"]
 mod coordtip;
+#[path = "layout.rs"]
+mod layout;
 
 /// Generic Squad roles for the optional kit field (faction-specific kit lists aren't in the data yet).
 const KITS: [&str; 16] = [
@@ -292,6 +294,9 @@ pub struct Live {
     mortar_weapon_name: String,
     /// Where the map was drawn last frame, for the tool column over it.
     map_rect: Rect,
+    /// The open panel under the top bar, and the find box (#175).
+    tab: Option<layout::Tab>,
+    find: Option<layout::Find>,
 }
 
 impl Live {
@@ -354,6 +359,8 @@ impl Live {
             own_hab: None,
             notice: None,
             map_rect: Rect::NOTHING,
+            tab: Some(layout::Tab::Contacts),
+            find: None,
             mortar_charge: 0,
             mortar_speed_cache: vec![110.0],
             mortar_gscale: 1.0,
@@ -654,6 +661,7 @@ impl Live {
                     self.follow = false;
                 }
                 Action::LogOutcome => self.outcomes_open = true,
+                Action::Command => self.toggle_find(),
                 Action::Exposure => {
                     self.tool = if self.tool == Tool::Exposure { Tool::Select } else { Tool::Exposure };
                     self.poly.clear();
@@ -739,24 +747,20 @@ impl Live {
         self.update_hunts();
         self.update_fobs(&ctx);
 
-        egui::Panel::left("sidebar").resizable(true).default_size(310.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                let e = self.sidebar(ui, settings, keymap, sync, settings_ui);
-                if !matches!(e, LiveEvent::None) {
-                    ev = e;
-                }
-            });
-        });
         egui::Panel::bottom("timeline").exact_size(112.0).show(ui, |ui| {
             self.timeline(ui, settings);
         });
         egui::CentralPanel::no_frame().show(ui, |ui| {
             match self.gpu.clone() {
                 Some(rs) if self.show_3d => self.map3d(ui, settings, &rs),
-                _ => self.map(ui, settings, keymap),
+                _ => self.map(ui, settings),
             }
             self.view_switch(ui);
         });
+        let e = self.chrome(&ctx, settings, keymap, sync, settings_ui);
+        if !matches!(e, LiveEvent::None) {
+            ev = e;
+        }
         let e = self.map_tools(&ctx, settings, keymap);
         if !matches!(e, LiveEvent::None) {
             ev = e;
@@ -781,214 +785,70 @@ impl Live {
         ev
     }
 
-    // ---------------------------------------------------------------- sidebar
+    // ---------------------------------------------------------------- panels
 
-    fn sidebar(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus, settings_ui: &mut dyn FnMut(&mut egui::Ui)) -> LiveEvent {
-        let mut ev = LiveEvent::None;
-        let layer = self.data.layer.clone();
+    fn view_section(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("squadprob").font(style::logo_font(20.0)).color(style::ACCENT));
-            ui.label(RichText::new("LIVE").strong().color(style::ENEMY));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (dot, tip) = match (sync.online, sync.pending) {
-                    (Some(true), 0) => (style::CLEARED, "Synced to the homeserver".to_string()),
-                    (Some(false), n) => (style::ENEMY, format!("Offline, {n} waiting: {}", sync.last_error.clone().unwrap_or_default())),
-                    (_, n) if n > 0 => (style::ACTIVE, format!("{n} waiting to sync")),
-                    _ => (style::TEXT_DIM, "Not synced yet".to_string()),
-                };
-                let (r, resp) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 5.0, dot);
-                resp.on_hover_text(tip);
-            });
+            ui.label("Heat");
+            ui.selectable_value(&mut settings.heat_mode, HeatMode::Relative, "Likelihood");
+            ui.selectable_value(&mut settings.heat_mode, HeatMode::Headcount, "Headcount");
         });
-        ui.label(RichText::new(&layer.name).size(15.0).strong());
-        let u = |t: u8| self.session.unit_of(t).map(|id| unit_label(&self.units, id)).unwrap_or_else(|| "Layer default".into());
-        ui.label(RichText::new(format!("You: {}", u(self.session.my_team))).size(11.5).color(style::FRIEND));
-        ui.label(RichText::new(format!("Enemy: {}", u(self.session.enemy_team()))).size(11.5).color(style::ENEMY));
-        ui.horizontal(|ui| {
-            if ui.button("‹ New match").clicked() {
-                ev = LiveEvent::BackToPicker;
-            }
-            if ui.button("Export").on_hover_text("Save this match as a .json file").clicked() {
-                ev = LiveEvent::Export;
-            }
-            if ui.add_enabled(self.history.can_undo(), egui::Button::new("Undo")).on_hover_text(keymap.text(Action::Undo)).clicked() {
-                self.undo();
-            }
-            if ui.add_enabled(self.history.can_redo(), egui::Button::new("Redo")).on_hover_text(keymap.text(Action::Redo)).clicked() {
-                self.redo();
-            }
-        });
-        ui.separator();
-
-        egui::CollapsingHeader::new(RichText::new("Marks").strong()).id_salt("sec-marks").default_open(true).show(ui, |ui| {
-            self.marks_section(ui, keymap);
-        });
-        egui::CollapsingHeader::new(RichText::new("Vehicle losses").strong()).id_salt("sec-losses").default_open(false).show(ui, |ui| {
-            self.losses_section(ui);
-        });
-        egui::CollapsingHeader::new(RichText::new("Flags").strong()).id_salt("sec-flags").default_open(false).show(ui, |ui| {
-            self.flags_section(ui);
-        });
-        egui::CollapsingHeader::new(RichText::new("Units").strong()).id_salt("sec-units").default_open(false).show(ui, |ui| {
-            self.units_section(ui);
-        });
-        let open = std::mem::take(&mut self.outcomes_open);
-        egui::CollapsingHeader::new(RichText::new("Outcomes").strong())
-            .id_salt("sec-outcomes")
-            .default_open(false)
-            .open(if open { Some(true) } else { None })
-            .show(ui, |ui| {
-                self.outcomes_section(ui);
-            });
-        egui::CollapsingHeader::new(RichText::new("Plans").strong().color(style::TEXT_DIM)).id_salt("sec-plans").show(ui, |ui| {
-            ui.label(RichText::new("Forking plans, routes and the scorecard arrive in milestone 2.").color(style::TEXT_DIM));
-        });
-        egui::CollapsingHeader::new(RichText::new("Scenario").strong().color(style::TEXT_DIM)).id_salt("sec-scenario").show(ui, |ui| {
-            ui.label(RichText::new("The scenario builder arrives in milestone 2.").color(style::TEXT_DIM));
-        });
-        let mut intel_changed = false;
-        egui::CollapsingHeader::new(RichText::new("Intel").strong()).id_salt("sec-intel").show(ui, |ui| {
-            intel_changed = self.intel.ui(ui, settings, &mut self.cfg);
-        });
-        if intel_changed {
-            self.push_input(None);
-        }
-        egui::CollapsingHeader::new(RichText::new("FOB spots").strong()).id_salt("sec-fobs").show(ui, |ui| {
-            self.fobs_section(ui);
-        });
-        egui::CollapsingHeader::new(RichText::new("View").strong()).id_salt("sec-view").show(ui, |ui| {
+        ui.add(egui::Slider::new(&mut settings.heat_opacity, 0.1..=1.0).text("Opacity"));
+        ui.checkbox(&mut settings.show_vehicles, "Include enemy vehicles in heat");
+        ui.checkbox(&mut settings.show_grid, "Grid and keypads");
+        ui.checkbox(&mut self.mortar_open, "Mortar calculator");
+        ui.checkbox(&mut self.show_hunts, "Search areas for hidden FOBs")
+            .on_hover_text("An enemy HAB with no FOB mark within 150 m means a radio nearby that nobody found: shade where it could be");
+        // Map style: Base (minimap only), Terrain (shaded heightmap), Topo (contour lines).
+        let mut style = if !settings.show_elevation { 0 } else if settings.elevation_topo { 2 } else { 1 };
+        let has_heights = self.data.elevation.is_some();
+        ui.add_enabled_ui(has_heights, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Heat");
-                ui.selectable_value(&mut settings.heat_mode, HeatMode::Relative, "Likelihood");
-                ui.selectable_value(&mut settings.heat_mode, HeatMode::Headcount, "Headcount");
+                ui.label("Map style");
+                ui.selectable_value(&mut style, 0, "Base");
+                ui.selectable_value(&mut style, 1, "Terrain");
+                ui.selectable_value(&mut style, 2, "Topo");
             });
-            ui.add(egui::Slider::new(&mut settings.heat_opacity, 0.1..=1.0).text("Opacity"));
-            ui.checkbox(&mut settings.show_vehicles, "Include enemy vehicles in heat");
-            ui.checkbox(&mut settings.show_grid, "Grid and keypads");
-            ui.checkbox(&mut self.mortar_open, "Mortar calculator");
-            ui.checkbox(&mut self.show_hunts, "Search areas for hidden FOBs")
-                .on_hover_text("An enemy HAB with no FOB mark within 150 m means a radio nearby that nobody found: shade where it could be");
-            // Map style: Base (minimap only), Terrain (shaded heightmap), Topo (contour lines).
-            let mut style = if !settings.show_elevation { 0 } else if settings.elevation_topo { 2 } else { 1 };
-            let has_heights = self.data.elevation.is_some();
-            ui.add_enabled_ui(has_heights, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Map style");
-                    ui.selectable_value(&mut style, 0, "Base");
-                    ui.selectable_value(&mut style, 1, "Terrain");
-                    ui.selectable_value(&mut style, 2, "Topo");
-                });
+        });
+        if !has_heights { style = 0; }
+        settings.show_elevation = style != 0;
+        settings.elevation_topo = style == 2;
+        ui.add_enabled_ui(self.gpu.is_some(), |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.show_3d, "3D view");
+                ui.add_enabled(self.show_3d, egui::Slider::new(&mut self.exag3d, 1.0..=3.0).text("Height ×"));
             });
-            if !has_heights { style = 0; }
-            settings.show_elevation = style != 0;
-            settings.elevation_topo = style == 2;
-            ui.add_enabled_ui(self.gpu.is_some(), |ui| {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.show_3d, "3D view");
-                    ui.add_enabled(self.show_3d, egui::Slider::new(&mut self.exag3d, 1.0..=3.0).text("Height ×"));
-                });
-                ui.add_enabled(self.show_3d, egui::Slider::new(&mut settings.ground_brightness, 0.5..=3.0).text("Ground brightness"))
-                    .on_hover_text("1 = as SquadCalc draws it. Some maps' pictures (Manicouagan) are very dark.");
-                ui.horizontal(|ui| {
-                    ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_buildings, "Buildings"));
-                    ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_trees, "Trees"));
-                    ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.cam_collide, "Ground collision"))
-                        .on_hover_text("Keep the free camera above the terrain. Off lets it fly through hills.");
-                    if let Some(n) = &self.scenery_note {
-                        ui.label(RichText::new(n).small().color(style::TEXT_DIM));
-                    }
-                });
+            ui.add_enabled(self.show_3d, egui::Slider::new(&mut settings.ground_brightness, 0.5..=3.0).text("Ground brightness"))
+                .on_hover_text("Extra brightness for the 3D ground. Dark map pictures are brightened by themselves.");
+            ui.horizontal(|ui| {
+                ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_buildings, "Buildings"));
+                ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_trees, "Trees"));
+                ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.cam_collide, "Ground collision"))
+                    .on_hover_text("Keep the free camera above the terrain. Off lets it fly through hills.");
             });
-            // only Destruction layers have no-deploy zones; elsewhere the box would draw nothing (#123)
-            let has_nd = !self.data.layer.no_deploy_zones.is_empty();
-            ui.add_enabled(has_nd, egui::Checkbox::new(&mut settings.show_no_deploy,
-                if has_nd { "No-deploy zones (until a phase)" } else { "No-deploy zones (none on this layer)" }))
-                .on_disabled_hover_text("Only Destruction layers have no-deploy zones.");
-            ui.checkbox(&mut settings.show_coord_tip, "Cursor tooltip (grid, height, heat, zone, mortar)");
-            ui.add_enabled_ui(settings.show_elevation, |ui| {
-                ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Terrain opacity"));
-            });
-            ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
-            ui.label(RichText::new(format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell,
-                if self.data.has_heights { "" } else { " · no heightmap for this map" })).size(11.0).color(style::TEXT_DIM));
-            ui.label(RichText::new(format!("Map prepared in {} ms{}", self.data.prep_ms, if self.data.precomputed { " (precomputed on the homeserver)" } else { "" })).size(11.0).color(style::TEXT_DIM));
-            if let Some(ms) = self.last_latency_ms {
-                ui.label(RichText::new(format!("Last update shown {ms:.0} ms after the edit")).size(11.0).color(style::TEXT_DIM));
+            if let Some(n) = &self.scenery_note {
+                ui.label(RichText::new(n).small().color(style::TEXT_DIM));
             }
         });
-        egui::CollapsingHeader::new(RichText::new("Settings").strong()).id_salt("sec-settings").show(ui, |ui| {
-            settings_ui(ui);
+        // only Destruction layers have no-deploy zones; elsewhere the box would draw nothing (#123)
+        let has_nd = !self.data.layer.no_deploy_zones.is_empty();
+        ui.add_enabled(has_nd, egui::Checkbox::new(&mut settings.show_no_deploy,
+            if has_nd { "No-deploy zones (until a phase)" } else { "No-deploy zones (none on this layer)" }))
+            .on_disabled_hover_text("Only Destruction layers have no-deploy zones.");
+        ui.checkbox(&mut settings.show_coord_tip, "Cursor tooltip (grid, height, heat, zone, mortar)");
+        ui.add_enabled_ui(settings.show_elevation, |ui| {
+            ui.add(egui::Slider::new(&mut settings.elevation_opacity, 0.1..=1.0).text("Terrain opacity"));
         });
-        ev
+        ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
+        ui.label(RichText::new(format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell,
+            if self.data.has_heights { "" } else { " · no heightmap for this map" })).size(11.0).color(style::TEXT_DIM));
+        ui.label(RichText::new(format!("Map prepared in {} ms{}", self.data.prep_ms, if self.data.precomputed { " (precomputed on the homeserver)" } else { "" })).size(11.0).color(style::TEXT_DIM));
+        if let Some(ms) = self.last_latency_ms {
+            ui.label(RichText::new(format!("Last update shown {ms:.0} ms after the edit")).size(11.0).color(style::TEXT_DIM));
+        }
     }
 
-    fn marks_section(&mut self, ui: &mut egui::Ui, keymap: &Keymap) {
-        let tools: [(Action, MarkKind); 8] = [
-            (Action::Seen, MarkKind::Seen),
-            (Action::Sound, MarkKind::Sound),
-            (Action::Death, MarkKind::Death),
-            (Action::RallyHab, MarkKind::Rally),
-            (Action::Fob, MarkKind::Fob),
-            (Action::Vehicle, MarkKind::Vehicle),
-            (Action::Cleared, MarkKind::Cleared),
-            (Action::Friendly, MarkKind::Friendly),
-        ];
-        egui::Grid::new("tools").num_columns(2).spacing(Vec2::new(4.0, 4.0)).show(ui, |ui| {
-            for (i, (a, k)) in tools.iter().enumerate() {
-                let armed = match (self.tool, k) {
-                    (Tool::Place(MarkKind::Hab), MarkKind::Rally) => true,
-                    (Tool::Place(t), k) => t == *k,
-                    _ => false,
-                };
-                let name = match (self.tool, k) {
-                    (Tool::Place(MarkKind::Hab), MarkKind::Rally) => "HAB".to_string(),
-                    (_, MarkKind::Rally) => "Rally / HAB".to_string(),
-                    (_, MarkKind::Friendly) => format!("Friendly: {}", self.friendly_kind.label()),
-                    _ => k.label().to_string(),
-                };
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(138.0, 26.0), Sense::click());
-                let p = ui.painter();
-                p.rect_filled(rect, 3.0, if armed { Color32::from_rgb(90, 64, 20) } else if resp.hovered() { style::PANEL_2 } else { Color32::from_rgb(26, 30, 36) });
-                if armed {
-                    p.rect_stroke(rect, 3.0, Stroke::new(1.5, style::ACCENT), StrokeKind::Inside);
-                }
-                let shown = if *k == MarkKind::Rally && self.tool == Tool::Place(MarkKind::Hab) { MarkKind::Hab } else { *k };
-                style::draw_mark(p, rect.left_center() + Vec2::new(13.0, 0.0), shown, Some(self.friendly_kind), 7.0, 1.0, false);
-                p.text(rect.left_center() + Vec2::new(26.0, 0.0), Align2::LEFT_CENTER, &name, egui::FontId::proportional(12.0), style::TEXT);
-                p.text(rect.right_center() - Vec2::new(5.0, 0.0), Align2::RIGHT_CENTER, keymap.text(*a), egui::FontId::monospace(11.0), style::TEXT_DIM);
-                match k {
-                    MarkKind::Rally => self.picker_anchor[Picker::RallyHab as usize] = rect,
-                    MarkKind::Friendly => self.picker_anchor[Picker::Friendly as usize] = rect,
-                    _ => {}
-                }
-                if resp.clicked() {
-                    match k {
-                        // several options behind this button: list them (#107)
-                        MarkKind::Rally => self.toggle_picker(Picker::RallyHab),
-                        MarkKind::Friendly => self.toggle_picker(Picker::Friendly),
-                        _ => self.arm(*k),
-                    }
-                }
-                if i % 2 == 1 {
-                    ui.end_row();
-                }
-            }
-        });
-        ui.label(
-            RichText::new("Click to place · drag while placing sets heading (cleared: radius) · cleared: click points, double-click or Enter to finish · 1-9 sets count · right-click for actions")
-                .size(10.5)
-                .color(style::TEXT_DIM),
-        );
-        ui.separator();
-        if let Some(id) = self.selected {
-            if self.session.mark(id).is_some() {
-                self.mark_editor(ui, id);
-                ui.separator();
-            } else {
-                self.selected = None;
-            }
-        }
+    fn marks_section(&mut self, ui: &mut egui::Ui) {
         // recent marks, newest first
         let now = self.view_t;
         let mut list: Vec<(MarkId, MarkKind, Option<FriendlyKind>, f32, u32, String)> = self
@@ -999,7 +859,10 @@ impl Live {
             .map(|m| (m.id, m.kind, m.friendly, m.t, m.count, m.label.clone()))
             .collect();
         list.sort_by(|a, b| b.3.total_cmp(&a.3));
-        ui.label(RichText::new(format!("{} marks", list.len())).size(11.0).color(style::TEXT_DIM));
+        ui.label(RichText::new(format!("{} mark{}", list.len(), if list.len() == 1 { "" } else { "s" })).size(11.0).color(style::TEXT_DIM));
+        if list.is_empty() {
+            ui.label(RichText::new("Pick a tool below the map, then click where you saw or heard something. Right-click the map for every action.").size(11.5).color(style::TEXT_DIM));
+        }
         for (id, kind, fk, t, count, lbl) in list.into_iter().take(40) {
             let sel = self.selected == Some(id);
             let future = t > now;
@@ -1011,11 +874,11 @@ impl Live {
                 if lbl.is_empty() { String::new() } else { format!(" {lbl}") },
                 if self.hunt_of(id).is_some() { " · FOB not found" } else { "" }
             );
-            let r = ui.selectable_label(sel, RichText::new(txt).size(12.0).color(if future { style::TEXT_DIM } else { style::mark_color(kind) }));
+            let r = ui.selectable_label(sel, RichText::new(txt).size(12.0).color(if future { style::TEXT_DIM } else { style::mark_text(kind) }));
             if r.clicked() {
                 self.selected = Some(id);
-                if let Some(m) = self.session.mark(id) {
-                    self.view.center = (m.x, m.y);
+                if let Some((x, y)) = self.session.mark(id).map(|m| (m.x, m.y)) {
+                    self.go_to(x, y);
                 }
             }
         }
@@ -1110,7 +973,8 @@ impl Live {
                         }
                     }
                     None => {
-                        ui.label(RichText::new("No heading (drag while placing, or Ctrl+drag the mark: direction and speed)").size(11.0).color(style::TEXT_DIM));
+                        ui.label(RichText::new("No heading").size(11.5).color(style::TEXT_DIM))
+                            .on_hover_text("Drag while placing, or Ctrl+drag the mark, to set its direction and speed.");
                     }
                 }
             });
@@ -1204,7 +1068,7 @@ impl Live {
         if !sn.order.is_empty() {
             if let Some(li) = sn.lane {
                 let name = layer.lanes.get(li).map(|l| l.name.clone()).unwrap_or_else(|| "Line".into());
-                ui.label(RichText::new(format!("Snapped to lane {name}")).size(11.5).color(style::FRIEND));
+                ui.label(RichText::new(format!("Snapped to lane {name}")).size(11.5).color(style::FRIEND_TEXT));
             } else {
                 ui.label(RichText::new(format!("{} lanes still possible", sn.lanes)).size(11.5).color(style::TEXT_DIM));
             }
@@ -1318,24 +1182,24 @@ impl Live {
         let mut add: Option<OutcomeKind> = None;
         egui::Grid::new("outcome-buttons").num_columns(2).spacing(Vec2::new(4.0, 4.0)).show(ui, |ui| {
             let b = |ui: &mut egui::Ui, txt: &str, c: Color32| ui.add_sized(Vec2::new(138.0, 24.0), egui::Button::new(RichText::new(txt).color(c)));
-            if b(ui, "Our squad lost", style::FRIEND).clicked() {
+            if b(ui, "Our squad lost", style::FRIEND_TEXT).clicked() {
                 add = Some(OutcomeKind::SquadLost { side: Side::Mine, label: String::new() });
             }
-            if b(ui, "Enemy squad lost", style::ENEMY).clicked() {
+            if b(ui, "Enemy squad lost", style::ENEMY_TEXT).clicked() {
                 add = Some(OutcomeKind::SquadLost { side: Side::Enemy, label: String::new() });
             }
             ui.end_row();
-            if b(ui, "Our vehicle lost", style::FRIEND).clicked() {
+            if b(ui, "Our vehicle lost", style::FRIEND_TEXT).clicked() {
                 add = Some(OutcomeKind::VehicleLost { side: Side::Mine, vehicle: None, vclass: None });
             }
-            if b(ui, "Enemy vehicle lost", style::ENEMY).clicked() {
+            if b(ui, "Enemy vehicle lost", style::ENEMY_TEXT).clicked() {
                 add = Some(OutcomeKind::VehicleLost { side: Side::Enemy, vehicle: None, vclass: None });
             }
             ui.end_row();
-            if b(ui, "Our FOB lost", style::FRIEND).clicked() {
+            if b(ui, "Our FOB lost", style::FRIEND_TEXT).clicked() {
                 add = Some(OutcomeKind::FobLost { side: Side::Mine });
             }
-            if b(ui, "Enemy FOB lost", style::ENEMY).clicked() {
+            if b(ui, "Enemy FOB lost", style::ENEMY_TEXT).clicked() {
                 add = Some(OutcomeKind::FobLost { side: Side::Enemy });
             }
             ui.end_row();
@@ -1677,7 +1541,7 @@ impl Live {
             }
             let dt = self.view_t - now;
             let shown = if self.follow {
-                RichText::new("LIVE").color(style::ENEMY).strong()
+                RichText::new("LIVE").color(style::ENEMY_TEXT).strong()
             } else if dt > 1.0 {
                 RichText::new(format!("Forecast +{}", fmt_clock(dt))).color(Color32::from_rgb(190, 160, 255)).strong()
             } else {
@@ -1782,6 +1646,7 @@ impl Live {
         let r = ui.max_rect();
         let inset = if self.show_3d { (r.width().min(r.height()) * 0.22).clamp(110.0, 220.0) + 20.0 } else { 0.0 };
         let at = Rect::from_min_size(Pos2::new(r.right() - 150.0, r.bottom() - 40.0 - inset), Vec2::new(92.0, 28.0));
+        ui.painter().rect_filled(at.expand(4.0), 4.0, Color32::from_rgba_premultiplied(17, 17, 17, 235));
         ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.show_3d, false, RichText::new(" 2D ").strong());
@@ -1907,14 +1772,16 @@ impl Live {
         best.map(|b| b.1)
     }
 
-    fn map(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap) {
+    fn map(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
         let ctx = ui.ctx().clone();
         let rect = ui.available_rect_before_wrap();
         self.map_rect = rect;
         let resp = ui.interact(rect, ui.scope_id().with("map"), Sense::click_and_drag());
         let (mw, mh) = (self.data.meta.width, self.data.meta.height);
         if !self.view.fitted && rect.width() > 10.0 {
-            self.view.zoom = (rect.width() / mw).min(rect.height() / mh) * 0.95;
+            // the whole map between the top bar and the mark bar, so neither covers a main base
+            let clear = 2.0 * (self.chrome_top(rect) - rect.top());
+            self.view.zoom = (rect.width() * 0.95 / mw).min((rect.height() - clear).max(100.0) / mh);
             self.view.center = (mw * 0.5, mh * 0.5);
             self.view.fitted = true;
         }
@@ -2263,7 +2130,7 @@ impl Live {
                 ROut::Act(op) => self.apply_rop(op),
             }
         }
-        self.hud(&painter, rect, settings, keymap);
+        self.hud(&painter, rect, settings);
         // the data for the point under the cursor (#106)
         if let (Some(h), Some((x, y))) = (resp.hover_pos(), self.hover_world) {
             if self.coord_tip_allowed(ui, settings) {
@@ -2411,7 +2278,7 @@ impl Live {
             painter.line_segment([Pos2::new(sx, map_rect.top()), Pos2::new(sx, map_rect.bottom())], major);
             if x + 300.0 <= mw + 150.0 {
                 let lx = self.to_screen(rect, x + 150.0, 0.0).x;
-                style::label(painter, Pos2::new(lx, map_rect.top().max(rect.top()) + 2.0), Align2::CENTER_TOP, &style::grid_letter(i), 12.0, style::TEXT);
+                style::label(painter, Pos2::new(lx, map_rect.top().max(self.chrome_top(rect)) + 2.0), Align2::CENTER_TOP, &style::grid_letter(i), 12.0, style::TEXT);
             }
             if show_keypads {
                 for k in 1..3 {
@@ -2429,7 +2296,7 @@ impl Live {
             painter.line_segment([Pos2::new(map_rect.left(), sy), Pos2::new(map_rect.right(), sy)], major);
             if y + 300.0 <= mh + 150.0 {
                 let ly = self.to_screen(rect, 0.0, y + 150.0).y;
-                style::label(painter, Pos2::new(map_rect.left().max(rect.left()) + 3.0, ly), Align2::LEFT_CENTER, &j.to_string(), 12.0, style::TEXT);
+                style::label(painter, Pos2::new(map_rect.left().max(self.chrome_left(rect)) + 3.0, ly), Align2::LEFT_CENTER, &j.to_string(), 12.0, style::TEXT);
             }
             if show_keypads {
                 for k in 1..3 {
@@ -2984,8 +2851,8 @@ impl Live {
             return ev;
         }
         let has_heights = self.data.elevation.is_some();
-        let groups_h = 30.0 * 12.0 + 2.0 * 7.0 + 12.0 * 3.0;
-        let top = (rect.center().y - groups_h * 0.5).max(rect.top() + 84.0);
+        let groups_h = 30.0 * 12.0 + 2.0 * 14.0 + 12.0 * 3.0;
+        let top = (rect.center().y - groups_h * 0.5).max(self.legend_at(rect, 0.0).y + 54.0).min(rect.bottom() - groups_h - 6.0);
         egui::Area::new(egui::Id::unique("map-tools"))
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new(rect.right() - 30.0 - 12.0, top))
@@ -3096,7 +2963,7 @@ impl Live {
                         ("Off", Icon::None, !on, true),
                         ("Drive, along roads", Icon::None, is(RouteMode::Drive), true),
                         ("On foot", Icon::None, is(RouteMode::Foot), true),
-                        (if self.route.show_origins { "Hide where it is seen from" } else { "Show where it is seen from" }, Icon::None, false, true),
+                        (if self.route.show_origins { "Hide seen-from areas" } else { "Show seen-from areas" }, Icon::None, false, true),
                         ("Clear route", Icon::None, false, !self.session.state.route.is_empty()),
                     ],
                 )
@@ -3168,12 +3035,12 @@ impl Live {
                 )
             }
         };
-        // map buttons sit on the right edge, so their list opens to the left; sidebar ones open right
+        // map buttons sit on the right edge, so their list opens to the left; the mark bar's open upward
         let (pos, pivot) = match p {
             Picker::MapStyle | Picker::Heat | Picker::Exposure | Picker::Fobs | Picker::Route => {
                 (anchor.left_top() - Vec2::new(6.0, 0.0), Align2::RIGHT_TOP)
             }
-            _ => (anchor.right_top() + Vec2::new(6.0, 0.0), Align2::LEFT_TOP),
+            _ => (anchor.left_top() - Vec2::new(0.0, 10.0), Align2::LEFT_BOTTOM),
         };
         let mut pick: Option<usize> = None;
         let area = egui::Area::new(egui::Id::unique("live-picker"))
@@ -3292,8 +3159,7 @@ impl Live {
         if let Some(i) = pick {
             match p {
                 Picker::MapStyle => {
-                    settings.show_elevation = i > 0;
-                    settings.elevation_topo = i == 2;
+                    set_map_style(settings, i);
                 }
                 Picker::Heat => {
                     settings.heat_mode = if i == 0 {
@@ -3350,38 +3216,11 @@ impl Live {
         }
     }
 
-    fn hud(&self, painter: &egui::Painter, rect: Rect, settings: &Settings, keymap: &Keymap) {
-        // top-left: tool and cursor grid ref
-        let tool = match self.tool {
-            Tool::Select => format!(
-                "Select  ·  place marks with {} {} {} {} {} {} {} {}",
-                keymap.text(Action::Seen),
-                keymap.text(Action::Sound),
-                keymap.text(Action::Death),
-                keymap.text(Action::RallyHab),
-                keymap.text(Action::Fob),
-                keymap.text(Action::Vehicle),
-                keymap.text(Action::Cleared),
-                keymap.text(Action::Friendly)
-            ),
-            Tool::Place(MarkKind::Friendly) => format!("Placing: Friendly {}", self.friendly_kind.label()),
-            Tool::Place(k) => format!("Placing: {}", k.label()),
-            Tool::Exposure => self.exposure_hud(),
-            Tool::Route => self.route_hud(),
-        };
-        let stamp = if self.follow || self.view_t > self.now() { String::new() } else { format!("  ·  new marks at {}", fmt_clock(self.view_t)) };
-        style::label(painter, rect.min + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, &format!("{tool}{stamp}"), 13.0, style::TEXT);
-        if let (Some((x, y)), false) = (self.hover_world, settings.show_coord_tip) {
-            style::label(painter, rect.min + Vec2::new(10.0, 26.0), Align2::LEFT_TOP, &style::grid_ref(x, y), 13.0, style::ACCENT);
-        }
-        // top-right: the layer in capitals, as SquadCalc titles its map, then the heat legend
-        let title = self.data.layer.name.to_uppercase();
-        for d in [Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0), Vec2::new(1.0, -1.0), Vec2::new(-1.0, -1.0)] {
-            painter.text(Pos2::new(rect.right() - 12.0, rect.top() + 8.0) + d, Align2::RIGHT_TOP, &title, style::logo_font(17.0), Color32::from_black_alpha(200));
-        }
-        painter.text(Pos2::new(rect.right() - 12.0, rect.top() + 8.0), Align2::RIGHT_TOP, &title, style::logo_font(17.0), style::TEXT);
+    fn hud(&self, painter: &egui::Painter, rect: Rect, settings: &Settings) {
+        let readout = self.hover_world.filter(|_| !settings.show_coord_tip).map(|(x, y)| style::grid_ref(x, y));
+        self.draw_hint(painter, rect, readout);
         let w = 180.0;
-        let lr = Rect::from_min_size(Pos2::new(rect.right() - w - 12.0, rect.top() + 36.0), Vec2::new(w, 12.0));
+        let lr = Rect::from_min_size(self.legend_at(rect, w), Vec2::new(w, 12.0));
         for k in 0..60 {
             let v = k as f32 / 59.0;
             let [r, g, b, a] = style::heat(v, 1.0);
@@ -3400,9 +3239,9 @@ impl Live {
         style::label(painter, lr.right_bottom() + Vec2::new(0.0, 16.0), Align2::RIGHT_TOP, &hi, 10.5, style::TEXT_DIM);
         if self.view_t > self.now() + 1.0 {
             let txt = format!("FORECAST  +{}", fmt_clock(self.view_t - self.now()));
-            style::label(painter, Pos2::new(rect.center().x, rect.top() + 10.0), Align2::CENTER_TOP, &txt, 16.0, Color32::from_rgb(200, 175, 255));
+            style::label(painter, Pos2::new(rect.center().x, self.chrome_top(rect) + 16.0), Align2::CENTER_TOP, &txt, 16.0, Color32::from_rgb(200, 175, 255));
         } else if !self.follow {
-            style::label(painter, Pos2::new(rect.center().x, rect.top() + 10.0), Align2::CENTER_TOP, &format!("PAST  {}", fmt_clock(self.view_t)), 16.0, style::ACCENT);
+            style::label(painter, Pos2::new(rect.center().x, self.chrome_top(rect) + 16.0), Align2::CENTER_TOP, &format!("PAST  {}", fmt_clock(self.view_t)), 16.0, style::ACCENT);
         }
     }
 }
@@ -3412,6 +3251,11 @@ const EXPOSURE_RANGE_LABELS: [&str; 5] = ["300 m", "600 m", "1 km", "1.5 km", "2
 
 /// SquadCalc's three map styles, in the order the map style list shows them.
 const MAP_STYLES: [&str; 3] = ["Base", "Terrain", "Topographic"];
+
+fn set_map_style(settings: &mut Settings, i: usize) {
+    settings.show_elevation = i > 0;
+    settings.elevation_topo = i == 2;
+}
 
 fn map_style(settings: &Settings) -> usize {
     match (settings.show_elevation, settings.elevation_topo) {

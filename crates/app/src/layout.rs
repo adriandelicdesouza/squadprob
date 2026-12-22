@@ -1,0 +1,598 @@
+//! The map-first layout (#175): the map fills the window and everything else floats over it.
+//! Top left: the match chip and the tabs, each opening one panel. Bottom centre: the mark bar.
+//! Right: the details of the selected mark, beside the tool column. Ctrl+K: find anything.
+
+use super::*;
+
+/// What the panel under the top bar shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Tab {
+    Contacts,
+    Flags,
+    Losses,
+    Intel,
+    View,
+    Settings,
+}
+
+impl Tab {
+    const ALL: [Tab; 6] = [Tab::Contacts, Tab::Flags, Tab::Losses, Tab::Intel, Tab::View, Tab::Settings];
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Contacts => "Contacts",
+            Tab::Flags => "Flags",
+            Tab::Losses => "Losses",
+            Tab::Intel => "Intel",
+            Tab::View => "View",
+            Tab::Settings => "Settings",
+        }
+    }
+}
+
+const GAP: f32 = 12.0;
+/// Height of the top bar and of the mark bar.
+const BAR_H: f32 = 44.0;
+const PANEL_W: f32 = 320.0;
+const DETAILS_W: f32 = 290.0;
+/// Room for the 3D view's list of controls in the bottom left corner.
+const HELP_H: f32 = 104.0;
+/// Below this width the heat legend moves under the top bar and the bars drop their words.
+const NARROW: f32 = 1100.0;
+
+fn card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_premultiplied(17, 17, 17, 240))
+        .stroke(Stroke::new(1.0, Color32::from_white_alpha(28)))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(10, 0))
+}
+
+/// The open find box.
+#[derive(Debug, Default)]
+pub(super) struct Find {
+    query: String,
+    sel: usize,
+    /// Drawn at least once, so the key that opened it isn't read again.
+    shown: bool,
+}
+
+/// What a find result does.
+#[derive(Debug, Clone, PartialEq)]
+enum Do {
+    Goto(f32, f32),
+    Mark(MarkId),
+    Place(MarkKind, Option<FriendlyKind>),
+    Style(usize),
+    Heat(HeatMode),
+    Act(Action),
+    Tab(Tab),
+    Mortar,
+    Fit,
+    Export,
+    Back,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    label: String,
+    hint: String,
+    act: Do,
+}
+
+/// How well `label` answers `query` (lower is better), or None. Every word typed must appear;
+/// words that start a word of the label beat ones found inside it.
+fn score(query: &str, label: &str) -> Option<usize> {
+    let l = label.to_lowercase();
+    let mut s = 0;
+    for w in query.to_lowercase().split_whitespace() {
+        let at = l.find(w)?;
+        let starts = l.split(|c: char| !c.is_alphanumeric()).any(|p| p.starts_with(w));
+        s += if l.starts_with(w) { 0 } else if starts { 10 } else { 100 } + at.min(9);
+    }
+    Some(s)
+}
+
+/// The middle of a typed grid square ("C2") or keypad ("C2-4"), in metres: `style::grid_ref` backwards.
+fn parse_grid(s: &str) -> Option<(f32, f32)> {
+    let s = s.trim().to_uppercase();
+    let split = s.find(|c: char| c.is_ascii_digit())?;
+    let (letters, rest) = s.split_at(split);
+    if letters.is_empty() || letters.len() > 2 || !letters.chars().all(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    let col = letters.bytes().fold(0usize, |a, b| a * 26 + (b - b'A') as usize + 1) - 1;
+    let (row, key) = match rest.split_once('-') {
+        Some((r, k)) => (r, Some(k.parse::<usize>().ok().filter(|k| (1..=9).contains(k))?)),
+        None => (rest, None),
+    };
+    let row = row.parse::<usize>().ok().filter(|r| (1..=99).contains(r))? - 1;
+    let (dx, dy) = match key {
+        Some(k) => (((k - 1) % 3) as f32 * 100.0 + 50.0, (2 - (k - 1) / 3) as f32 * 100.0 + 50.0),
+        None => (150.0, 150.0),
+    };
+    Some((col as f32 * 300.0 + dx, row as f32 * 300.0 + dy))
+}
+
+impl Live {
+    /// Where things drawn on the map start, clear of the top bar.
+    pub(super) fn chrome_top(&self, rect: Rect) -> f32 {
+        rect.top() + GAP + BAR_H + 8.0
+    }
+
+    /// Likewise for the left edge, clear of the open panel.
+    pub(super) fn chrome_left(&self, rect: Rect) -> f32 {
+        rect.left() + if self.tab.is_some() { GAP + PANEL_W + 8.0 } else { 3.0 }
+    }
+
+    /// Everything that floats over the map.
+    pub(super) fn chrome(&mut self, ctx: &egui::Context, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus, settings_ui: &mut dyn FnMut(&mut egui::Ui)) -> LiveEvent {
+        if !self.map_rect.is_positive() {
+            return LiveEvent::None;
+        }
+        if std::mem::take(&mut self.outcomes_open) {
+            self.tab = Some(Tab::Losses);
+        }
+        let mut ev = self.top_bar(ctx, keymap, sync);
+        self.tab_panel(ctx, settings, settings_ui);
+        self.mark_bar(ctx, keymap);
+        self.details_card(ctx);
+        let e = self.find_box(ctx, settings, keymap);
+        if !matches!(e, LiveEvent::None) {
+            ev = e;
+        }
+        ev
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context, keymap: &Keymap, sync: &crate::net::SyncStatus) -> LiveEvent {
+        let mut ev = LiveEvent::None;
+        let rect = self.map_rect;
+        let narrow = rect.width() < NARROW;
+        egui::Area::new(egui::Id::unique("top-bar")).order(egui::Order::Middle).fixed_pos(rect.min + Vec2::splat(GAP)).show(ctx, |ui| {
+            card().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(BAR_H);
+                    if ui.button("‹").on_hover_text("New match").clicked() {
+                        ev = LiveEvent::BackToPicker;
+                    }
+                    let (mine, theirs) = (self.session.my_team, self.session.enemy_team());
+                    let full = |t: u8| self.session.unit_of(t).map(|id| unit_label(&self.units, id)).unwrap_or_else(|| "Layer default".into());
+                    let short = |t: u8| self.session.unit_of(t).and_then(|id| self.units.get(id)).and_then(|u| u.faction.clone()).unwrap_or_else(|| if t == mine { "Us".into() } else { "Enemy".into() });
+                    let who = ui
+                        .vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add_space(5.0);
+                            ui.label(RichText::new(&self.data.layer.name).size(14.0).strong());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(RichText::new(short(mine)).size(11.5).color(style::FRIEND_TEXT));
+                                ui.label(RichText::new("vs").size(11.0).color(style::TEXT_DIM));
+                                ui.label(RichText::new(short(theirs)).size(11.5).color(style::ENEMY_TEXT));
+                            });
+                        })
+                        .response;
+                    who.on_hover_text(format!("You: {}\nEnemy: {}", full(mine), full(theirs)));
+                    let (dot, tip) = match (sync.online, sync.pending) {
+                        (Some(true), 0) => (style::CLEARED, "Synced to the homeserver".to_string()),
+                        (Some(false), n) => (style::ENEMY, format!("Offline, {n} waiting: {}", sync.last_error.clone().unwrap_or_default())),
+                        (_, n) if n > 0 => (style::ACTIVE, format!("{n} waiting to sync")),
+                        _ => (style::TEXT_DIM, "Not synced yet".to_string()),
+                    };
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.0, dot);
+                    resp.on_hover_text(tip);
+                    ui.separator();
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for t in Tab::ALL {
+                        let on = self.tab == Some(t);
+                        let txt = RichText::new(t.label()).size(13.0).color(if on { style::TEXT } else { style::TEXT_DIM });
+                        let b = egui::Button::new(txt).fill(if on { style::ACCENT } else { Color32::TRANSPARENT }).min_size(Vec2::new(0.0, 28.0));
+                        if ui.add(b).clicked() {
+                            self.tab = if on { None } else { Some(t) };
+                        }
+                    }
+                    ui.separator();
+                    let key = keymap.text(Action::Command);
+                    let txt = if narrow { "Find".to_string() } else { format!("Find   {key}") };
+                    if ui.add(egui::Button::new(RichText::new(txt).size(13.0).color(style::TEXT_DIM)).min_size(Vec2::new(0.0, 28.0))).on_hover_text(format!("Go to a flag, a mark or a grid square, or run any command ({key})")).clicked() {
+                        self.toggle_find();
+                    }
+                });
+            });
+        });
+        ev
+    }
+
+    fn tab_panel(&mut self, ctx: &egui::Context, settings: &mut Settings, settings_ui: &mut dyn FnMut(&mut egui::Ui)) {
+        let Some(tab) = self.tab else { return };
+        let rect = self.map_rect;
+        let top = self.chrome_top(rect);
+        // stop above the mark bar where the two would meet, and above the 3D view's list of controls
+        let bar_left = rect.center().x - self.bar_cell(rect) * 4.0 - 14.0;
+        let mut foot = GAP;
+        if rect.left() + GAP + PANEL_W > bar_left {
+            foot = GAP + BAR_H + 8.0;
+        }
+        if self.show_3d {
+            foot = foot.max(HELP_H + 8.0);
+        }
+        let max_h = (rect.bottom() - foot - top - 20.0).max(120.0);
+        egui::Area::new(egui::Id::unique(("tab-panel", tab.label()))).order(egui::Order::Middle).fixed_pos(Pos2::new(rect.left() + GAP, top)).show(ctx, |ui| {
+            card().inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(PANEL_W - 20.0);
+                // an area offers its content last frame's size, which would never let the panel grow
+                ui.set_max_height(max_h);
+                egui::ScrollArea::vertical().id_salt(tab.label()).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| match tab {
+                    Tab::Contacts => {
+                        self.marks_section(ui);
+                        ui.separator();
+                        ui.label(RichText::new("Our units").strong());
+                        self.units_section(ui);
+                    }
+                    Tab::Flags => self.flags_section(ui),
+                    Tab::Losses => {
+                        ui.label(RichText::new("Vehicle losses").strong());
+                        self.losses_section(ui);
+                        ui.separator();
+                        ui.label(RichText::new("Outcomes").strong());
+                        self.outcomes_section(ui);
+                    }
+                    Tab::Intel => {
+                        if self.intel.ui(ui, settings, &mut self.cfg) {
+                            self.push_input(None);
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("FOB spots").strong());
+                        self.fobs_section(ui);
+                    }
+                    Tab::View => self.view_section(ui, settings),
+                    Tab::Settings => settings_ui(ui),
+                });
+            });
+        });
+    }
+
+    /// Width of one tool on the mark bar: words when they fit between the bottom corners, else icons.
+    fn bar_cell(&self, rect: Rect) -> f32 {
+        let corners = if self.show_3d { 480.0 } else { 320.0 };
+        if rect.width() - corners >= 84.0 * 8.0 { 84.0 } else { 44.0 }
+    }
+
+    fn mark_bar(&mut self, ctx: &egui::Context, keymap: &Keymap) {
+        const TOOLS: [(Action, MarkKind); 8] = [
+            (Action::Seen, MarkKind::Seen),
+            (Action::Sound, MarkKind::Sound),
+            (Action::Death, MarkKind::Death),
+            (Action::RallyHab, MarkKind::Rally),
+            (Action::Fob, MarkKind::Fob),
+            (Action::Vehicle, MarkKind::Vehicle),
+            (Action::Cleared, MarkKind::Cleared),
+            (Action::Friendly, MarkKind::Friendly),
+        ];
+        let rect = self.map_rect;
+        let cell = self.bar_cell(rect);
+        let words = cell > 50.0;
+        let pos = Pos2::new(rect.center().x, rect.bottom() - GAP);
+        egui::Area::new(egui::Id::unique("mark-bar")).order(egui::Order::Middle).pivot(Align2::CENTER_BOTTOM).fixed_pos(pos).show(ctx, |ui| {
+            card().inner_margin(4.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                ui.horizontal(|ui| {
+                    for (a, k) in TOOLS {
+                        let hab = k == MarkKind::Rally && self.tool == Tool::Place(MarkKind::Hab);
+                        let armed = hab || self.tool == Tool::Place(k);
+                        let name = match k {
+                            MarkKind::Rally if armed && !hab => "Rally",
+                            MarkKind::Rally if hab => "HAB",
+                            MarkKind::Rally => "Rally / HAB",
+                            MarkKind::Death => "Death",
+                            MarkKind::Friendly if armed => self.friendly_kind.label(),
+                            _ => k.label(),
+                        };
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(cell - 2.0, BAR_H - 8.0), Sense::click());
+                        let p = ui.painter();
+                        p.rect_filled(r, 3.0, if armed { style::ACCENT } else if resp.hovered() { Color32::from_rgb(52, 52, 54) } else { Color32::TRANSPARENT });
+                        // on the red of an armed tool a red icon would vanish
+                        let icon = Pos2::new(r.center().x - 10.0, r.top() + if words { 11.0 } else { r.height() * 0.5 });
+                        if armed {
+                            p.circle_filled(icon, 10.0, Color32::from_black_alpha(150));
+                        }
+                        style::draw_mark(p, icon, if hab { MarkKind::Hab } else { k }, Some(self.friendly_kind), 6.5, 1.0, false);
+                        p.text(icon + Vec2::new(20.0, 0.0), Align2::CENTER_CENTER, keymap.text(a), egui::FontId::monospace(12.0), style::TEXT);
+                        if words {
+                            p.text(r.center_bottom() - Vec2::new(0.0, 1.0), Align2::CENTER_BOTTOM, name, egui::FontId::proportional(11.0), if armed { style::TEXT } else { style::TEXT_DIM });
+                        }
+                        match k {
+                            MarkKind::Rally => self.picker_anchor[Picker::RallyHab as usize] = r,
+                            MarkKind::Friendly => self.picker_anchor[Picker::Friendly as usize] = r,
+                            _ => {}
+                        }
+                        let how = match k {
+                            MarkKind::Cleared => "Click the corners of the area, then double-click or press Enter. Or drag out a circle.",
+                            MarkKind::Rally | MarkKind::Fob => "Click the map to place it.",
+                            _ => "Click the map to place it. Drag while placing to set its heading.",
+                        };
+                        let resp = resp.on_hover_text(format!("{} ({})\n{how}", if k == MarkKind::Rally { "Rally or HAB" } else { k.label() }, keymap.text(a)));
+                        if resp.clicked() {
+                            match k {
+                                // several options behind this button: list them (#107)
+                                MarkKind::Rally => self.toggle_picker(Picker::RallyHab),
+                                MarkKind::Friendly => self.toggle_picker(Picker::Friendly),
+                                _ if armed => self.tool = Tool::Select,
+                                _ => self.arm(k),
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    /// What the next click does, just above the mark bar, with the ground under the cursor when the
+    /// cursor tooltip is off.
+    pub(super) fn draw_hint(&self, painter: &egui::Painter, rect: Rect, readout: Option<String>) {
+        let mut hint = match self.tool {
+            Tool::Select if self.show_3d && self.mortar_open => "Click: mortar target  ·  Ctrl+click: firing point  ·  Alt+click: place menu".to_string(),
+            Tool::Select => String::new(),
+            Tool::Place(MarkKind::Friendly) => format!("Click to place: Friendly {}", self.friendly_kind.label()),
+            Tool::Place(k) => format!("Click to place: {}", k.label()),
+            Tool::Exposure => self.exposure_hud(),
+            Tool::Route => self.route_hud(),
+        };
+        if !self.follow && self.view_t <= self.now() {
+            if !hint.is_empty() {
+                hint += "  ·  ";
+            }
+            hint += &format!("new marks at {}", fmt_clock(self.view_t));
+        }
+        let mut p = Pos2::new(rect.center().x, rect.bottom() - GAP - BAR_H - 8.0);
+        if !hint.is_empty() {
+            style::label(painter, p, Align2::CENTER_BOTTOM, &hint, 13.0, style::TEXT);
+            p.y -= 18.0;
+        }
+        if let Some(r) = readout {
+            style::label(painter, p, Align2::CENTER_BOTTOM, &r, 13.0, style::ACTIVE);
+        }
+    }
+
+    /// Top left of the heat legend: the corner, or under the top bar when that reaches across.
+    pub(super) fn legend_at(&self, rect: Rect, w: f32) -> Pos2 {
+        if rect.width() < NARROW {
+            // clear of the tool column too, which a small window pushes up
+            Pos2::new(rect.right() - w - GAP - 42.0, self.chrome_top(rect))
+        } else {
+            Pos2::new(rect.right() - w - GAP, rect.top() + GAP + 2.0)
+        }
+    }
+
+    /// The selected mark, editable, beside the tool column.
+    fn details_card(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.selected else { return };
+        if self.session.mark(id).is_none() {
+            self.selected = None;
+            return;
+        }
+        let rect = self.map_rect;
+        let top = self.legend_at(rect, 0.0).y + 54.0;
+        egui::Area::new(egui::Id::unique("details")).order(egui::Order::Middle).pivot(Align2::RIGHT_TOP).fixed_pos(Pos2::new(rect.right() - GAP - 30.0 - GAP, top)).show(ctx, |ui| {
+            card().inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(DETAILS_W - 20.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Selected mark").size(11.0).color(style::TEXT_DIM));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            self.selected = None;
+                        }
+                    });
+                });
+                self.mark_editor(ui, id);
+            });
+        });
+    }
+
+    // ---------------------------------------------------------------- find
+
+    pub(super) fn toggle_find(&mut self) {
+        self.find = if self.find.is_some() { None } else { Some(Find::default()) };
+    }
+
+    /// Bring a spot to the middle of whichever view is open.
+    pub(super) fn go_to(&mut self, x: f32, y: f32) {
+        self.view.center = (x, y);
+        let (mw, mh) = (self.data.meta.width, self.data.meta.height);
+        let fit = (self.map_rect.width() / mw).min(self.map_rect.height() / mh);
+        self.view.zoom = self.view.zoom.max(fit * 2.0);
+        if self.show_3d {
+            if let Some(v) = &mut self.view3d {
+                v.look_at(x, y, 350.0);
+            }
+        }
+    }
+
+    fn entries(&self, settings: &Settings, keymap: &Keymap) -> Vec<Entry> {
+        let mut out: Vec<Entry> = Vec::new();
+        let mut add = |label: String, hint: String, act: Do| out.push(Entry { label, hint, act });
+        let flags = self.flags_at(self.view_t);
+        for z in self.zones(&flags).iter().filter(|z| z.open) {
+            let s = &self.data.layer.slots[z.slot];
+            if let Some(p) = s.points.get(z.point) {
+                add(format!("Go to flag {}", p.name), style::grid_ref(p.x, p.y), Do::Goto(p.x, p.y));
+            }
+        }
+        for s in &self.data.layer.slots {
+            if let Some(t) = s.team {
+                add(format!("Go to {} main", if t == self.session.my_team { "our" } else { "enemy" }), style::grid_ref(s.x, s.y), Do::Goto(s.x, s.y));
+            }
+        }
+        for t in Tab::ALL {
+            add(format!("Open {}", t.label()), String::new(), Do::Tab(t));
+        }
+        for (k, a) in [
+            (MarkKind::Seen, Action::Seen),
+            (MarkKind::Sound, Action::Sound),
+            (MarkKind::Death, Action::Death),
+            (MarkKind::Rally, Action::RallyHab),
+            (MarkKind::Hab, Action::RallyHab),
+            (MarkKind::Fob, Action::Fob),
+            (MarkKind::Vehicle, Action::Vehicle),
+            (MarkKind::Cleared, Action::Cleared),
+        ] {
+            add(format!("Place {}", k.label()), keymap.text(a), Do::Place(k, None));
+        }
+        for k in FriendlyKind::ALL {
+            add(format!("Place friendly {}", k.label()), keymap.text(Action::Friendly), Do::Place(MarkKind::Friendly, Some(k)));
+        }
+        for (i, n) in MAP_STYLES.iter().enumerate() {
+            if (i == 0 || self.data.elevation.is_some()) && i != map_style(settings) {
+                add(format!("Map style: {n}"), String::new(), Do::Style(i));
+            }
+        }
+        match settings.heat_mode {
+            HeatMode::Relative => add("Heat: expected headcount".into(), keymap.text(Action::HeatMode), Do::Heat(HeatMode::Headcount)),
+            HeatMode::Headcount => add("Heat: likelihood".into(), keymap.text(Action::HeatMode), Do::Heat(HeatMode::Relative)),
+        }
+        if self.gpu.is_some() {
+            add(if self.show_3d { "Switch to 2D" } else { "Switch to 3D" }.into(), keymap.text(Action::View3d), Do::Act(Action::View3d));
+        }
+        add(if settings.show_grid { "Hide the grid" } else { "Show the grid" }.into(), keymap.text(Action::Grid), Do::Act(Action::Grid));
+        add("Exposure tool".into(), keymap.text(Action::Exposure), Do::Act(Action::Exposure));
+        add("Route tool".into(), keymap.text(Action::Route), Do::Act(Action::Route));
+        add("Mortar calculator".into(), String::new(), Do::Mortar);
+        add("Fit the map to the window".into(), String::new(), Do::Fit);
+        add("Jump to now".into(), keymap.text(Action::Now), Do::Act(Action::Now));
+        add("Undo".into(), keymap.text(Action::Undo), Do::Act(Action::Undo));
+        add("Redo".into(), keymap.text(Action::Redo), Do::Act(Action::Redo));
+        add("Export this match".into(), String::new(), Do::Export);
+        add("New match".into(), String::new(), Do::Back);
+        // marks last: there can be many, and an empty query should list the commands first
+        let mut marks: Vec<&Mark> = self.session.state.marks.iter().collect();
+        marks.sort_by(|a, b| b.t.total_cmp(&a.t));
+        for m in marks {
+            let kind = match m.kind {
+                MarkKind::Friendly => m.friendly.unwrap_or_default().label(),
+                k => k.label(),
+            };
+            let label = if m.label.is_empty() { String::new() } else { format!(" {}", m.label) };
+            add(format!("Mark {kind}{label}"), format!("{}  {}", style::grid_ref(m.x, m.y), fmt_clock(m.t)), Do::Mark(m.id));
+        }
+        out
+    }
+
+    fn find_box(&mut self, ctx: &egui::Context, settings: &mut Settings, keymap: &Keymap) -> LiveEvent {
+        let Some(mut find) = self.find.take() else { return LiveEvent::None };
+        let q = find.query.trim().to_string();
+        let mut hits: Vec<(usize, Entry)> = self.entries(settings, keymap).into_iter().filter_map(|e| score(&q, &e.label).map(|s| (s, e))).collect();
+        hits.sort_by_key(|h| h.0);
+        if let Some((x, y)) = parse_grid(&q).filter(|p| p.0 < self.data.meta.width && p.1 < self.data.meta.height) {
+            hits.insert(0, (0, Entry { label: format!("Go to grid {}", q.to_uppercase()), hint: String::new(), act: Do::Goto(x, y) }));
+        }
+        let (up, down, enter, esc) = ctx.input_mut(|i| {
+            let mut k = |k| i.consume_key(egui::Modifiers::NONE, k);
+            (k(Key::ArrowUp), k(Key::ArrowDown), k(Key::Enter), k(Key::Escape))
+        });
+        if down {
+            find.sel += 1;
+        }
+        if up {
+            find.sel = find.sel.saturating_sub(1);
+        }
+        find.sel = find.sel.min(hits.len().saturating_sub(1));
+        let mut pick = (enter && !hits.is_empty()).then_some(find.sel);
+        let rect = self.map_rect;
+        let area = egui::Area::new(egui::Id::unique("find")).order(egui::Order::Foreground).pivot(Align2::CENTER_TOP).fixed_pos(Pos2::new(rect.center().x, self.chrome_top(rect) + 20.0)).show(ctx, |ui| {
+            card().inner_margin(8.0).show(ui, |ui| {
+                ui.set_width(440.0);
+                let before = find.query.clone();
+                let r = crate::widgets::field(ui, &mut find.query, false, |t| t.hint_text("Find a flag, a mark, a grid square like C4-5, or a command").desired_width(f32::INFINITY));
+                if !find.shown {
+                    r.request_focus();
+                }
+                if find.query != before {
+                    find.sel = 0;
+                }
+                ui.add_space(4.0);
+                if hits.is_empty() {
+                    ui.label(RichText::new("Nothing matches.").color(style::TEXT_DIM));
+                }
+                egui::ScrollArea::vertical().max_height((rect.height() - 220.0).clamp(120.0, 330.0)).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    for (i, (_, e)) in hits.iter().enumerate() {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
+                        let on = i == find.sel;
+                        if on && (up || down) {
+                            resp.scroll_to_me(None);
+                        }
+                        let p = ui.painter();
+                        p.rect_filled(r, 3.0, if on { style::ACCENT } else if resp.hovered() { Color32::from_rgb(52, 52, 54) } else { Color32::TRANSPARENT });
+                        p.text(r.left_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, &e.label, egui::FontId::proportional(13.0), style::TEXT);
+                        p.text(r.right_center() - Vec2::new(8.0, 0.0), Align2::RIGHT_CENTER, &e.hint, egui::FontId::monospace(11.5), style::TEXT_DIM);
+                        if resp.clicked() {
+                            pick = Some(i);
+                        }
+                    }
+                });
+            });
+        });
+        let outside = find.shown && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|q| !area.response.rect.contains(q)));
+        find.shown = true;
+        if let Some((_, e)) = pick.and_then(|i| hits.into_iter().nth(i)) {
+            return self.run_find(e.act, settings);
+        }
+        if !esc && !outside {
+            self.find = Some(find);
+        }
+        LiveEvent::None
+    }
+
+    fn run_find(&mut self, act: Do, settings: &mut Settings) -> LiveEvent {
+        match act {
+            Do::Goto(x, y) => self.go_to(x, y),
+            Do::Mark(id) => {
+                if let Some((x, y)) = self.session.mark(id).map(|m| (m.x, m.y)) {
+                    self.selected = Some(id);
+                    self.go_to(x, y);
+                }
+            }
+            Do::Place(k, f) => {
+                if let Some(f) = f {
+                    self.friendly_kind = f;
+                }
+                self.tool = Tool::Place(k);
+                self.poly.clear();
+            }
+            Do::Style(i) => set_map_style(settings, i),
+            Do::Heat(m) => settings.heat_mode = m,
+            Do::Act(a) => return self.handle_actions(&[a], settings),
+            Do::Tab(t) => self.tab = Some(t),
+            Do::Mortar => self.mortar_open = true,
+            Do::Fit => self.view.fitted = false,
+            Do::Export => return LiveEvent::Export,
+            Do::Back => return LiveEvent::BackToPicker,
+        }
+        LiveEvent::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_grid_squares_read_back() {
+        for g in ["A1-7", "C2-4", "C2-6", "J13-5", "AA3-1"] {
+            let (x, y) = parse_grid(g).unwrap();
+            assert_eq!(style::grid_ref(x, y), g);
+        }
+        assert_eq!(parse_grid(" c2 "), Some((750.0, 450.0)));
+        for bad in ["", "C", "7", "C0", "C2-0", "C2-", "3D", "flag 2", "ABC1"] {
+            assert_eq!(parse_grid(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn find_wants_every_word_and_prefers_word_starts() {
+        assert_eq!(score("", "Undo"), Some(0));
+        assert!(score("flag zzz", "Go to flag Mine").is_none());
+        assert!(score("MINE flag", "Go to flag Mine").is_some());
+        assert!(score("hab", "Place HAB").unwrap() < score("hab", "Go to flag Rehab").unwrap());
+        assert!(score("place", "Place HAB").unwrap() < score("place", "Go to flag Market place").unwrap());
+    }
+}

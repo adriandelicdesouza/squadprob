@@ -15,6 +15,7 @@ mod scshapes;
 mod store;
 mod style;
 mod terrain3d;
+mod tone;
 mod view3d;
 mod widgets;
 mod zones3d;
@@ -485,7 +486,7 @@ impl eframe::App for App {
 
         if let Some((t, at)) = &self.toast {
             if at.elapsed().as_secs_f32() < 4.0 {
-                egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -130.0)).show(&ctx, |ui| {
+                egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -210.0)).show(&ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(t));
                 });
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));

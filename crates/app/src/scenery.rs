@@ -210,7 +210,8 @@ pub fn ground_picture(webp: &[u8], f: &Sc3dFrame, corners: [f32; 4]) -> Result<e
     if cw.max(ch) > TEX_MAX {
         crop = crop.resize(TEX_MAX, TEX_MAX, image::imageops::FilterType::Triangle);
     }
-    let rgba = crop.to_rgba8();
+    let mut rgba = crop.to_rgba8();
+    crate::tone::brighten(&mut rgba);
     Ok(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
 }
 

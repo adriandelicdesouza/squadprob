@@ -26,18 +26,23 @@ the `v1.0.0` release, and squad.delicsouza.com now serves only the v2 data endpo
   invalidates frames at or after the time it touches.
 - **FOB spots**: learns where FOBs go from every saved match (yours and the enemy's, by side,
   objective and faction) and, with this match's contacts, emplacements and HABs, shades and ranks
-  where the enemy FOB is now. The ▲ button on the map or "FOB spots" in the sidebar; it reports how
+  where the enemy FOB is now. The ▲ button on the map or "FOB spots" under the **Intel** tab; it reports how
   often its top spots were right for past matches.
+- **Routes** (U, or the route button on the map): click waypoints and the route follows the roads. The
+  areas it can be seen from are shaded, using the 3D scene, and the line is coloured by the chance
+  that an enemy sees it there, with the worst spot marked. On foot, it goes cross-country instead.
+- **Movement**: enemies spread at travel speed over the terrain: vehicles are faster along roads, and
+  everyone goes round water and over bridges. Your squads only clear ground they can see.
 - **Outcome log**: squads, vehicles and FOBs lost (ours or theirs) and the match result, each saved
   with the full map state at that moment so the model can learn from it (refinement is milestone 3).
 - **Saving**: every change is written to a local cache first and synced to the homeserver in the
-  background, so a dropped connection loses nothing. Export a match from the sidebar; import by
+  background, so a dropped connection loses nothing. Export a match with the save button on the map; import by
   dropping a `.json` onto the window.
 
 ## Keys (all rebindable in Settings)
 S seen · H sound · D death · R rally (again to pick rally or HAB) · F FOB · V vehicle · C cleared · G friendly
 (again to pick the kind) · Esc select / cancel · 1–9 count of the selected mark · Del delete ·
-Space play/pause · N now · ←/→ scrub 10 s · M likelihood/headcount · K grid · O outcomes ·
+Space play/pause · N now · ←/→ scrub 10 s · M likelihood/headcount · K grid · O outcomes · U route ·
 Ctrl+Z / Ctrl+Y undo/redo · P plan (milestone 2) · L back to live.
 
 Mouse: left click places or selects, left drag moves a mark (or pans on empty map), right or
@@ -53,7 +58,9 @@ middle drag pans, wheel zooms, right click opens the radial menu.
 - `server/feeds.py`, `server/a2s.py` – outside data, fetched by the homeserver only, cached on disk
   and rate limited (see below).
 - `crates/precompute` – `squadprob-precompute`, run on the homeserver after a data build: terrain,
-  line-of-sight exposure and travel-from-main grids, so the app downloads them instead of computing.
+  line-of-sight exposure, road networks and travel-from-main grids, so the app downloads them instead
+  of computing. Roads are read off the map pictures by colour (`detect.rs`); maps whose roads don't
+  stand out get guide points placed by hand (`traced.rs`).
 - `tools/squadcalc_sync.py` + `deploy/refresh_data.sh` (weekly `squadprob-refresh.timer`) – pull
   newer layers from SquadCalc after a game update, rebuild the data, precompute. The map list follows
   SquadCalc's own `maps.js`; maps it no longer serves are skipped and logged.
@@ -65,7 +72,7 @@ middle drag pans, wheel zooms, right click opens the radial menu.
 
 ## Outside data (Intel)
 All of it goes through the homeserver, which caches it and keeps well under each source's limits.
-In Live mode the **Intel** sidebar section shows it; the picker has a **Game server** row.
+In Live mode the **Intel** tab shows it; the picker has a **Game server** row.
 - **SquadCalc** ([squadcalc.app](https://squadcalc.app), by sharkman, MIT Non-Commercial): newer
   layer data (capture zones, lanes, factions, vehicles) and crowdsourced mortar/emplacement and
   target positions, shown as overlays. squadprob is personal and non-commercial; SquadCalc is

@@ -179,7 +179,7 @@ impl Live {
         Some(format!("{pct} chance of the {whose} within {SPOT_R:.0} m"))
     }
 
-    /// The sidebar section: what is shown, the ranked spots and how far to trust them.
+    /// The FOB part of the Intel panel: what is shown, the ranked spots and how far to trust them.
     pub(super) fn fobs_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for (n, v) in VIEWS {
