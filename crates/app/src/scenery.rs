@@ -17,6 +17,7 @@ use crate::scshapes::{self as sc, hex, Geo};
 use crate::view3d::Ground;
 use squadprob_core::data::Sc3dFrame;
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// Refetch the cached files after this long.
@@ -60,6 +61,16 @@ pub struct Group {
     pub building: bool,
 }
 
+/// The same scenery seen from above, for the redrawn map (#174). Map metres.
+#[derive(Default)]
+pub struct Plan {
+    /// Crowns: x, y, radius.
+    pub trees: Vec<[f32; 3]>,
+    pub buildings: Vec<[[f32; 2]; 3]>,
+    /// Heights at the ground's full detail, with their width and height, when SquadCalc has them.
+    pub ground: Option<(Vec<f32>, usize, usize)>,
+}
+
 /// Scenery ready for the GPU.
 pub struct Built {
     pub solid: Vec<SVertex>,
@@ -72,6 +83,7 @@ pub struct Built {
     /// (#156) and its full-size basemap cropped to the map, when they loaded.
     pub ground: Option<Ground>,
     pub texture: Option<egui::ColorImage>,
+    pub plan: Arc<Plan>,
     /// Why the scenery or the ground is missing, if one is.
     pub note: Option<String>,
 }
@@ -147,10 +159,11 @@ pub fn load(
         Ok(b) => b,
         Err(e) if has_sc || texture.is_some() => {
             notes.push(e);
-            Built { solid: vec![], solid_idx: vec![], groups: vec![], buildings: 0, trees: 0, ground: None, texture: None, note: None }
+            Built { solid: vec![], solid_idx: vec![], groups: vec![], buildings: 0, trees: 0, ground: None, texture: None, plan: Default::default(), note: None }
         }
         Err(e) => return Err(e),
     };
+    b.plan = Arc::new(plan(&b, sc_heights));
     if has_sc {
         // worked out here, off the UI thread
         ground.normal_mips();
@@ -197,22 +210,35 @@ pub fn landscape_heights(png: &[u8], f: &Sc3dFrame, width: f32, height: f32, cor
 
 /// SquadCalc's full-size basemap cropped to the map's corners, for the 3D ground.
 pub fn ground_picture(webp: &[u8], f: &Sc3dFrame, corners: [f32; 4]) -> Result<egui::ColorImage, String> {
+    let mut rgba = crop_picture(webp, f, corners)?;
+    crate::tone::brighten(&mut rgba);
+    Ok(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+}
+
+/// The same with its own brightness.
+fn crop_picture(webp: &[u8], f: &Sc3dFrame, corners: [f32; 4]) -> Result<image::RgbaImage, String> {
     let img = image::load_from_memory(webp).map_err(|e| format!("basemap.webp: {e}"))?;
     let (w, h) = (img.width() as f32, img.height() as f32);
-    let px = |g: f32, c: f32, n: f32| ((g - c) / f.size * n).clamp(0.0, n);
+    let px = |g: f32, c: f32, n: f32| ((g - c) / f.size * n).round() as i64;
     let (x0, x1) = (px(corners[0], f.corner0[0], w), px(corners[2], f.corner0[0], w));
     let (y0, y1) = (px(corners[1], f.corner0[1], h), px(corners[3], f.corner0[1], h));
-    let (cw, ch) = ((x1 - x0).round() as u32, (y1 - y0).round() as u32);
+    let (cx, cy) = (x0.max(0), y0.max(0));
+    let (cw, ch) = (x1.min(w as i64) - cx, y1.min(h as i64) - cy);
     if cw < 2 || ch < 2 {
         return Err("basemap.webp: does not cover the map".into());
     }
-    let mut crop = img.crop_imm(x0.round() as u32, y0.round() as u32, cw, ch);
+    let mut crop = img.crop_imm(cx as u32, cy as u32, cw as u32, ch as u32);
+    // a layer whose frame reaches past the picture keeps its scale, with an empty margin
+    if (cx, cy, cx + cw, cy + ch) != (x0, y0, x1, y1) {
+        let mut full = image::RgbaImage::from_pixel((x1 - x0) as u32, (y1 - y0) as u32, image::Rgba([0, 0, 0, 255]));
+        image::imageops::replace(&mut full, &crop.to_rgba8(), cx - x0, cy - y0);
+        crop = image::DynamicImage::ImageRgba8(full);
+    }
+    let (cw, ch) = (crop.width(), crop.height());
     if cw.max(ch) > TEX_MAX {
         crop = crop.resize(TEX_MAX, TEX_MAX, image::imageops::FilterType::Triangle);
     }
-    let mut rgba = crop.to_rgba8();
-    crate::tone::brighten(&mut rgba);
-    Ok(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+    Ok(crop.to_rgba8())
 }
 
 fn num(v: &Value, k: &str) -> usize {
@@ -296,6 +322,43 @@ struct Sp<'a> {
     /// Height of the species' own mesh (SquadCalc's "natural height"), for vegetation.
     natural: Option<f32>,
     inst: Vec<([f32; 3], [f32; 4], [f32; 3])>,
+}
+
+/// What the scenery covers seen from above: every building triangle that isn't upright, and a disc
+/// for each crown.
+fn plan(b: &Built, ground: Option<(Vec<f32>, usize, usize)>) -> Plan {
+    let mut p = Plan { ground, ..Default::default() };
+    let mut tri = |t: [[f32; 2]; 3]| {
+        let area = (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]);
+        if area.abs() > 0.02 {
+            p.buildings.push(t);
+        }
+    };
+    for c in b.solid_idx.chunks_exact(3) {
+        tri([0, 1, 2].map(|k| { let v = b.solid[c[k] as usize].pos; [v[0], v[2]] }));
+    }
+    for g in &b.groups {
+        // trunks stand under the crowns drawn for the same trees
+        if g.name == "trees_round_trunk" {
+            continue;
+        }
+        // the stand-in reaches out to the longest branch; measured on the map pictures, a crown looks
+        // solid to about two thirds of that
+        let r = 0.65 * g.verts.iter().map(|v| v.pos[0].hypot(v.pos[2])).fold(0.0, f32::max);
+        for i in &g.inst {
+            let at = |v: [f32; 3]| [0, 2].map(|k| i.rows[k][0] * v[0] + i.rows[k][1] * v[1] + i.rows[k][2] * v[2] + i.rows[k][3]);
+            if g.building {
+                for t in g.verts.chunks_exact(3) {
+                    tri([at(t[0].pos), at(t[1].pos), at(t[2].pos)]);
+                }
+            } else {
+                let [x, y] = at([0.0; 3]);
+                let k = (i.rows[0][0].hypot(i.rows[1][0])).hypot(i.rows[2][0]);
+                p.trees.push([x, y, r * k]);
+            }
+        }
+    }
+    p
 }
 
 /// Build the GPU-ready scenery. `corners` are the map's world corners (min x, min y, max x, max y).
@@ -518,7 +581,7 @@ pub fn build(pj: &Value, pb: &[u8], tj: &Value, tb: &[u8], ground: &Ground, corn
         }
         groups.push(Group { name, verts: verts(&geo), inst, building });
     }
-    Built { solid, solid_idx, groups, buildings, trees, ground: None, texture: None, note: None }
+    Built { solid, solid_idx, groups, buildings, trees, ground: None, texture: None, plan: Default::default(), note: None }
 }
 
 #[cfg(test)]
@@ -558,6 +621,10 @@ mod tests {
         let img = ground_picture(&p, &f, [50.0, 50.0, 100.0, 100.0]).unwrap();
         assert_eq!(img.size(), [100, 100]);
         assert_eq!(img[(0, 0)], egui::Color32::from_rgb(255, 0, 0));
+        // a frame that reaches 10 m past the picture on the left keeps its scale
+        let img = crop_picture(&p, &f, [-10.0, 50.0, 100.0, 100.0]).unwrap();
+        assert_eq!((img.width(), img.height()), (220, 100));
+        assert_eq!((img[(19, 50)][2], img[(20, 50)][2], img[(119, 50)][0], img[(120, 50)][0]), (0, 255, 0, 255));
     }
 
     #[test]
@@ -614,6 +681,12 @@ mod tests {
         // the canopy is tinted with SquadCalc's summer green, the trunk keeps its own colour
         assert_eq!(b.groups[0].inst[0].tint, [1.0; 3]);
         assert_eq!(b.groups[1].inst[0].tint, hex(0x4a7c3f));
+        // from above: one crown at the tree, the shed as a 2 x 2 m footprint; the upright wall is not seen
+        let pl = plan(&b, None);
+        assert_eq!(pl.trees.len(), 1);
+        assert!((pl.trees[0][0] - 100.0).abs() < 1e-3 && (pl.trees[0][1] - 100.0).abs() < 1e-3 && pl.trees[0][2] > 0.5);
+        let xs = pl.buildings.iter().flatten().map(|p| p[0]);
+        assert!((xs.clone().fold(f32::MAX, f32::min) - 499.0).abs() < 1e-3 && (xs.fold(f32::MIN, f32::max) - 501.0).abs() < 1e-3);
         // the oak's mesh is 8 m tall: the generic tree is scaled to it
         let k = b.groups[0].inst[0].rows[1][1];
         assert!((k - 8.0 / sc::generic_tree().height).abs() < 1e-4, "{k}");
@@ -688,7 +761,7 @@ mod obstacle_tests {
             inst: vec![Inst { rows: [[3.0, 0.0, 0.0, 200.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 3.0, 50.0]], anchor: 0.0, tint: [1.0; 3] }],
             building: false,
         };
-        let b = Built { solid, solid_idx: vec![0, 1, 2], groups: vec![tree], buildings: 1, trees: 1, ground: None, texture: None, note: None };
+        let b = Built { solid, solid_idx: vec![0, 1, 2], groups: vec![tree], buildings: 1, trees: 1, ground: None, texture: None, plan: Default::default(), note: None };
         let mut s = Surface::new(400.0, 400.0, None, 2.0);
         raise_obstacles(&b, &mut s);
         assert_eq!(s.top_at(100.0, 98.0), 8.0);

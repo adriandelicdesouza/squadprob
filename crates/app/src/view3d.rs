@@ -1,5 +1,5 @@
 //! 3D map view (#6), drawn natively with wgpu: the layer heightmap as a lit surface, detailed near the
-//! camera and coarser far off (terrain3d.rs, #156), draped with the minimap, the Terrain or Topo overlay and the heat. The scene is rendered to an offscreen
+//! camera and coarser far off (terrain3d.rs, #156), draped with the map picture or the redrawn map (#174) and the heat. The scene is rendered to an offscreen
 //! texture that egui shows as an image, so marks, shots and labels go on top with the egui painter,
 //! placed with `project`. Look and controls follow SquadCalc's 3D mode (sh4rkman/SquadCalc, credited).
 //!
@@ -17,6 +17,9 @@ use crate::terrain3d::{Patch, PatchVertex, WallVertex};
 
 const SAMPLES: u32 = 4;
 const COLOR_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// How egui reads the finished picture. It takes texels as they are, so an sRGB view would hand it
+/// linear light and the whole 3D map would come out far too dark (#174).
+const SHOWN_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 #[repr(C)]
@@ -134,7 +137,7 @@ pub type ExposureImage<'a> = (&'a [u8], usize, usize, u64, [f32; 4]);
 pub struct Scene<'a> {
     pub minimap: Option<&'a egui::ColorImage>,
     /// Terrain or Topo overlay (premultiplied), its key (changes when the style changes) and opacity.
-    pub overlay: Option<(&'a egui::ColorImage, u8, f32)>,
+    pub overlay: Option<(&'a egui::ColorImage, u32)>,
     pub heat: Option<HeatImage<'a>>,
     pub exposure: Option<ExposureImage<'a>>,
     /// Draw the 300 m grid and 100 m keypads on the ground.
@@ -151,7 +154,7 @@ pub struct View3d {
     pub cam: Camera,
     pub exag: f32,
     gpu: Option<Gpu>,
-    overlay_key: Option<u8>,
+    overlay_key: Option<u32>,
     heat_key: Option<u64>,
     expo_key: Option<u64>,
     view_proj: Mat4,
@@ -413,7 +416,7 @@ impl View3d {
         let okey = scene.overlay.map(|o| o.1);
         if okey != self.overlay_key {
             gpu.overlay = match scene.overlay {
-                Some((img, _, _)) => upload_image(rs, "overlay", img, true),
+                Some((img, _)) => upload_image(rs, "overlay", img, true),
                 None => blank(rs),
             };
             gpu.rebind(rs);
@@ -450,7 +453,7 @@ impl View3d {
         let u = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             cam: [eye.x, eye.y, eye.z, self.exag],
-            sun: [-0.45, 0.75, 0.35, scene.overlay.map(|o| o.2).unwrap_or(0.0)],
+            sun: [-0.45, 0.75, 0.35, 0.0],
             fog: [0.55, 0.62, 0.70, self.brightness],
             map: [self.ground.w, self.ground.h, heat_ext.0, heat_ext.1],
             flags: [(scene.minimap.is_some() || self.ground_tex.is_some()) as u32 as f32, scene.overlay.is_some() as u32 as f32, scene.heat.is_some() as u32 as f32, scene.grid as u32 as f32],
@@ -771,7 +774,7 @@ impl Gpu {
             return;
         }
         let dev = &rs.device;
-        let mk = |label, format, samples, usage| {
+        let mk = |label, format, samples, usage, view_formats: &[wgpu::TextureFormat]| {
             dev.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
@@ -780,20 +783,21 @@ impl Gpu {
                 dimension: wgpu::TextureDimension::D2,
                 format,
                 usage,
-                view_formats: &[],
+                view_formats,
             })
-            .create_view(&Default::default())
         };
-        let msaa = mk("view3d msaa", COLOR_FMT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT);
-        let resolve = mk("view3d out", COLOR_FMT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
-        let depth = mk("view3d depth", DEPTH_FMT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let msaa = mk("view3d msaa", COLOR_FMT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT, &[]).create_view(&Default::default());
+        let out = mk("view3d out", COLOR_FMT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, &[SHOWN_FMT]);
+        let resolve = out.create_view(&Default::default());
+        let shown = out.create_view(&wgpu::TextureViewDescriptor { format: Some(SHOWN_FMT), usage: Some(wgpu::TextureUsages::TEXTURE_BINDING), ..Default::default() });
+        let depth = mk("view3d depth", DEPTH_FMT, SAMPLES, wgpu::TextureUsages::RENDER_ATTACHMENT, &[]).create_view(&Default::default());
         let mut r = rs.renderer.write();
         let id = match self.target.take() {
             Some(old) => {
-                r.update_egui_texture_from_wgpu_texture(dev, &resolve, wgpu::FilterMode::Linear, old.id);
+                r.update_egui_texture_from_wgpu_texture(dev, &shown, wgpu::FilterMode::Linear, old.id);
                 old.id
             }
-            None => r.register_native_texture(dev, &resolve, wgpu::FilterMode::Linear),
+            None => r.register_native_texture(dev, &shown, wgpu::FilterMode::Linear),
         };
         self.target = Some(Target { size, msaa, resolve, depth, id });
     }

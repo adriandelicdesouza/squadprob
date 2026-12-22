@@ -67,9 +67,8 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
         col = textureSample(base_tex, samp, uv).rgb * u.fog.w;
     }
     if (u.flags.y > 0.5) {
-        // premultiplied overlay
-        let ov = textureSample(overlay_tex, samp, uv) * u.sun.w;
-        col = col * (1.0 - ov.a) + ov.rgb;
+        // the redrawn map (#174) in place of the picture
+        col = textureSample(overlay_tex, samp, uv).rgb * u.fog.w;
     }
     if (u.flags.z > 0.5) {
         let huv = vec2<f32>(i.world.x / u.map.z, i.world.z / u.map.w);
@@ -95,12 +94,18 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
         let lk = (1.0 - clamp(min(minor.x, minor.y) - 0.3, 0.0, 1.0)) * fade;
         col = mix(col, vec3<f32>(0.0), max(lm * 0.55, lk * 0.25));
     }
-    // the ground's normal at full height detail, steepened by the exaggeration; lit as SquadCalc lights it
+    // the ground's normal at full height detail, steepened by the exaggeration. Level ground keeps the
+    // picture's own brightness (#174), slopes are shaded against it by SquadCalc's lights
     let dim = vec2<f32>(textureDimensions(normal_tex));
     let nt = textureSample(normal_tex, samp, (uv * (dim - 1.0) + 0.5) / dim).xy;
     let ny = sqrt(max(1.0 - dot(nt, nt), 0.01));
     let n = normalize(vec3<f32>(nt.x * u.cam.w, ny, nt.y * u.cam.w));
-    col = sc_shade(col, n);
+    var lit = clamp(sc_light(n) / sc_light(vec3<f32>(0.0, 1.0, 0.0)), vec3<f32>(0.0), vec3<f32>(1.35));
+    if (u.flags.y > 0.5) {
+        // the redrawn map has its relief drawn in already
+        lit = mix(vec3<f32>(1.0), lit, 0.4);
+    }
+    col = min(col * lit, vec3<f32>(1.0));
     // outside the map: darken
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         col = col * 0.4;
@@ -187,8 +192,13 @@ fn neutral(c_in: vec3<f32>) -> vec3<f32> {
 
 // a lit, tone-mapped colour from a linear albedo and a world normal
 fn sc_shade(albedo: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    return neutral(albedo * sc_light(n));
+}
+
+// the light falling on a surface: SquadCalc's sun, ambient and sky
+fn sc_light(n: vec3<f32>) -> vec3<f32> {
     let direct = (0.5 + 1.6 * max(dot(n, SC_SUN), 0.0)) * 0.3183099;
-    return neutral(albedo * (direct + 0.5 * sky_irradiance(n)));
+    return vec3<f32>(direct) + 0.5 * sky_irradiance(n);
 }
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {

@@ -12,6 +12,11 @@ the `v1.0.0` release, and squad.delicsouza.com now serves only the v2 data endpo
 - **Picker**: searchable maps with thumbnails, layers grouped by game mode with a flag preview,
   then side, faction and unit per team. The last five combinations are one click away. Mouse or
   arrows / Enter / Esc.
+- **Map styles** (layers button on the map): the redrawn topographic map, light or dark, or the game's own
+  picture. The redraw is made in the app from the game's data: relief and contours from the 1 m heights,
+  every tree and building at its place, the roads read off the picture, and water with the picture's own
+  shoreline. Where water is on each map is marked by hand in `crates/core/src/water/places.rs`; a new map
+  needs an entry there. `topocheck.rs` draws every map and measures it against the real picture.
 - **Squad-style map**: minimap, lettered 300 m grid with keypads, flags with their cluster logic
   (confirming a point rules out the rest of its cluster), mains and protection zones.
 - **Marks**: seen, sound, teammate death, rally/HAB, FOB, vehicle, cleared (circle or polygon),

@@ -1,0 +1,703 @@
+//! One clean topographic picture of a map (#174), drawn from the game's own data: relief and contour
+//! lines from the heightmap, every tree and building at its true place, water with the shoreline of
+//! the real map picture, and the ground tinted by that picture's own colours with the noise taken
+//! out. Everything is placed in map metres, so it lines up with the pictures it replaces.
+//!
+//! The picture is drawn in square tiles on all cores; each tile carries a margin, so the blurs in it
+//! don't show at its edges.
+
+use rayon::prelude::*;
+
+/// What there is to draw. Anything missing is left out of the picture.
+#[derive(Clone, Copy, Default)]
+pub struct Scene<'a> {
+    /// Map size, metres.
+    pub width: f32,
+    pub height: f32,
+    /// The real map picture: RGBA8 and its size.
+    pub picture: Option<(&'a [u8], usize, usize)>,
+    /// Heights in metres over the whole map, first and last samples on its edges.
+    pub heights: Option<(&'a [f32], usize, usize)>,
+    /// Water, as a square grid over the whole map (see `water::find`), and its size.
+    pub water: Option<(&'a [bool], usize)>,
+    /// Crowns: x, y, radius (metres).
+    pub trees: &'a [[f32; 3]],
+    /// Buildings seen from above, as triangles (metres).
+    pub buildings: &'a [[[f32; 2]; 3]],
+    pub roads: &'a [Road],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Road {
+    pub points: Vec<(f32, f32)>,
+    /// Metres across.
+    pub width: f32,
+    /// A main road, drawn in its own colour.
+    pub main: bool,
+}
+
+/// Turns traced centre lines into roads. The pictures paint main roads red on the maps that tell them
+/// apart, so a line that runs on red is one.
+pub fn roads(lines: &[Vec<(f32, f32)>], picture: Option<(&[u8], usize, usize)>, width: f32, height: f32) -> Vec<Road> {
+    let red = |l: &[(f32, f32)]| {
+        let Some(p) = picture else { return false };
+        // points along the line, so a long straight counts for its length
+        let on = l.windows(2).flat_map(|s| (0..8).map(move |k| k as f32 / 8.0).map(move |t| (s[0].0 + (s[1].0 - s[0].0) * t, s[0].1 + (s[1].1 - s[0].1) * t, (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1))));
+        let (mut hit, mut all) = (0.0, 0.0);
+        for (x, y, len) in on {
+            let c = picture_at(p, x / width, y / height);
+            all += len;
+            if c[0] - (c[1] + c[2]) * 0.5 > 0.32 * c[0].max(0.2) && (c[1] - c[2]).abs() < 0.16 * c[0] {
+                hit += len;
+            }
+        }
+        hit > all * 0.5
+    };
+    lines
+        .iter()
+        .filter(|l| l.len() > 1)
+        .map(|l| {
+            let main = red(l);
+            Road { points: l.clone(), width: if main { 9.0 } else { 5.0 }, main }
+        })
+        .collect()
+}
+
+pub(crate) type Rgb = [f32; 3];
+
+const fn hex(c: u32) -> Rgb {
+    [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0]
+}
+
+/// The colours of one style.
+pub struct Theme {
+    /// Lightness of open ground, how much the picture's light and dark patches move it, and how much
+    /// of the picture's colour is kept.
+    ground: f32,
+    spread: f32,
+    chroma: f32,
+    forest: Rgb,
+    tree: Rgb,
+    contour: Rgb,
+    water: Rgb,
+    shore: Rgb,
+    road: Rgb,
+    main_road: Rgb,
+    casing: Rgb,
+    building: Rgb,
+    outline: Rgb,
+    /// How strongly slopes shade the ground.
+    relief: f32,
+}
+
+pub const DAY: Theme = Theme {
+    ground: 0.865,
+    spread: 0.085,
+    chroma: 0.75,
+    forest: hex(0xbfdc9c),
+    tree: hex(0x7fb063),
+    contour: hex(0xa8763f),
+    water: hex(0x9fd0ea),
+    shore: hex(0x3f8bb5),
+    road: hex(0xffffff),
+    main_road: hex(0xf7b267),
+    casing: hex(0x6d6358),
+    building: hex(0x5a4b43),
+    outline: hex(0x332a26),
+    relief: 0.38,
+};
+
+pub const NIGHT: Theme = Theme {
+    ground: 0.27,
+    spread: 0.05,
+    chroma: 0.28,
+    forest: hex(0x2b4637),
+    tree: hex(0x47704f),
+    contour: hex(0x8a7a58),
+    water: hex(0x1d4a68),
+    shore: hex(0x57a0c6),
+    road: hex(0xb4bac0),
+    main_road: hex(0xd9924a),
+    casing: hex(0x14171b),
+    building: hex(0xdcd6c8),
+    outline: hex(0x14171b),
+    relief: 0.6,
+};
+
+const TILE: usize = 256;
+/// Margin round each tile: wider than all the blurs of one tile together.
+const PAD: usize = 14;
+/// Points per pixel side when filling building shapes.
+const SUB: usize = 3;
+/// Cell of the forest density grid, metres.
+const CELL: f32 = 4.0;
+/// The pictures paint roads far wider than they are; ground this near a road (metres) is drawn without
+/// that paint.
+const PAINT: f32 = 22.0;
+
+/// Metres between contour lines: the round step that gives a map some twenty of them. Every fifth is
+/// drawn heavier.
+pub fn contour_step(range: f32) -> f32 {
+    [1.0, 2.0, 2.5, 5.0, 10.0, 20.0, 25.0].into_iter().find(|s| range / s <= 28.0).unwrap_or(50.0)
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn luma(c: Rgb) -> f32 {
+    0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
+}
+
+fn mix(c: &mut Rgb, to: Rgb, a: f32) {
+    for k in 0..3 {
+        c[k] += (to[k] - c[k]) * a;
+    }
+}
+
+/// Mean over a (2r+1) square, edges held. Two running sums, so the radius costs nothing.
+pub(crate) fn box_blur(v: &mut [f32], w: usize, h: usize, r: usize, tmp: &mut Vec<f32>) {
+    tmp.clear();
+    tmp.resize(w * h, 0.0);
+    let k = 1.0 / (2 * r + 1) as f32;
+    for (o, i) in tmp.chunks_exact_mut(w).zip(v.chunks_exact(w)) {
+        let mut s: f32 = i[0] * r as f32 + i[..=r.min(w - 1)].iter().sum::<f32>() + i[w - 1] * (r + 1).saturating_sub(w) as f32;
+        for x in 0..w {
+            o[x] = s * k;
+            s += i[(x + r + 1).min(w - 1)] - i[x.saturating_sub(r)];
+        }
+    }
+    let mut s = vec![0f32; w];
+    for d in 0..=2 * r {
+        let y = d.saturating_sub(r).min(h - 1);
+        for x in 0..w {
+            s[x] += tmp[y * w + x];
+        }
+    }
+    for y in 0..h {
+        let (add, sub) = ((y + r + 1).min(h - 1) * w, y.saturating_sub(r) * w);
+        for x in 0..w {
+            v[y * w + x] = s[x] * k;
+            s[x] += tmp[add + x] - tmp[sub + x];
+        }
+    }
+}
+
+/// Catmull-Rom through the four samples around a point: smooth slopes that still pass through every
+/// stored height.
+fn cubic(p: [f32; 4], t: f32) -> f32 {
+    p[1] + 0.5 * t * (p[2] - p[0] + t * (2.0 * p[0] - 5.0 * p[1] + 4.0 * p[2] - p[3] + t * (3.0 * (p[1] - p[2]) + p[3] - p[0])))
+}
+
+/// Height at a fractional place (0..1) on the map.
+pub fn height_at(h: (&[f32], usize, usize), u: f32, v: f32) -> f32 {
+    let (d, w, hh) = h;
+    let fx = (u * (w - 1) as f32).clamp(0.0, (w - 1) as f32);
+    let fy = (v * (hh - 1) as f32).clamp(0.0, (hh - 1) as f32);
+    let (x, y) = (fx as isize, fy as isize);
+    let (tx, ty) = (fx - x as f32, fy - y as f32);
+    let at = |i: isize, j: isize| d[j.clamp(0, hh as isize - 1) as usize * w + i.clamp(0, w as isize - 1) as usize];
+    let row = |j: isize| cubic([at(x - 1, j), at(x, j), at(x + 1, j), at(x + 2, j)], tx);
+    cubic([row(y - 1), row(y), row(y + 1), row(y + 2)], ty)
+}
+
+/// A picture sampled at a fractional place, pixel centres at half steps.
+pub(crate) fn picture_at(p: (&[u8], usize, usize), u: f32, v: f32) -> Rgb {
+    let (d, w, h) = p;
+    let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+    let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+    let (x, y) = (fx as usize, fy as usize);
+    let (x1, y1) = ((x + 1).min(w - 1), (y + 1).min(h - 1));
+    let (tx, ty) = (fx - x as f32, fy - y as f32);
+    let at = |x: usize, y: usize, k: usize| d[(y * w + x) * 4 + k] as f32;
+    std::array::from_fn(|k| {
+        let a = at(x, y, k) * (1.0 - tx) + at(x1, y, k) * tx;
+        let b = at(x, y1, k) * (1.0 - tx) + at(x1, y1, k) * tx;
+        (a * (1.0 - ty) + b * ty) / 255.0
+    })
+}
+
+/// The picture's own tone: its middle lightness and how far its light and dark parts lie from it.
+struct Tone {
+    mid: f32,
+    dev: f32,
+    /// The usual ground's colour, less its lightness.
+    tint: Rgb,
+}
+
+/// `water` is left out, or an island would take its colours from the sea.
+fn tone(p: (&[u8], usize, usize), water: Option<(&[bool], usize)>) -> Tone {
+    let step = (p.1 * p.2 / 200_000).max(1);
+    let dry = |i: usize| water.is_none_or(|(m, n)| !m[i / p.1 * n / p.2 * n + i % p.1 * n / p.1]);
+    let some: Vec<Rgb> = (0..p.1 * p.2)
+        .step_by(step)
+        .filter(|i| dry(*i))
+        .map(|i| std::array::from_fn(|k| p.0[i * 4 + k] as f32 / 255.0))
+        .filter(|c| luma(*c) > 0.03)
+        .collect();
+    if some.is_empty() {
+        return Tone { mid: 0.5, dev: 0.2, tint: [0.0; 3] };
+    }
+    let mut l: Vec<f32> = some.iter().map(|c| luma(*c)).collect();
+    let tint = std::array::from_fn(|k| some.iter().zip(&l).map(|(c, l)| c[k] - l).sum::<f32>() / l.len() as f32);
+    l.sort_by(|a, b| a.total_cmp(b));
+    let q = |f: f32| l[((l.len() - 1) as f32 * f) as usize];
+    Tone { mid: q(0.5).max(0.05), dev: ((q(0.9) - q(0.1)) * 0.5).max(0.03), tint }
+}
+
+/// Where the water is, sharper than the coarse classification. Round each coarse shoreline the
+/// picture has a typical water colour and a typical land colour; a pixel goes with the nearer one.
+struct Shore {
+    res: usize,
+    /// Water share of each cell's surroundings (0 = none near, 1 = open water).
+    share: Vec<f32>,
+    wet: Vec<Rgb>,
+    dry: Vec<Rgb>,
+}
+
+impl Shore {
+    fn new((mask, n): (&[bool], usize), p: (&[u8], usize, usize)) -> Option<Shore> {
+        let water: Vec<f32> = mask.iter().map(|w| *w as u8 as f32).collect();
+        if !water.iter().any(|w| *w > 0.0) {
+            return None;
+        }
+        let mut tmp = Vec::new();
+        let mut share = water.clone();
+        // the true shore is within a pixel or two of the grid's
+        box_blur(&mut share, n, n, 2, &mut tmp);
+        // cells well inside and well outside the water give the two colours
+        let mut inner = water.clone();
+        box_blur(&mut inner, n, n, 1, &mut tmp);
+        let cell = |i: usize| picture_at(p, ((i % n) as f32 + 0.5) / n as f32, ((i / n) as f32 + 0.5) / n as f32);
+        let colours: Vec<Rgb> = (0..n * n).into_par_iter().map(cell).collect();
+        let mean = |pick: &dyn Fn(usize) -> f32, tmp: &mut Vec<f32>| -> Vec<Rgb> {
+            let mut wsum: Vec<f32> = (0..n * n).map(pick).collect();
+            let mut ch: Vec<Vec<f32>> = (0..3).map(|k| (0..n * n).map(|i| colours[i][k] * wsum[i]).collect()).collect();
+            box_blur(&mut wsum, n, n, 10, tmp);
+            for c in &mut ch {
+                box_blur(c, n, n, 10, tmp);
+            }
+            (0..n * n).map(|i| if wsum[i] > 1e-3 { std::array::from_fn(|k| ch[k][i] / wsum[i]) } else { colours[i] }).collect()
+        };
+        let wet = mean(&|i| if inner[i] > 0.8 { 1.0 } else { water[i] * 0.05 }, &mut tmp);
+        let dry = mean(&|i| (inner[i] < 0.05) as u8 as f32, &mut tmp);
+        Some(Shore { res: n, share, wet, dry })
+    }
+
+    /// How sure it is water, 0..1, for a pixel of colour `c`.
+    fn at(&self, u: f32, v: f32, c: Rgb) -> f32 {
+        let n = self.res;
+        let fx = (u * n as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+        let fy = (v * n as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+        let (x, y) = (fx as usize, fy as usize);
+        let (x1, y1) = ((x + 1).min(n - 1), (y + 1).min(n - 1));
+        let (tx, ty) = (fx - x as f32, fy - y as f32);
+        let q = [(y * n + x, (1.0 - tx) * (1.0 - ty)), (y * n + x1, tx * (1.0 - ty)), (y1 * n + x, (1.0 - tx) * ty), (y1 * n + x1, tx * ty)];
+        let share: f32 = q.iter().map(|(i, w)| self.share[*i] * w).sum();
+        if share <= 0.02 || share >= 0.98 {
+            return (share > 0.5) as u8 as f32;
+        }
+        let near = |v: &[Rgb]| -> Rgb { std::array::from_fn(|k| q.iter().map(|(i, w)| v[*i][k] * w).sum()) };
+        let (wet, dry) = (near(&self.wet), near(&self.dry));
+        let d2 = |a: Rgb, b: Rgb| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>();
+        let apart = d2(wet, dry);
+        // -1 = land colour .. 1 = water colour
+        let by_colour = ((d2(c, dry) - d2(c, wet)) / apart.max(1e-5)).clamp(-1.0, 1.0);
+        // where the two hardly differ, the coarse shape decides
+        let trust = smoothstep(0.0004, 0.006, apart);
+        let s = by_colour * trust + (share * 2.0 - 1.0) * (1.35 - trust);
+        smoothstep(-0.12, 0.12, s)
+    }
+}
+
+/// Indices of the things that touch each tile.
+fn bucket(n: usize, nx: usize, ny: usize, ext: impl Fn(usize) -> [f32; 4]) -> Vec<Vec<u32>> {
+    let mut out = vec![Vec::new(); nx * ny];
+    let t = |v: f32, n: usize| (v / TILE as f32).floor().clamp(0.0, (n - 1) as f32) as usize;
+    let m = PAD as f32;
+    for i in 0..n {
+        let [x0, y0, x1, y1] = ext(i);
+        // broken entries (a stray NaN in the game's data) are left out
+        if !(x0 + y0 + x1 + y1).is_finite() || x1 < -m || y1 < -m || x0 > (nx * TILE) as f32 + m || y0 > (ny * TILE) as f32 + m {
+            continue;
+        }
+        for ty in t(y0 - m, ny)..=t(y1 + m, ny) {
+            for tx in t(x0 - m, nx)..=t(x1 + m, nx) {
+                out[ty * nx + tx].push(i as u32);
+            }
+        }
+    }
+    out
+}
+
+/// Distance from a point to a line piece.
+fn to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l = dx * dx + dy * dy;
+    let t = if l > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l).clamp(0.0, 1.0) } else { 0.0 };
+    (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+}
+
+/// Fill a triangle on a point grid.
+fn fill(bits: &mut [bool], w: usize, h: usize, t: [[f32; 2]; 3]) {
+    let y0 = t.iter().map(|p| p[1]).fold(f32::MAX, f32::min).max(0.0).ceil() as usize;
+    let y1 = t.iter().map(|p| p[1]).fold(f32::MIN, f32::max).min(h as f32 - 1.0);
+    let mut y = y0;
+    while y as f32 <= y1 {
+        let fy = y as f32;
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            if (a[1] <= fy) != (b[1] <= fy) {
+                let x = a[0] + (fy - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+        }
+        if hi >= 0.0 && lo <= hi {
+            let (x0, x1) = (lo.max(0.0).ceil() as usize, hi.min(w as f32 - 1.0));
+            let mut x = x0;
+            while x as f32 <= x1 {
+                bits[y * w + x] = true;
+                x += 1;
+            }
+        }
+        y += 1;
+    }
+}
+
+/// Size of the picture `render` draws for a map: `side` pixels along its longer edge.
+pub fn size(scene: &Scene, side: usize) -> (usize, usize) {
+    let k = side as f32 / scene.width.max(scene.height);
+    (((scene.width * k).round() as usize).max(1), ((scene.height * k).round() as usize).max(1))
+}
+
+/// Draw the map, RGBA8, `side` pixels along its longer edge.
+pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usize) {
+    let (pw, ph) = size(scene, side);
+    let k = pw as f32 / scene.width; // pixels per metre
+    let (nx, ny) = (pw.div_ceil(TILE), ph.div_ceil(TILE));
+
+    let trees = bucket(scene.trees.len(), nx, ny, |i| {
+        let [x, y, r] = scene.trees[i];
+        [(x - r) * k, (y - r) * k, (x + r) * k, (y + r) * k]
+    });
+    let buildings = bucket(scene.buildings.len(), nx, ny, |i| {
+        let t = &scene.buildings[i];
+        let f = |a: usize, g: fn(f32, f32) -> f32| g(g(t[0][a], t[1][a]), t[2][a]) * k;
+        [f(0, f32::min), f(1, f32::min), f(0, f32::max), f(1, f32::max)]
+    });
+    let pieces: Vec<([f32; 2], [f32; 2], f32, bool)> = scene
+        .roads
+        .iter()
+        .flat_map(|r| r.points.windows(2).map(|p| ([p[0].0 * k, p[0].1 * k], [p[1].0 * k, p[1].1 * k], (r.width * 0.5 * k).max(0.9), r.main)))
+        .collect();
+    let roads = bucket(pieces.len(), nx, ny, |i| {
+        let (a, b, r, _) = pieces[i];
+        let r = r + PAINT * k;
+        [a[0].min(b[0]) - r, a[1].min(b[1]) - r, a[0].max(b[0]) + r, a[1].max(b[1]) + r]
+    });
+
+    // share of the ground under crowns, smoothed: where it is high the ground is drawn as woods
+    let (cw, ch) = ((scene.width / CELL).ceil() as usize + 1, (scene.height / CELL).ceil() as usize + 1);
+    let mut woods = vec![0f32; if scene.trees.is_empty() { 0 } else { cw * ch }];
+    if !woods.is_empty() {
+        for [x, y, r] in scene.trees {
+            let (i, j) = ((x / CELL) as usize, (y / CELL) as usize);
+            if *x >= 0.0 && *y >= 0.0 && i < cw && j < ch {
+                woods[j * cw + i] += std::f32::consts::PI * r * r / (CELL * CELL);
+            }
+        }
+        let mut tmp = Vec::new();
+        box_blur(&mut woods, cw, ch, 3, &mut tmp);
+        box_blur(&mut woods, cw, ch, 2, &mut tmp);
+    }
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for v in scene.heights.iter().flat_map(|h| h.0.iter().step_by(7)) {
+        lo = lo.min(*v);
+        hi = hi.max(*v);
+    }
+    let range = (hi - lo).max(1.0);
+    let step = contour_step(range);
+    // flat maps get their slopes steepened, so the lie of the land still shows
+    let steep = (220.0 / range).clamp(1.3, 3.5);
+    let tone = scene.picture.map(|p| tone(p, scene.water));
+    let shore = scene.picture.zip(scene.water).and_then(|(p, m)| Shore::new(m, p));
+
+    let tiles: Vec<(usize, Vec<u8>)> = (0..nx * ny)
+        .into_par_iter()
+        .map(|ti| {
+            let (ox, oy) = ((ti % nx * TILE) as isize - PAD as isize, (ti / nx * TILE) as isize - PAD as isize);
+            let n = TILE + 2 * PAD;
+            // centre of a tile pixel, in picture pixels
+            let at = |i: usize| ((ox + (i % n) as isize) as f32 + 0.5, (oy + (i / n) as isize) as f32 + 0.5);
+            let uv = |i: usize| {
+                let (x, y) = at(i);
+                (x / pw as f32, y / ph as f32)
+            };
+            let mut tmp = Vec::new();
+            let mut px: Vec<Rgb> = vec![[theme.ground; 3]; n * n];
+            let mut wet = vec![0f32; n * n];
+            // pixels to the edge of the nearest road, and of the nearest main road
+            let mut to_road = [vec![f32::MAX; if roads[ti].is_empty() { 0 } else { n * n }], vec![f32::MAX; if roads[ti].is_empty() { 0 } else { n * n }]];
+            for &r in &roads[ti] {
+                let (a, b, half, main) = pieces[r as usize];
+                let m = half + PAINT * k;
+                let lim = |v: f32, o: isize| (v - o as f32).clamp(0.0, n as f32) as usize;
+                let d = &mut to_road[main as usize];
+                for j in lim(a[1].min(b[1]) - m, oy)..lim(a[1].max(b[1]) + m + 1.0, oy) {
+                    for i in lim(a[0].min(b[0]) - m, ox)..lim(a[0].max(b[0]) + m + 1.0, ox) {
+                        let q = j * n + i;
+                        let (x, y) = at(q);
+                        d[q] = d[q].min(to_segment([x, y], a, b) - half);
+                    }
+                }
+            }
+
+            // the ground, from the real picture: a guided filter (He et al.) evens out grass and gravel
+            // but keeps the edges of fields, tracks and yards where they are
+            if let (Some(p), Some(tone)) = (scene.picture, &tone) {
+                let src: Vec<Rgb> = (0..n * n).map(|i| { let (u, v) = uv(i); picture_at(p, u, v) }).collect();
+                let l: Vec<f32> = src.iter().map(|c| luma(*c)).collect();
+                let r = (2.5 * k).round().clamp(2.0, 5.0) as usize;
+                let eps = (tone.dev * 0.8).powi(2);
+                let mut blur = |mut v: Vec<f32>| { box_blur(&mut v, n, n, r, &mut tmp); v };
+                let ml = blur(l.clone());
+                let mll = blur(l.iter().map(|l| l * l).collect());
+                let mut smooth = vec![[0f32; 3]; n * n];
+                for c in 0..3 {
+                    let mc = blur(src.iter().map(|p| p[c]).collect());
+                    let mlc = blur(src.iter().zip(&l).map(|(p, l)| p[c] * l).collect());
+                    let a: Vec<f32> = (0..n * n).map(|i| (mlc[i] - ml[i] * mc[i]) / ((mll[i] - ml[i] * ml[i]).max(0.0) + eps)).collect();
+                    let b: Vec<f32> = (0..n * n).map(|i| mc[i] - a[i] * ml[i]).collect();
+                    let (a, b) = (blur(a), blur(b));
+                    for i in 0..n * n {
+                        smooth[i][c] = a[i] * l[i] + b[i];
+                    }
+                }
+                for i in 0..n * n {
+                    let y = luma(smooth[i]);
+                    let d = ((y - tone.mid) / tone.dev).clamp(-1.6, 1.6);
+                    // a tree's shadow is dark, not blue: only ground of ordinary lightness shows its full colour
+                    let keep = theme.chroma * 0.5 / y.max(tone.mid);
+                    px[i] = std::array::from_fn(|c| (theme.ground + d * theme.spread + ((smooth[i][c] - y) * keep).clamp(-0.2, 0.2)).clamp(0.0, 1.0));
+                    if !roads[ti].is_empty() {
+                        let near = 1.0 - smoothstep(PAINT * 0.45, PAINT, to_road[0][i].min(to_road[1][i]) / k);
+                        let plain = std::array::from_fn(|c| theme.ground + tone.tint[c] * theme.chroma * 0.5 / tone.mid);
+                        mix(&mut px[i], plain, near);
+                    }
+                    if let Some(s) = &shore {
+                        let (u, v) = uv(i);
+                        wet[i] = s.at(u, v, smooth[i]);
+                    }
+                }
+                if shore.is_some() {
+                    box_blur(&mut wet, n, n, 1, &mut tmp);
+                }
+            }
+
+            // woods and single crowns
+            if !woods.is_empty() {
+                for i in 0..n * n {
+                    let (x, y) = at(i);
+                    let (fx, fy) = ((x / k / CELL - 0.5).clamp(0.0, cw as f32 - 1.001), (y / k / CELL - 0.5).clamp(0.0, ch as f32 - 1.001));
+                    let (gx, gy) = (fx as usize, fy as usize);
+                    let (tx, ty) = (fx - gx as f32, fy - gy as f32);
+                    let g = gy * cw + gx;
+                    let d = (woods[g] * (1.0 - tx) + woods[g + 1] * tx) * (1.0 - ty) + (woods[g + cw] * (1.0 - tx) + woods[g + cw + 1] * tx) * ty;
+                    mix(&mut px[i], theme.forest, smoothstep(0.12, 0.4, d) * 0.85);
+                }
+                for &t in &trees[ti] {
+                    let [x, y, r] = scene.trees[t as usize];
+                    let (cx, cy, r) = (x * k - ox as f32, y * k - oy as f32, (r * k).max(0.7));
+                    let (x0, y0) = ((cx - r - 1.0).max(0.0) as usize, (cy - r - 1.0).max(0.0) as usize);
+                    let (x1, y1) = ((cx + r + 1.0).min(n as f32) as usize, (cy + r + 1.0).min(n as f32) as usize);
+                    for j in y0..y1 {
+                        for i in x0..x1 {
+                            let (dx, dy) = (i as f32 + 0.5 - cx, j as f32 + 0.5 - cy);
+                            let d = dx.hypot(dy);
+                            // lit from the north-west, like the relief
+                            let lit = 1.0 - 0.16 * ((dx + dy) / (r * 1.4)).clamp(-1.0, 1.0);
+                            mix(&mut px[j * n + i], theme.tree.map(|c| c * lit), (r + 0.5 - d).clamp(0.0, 1.0) * 0.8);
+                        }
+                    }
+                }
+            }
+
+            if let Some(hs) = scene.heights {
+                let mut h: Vec<f32> = (0..n * n).map(|i| { let (u, v) = uv(i); height_at(hs, u, v) }).collect();
+                box_blur(&mut h, n, n, 1, &mut tmp);
+                let slope = |h: &[f32], i: usize| {
+                    let (x, y) = (i % n, i / n);
+                    let (l, r) = (x.saturating_sub(1), (x + 1).min(n - 1));
+                    let (u, d) = (y.saturating_sub(1), (y + 1).min(n - 1));
+                    ((h[y * n + r] - h[y * n + l]) / (r - l) as f32, (h[d * n + x] - h[u * n + x]) / (d - u) as f32)
+                };
+                for i in 0..n * n {
+                    let (gx, gy) = slope(&h, i);
+                    let (gx, gy) = (gx * k * steep, gy * k * steep);
+                    // light from the north-west at 45 degrees; flat ground keeps its colour
+                    let lit = ((gx + gy) * 0.5 + 0.7071) / (gx * gx + gy * gy + 1.0).sqrt() / 0.7071;
+                    // where the ground data ends it drops like a wall, which is no hillside
+                    let wall = smoothstep(7.0, 10.0, gx.hypot(gy) / steep);
+                    let f = (1.0 + (lit - 1.0) * theme.relief * (1.0 - wall)).clamp(0.5, 1.13);
+                    px[i] = px[i].map(|c| c * (f + (1.0 - f) * wet[i]));
+                }
+                // contours run on slightly smoother ground, so a kerb or a crater rim doesn't fray them
+                box_blur(&mut h, n, n, 2, &mut tmp);
+                box_blur(&mut h, n, n, 2, &mut tmp);
+                for i in 0..n * n {
+                    let (gx, gy) = slope(&h, i);
+                    let g = gx.hypot(gy).max(1e-6);
+                    for (s, width, ink) in [(step, 0.5, 0.6), (step * 5.0, 0.95, 0.85)] {
+                        let q = h[i] / s;
+                        let off = (q - q.round()).abs() * s / g;
+                        // on level ground a line would spread into a blot
+                        // and the wall where the ground data ends is no slope at all
+                        let ink = ink * smoothstep(0.001, 0.004, g) * (1.0 - smoothstep(4.0, 7.0, g * k)) * (1.0 - wet[i]);
+                        mix(&mut px[i], theme.contour, (width + 0.5 - off).clamp(0.0, 1.0) * ink);
+                    }
+                }
+            }
+
+            if shore.is_some() {
+                for i in 0..n * n {
+                    let w = wet[i];
+                    mix(&mut px[i], theme.water, smoothstep(0.35, 0.65, w));
+                    mix(&mut px[i], theme.shore, (1.0 - (w - 0.5).abs() * 3.0).clamp(0.0, 1.0) * 0.9);
+                }
+            }
+
+            if !roads[ti].is_empty() {
+                let [small, main] = &to_road;
+                for i in 0..n * n {
+                    mix(&mut px[i], theme.casing, (1.5 - small[i].min(main[i])).clamp(0.0, 1.0));
+                    mix(&mut px[i], theme.road, (0.5 - small[i]).clamp(0.0, 1.0));
+                    mix(&mut px[i], theme.main_road, (0.5 - main[i]).clamp(0.0, 1.0));
+                }
+            }
+
+            if !buildings[ti].is_empty() {
+                let m = n * SUB;
+                let mut bits = vec![false; m * m];
+                let s = SUB as f32;
+                for &b in &buildings[ti] {
+                    let t = scene.buildings[b as usize].map(|[x, y]| [(x * k - ox as f32) * s - 0.5, (y * k - oy as f32) * s - 0.5]);
+                    fill(&mut bits, m, m, t);
+                }
+                let mut cover = vec![0f32; n * n];
+                for (i, _) in bits.iter().enumerate().filter(|b| *b.1) {
+                    cover[i / m / SUB * n + i % m / SUB] += 1.0 / (SUB * SUB) as f32;
+                }
+                let mut edge = cover.clone();
+                box_blur(&mut edge, n, n, 1, &mut tmp);
+                for i in 0..n * n {
+                    mix(&mut px[i], theme.outline, (edge[i] * 2.2).min(1.0));
+                    // a pixel ringed by building is roof; the rest is its outline
+                    mix(&mut px[i], theme.building, smoothstep(0.7, 1.0, edge[i]));
+                }
+            }
+
+            let (tw, th) = (TILE.min(pw - ti % nx * TILE), TILE.min(ph - ti / nx * TILE));
+            let mut out = Vec::with_capacity(tw * th * 4);
+            for y in 0..th {
+                for c in &px[(y + PAD) * n + PAD..][..tw] {
+                    out.extend(c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
+                    out.push(255);
+                }
+            }
+            (ti, out)
+        })
+        .collect();
+    let mut img = vec![0u8; pw * ph * 4];
+    for (ti, t) in tiles {
+        let (x0, y0) = (ti % nx * TILE, ti / nx * TILE);
+        let row = TILE.min(pw - x0) * 4;
+        for (j, r) in t.chunks_exact(row).enumerate() {
+            let o = ((y0 + j) * pw + x0) * 4;
+            img[o..o + row].copy_from_slice(r);
+        }
+    }
+    (img, pw, ph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn px(img: &(Vec<u8>, usize, usize), x: usize, y: usize) -> [u8; 3] {
+        let i = (y * img.1 + x) * 4;
+        [img.0[i], img.0[i + 1], img.0[i + 2]]
+    }
+
+    #[test]
+    fn heights_pass_through_their_samples() {
+        let h: Vec<f32> = (0..20).map(|i| ((i * 37) % 11) as f32).collect();
+        for j in 0..4 {
+            for i in 0..5 {
+                let v = height_at((&h, 5, 4), i as f32 / 4.0, j as f32 / 3.0);
+                assert!((v - h[j * 5 + i]).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn blur_keeps_a_flat_field_flat() {
+        for (w, h) in [(9, 7), (3, 2)] {
+            let mut v = vec![2.0; w * h];
+            box_blur(&mut v, w, h, 4, &mut Vec::new());
+            assert!(v.iter().all(|v| (v - 2.0).abs() < 1e-4), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn buildings_and_roads_land_where_they_are() {
+        // a 40 x 20 m block with its corner at (300, 500), across a tile border, and a road along y = 100
+        let b = [[[300.0, 500.0], [340.0, 500.0], [340.0, 520.0]], [[300.0, 500.0], [340.0, 520.0], [300.0, 520.0]]];
+        let roads = [Road { points: vec![(0.0, 100.0), (1000.0, 100.0)], width: 6.0, main: false }];
+        let s = Scene { width: 1000.0, height: 1000.0, buildings: &b, roads: &roads, ..Default::default() };
+        let img = render(&s, 1000, &DAY);
+        assert_eq!((img.1, img.2), (1000, 1000));
+        let dark = |x, y| px(&img, x, y)[0] < 120;
+        assert!(dark(302, 502) && dark(338, 518) && dark(320, 510));
+        assert!(!dark(296, 510) && !dark(344, 510) && !dark(320, 496) && !dark(320, 524));
+        assert_eq!(px(&img, 512, 100), [255, 255, 255]);
+        assert!(px(&img, 512, 96)[0] < 200 && px(&img, 512, 90)[0] == px(&img, 512, 50)[0]);
+    }
+
+    #[test]
+    fn red_lines_are_main_roads() {
+        let n = 200;
+        let pic: Vec<u8> = (0..n * n).flat_map(|i| if i / n / 10 == 5 { [230, 110, 95, 255] } else if i / n / 10 == 10 { [235, 225, 200, 255] } else { [120, 100, 75, 255] }).collect();
+        let line = |y: f32| vec![(10.0, y), (90.0, y), (180.0, y)];
+        let r = roads(&[line(55.0), line(105.0), vec![(1.0, 1.0)]], Some((&pic, n, n)), 200.0, 200.0);
+        assert_eq!(r.iter().map(|r| r.main).collect::<Vec<_>>(), [true, false]);
+        assert!(!roads(&[line(55.0)], None, 200.0, 200.0)[0].main);
+    }
+
+    #[test]
+    fn contours_follow_the_height() {
+        // a plane rising 100 m from west to east: 5 m lines every 50 m
+        let h: Vec<f32> = (0..101 * 101).map(|i| (i % 101) as f32).collect();
+        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&h, 101, 101)), ..Default::default() };
+        assert_eq!(contour_step(100.0), 5.0);
+        let img = render(&s, 1000, &DAY);
+        let row: Vec<u8> = (0..1000).map(|x| px(&img, x, 400)[2]).collect();
+        for x in [150usize, 250, 500, 750] {
+            assert!(row[x] < row[x + 20] && row[x] < row[x - 20], "no line at {x}");
+        }
+        assert_eq!(row[170], row[180]);
+    }
+
+    #[test]
+    fn the_shoreline_is_the_pictures_own() {
+        // water left of x = 437 px in a 1024 px picture; the coarse map only knows it to 2 px cells
+        let n = 1024;
+        let pic: Vec<u8> = (0..n * n).flat_map(|i| if i % n < 437 { [40, 60, 90, 255] } else { [120, 110, 70, 255] }).collect();
+        let t: Vec<bool> = (0..512 * 512).map(|i| i % 512 < 217).collect();
+        let s = Scene { width: 1024.0, height: 1024.0, picture: Some((&pic, n, n)), water: Some((&t, 512)), ..Default::default() };
+        let img = render(&s, 1024, &DAY);
+        let blue = |x: usize| { let c = px(&img, x, 500); c[2] as i32 - c[0] as i32 > 40 };
+        assert!(blue(300) && blue(433) && !blue(442) && !blue(700));
+    }
+}
