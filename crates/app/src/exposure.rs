@@ -237,7 +237,7 @@ impl Live {
 
     /// The 3D scene's sight surface, once it can be had: with the buildings and trees when they
     /// loaded, the 3D terrain alone when the map has none. None while they are still loading.
-    fn sight_surface(&mut self) -> Option<Arc<Surface>> {
+    pub(super) fn sight_surface(&mut self) -> Option<Arc<Surface>> {
         if self.exposure.surface.is_none() {
             if self.scenery_job.is_some() {
                 return None;
