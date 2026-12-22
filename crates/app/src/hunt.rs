@@ -188,7 +188,7 @@ impl Live {
             .collapsible(false)
             .resizable(false)
             .pivot(Align2::CENTER_TOP)
-            .fixed_pos(self.map_rect.center_top() + Vec2::new(0.0, 48.0))
+            .fixed_pos(self.map_rect.center_top() + Vec2::new(0.0, 112.0))
             .show(ctx, |ui| {
                 if o.picking {
                     ui.label("Click our FOB inside the blue ring. The HAB is placed with it.");

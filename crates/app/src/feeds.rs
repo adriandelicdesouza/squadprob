@@ -4,7 +4,7 @@
 //!   * where the enemy spawned and was seen in Adrian's past matches on this layer
 //!   * a live game server: current and next layer, teams, players, and the enemy headcount
 //!
-//! Live mode shows these in the "Intel" section of the sidebar.
+//! Live mode shows these under the "Intel" tab.
 
 use crate::assets::{load_layer, Job};
 use crate::net::Remote;
@@ -507,7 +507,7 @@ impl Intel {
         changed
     }
 
-    /// The sidebar section. Returns true when the model input changed (enemy headcount).
+    /// The Intel panel. Returns true when the model input changed (enemy headcount).
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, cfg: &mut Config) -> bool {
         if !self.started {
             ui.label(RichText::new("Connect to the homeserver for intel overlays.").color(style::TEXT_DIM));
@@ -534,7 +534,7 @@ impl Intel {
             }
         });
         if let Some(e) = &self.server_err {
-            ui.label(RichText::new(e).size(11.0).color(style::ENEMY));
+            ui.label(RichText::new(e).size(11.0).color(style::ENEMY_TEXT));
         }
         if let Some(s) = &self.server {
             ui.label(RichText::new(&s.name).size(12.0));
@@ -542,12 +542,12 @@ impl Intel {
             ui.label(RichText::new(format!("{} / {} players{q}", s.players, s.max_players.unwrap_or(100))).size(11.0).color(style::TEXT_DIM));
             let here = s.layer_match.as_ref().map(|m| m.raw_name == self.layer).unwrap_or(false);
             let layer = s.layer.clone().unwrap_or_else(|| "?".into());
-            ui.label(RichText::new(format!("Now: {layer}")).size(11.0).color(if here { style::FRIEND } else { style::ENEMY }));
+            ui.label(RichText::new(format!("Now: {layer}")).size(11.0).color(if here { style::FRIEND_TEXT } else { style::ENEMY_TEXT }));
             if !here {
-                ui.label(RichText::new("The server is on a different layer than this match.").size(11.0).color(style::ENEMY));
+                ui.label(RichText::new("The server is on a different layer than this match.").size(11.0).color(style::ENEMY_TEXT));
             }
             if s.map_change.changed {
-                ui.label(RichText::new(format!("Map changed from {}", s.map_change.previous.clone().unwrap_or_default())).size(11.0).color(style::ENEMY));
+                ui.label(RichText::new(format!("Map changed from {}", s.map_change.previous.clone().unwrap_or_default())).size(11.0).color(style::ENEMY_TEXT));
             }
             if let Some(n) = &s.next_layer {
                 ui.label(RichText::new(format!("Next: {n}")).size(11.0).color(style::TEXT_DIM));
