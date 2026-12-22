@@ -24,6 +24,8 @@ mod live3d;
 mod exposure;
 #[path = "route.rs"]
 mod route;
+#[path = "cones3d.rs"]
+mod cones3d;
 #[path = "hunt.rs"]
 mod hunt;
 #[path = "fobspots.rs"]
@@ -283,6 +285,7 @@ pub struct Live {
     sight_rev: u64,
     /// Moves whenever the enemy model's input does.
     input_rev: u64,
+    cones3d: cones3d::Cones3d,
     /// Vertical exaggeration of the 3D terrain.
     exag3d: f32,
     /// Which view the open radial menu belongs to.
@@ -381,6 +384,7 @@ impl Live {
             sight: None,
             sight_rev: 0,
             input_rev: 0,
+            cones3d: Default::default(),
             exag3d: 1.0,
             radial_3d: false,
             heat_dims: (0, 0),

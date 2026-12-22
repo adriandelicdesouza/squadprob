@@ -34,6 +34,7 @@ impl Live {
         self.hover_world = v3.hover;
         self.update_exposure(&ctx);
         self.update_route(&ctx);
+        self.update_cones3d();
 
         let overlay = if settings.show_elevation {
             let (img, key) = if settings.elevation_topo { (self.data.contours.as_ref(), 2u8) } else { (self.data.elevation.as_ref(), 1u8) };
@@ -56,6 +57,7 @@ impl Live {
         }
         self.draw3d_layer(&v3, &painter);
         self.draw3d_exposure(&v3, &painter);
+        self.draw3d_cones(&v3, &painter);
         let at = |x: f32, y: f32| v3.project(v3.on_ground(x, y, 1.5));
         let ring = |c: (f32, f32), r: f32| {
             let mut pts = Self::ground_ring(&v3, c, r);
@@ -278,7 +280,7 @@ impl Live {
     }
 
     /// A polyline that follows the ground, `up` metres above it, split every `step` metres.
-    fn draped(v3: &View3d, pts: &[(f32, f32)], closed: bool, up: f32) -> Vec<Vec<Pos2>> {
+    pub(super) fn draped(v3: &View3d, pts: &[(f32, f32)], closed: bool, up: f32) -> Vec<Vec<Pos2>> {
         let mut runs: Vec<Vec<Pos2>> = vec![Vec::new()];
         let n = pts.len();
         let segs = if closed { n } else { n.saturating_sub(1) };

@@ -74,6 +74,31 @@ impl Rules {
         out
     }
 
+    /// Number of learnable weights.
+    pub const LEN: usize = 13;
+
+    /// The weights in `rule_fields` order, for fitting.
+    pub fn to_array(&self) -> [f32; Self::LEN] {
+        let mut v = [0.0; Self::LEN];
+        let mut i = 0;
+        macro_rules! get {
+            ($($f:ident),*) => { $( v[i] = self.$f; i += 1; )* };
+        }
+        rule_fields!(get);
+        v
+    }
+
+    /// Inverse of `to_array`.
+    pub fn from_array(v: &[f32; Self::LEN]) -> Rules {
+        let mut r = Rules::default();
+        let mut i = 0;
+        macro_rules! set {
+            ($($f:ident),*) => { $( r.$f = v[i]; i += 1; )* };
+        }
+        rule_fields!(set);
+        r
+    }
+
     pub fn as_pairs(&self) -> Vec<(&'static str, f32)> {
         let mut v = Vec::new();
         macro_rules! push {
@@ -216,5 +241,14 @@ mod tests {
         assert_eq!(w.global.lane, Rules::default().lane);
         assert_eq!(w.k, 20.0);
         assert_eq!(w.effective().objective, 2.0);
+    }
+
+    #[test]
+    fn array_round_trips() {
+        let mut r = Rules::default();
+        r.objective = 2.5;
+        r.engage_friendly = -0.5;
+        assert_eq!(Rules::from_array(&r.to_array()), r);
+        assert_eq!(Rules::default().to_array().len(), Rules::LEN);
     }
 }

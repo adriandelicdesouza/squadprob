@@ -1,6 +1,7 @@
 //! squadprob core: Squad map data, the live match session, the enemy presence model and the frame
 //! cache that keeps scrubbing smooth. No UI, no I/O beyond parsing.
 
+pub mod attack_cones;
 pub mod data;
 pub mod emplacement;
 pub mod factions;
@@ -15,6 +16,7 @@ pub mod navmesh;
 pub mod precomputed;
 pub mod roads;
 pub mod route;
+pub mod refine;
 pub mod rules;
 pub mod session;
 pub mod sight;
