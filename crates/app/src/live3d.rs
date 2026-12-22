@@ -36,19 +36,15 @@ impl Live {
         self.update_route(&ctx);
         self.update_cones3d();
 
-        let overlay = if settings.show_elevation {
-            let (img, key) = if settings.elevation_topo { (self.data.contours.as_ref(), 2u8) } else { (self.data.elevation.as_ref(), 1u8) };
-            img.map(|i| (i, key, settings.elevation_opacity.clamp(0.0, 1.0)))
-        } else {
-            None
-        };
+        let topo = self.topo_image(settings);
+        let overlay = topo.as_ref().map(|(i, key)| (&**i, *key));
         let g = &self.data.grid;
         let heat = (self.heat_dims.0 > 0).then(|| (self.rgba.as_slice(), self.heat_dims.0, self.heat_dims.1, self.heat_rev, (g.w as f32 * g.cell, g.h as f32 * g.cell)));
         let e = &self.exposure;
         // the exposure tool's shading, else where the route is seen from (#121)
         let exposure = e.has_image().then(|| (e.img.as_slice(), e.img_w, e.img_h, e.rev, e.img_rect)).or(self.route.image());
         let zones = self.zone_volumes(&v3);
-        let scene = Scene { minimap: self.data.minimap.as_ref(), overlay, heat, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, zones: &zones };
+        let scene = Scene { minimap: self.data.minimap.as_deref(), overlay, heat, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, zones: &zones };
         v3.paint(ui, rect, rs, &scene);
 
         let painter = ui.painter_at(rect);
@@ -161,7 +157,7 @@ impl Live {
                 self.radial = ring.map(|r| Menu::new(p, r).turned(turn));
             }
         }
-        self.hud3d(&v3, &painter, rect, !settings.show_coord_tip);
+        self.hud3d(&v3, &painter, rect, settings, !settings.show_coord_tip);
         // the data for the point under the cursor (#106)
         if let (Some(h), Some((x, y))) = (resp.hover_pos(), self.hover_world) {
             if !flying && self.coord_tip_allowed(ui, settings) {
@@ -253,6 +249,7 @@ impl Live {
                     }
                     self.scenery_note = Some(note);
                     self.exposure.set_surface(surface);
+                    self.topo.set_plan(b.plan.clone());
                     self.scenery_wait = Some(b);
                 }
                 Err(e) => self.scenery_note = Some(format!("no buildings or trees: {e}")),
@@ -583,7 +580,7 @@ impl Live {
         }
     }
 
-    fn hud3d(&self, v3: &View3d, painter: &egui::Painter, rect: Rect, corner_readout: bool) {
+    fn hud3d(&self, v3: &View3d, painter: &egui::Painter, rect: Rect, settings: &Settings, corner_readout: bool) {
         let readout = self.hover_world.filter(|_| corner_readout).map(|(x, y)| {
             let h = v3.ground.at(x, y) + v3.ground.base;
             format!("{}  ·  {h:.0} m", style::grid_ref(x, y))
@@ -612,7 +609,7 @@ impl Live {
             style::label(painter, c + d * 26.0, Align2::CENTER_CENTER, "N", 11.0, style::TEXT);
         }
         // minimap inset, bottom right, with the camera position and heading
-        if let Some(t) = &self.minimap_tex {
+        if let Some(t) = self.base_texture(settings) {
             let side = (rect.width().min(rect.height()) * 0.22).clamp(110.0, 220.0);
             let (mw, mh) = (self.data.meta.width, self.data.meta.height);
             let sz = if mw >= mh { Vec2::new(side, side * mh / mw) } else { Vec2::new(side * mw / mh, side) };

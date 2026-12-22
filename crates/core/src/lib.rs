@@ -23,4 +23,6 @@ pub mod session;
 pub mod sight;
 pub mod stamina;
 pub mod terrain;
+pub mod topo;
 pub mod viewshed;
+pub mod water;

@@ -94,12 +94,8 @@ pub struct Settings {
     pub heat_opacity: f32,
     pub show_grid: bool,
     pub show_vehicles: bool,
-    /// Shaded elevation overlay from the heightmap.
-    pub show_elevation: bool,
-    /// Show topographic contour lines instead of the colour ramp.
-    pub elevation_topo: bool,
-    /// Opacity of the elevation overlay, 0..1.
-    pub elevation_opacity: f32,
+    /// Map style (#174): 0 = the game's picture, 1 = topographic, 2 = topographic in dark colours.
+    pub map_look: u8,
     /// Draw the no-deploy zones (#30). Off by default: they may only apply until a phase starts.
     #[serde(default)]
     pub show_no_deploy: bool,
@@ -144,9 +140,7 @@ impl Default for Settings {
             heat_opacity: 0.75,
             show_grid: true,
             show_vehicles: true,
-            show_elevation: false,
-            elevation_topo: false,
-            elevation_opacity: 0.6,
+            map_look: 1,
             show_no_deploy: false,
             show_buildings: true,
             show_trees: true,

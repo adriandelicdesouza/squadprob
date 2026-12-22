@@ -441,7 +441,7 @@ impl Live {
             add(format!("Place friendly {}", k.label()), keymap.text(Action::Friendly), Do::Place(MarkKind::Friendly, Some(k)));
         }
         for (i, n) in MAP_STYLES.iter().enumerate() {
-            if (i == 0 || self.data.elevation.is_some()) && i != map_style(settings) {
+            if i != map_style(settings) {
                 add(format!("Map style: {n}"), String::new(), Do::Style(i));
             }
         }
@@ -558,7 +558,7 @@ impl Live {
                 self.tool = Tool::Place(k);
                 self.poly.clear();
             }
-            Do::Style(i) => set_map_style(settings, i),
+            Do::Style(i) => settings.map_look = i as u8,
             Do::Heat(m) => settings.heat_mode = m,
             Do::Act(a) => return self.handle_actions(&[a], settings),
             Do::Tab(t) => self.tab = Some(t),

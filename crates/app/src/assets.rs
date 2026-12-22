@@ -172,16 +172,15 @@ fn make_thumb(remote: &Remote, vid: &str) -> Option<(egui::ColorImage, f32, f32)
 pub struct MatchData {
     pub meta: VariantMeta,
     pub layer: Arc<Layer>,
-    pub minimap: Option<egui::ColorImage>,
+    pub minimap: Option<Arc<egui::ColorImage>>,
+    /// The map picture as it came, before `tone` lifts it; the redrawn map reads its colours.
+    pub picture: Option<Arc<image::RgbaImage>>,
     pub grid: Arc<Grid>,
+    /// Water and ground cover read off the picture.
     pub terrain: Arc<terrain::TerrainMap>,
     /// The road network (#95); no lines when the homeserver has none for this map.
     pub roads: Arc<squadprob_core::roads::Roads>,
     pub has_heights: bool,
-    /// Shaded elevation overlay (SquadMC-style colour ramp) from the heightmap.
-    pub elevation: Option<egui::ColorImage>,
-    /// Topographic contour lines from the same heightmap.
-    pub contours: Option<egui::ColorImage>,
     /// Heights in metres, row-major, with the heightmap's pixel size.
     pub heights: Option<(Vec<f32>, usize, usize)>,
     /// Exposure grid from the homeserver (0..255 per cell) and its side length.
@@ -237,192 +236,27 @@ pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<Matc
         grid.apply_roads(r, cfg);
     }
     let seeded = pre.seed(&grid);
-    let minimap = img.map(|i| {
+    let picture = img.map(|i| {
         let i = if i.width() > 4096 { i.resize(4096, 4096, image::imageops::FilterType::Triangle) } else { i };
-        let mut rgba = i.to_rgba8();
+        Arc::new(i.to_rgba8())
+    });
+    let minimap = picture.as_ref().map(|p| {
+        let mut rgba = image::RgbaImage::clone(p);
         crate::tone::brighten(&mut rgba);
-        egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
+        Arc::new(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
     });
     Ok(MatchData {
         meta,
         layer: Arc::new(layer),
         minimap,
+        picture,
         grid: Arc::new(grid),
         terrain: Arc::new(terr),
         roads: Arc::new(roads.unwrap_or_default()),
-        elevation: heights.as_ref().map(|(v, w, h)| elevation_image(v, *w, *h)),
-        contours: heights.as_ref().map(|(v, w, h)| contour_image(v, *w, *h)),
         has_heights: heights.is_some(),
         heights: heights.clone(),
         exposure: pre.exposure.take(),
         precomputed: precomputed || seeded > 0,
         prep_ms: t0.elapsed().as_millis(),
     })
-}
-
-/// Colour ramp from the lowest to the highest point, as in SquadMC: deep blue,
-/// green lowlands, tan hills, pale peaks.
-const ELEV_RAMP: [(f32, [f32; 3]); 5] = [
-    (0.0, [29.0, 59.0, 107.0]),
-    (0.25, [47.0, 125.0, 91.0]),
-    (0.5, [127.0, 181.0, 74.0]),
-    (0.75, [201.0, 162.0, 74.0]),
-    (1.0, [244.0, 241.0, 232.0]),
-];
-
-fn ramp(t: f32) -> [f32; 3] {
-    let t = t.clamp(0.0, 1.0);
-    for w in ELEV_RAMP.windows(2) {
-        let (t0, c0) = w[0];
-        let (t1, c1) = w[1];
-        if t <= t1 {
-            let f = (t - t0) / (t1 - t0);
-            return [0, 1, 2].map(|k| c0[k] + (c1[k] - c0[k]) * f);
-        }
-    }
-    ELEV_RAMP[4].1
-}
-
-/// Heightmap to an RGBA overlay: the colour ramp, lit from the north-west so slopes read.
-fn elevation_image(h: &[f32], w: usize, hh: usize) -> egui::ColorImage {
-    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-    for &v in h.iter().take(w * hh) {
-        if v.is_finite() {
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-    }
-    let span = (hi - lo).max(1.0);
-    let at = |x: usize, y: usize| h[y.min(hh - 1) * w + x.min(w - 1)];
-    let mut px = Vec::with_capacity(w * hh * 4);
-    for y in 0..hh {
-        for x in 0..w {
-            let v = at(x, y);
-            let (xl, xr) = (x.saturating_sub(1), (x + 1).min(w - 1));
-            let (yu, yd) = (y.saturating_sub(1), (y + 1).min(hh - 1));
-            // slope toward the light (north-west) gives a brighter face
-            let dzdx = (at(xr, y) - at(xl, y)) * 0.5;
-            let dzdy = (at(x, yd) - at(x, yu)) * 0.5;
-            let shade = (0.6 + 0.4 * ((dzdx + dzdy) * 0.5).clamp(-1.0, 1.0)).clamp(0.4, 1.0);
-            let c = ramp((v - lo) / span);
-            px.extend_from_slice(&[(c[0] * shade) as u8, (c[1] * shade) as u8, (c[2] * shade) as u8, 150]);
-        }
-    }
-    egui::ColorImage::from_rgba_unmultiplied([w, hh], &px)
-}
-
-/// Contour lines every `step` metres: a pixel is on a line where its height band differs from its right or lower neighbour.
-fn contour_image(h: &[f32], w: usize, hh: usize) -> egui::ColorImage {
-    // Marching squares on a lightly smoothed copy, with the crossings interpolated along each cell edge,
-    // so the lines are smooth rather than stepped. Index lines every 5th level are darker and heavier.
-    let mut lo = f32::MAX;
-    let mut hi = f32::MIN;
-    for &v in h.iter().take(w * hh) {
-        if v.is_finite() {
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-    }
-    let mut px = vec![0u8; w * hh * 4];
-    if w < 2 || hh < 2 || !lo.is_finite() || hi <= lo {
-        return egui::ColorImage::from_rgba_premultiplied([w, hh], &px);
-    }
-    // smoothing: one 3x3 box blur
-    let mut sm = vec![0f32; w * hh];
-    for y in 0..hh {
-        for x in 0..w {
-            let (mut acc, mut n) = (0f32, 0f32);
-            for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
-                    let (xx, yy) = (x as i32 + dx, y as i32 + dy);
-                    if xx >= 0 && yy >= 0 && (xx as usize) < w && (yy as usize) < hh {
-                        acc += h[yy as usize * w + xx as usize];
-                        n += 1.0;
-                    }
-                }
-            }
-            sm[y * w + x] = acc / n;
-        }
-    }
-    // about 14 lines across the range, on a round interval
-    let raw = ((hi - lo) / 14.0).max(1.0);
-    let step = [1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0].into_iter().find(|s| *s >= raw).unwrap_or(100.0);
-    let first = (lo / step).ceil() as i64;
-    let last = (hi / step).floor() as i64;
-    let draw = |px: &mut [u8], x: f32, y: f32, col: [u8; 4]| {
-        let (xi, yi) = (x.round() as i64, y.round() as i64);
-        if xi >= 0 && yi >= 0 && (xi as usize) < w && (yi as usize) < hh {
-            let i = (yi as usize * w + xi as usize) * 4;
-            // premultiplied colour
-            let a = col[3] as u16;
-            for k in 0..3 {
-                px[i + k] = ((col[k] as u16 * a) / 255) as u8;
-            }
-            px[i + 3] = col[3];
-        }
-    };
-    for lvl in first..=last {
-        let v = lvl as f32 * step;
-        let index = lvl.rem_euclid(5) == 0;
-        let col = if index { [120, 92, 52, 235] } else { [170, 140, 96, 150] };
-        for y in 0..hh - 1 {
-            for x in 0..w - 1 {
-                // corners: a top-left, b top-right, c bottom-right, d bottom-left
-                let a = sm[y * w + x];
-                let b = sm[y * w + x + 1];
-                let c = sm[(y + 1) * w + x + 1];
-                let d = sm[(y + 1) * w + x];
-                let code = ((a >= v) as u8) | (((b >= v) as u8) << 1) | (((c >= v) as u8) << 2) | (((d >= v) as u8) << 3);
-                if code == 0 || code == 15 {
-                    continue;
-                }
-                let (fx, fy) = (x as f32, y as f32);
-                // crossing points on the four edges, interpolated
-                let t = |p: f32, q: f32| if (q - p).abs() < 1e-6 { 0.5 } else { ((v - p) / (q - p)).clamp(0.0, 1.0) };
-                let top = (fx + t(a, b), fy);
-                let right = (fx + 1.0, fy + t(b, c));
-                let bottom = (fx + t(d, c), fy + 1.0);
-                let left = (fx, fy + t(a, d));
-                let segs: &[((f32, f32), (f32, f32))] = match code {
-                    1 | 14 => &[(left, top)],
-                    2 | 13 => &[(top, right)],
-                    3 | 12 => &[(left, right)],
-                    4 | 11 => &[(right, bottom)],
-                    6 | 9 => &[(top, bottom)],
-                    7 | 8 => &[(bottom, left)],
-                    5 => &[(left, top), (right, bottom)],
-                    10 => &[(top, right), (bottom, left)],
-                    _ => &[],
-                };
-                for &((x0, y0), (x1, y1)) in segs {
-                    let n = ((x1 - x0).abs().max((y1 - y0).abs()).ceil() as usize).max(1);
-                    for k in 0..=n {
-                        let f = k as f32 / n as f32;
-                        draw(&mut px, x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, col);
-                    }
-                }
-            }
-        }
-    }
-    egui::ColorImage::from_rgba_premultiplied([w, hh], &px)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn elevation_runs_low_to_high() {
-        // 3x2 heightmap: one low corner, one high corner
-        let h = [0.0, 50.0, 100.0, 10.0, 60.0, 100.0];
-        let img = elevation_image(&h, 3, 2);
-        assert_eq!(img.width(), 3);
-        assert_eq!(img.height(), 2);
-        let low = img.as_raw()[0..3].to_vec();
-        let high = img.as_raw()[8..11].to_vec();
-        // low is dark blue-ish, high is pale
-        assert!(low[2] > low[0]);
-        // ColorImage stores premultiplied alpha (150/255), so compare against the low end
-        assert!(high[0] > low[0] && high[0] > 120);
-    }
 }
