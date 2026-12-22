@@ -13,6 +13,7 @@ pub mod frames;
 pub mod grid;
 pub mod mortar;
 pub mod navmesh;
+pub mod plan;
 pub mod precomputed;
 pub mod refine;
 pub mod rules;

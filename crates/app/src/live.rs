@@ -213,6 +213,8 @@ pub struct Live {
     radial: Option<Menu<ROp>>,
     view_t: f32,
     follow: bool,
+    /// The plan being edited (P forks one; L returns to Live). Live marks are never touched by it.
+    plan_view: Option<u64>,
     playing: bool,
     clock_input: String,
     time_edit: Option<(MarkId, String)>,
@@ -323,6 +325,7 @@ impl Live {
             radial: None,
             view_t: now,
             follow: true,
+            plan_view: None,
             playing: false,
             clock_input: String::new(),
             time_edit: None,
@@ -597,8 +600,18 @@ impl Live {
                         self.selected = None;
                     }
                 }
-                Action::Plan => ev = LiveEvent::Toast("Plan mode arrives in milestone 2.".into()),
+                Action::Plan => {
+                    // fork the live state at the current match time; the live marks stay as they are
+                    let t = self.now();
+                    let name = format!("Plan {}", self.session.plans.list.len() + 1);
+                    let id = self.session.plans.fork(&self.session.state, t, &name);
+                    self.plan_view = Some(id);
+                    self.follow = false;
+                    self.tool = Tool::Select;
+                    ev = LiveEvent::Toast(format!("{name} forked at {}. Live keeps running. L returns to Live.", fmt_clock(t)));
+                }
                 Action::Live => {
+                    self.plan_view = None;
                     self.follow = true;
                     self.tool = Tool::Select;
                 }

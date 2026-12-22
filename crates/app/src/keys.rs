@@ -70,7 +70,7 @@ impl Action {
             Action::Cleared => "Mark: cleared area",
             Action::Friendly => "Mark: friendly (again to pick the kind)",
             Action::Select => "Select / cancel",
-            Action::Plan => "Fork a plan (milestone 2)",
+            Action::Plan => "Fork a plan at this match time",
             Action::Live => "Back to Live",
             Action::PlayPause => "Play / pause",
             Action::Now => "Jump to now",
