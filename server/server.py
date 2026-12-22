@@ -12,6 +12,7 @@ retired; it is preserved in the v1.0.0 release. Its saved data was archived on t
   GET  /api/v2/weights?layer=<raw>     learned rule weights: global, layer, and the layer's outcome count
   PUT  /api/v2/weights/global
   PUT  /api/v2/weights/layer/<raw>
+  PUT  /api/v2/weights/undo                 {"layer"?} restore the weights from before the last update
 
 Outside data, fetched by this server only, cached under <store>/feeds and rate limited (feeds.py):
   GET  /api/v2/feeds/squadcalc/layers?map=<mapId>      SquadCalc layer list for a map
@@ -61,7 +62,19 @@ def atomic_write(path: Path, data: bytes):
     os.replace(tmp, path)
 
 
+def prev_path(path: Path) -> Path:
+    """Where the weights from before the last update are kept (#172)."""
+    return path.with_name(path.stem + ".prev.json")
+
+
 class Handler(BaseHTTPRequestHandler):
+    @staticmethod
+    def put_weights(path: Path, body: dict):
+        # keep the outgoing weights so a bad update can be undone
+        if path.exists():
+            atomic_write(prev_path(path), path.read_bytes())
+        atomic_write(path, json.dumps(body).encode())
+
     server_version = "squadprob/2"
     data: Path
     store: Path
@@ -395,10 +408,30 @@ class Handler(BaseHTTPRequestHandler):
             atomic_write(f, json.dumps(body).encode())
             return self.send_json({"ok": True})
         if p == ["weights", "global"] and isinstance(body, dict):
-            atomic_write(self.v2_dir("weights", "global.json"), json.dumps(body).encode())
+            self.put_weights(self.v2_dir("weights", "global.json"), body)
             return self.send_json({"ok": True})
         if len(p) == 3 and p[:2] == ["weights", "layer"] and SAFE.match(p[2]) and isinstance(body, dict):
-            atomic_write(self.v2_dir("weights", "layers", f"{p[2]}.json"), json.dumps(body).encode())
+            self.put_weights(self.v2_dir("weights", "layers", f"{p[2]}.json"), body)
+            return self.send_json({"ok": True})
+        if p == ["weights", "undo"] and isinstance(body, dict):
+            # Restore the weights kept before the last update (#172). "layer" picks a layer, else global.
+            layer = body.get("layer")
+            if layer is None:
+                target = self.v2_dir("weights", "global.json")
+            elif isinstance(layer, str) and SAFE.match(layer):
+                target = self.v2_dir("weights", "layers", f"{layer}.json")
+            else:
+                return self.send_json({"error": "bad layer"}, 400)
+            prev = prev_path(target)
+            if not prev.exists():
+                return self.send_json({"error": "nothing to undo"}, 404)
+            # swap, so a second undo redoes the update
+            cur = target.read_bytes() if target.exists() else None
+            atomic_write(target, prev.read_bytes())
+            if cur is None:
+                prev.unlink()
+            else:
+                atomic_write(prev, cur)
             return self.send_json({"ok": True})
         return self.send_json({"error": "not found"}, 404)
 
