@@ -14,6 +14,7 @@ pub mod grid;
 pub mod mortar;
 pub mod navmesh;
 pub mod precomputed;
+pub mod refine;
 pub mod rules;
 pub mod session;
 pub mod stamina;

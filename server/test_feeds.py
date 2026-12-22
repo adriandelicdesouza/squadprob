@@ -474,5 +474,36 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.get("/api/v2/history/impacts?layer=Narva_RAAS_v1&kind=bogus")[0], 400)
 
 
+class WeightUndoTests(RouteTests):
+    """Weights keep the previous version so a bad update can be undone (#172)."""
+
+    def put(self, path, body):
+        from urllib.request import Request
+        req = Request(self.base + path, data=json.dumps(body).encode(), method="PUT",
+                      headers={"Content-Type": "application/json"})
+        try:
+            with urlopen(req) as r:
+                return r.status, json.loads(r.read())
+        except Exception as e:
+            return e.code, json.loads(e.read())
+
+    def test_update_then_undo_restores_previous(self):
+        self.assertEqual(self.put("/api/v2/weights/global", {"objective": 1.0})[0], 200)
+        self.assertEqual(self.put("/api/v2/weights/global", {"objective": 3.0})[0], 200)
+        self.assertEqual(self.get("/api/v2/weights")[1]["global"]["objective"], 3.0)
+        self.assertEqual(self.put("/api/v2/weights/undo", {})[0], 200)
+        self.assertEqual(self.get("/api/v2/weights")[1]["global"]["objective"], 1.0)
+        # undoing again redoes the update
+        self.assertEqual(self.put("/api/v2/weights/undo", {})[0], 200)
+        self.assertEqual(self.get("/api/v2/weights")[1]["global"]["objective"], 3.0)
+
+    def test_layer_undo_and_nothing_to_undo(self):
+        self.assertEqual(self.put("/api/v2/weights/undo", {})[0], 404)
+        self.assertEqual(self.put("/api/v2/weights/layer/Narva_RAAS_v1", {"lane": 0.2})[0], 200)
+        self.assertEqual(self.put("/api/v2/weights/layer/Narva_RAAS_v1", {"lane": 0.9})[0], 200)
+        self.assertEqual(self.put("/api/v2/weights/undo", {"layer": "Narva_RAAS_v1"})[0], 200)
+        self.assertEqual(self.put("/api/v2/weights/undo", {"layer": "bad/name"})[0], 400)
+
+
 if __name__ == "__main__":
     unittest.main()
