@@ -25,6 +25,12 @@ pub(super) struct FobSpots {
     job: Option<(Key, crate::assets::Job<Located>)>,
 }
 
+impl FobSpots {
+    pub(super) fn spots(&self) -> Vec<(f32, f32, f32)> {
+        self.field.as_ref().map(|f| f.spots.iter().map(|s| (s.x, s.y, s.share)).collect()).unwrap_or_default()
+    }
+}
+
 /// Session revision, 5 s bucket, intel revision and view.
 type Key = (u64, i64, u64, Show);
 
@@ -90,6 +96,7 @@ impl Live {
             if self.fobs.show == Some(key.3) {
                 self.fobs.key = Some(*key);
                 self.fobs.field = r.ok();
+                self.intel.refit_emplacements();
             }
             self.fobs.job = None;
         }
@@ -104,6 +111,17 @@ impl Live {
         }
         let team = if show == Show::Enemy { self.session.enemy_team() } else { self.session.my_team };
         let side = self.fob_context(team, t);
+        let past_spawns = if show == Show::Enemy {
+            self.intel.past_spawns_m(self.data.meta.width, self.data.meta.height)
+        } else {
+            Vec::new()
+        };
+        let guns = if show == Show::Enemy {
+            let flags = self.flags_at(t);
+            self.intel.fitted_guns(&hunt::emplacement_inputs(&self.data, &self.session, &flags, &self.hunts, &[], &past_spawns, t))
+        } else {
+            Vec::new()
+        };
         let (input, fob_spacing) = (self.model_input(), self.data.meta.fob_exclusion);
         let job = crate::assets::Job::spawn("fob-field", ctx, move || {
             let g = &input.grid;
@@ -118,6 +136,8 @@ impl Live {
                 fob_spacing,
                 blocked: Some((g.water.as_slice(), g.w, g.h, g.cell)),
                 arrival: arrival.as_deref(),
+                guns: &guns,
+                past_spawns: &past_spawns,
             };
             Ok(if show == Show::Enemy { model.locate(&side, &live) } else { model.prior(&side, &live) })
         });

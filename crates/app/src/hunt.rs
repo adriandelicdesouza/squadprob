@@ -22,6 +22,8 @@ pub(super) fn emplacement_inputs<'a>(
     session: &Session,
     flags: &'a std::collections::BTreeMap<String, FlagState>,
     hidden: &'a [Search],
+    fob_spots: &'a [(f32, f32, f32)],
+    past_spawns: &'a [(f32, f32, f32)],
     t: f32,
 ) -> squadprob_core::emplacement::Inputs<'a> {
     let (mut enemy_fobs, mut seen, mut ours) = (Vec::new(), Vec::new(), Vec::new());
@@ -42,6 +44,8 @@ pub(super) fn emplacement_inputs<'a>(
         my_team: session.my_team,
         enemy_fobs,
         hidden,
+        fob_spots,
+        past_spawns,
         seen,
         ours,
         exposure: data.exposure.as_ref().map(|(e, r)| (e.as_slice(), *r)),
@@ -63,8 +67,11 @@ impl Live {
             Vec::new()
         } else {
             let flags = self.flags_at(t);
-            let guns = self.intel.fitted_guns(&emplacement_inputs(&self.data, &self.session, &flags, &[], t));
-            let past = self.intel.fob_model.as_ref().map(|m| m.weighted(&self.fob_context(self.session.enemy_team(), t))).unwrap_or_default();
+            let past_spawns = self.intel.past_spawns_m(self.data.meta.width, self.data.meta.height);
+            let fob_spots = self.fobs.spots();
+            let guns = self.intel.fitted_guns(&emplacement_inputs(&self.data, &self.session, &flags, &[], &fob_spots, &past_spawns, t));
+            let mut past = self.intel.fob_model.as_ref().map(|m| m.weighted(&self.fob_context(self.session.enemy_team(), t))).unwrap_or_default();
+            past.extend(past_spawns);
             let g = &self.data.grid;
             fobhunt::search(&fobhunt::Inputs {
                 width: self.data.meta.width,
