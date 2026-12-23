@@ -433,6 +433,16 @@ impl Live {
         self.tool = Tool::Select;
     }
 
+    /// Fork the live state at the current match time and open the new plan (the P key, and the
+    /// Planning Tool's start). Returns the plan's name and the match time it was forked at.
+    pub fn fork_plan_now(&mut self) -> (String, f32) {
+        let t = self.now();
+        let name = format!("Plan {}", self.session.plans.list.len() + 1);
+        let id = self.session.plans.fork(&self.session.state, t, &name);
+        self.open_plan(id);
+        (name, t)
+    }
+
     fn model_input(&self) -> ModelInput {
         ModelInput {
             grid: self.data.grid.clone(),
@@ -662,14 +672,7 @@ impl Live {
                 }
                 Action::Plan => {
                     // fork the live state at the current match time; the live marks stay as they are
-                    let t = self.now();
-                    let name = format!("Plan {}", self.session.plans.list.len() + 1);
-                    let id = self.session.plans.fork(&self.session.state, t, &name);
-                    self.plan_view = Some(id);
-                    self.plan_rev += 1;
-                    self.tab = Some(layout::Tab::Plan);
-                    self.follow = false;
-                    self.tool = Tool::Select;
+                    let (name, t) = self.fork_plan_now();
                     ev = LiveEvent::Toast(format!("{name} forked at {}. Live keeps running. L returns to Live.", fmt_clock(t)));
                 }
                 Action::Live => {

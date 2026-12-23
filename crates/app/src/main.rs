@@ -20,6 +20,7 @@ mod tone;
 #[cfg(test)]
 mod topocheck;
 mod view3d;
+mod welcome;
 mod widgets;
 mod zones3d;
 
@@ -29,6 +30,7 @@ use live::{Live, LiveEvent};
 use net::{Remote, Sync};
 use parking_lot::RwLock;
 use picker::{Picker, PickerOutcome};
+use welcome::WelcomeOutcome;
 use squadprob_core::rules::{Config, Rules, WeightSet};
 use squadprob_core::session::Session;
 use std::path::PathBuf;
@@ -40,8 +42,27 @@ struct PendingMatch {
     job: Job<MatchData>,
 }
 
+/// Which pre-match screen is showing (the Scenario Builder and the match picker sit under `Picker`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Welcome,
+    Settings,
+    Picker,
+}
+
+/// What a match started from the picker is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Live,
+    Planning,
+}
+
 struct App {
     paths: Paths,
+    screen: Screen,
+    mode: Mode,
+    /// Fork a plan as soon as the next started match loads (Planning Tool).
+    fork_on_load: bool,
     settings: Settings,
     token_edit: Token,
     remote: Arc<RwLock<Remote>>,
@@ -79,6 +100,9 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let sync = Sync::start(remote.clone(), paths.clone(), move || ctx.request_repaint());
         let mut app = App {
+            screen: Screen::Welcome,
+            mode: Mode::Live,
+            fork_on_load: false,
             thumbs: Thumbs::new(remote.clone()),
             paths,
             settings,
@@ -119,6 +143,7 @@ impl App {
     }
 
     fn start_match(&mut self, ctx: &egui::Context, session: Session) {
+        self.fork_on_load = false;
         let r = self.remote.read().clone();
         let layer = session.layer.clone();
         let cfg = Config::default();
@@ -339,6 +364,9 @@ impl eframe::App for App {
                         if let Some(plan_id) = self.pending_plan.take() {
                             live.open_plan(plan_id);
                         }
+                        if std::mem::take(&mut self.fork_on_load) {
+                            live.fork_plan_now();
+                        }
                         let _ = store::save_session_local(&self.paths, &live.session);
                         self.sync.push(&live.session);
                         self.live = Some(live);
@@ -433,6 +461,36 @@ impl eframe::App for App {
                     });
                     return;
                 }
+                match self.screen {
+                    Screen::Welcome => {
+                        match welcome::ui(ui) {
+                            Some(WelcomeOutcome::Live) => {
+                                self.mode = Mode::Live;
+                                self.screen = Screen::Picker;
+                            }
+                            Some(WelcomeOutcome::Planning) => {
+                                self.mode = Mode::Planning;
+                                self.screen = Screen::Picker;
+                            }
+                            Some(WelcomeOutcome::Scenario) => {
+                                self.scenario_builder = Some(scenario_ui::ScenarioBuilder::new(&self.remote, &self.paths));
+                                self.screen = Screen::Picker;
+                            }
+                            Some(WelcomeOutcome::Settings) => self.screen = Screen::Settings,
+                            None => {}
+                        }
+                        return;
+                    }
+                    Screen::Settings => {
+                        if ui.button("‹ Welcome").clicked() {
+                            self.screen = Screen::Welcome;
+                        }
+                        ui.separator();
+                        egui::ScrollArea::vertical().id_salt("settings-screen").auto_shrink(false).show(ui, |ui| self.settings_ui(ui));
+                        return;
+                    }
+                    Screen::Picker => {}
+                }
                 let cat = self.catalog.as_mut().and_then(|c| c.poll());
                 match cat {
                     None => {
@@ -461,7 +519,7 @@ impl eframe::App for App {
                         let out = match job.as_mut().and_then(|j| j.poll()) {
                             Some(Ok(cat)) => {
                                 if let Some(sb) = &mut self.scenario_builder {
-                                    sb_out = sb.ui(ui, cat, &self.remote, &self.paths);
+                                    sb_out = sb.ui(ui, cat, &mut self.thumbs, &self.remote, &self.paths);
                                     None
                                 } else {
                                     if self.picker.server_addr.is_empty() && !self.settings.game_server.is_empty() {
@@ -482,6 +540,7 @@ impl eframe::App for App {
                         match sb_out {
                             Some(scenario_ui::ScenarioOutcome::Back) => {
                                 self.scenario_builder = None;
+                                self.screen = Screen::Welcome;
                             }
                             Some(scenario_ui::ScenarioOutcome::Toast(msg)) => {
                                 self.toast(msg);
@@ -489,6 +548,7 @@ impl eframe::App for App {
                             Some(scenario_ui::ScenarioOutcome::Run(sc)) => {
                                 let (session, plan_id) = sc.to_session(store::new_session_id(), store::wall_ms());
                                 self.scenario_builder = None;
+                                self.screen = Screen::Picker;
                                 self.pending_plan = Some(plan_id);
                                 self.start_match(&ctx, session);
                             }
@@ -500,16 +560,18 @@ impl eframe::App for App {
                                 self.settings_dirty = true;
                                 let s = self.new_session(&r);
                                 self.start_match(&ctx, s);
+                                self.fork_on_load = self.mode == Mode::Planning;
                             }
                             Some(PickerOutcome::Resume(id)) => {
                                 if let Some(s) = store::load_session_local(&self.paths, &id) {
                                     self.start_match(&ctx, s);
                                 }
                             }
-                            Some(PickerOutcome::ScenarioBuilder) => {
-                                self.scenario_builder = Some(scenario_ui::ScenarioBuilder::new(&self.remote, &self.paths));
+                            Some(PickerOutcome::Welcome) => {
+                                self.screen = Screen::Welcome;
                             }
-                            None => {}
+                            // only the scenario setup picker returns these; the match picker never does
+                            Some(PickerOutcome::Select { .. }) | None => {}
                         }
                     }
                 }

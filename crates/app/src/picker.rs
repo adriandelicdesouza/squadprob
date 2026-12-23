@@ -23,10 +23,15 @@ enum Step {
 pub enum PickerOutcome {
     Start(Recent),
     Resume(String),
-    ScenarioBuilder,
+    /// Select-only mode (the Scenario Builder's setup): the picked map, layer, sides and units.
+    Select { setup: Recent, map_id: String },
+    /// Back to the Welcome screen.
+    Welcome,
 }
 
 pub struct Picker {
+    /// Scenario setup: the picker only chooses a setup and never starts a match.
+    select_only: bool,
     step: Step,
     search: String,
     /// Layer search in step 2 (loose words over map, layer and mode).
@@ -78,6 +83,7 @@ fn mode_rank(m: &str) -> u8 {
 impl Picker {
     pub fn new() -> Picker {
         Picker {
+            select_only: false,
             step: Step::Map,
             search: String::new(),
             layer_search: String::new(),
@@ -396,6 +402,11 @@ impl Picker {
         });
     }
 
+    /// The same picker, used to choose a scenario's setup (map, layer, sides and units).
+    pub fn for_setup() -> Picker {
+        Picker { select_only: true, ..Picker::new() }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
@@ -414,7 +425,7 @@ impl Picker {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("squadprob").font(style::logo_font(26.0)).color(style::ACCENT));
-            ui.label(RichText::new("v2 · Live").size(14.0).color(style::TEXT_DIM));
+            ui.label(RichText::new(if self.select_only { "Scenario setup" } else { "Pick a match" }).size(14.0).color(style::TEXT_DIM));
             ui.add_space(16.0);
             let crumbs = match self.step {
                 Step::Map => "1  Map".to_string(),
@@ -426,15 +437,17 @@ impl Picker {
                 ),
             };
             ui.label(RichText::new(crumbs).size(15.0).color(style::TEXT));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Scenario Builder").on_hover_text("Build, save, duplicate and run scenarios outside a live match").clicked() {
-                    out = Some(PickerOutcome::ScenarioBuilder);
-                }
-            });
+            if !self.select_only {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("‹ Welcome").on_hover_text("Back to the mode choice").clicked() {
+                        out = Some(PickerOutcome::Welcome);
+                    }
+                });
+            }
         });
         ui.separator();
 
-        if self.step == Step::Map && (!recents.is_empty() || !resumable.is_empty()) {
+        if self.step == Step::Map && !self.select_only && (!recents.is_empty() || !resumable.is_empty()) {
             ui.horizontal_wrapped(|ui| {
                 if !resumable.is_empty() {
                     ui.label(RichText::new("Resume").color(style::TEXT_DIM));
@@ -734,9 +747,10 @@ impl Picker {
                         |ui| {
                             ui.add_space(30.0);
                             ui.label(RichText::new("VS").font(style::logo_font(46.0)).color(style::TEXT));
-                            let b = egui::Button::new(RichText::new("START").font(style::logo_font(16.0)).color(style::TEXT)).fill(style::ACCENT).corner_radius(2.0).min_size(Vec2::new(96.0, 26.0));
+                            let (label, go) = if self.select_only { ("USE SETUP", "Use this setup (Enter)") } else { ("START", "Start the match (Enter)") };
+                            let b =egui::Button::new(RichText::new(label).font(style::logo_font(16.0)).color(style::TEXT)).fill(style::ACCENT).corner_radius(2.0).min_size(Vec2::new(96.0, 26.0));
                             let tip = if missing.is_empty() {
-                                "Start the match (Enter)".to_string()
+                                go.to_string()
                             } else {
                                 format!("Pick the voted faction and setup for team {} first", missing.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" and "))
                             };
@@ -773,19 +787,25 @@ impl Picker {
                     });
                 }));
                 if start_clicked || (enter && missing.is_empty()) {
-                    out = Some(PickerOutcome::Start(Recent {
+                    let setup = Recent {
                         layer: l.raw_name.clone(),
                         layer_name: l.name.clone(),
                         variant: v.id.clone(),
                         map_name: self.map.as_ref().map(|m| m.map_name.clone()).unwrap_or_default(),
                         my_team: self.my_team,
                         units: self.units.clone(),
-                    }));
+                    };
+                    out = Some(if self.select_only {
+                        PickerOutcome::Select { setup, map_id: self.map.as_ref().map(|m| m.map_id.clone()).unwrap_or_default() }
+                    } else {
+                        PickerOutcome::Start(setup)
+                    });
                 }
             }
         }
         if out.is_some() {
-            *self = Picker::new();
+            let select_only = self.select_only;
+            *self = Picker { select_only, ..Picker::new() };
         }
         out
     }

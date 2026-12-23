@@ -8,6 +8,12 @@ and where they are likely to be next. Every input is manual: no screen capture, 
 is preserved in the `v1.0.0` release, and `squad.delicsouza.com` now serves only the native app's
 data endpoint (`/api/v2`).
 
+## Start screen
+Boot opens a **Welcome** screen with three modes and Settings: **Live Match** (the picker, then the match),
+**Scenario Builder** (build a setup, save, duplicate and run it in Plan mode) and **Planning Tool** (a match
+that opens with a plan already forked). The Scenario Builder chooses its map, layer, sides and units with the
+same visual picker as Live.
+
 ## Live mode & map features (v3.4.0)
 - **Map-first layout**: the map fills the window; Contacts, Flags, Losses, Intel, View and Settings
   open as floating panels, mark tools sit at the bottom, and selecting a mark opens an editable card.
