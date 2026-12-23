@@ -37,6 +37,8 @@ pub(super) struct TopoMap {
     rev: u32,
     drawn: [Option<Drawn>; LOOKS],
     job: Option<(usize, u32, u8, Job<(egui::ColorImage, topo::Contours)>)>,
+    /// Grades the shown drawing with the contrast and brightness settings (#310).
+    grader: crate::tone::Grader,
 }
 
 /// Roads and buildings a drawing shows: 0 none, 1 roads, 2 roads and buildings. Only the height
@@ -123,6 +125,12 @@ impl Live {
             }
         }
         let Some(l) = look(settings) else { return };
+        if let Some(d) = &t.drawn[l] {
+            if let Some(g) = t.grader.poll(ctx, &d.img, (settings.map_contrast, settings.ground_brightness)) {
+                let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+                d.tex.clone().set(g, opts);
+            }
+        }
         let detail = detail(settings);
         if t.job.is_some() || t.drawn[l].as_ref().is_some_and(|d| d.rev == t.rev && d.detail == detail) {
             return;
@@ -247,6 +255,25 @@ fn topo_key(rev: u32, look: usize, contours: bool, detail: u8) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{topo_key, LOOKS};
+
+    #[test]
+    fn redrawn_texture_grade_follows_settings() {
+        use std::sync::Arc;
+        let ctx = egui::Context::default();
+        let img = Arc::new(egui::ColorImage::new([2, 2], vec![egui::Color32::from_rgb(180, 90, 40); 4]));
+        let mut g = crate::tone::Grader::default();
+        let mut get = |want| {
+            for _ in 0..500 {
+                if let Some(i) = g.poll(&ctx, &img, want) {
+                    return i;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("never graded")
+        };
+        assert!(Arc::ptr_eq(&get((1.0, 1.0)), &img));
+        assert_eq!(get((1.5, 0.7)).pixels(), crate::tone::grade(&img, 1.5, 0.7).pixels());
+    }
 
     #[test]
     fn key_changes_when_contours_toggle() {
