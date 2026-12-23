@@ -3,8 +3,7 @@
 
 use super::*;
 use super::route::risk_color;
-use squadprob_core::grid::Mobility;
-use squadprob_core::plan::{estimate_plan, time_route, PlanKind, PlanScorecard, WALK_MPS};
+use squadprob_core::plan::{estimate_plan, PlanKind, PlanScorecard};
 
 impl Live {
     fn plan_objective(&self) -> Option<(f32, f32)> {
@@ -47,36 +46,15 @@ impl Live {
         }
         if self.plan_drawing_route {
             if let Some(item_id) = self.plan_selected_item {
-                let grid = self.data.grid.clone();
-                let foot_speed = self.cfg.foot_speed.max(WALK_MPS);
-                let drive_speed = self.cfg.drive_speed.max(WALK_MPS);
+                let (grid, roads, cfg) = (self.data.grid.clone(), self.data.roads.clone(), self.cfg);
                 if let Some(p) = self.session.plans.get_mut(plan_id) {
-                    let fork_t = p.fork_t;
-                    if let Some(item) = p.item_mut(item_id) {
-                        let mut pts: Vec<(f32, f32)> = if item.route.is_empty() {
-                            vec![(item.x, item.y), w]
-                        } else {
-                            let mut v: Vec<(f32, f32)> = item.route.iter().map(|wp| (wp.x, wp.y)).collect();
-                            v.push(w);
-                            v
-                        };
-                        let (mob, speed) = if item.kind == PlanKind::Vehicle {
-                            (Mobility::Vehicle, drive_speed)
-                        } else {
-                            (Mobility::Infantry, foot_speed)
-                        };
-                        if let Some(timed) = time_route(fork_t, speed, &pts, |a, b| {
-                            grid.path(a, b, mob)
-                                .map(|(_, cost)| cost)
-                                .or_else(|| Some(((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt()))
-                        }) {
-                            item.route = timed;
-                        } else {
-                            let _ = &mut pts;
-                        }
+                    if p.extend_route(item_id, w, &grid, &roads, &cfg) {
                         self.plan_changed();
-                        return true;
+                    } else if let Some(i) = p.item(item_id) {
+                        let how = if i.kind == PlanKind::Vehicle { "drive" } else { "walk" };
+                        self.notice = Some(format!("No way to {how} there: water, a cliff or the map border is in the way. The route stops where it was."));
                     }
+                    return true;
                 }
             }
         }
@@ -229,7 +207,7 @@ impl Live {
                 for item in &plan.items {
                     let sel = self.plan_selected_item == Some(item.id);
                     ui.horizontal(|ui| {
-                        if ui.selectable_label(sel, format!("{} ({} pts)", item.label, item.route.len())).clicked() {
+                        if ui.selectable_label(sel, format!("{} ({} pts)", item.label, item.clicked())).clicked() {
                             self.plan_selected_item = Some(item.id);
                         }
                         if ui.small_button("Clear").clicked() {
