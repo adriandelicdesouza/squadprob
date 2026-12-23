@@ -7,10 +7,12 @@ mod assets;
 mod feeds;
 mod keys;
 mod live;
+mod mapview;
 mod marquee;
 mod net;
 mod picker;
 mod radial;
+mod scenario_map;
 mod scenario_sync;
 mod scenario_ui;
 mod scenery;
@@ -526,7 +528,7 @@ impl eframe::App for App {
                         let out = match job.as_mut().and_then(|j| j.poll()) {
                             Some(Ok(cat)) => {
                                 if let Some(sb) = &mut self.scenario_builder {
-                                    sb_out = sb.ui(ui, cat, &mut self.thumbs, &self.remote, &self.scenarios);
+                                    sb_out = sb.ui(ui, cat, &mut self.thumbs, &self.remote, &self.scenarios, &self.settings);
                                     None
                                 } else {
                                     if self.picker.server_addr.is_empty() && !self.settings.game_server.is_empty() {

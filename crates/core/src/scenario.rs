@@ -114,6 +114,39 @@ pub struct ReinforcementWave {
     pub count: u32,
 }
 
+/// What a click on the builder's map puts down (#246).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Placing {
+    Squad,
+    Vehicle,
+    Fob,
+    Hab,
+    Rally,
+    Wave,
+}
+
+impl Placing {
+    pub const ALL: [Placing; 6] = [Placing::Squad, Placing::Vehicle, Placing::Fob, Placing::Hab, Placing::Rally, Placing::Wave];
+    pub fn label(self) -> &'static str {
+        match self {
+            Placing::Squad => "Squad",
+            Placing::Vehicle => "Vehicle",
+            Placing::Fob => "FOB",
+            Placing::Hab => "HAB",
+            Placing::Rally => "Rally",
+            Placing::Wave => "Wave",
+        }
+    }
+}
+
+/// One thing placed in a scenario: its list and its place in that list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScenarioItem {
+    Unit(usize),
+    Spawn(usize),
+    Wave(usize),
+}
+
 /// A saved scenario built outside a live match.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -178,6 +211,16 @@ fn to_friendly_kind(k: PlanKind) -> FriendlyKind {
     }
 }
 
+fn to_enemy_mark(k: PlanKind) -> MarkKind {
+    match k {
+        PlanKind::Squad => MarkKind::Seen,
+        PlanKind::Vehicle => MarkKind::Vehicle,
+        PlanKind::Rally => MarkKind::Rally,
+        PlanKind::Fob => MarkKind::Fob,
+        PlanKind::Hab => MarkKind::Hab,
+    }
+}
+
 fn spawn_to_friendly(k: SpawnKind) -> FriendlyKind {
     match k {
         SpawnKind::Main | SpawnKind::Fob => FriendlyKind::Fob,
@@ -217,6 +260,86 @@ impl Scenario {
         self.team2_unit = team2_unit;
     }
 
+    /// Everything placed, in list order: units, spawns, waves.
+    pub fn items(&self) -> Vec<ScenarioItem> {
+        let units = (0..self.start_positions.len()).map(ScenarioItem::Unit);
+        let spawns = (0..self.spawns.len()).map(ScenarioItem::Spawn);
+        units.chain(spawns).chain((0..self.reinforcements.len()).map(ScenarioItem::Wave)).collect()
+    }
+
+    /// Where an item stands, None when there is no such item.
+    pub fn item_pos(&self, item: ScenarioItem) -> Option<(f32, f32)> {
+        match item {
+            ScenarioItem::Unit(i) => self.start_positions.get(i).map(|u| (u.x, u.y)),
+            ScenarioItem::Spawn(i) => self.spawns.get(i).map(|s| (s.x, s.y)),
+            ScenarioItem::Wave(i) => self.reinforcements.get(i).map(|w| (w.x, w.y)),
+        }
+    }
+
+    /// Move an item, to whole metres.
+    pub fn move_item(&mut self, item: ScenarioItem, x: f32, y: f32) {
+        let at = match item {
+            ScenarioItem::Unit(i) => self.start_positions.get_mut(i).map(|u| (&mut u.x, &mut u.y)),
+            ScenarioItem::Spawn(i) => self.spawns.get_mut(i).map(|s| (&mut s.x, &mut s.y)),
+            ScenarioItem::Wave(i) => self.reinforcements.get_mut(i).map(|w| (&mut w.x, &mut w.y)),
+        };
+        if let Some((ix, iy)) = at {
+            *ix = x.round();
+            *iy = y.round();
+        }
+    }
+
+    pub fn remove_item(&mut self, item: ScenarioItem) {
+        match item {
+            ScenarioItem::Unit(i) if i < self.start_positions.len() => drop(self.start_positions.remove(i)),
+            ScenarioItem::Spawn(i) if i < self.spawns.len() => drop(self.spawns.remove(i)),
+            ScenarioItem::Wave(i) if i < self.reinforcements.len() => drop(self.reinforcements.remove(i)),
+            _ => {}
+        }
+    }
+
+    /// Put something down for `team`, named after its kind with the first number that is free.
+    pub fn place(&mut self, what: Placing, team: u8, x: f32, y: f32) -> ScenarioItem {
+        let side = if team == self.my_team { "" } else { "Enemy " };
+        let taken = |l: &str| {
+            let mut all = self.start_positions.iter().map(|u| &u.label).chain(self.spawns.iter().map(|s| &s.label)).chain(self.reinforcements.iter().map(|w| &w.label));
+            all.any(|o| o == l)
+        };
+        let label = (1..).map(|n| format!("{side}{} {n}", what.label())).find(|l| !taken(l)).unwrap_or_default();
+        let (x, y) = (x.round(), y.round());
+        let kind = match what {
+            Placing::Squad | Placing::Vehicle => {
+                let (kind, count) = if what == Placing::Vehicle { (PlanKind::Vehicle, 1) } else { (PlanKind::Squad, 9) };
+                self.start_positions.push(ScenarioUnit { team, kind, label, x, y, count });
+                return ScenarioItem::Unit(self.start_positions.len() - 1);
+            }
+            Placing::Wave => {
+                self.reinforcements.push(ReinforcementWave { t: 300.0, team, kind: PlanKind::Squad, label, x, y, count: 9 });
+                return ScenarioItem::Wave(self.reinforcements.len() - 1);
+            }
+            Placing::Fob => SpawnKind::Fob,
+            Placing::Hab => SpawnKind::Hab,
+            Placing::Rally => SpawnKind::Rally,
+        };
+        self.spawns.push(ScenarioSpawn { team, kind, label, x, y, respawn_s: 0.0 });
+        ScenarioItem::Spawn(self.spawns.len() - 1)
+    }
+
+    /// Whether the capture zone known by any of `keys` (a zone listed in several lanes has several)
+    /// is a success flag.
+    pub fn has_success_flag(&self, keys: &[String]) -> bool {
+        self.success_flags.iter().any(|f| keys.contains(f))
+    }
+
+    /// Tick or untick a capture zone. Unticking drops every key it is stored under.
+    pub fn toggle_success_flag(&mut self, keys: &[String]) {
+        if self.has_success_flag(keys) {
+            self.success_flags.retain(|f| !keys.contains(f));
+        } else if let Some(k) = keys.first() {
+            self.success_flags.push(k.clone());
+        }
+    }
+
     /// Create an independent copy with a new id and `" copy"` suffix.
     pub fn duplicate(&self, new_id: String, wall_ms: i64) -> Self {
         let mut copy = self.clone();
@@ -226,6 +349,11 @@ impl Scenario {
         copy.updated = wall_ms;
         copy.revision = 0;
         copy
+    }
+
+    /// The success flags as a run starts with them.
+    pub fn flag_events(&self) -> Vec<FlagEvent> {
+        self.success_flags.iter().map(|k| FlagEvent { t: 0.0, key: k.clone(), state: FlagState::Active }).collect()
     }
 
     /// Convert this scenario into a [`Session`] with a forked [`crate::plan::Plan`] ready to
@@ -246,13 +374,7 @@ impl Scenario {
             format!("Scenario: {}", self.name.trim())
         };
 
-        for flag in &self.success_flags {
-            s.state.flag_events.push(FlagEvent {
-                t: 0.0,
-                key: flag.clone(),
-                state: FlagState::Active,
-            });
-        }
+        s.state.flag_events = self.flag_events();
 
         // Add starting positions and spawns as marks so the enemy model and friendly picture
         // reflect the scenario setup.
@@ -264,8 +386,7 @@ impl Scenario {
                 mk.friendly = Some(to_friendly_kind(u.kind));
                 mk
             } else {
-                let kind = if u.kind == PlanKind::Vehicle { MarkKind::Vehicle } else { MarkKind::Seen };
-                Mark::new(id, kind, u.x, u.y, 0.0)
+                Mark::new(id, to_enemy_mark(u.kind), u.x, u.y, 0.0)
             };
             m.count = u.count.max(1);
             m.note = u.label.clone();
@@ -294,8 +415,7 @@ impl Scenario {
                 mk.friendly = Some(to_friendly_kind(w.kind));
                 mk
             } else {
-                let kind = if w.kind == PlanKind::Vehicle { MarkKind::Vehicle } else { MarkKind::Seen };
-                Mark::new(id, kind, w.x, w.y, w.t.max(0.0))
+                Mark::new(id, to_enemy_mark(w.kind), w.x, w.y, w.t.max(0.0))
             };
             m.count = w.count.max(1);
             m.note = format!("{} (wave)", w.label);
@@ -348,6 +468,55 @@ mod tests {
         // an out-of-range side falls back to team 1
         sc.set_setup("Harju", "harjumain", "Harju_RAAS_v1", 9, [None, None]);
         assert_eq!(sc.my_team, 1);
+    }
+
+    #[test]
+    fn items_are_placed_moved_and_removed() {
+        let mut sc = Scenario::new("s1".into(), "Clicks", 1000);
+        let made: Vec<ScenarioItem> = Placing::ALL.iter().map(|&p| sc.place(p, if p == Placing::Wave { 2 } else { 1 }, 100.4, 200.6)).collect();
+        assert_eq!(made, sc.items());
+        assert_eq!(sc.start_positions.iter().map(|u| (u.label.as_str(), u.kind, u.count)).collect::<Vec<_>>(), [("Squad 1", PlanKind::Squad, 9), ("Vehicle 1", PlanKind::Vehicle, 1)]);
+        assert_eq!(sc.spawns.iter().map(|s| (s.label.as_str(), s.kind)).collect::<Vec<_>>(), [("FOB 1", SpawnKind::Fob), ("HAB 1", SpawnKind::Hab), ("Rally 1", SpawnKind::Rally)]);
+        assert_eq!((sc.reinforcements[0].label.as_str(), sc.reinforcements[0].team), ("Enemy Wave 1", 2));
+        for &i in &made {
+            assert_eq!(sc.item_pos(i), Some((100.0, 201.0)));
+            sc.move_item(i, 5.0, 6.0);
+            assert_eq!(sc.item_pos(i), Some((5.0, 6.0)));
+        }
+        // a freed number is used again, a taken one never
+        sc.place(Placing::Squad, 1, 0.0, 0.0);
+        assert_eq!(sc.start_positions[2].label, "Squad 2");
+        sc.remove_item(ScenarioItem::Unit(0));
+        sc.place(Placing::Squad, 1, 0.0, 0.0);
+        assert_eq!(sc.start_positions.last().unwrap().label, "Squad 1");
+        // items that are gone are ignored
+        sc.remove_item(ScenarioItem::Wave(7));
+        sc.move_item(ScenarioItem::Spawn(7), 1.0, 1.0);
+        assert_eq!(sc.item_pos(ScenarioItem::Unit(9)), None);
+        assert_eq!(sc.items().len(), 7);
+    }
+
+    #[test]
+    fn a_success_flag_is_one_zone_whichever_lane_names_it() {
+        let mut sc = Scenario::new("s1".into(), "Flags", 1000);
+        let keys = ["1/Mid".to_string(), "4/Mid".to_string()];
+        sc.success_flags = vec!["4/Mid".into(), "typed by hand".into()];
+        assert!(sc.has_success_flag(&keys));
+        sc.toggle_success_flag(&keys);
+        assert_eq!(sc.success_flags, ["typed by hand"]);
+        sc.toggle_success_flag(&keys);
+        assert_eq!(sc.success_flags, ["typed by hand", "1/Mid"]);
+    }
+
+    #[test]
+    fn an_enemy_hab_listed_as_a_unit_is_a_hab_in_the_run() {
+        let mut sc = Scenario::new("s1".into(), "Kinds", 1000);
+        for kind in PlanKind::ALL {
+            sc.start_positions.push(ScenarioUnit { team: 2, kind, label: String::new(), x: 1.0, y: 1.0, count: 1 });
+        }
+        let (s, _) = sc.to_session("m".into(), 0);
+        let kinds: Vec<MarkKind> = s.state.marks.iter().map(|m| m.kind).collect();
+        assert_eq!(kinds, [MarkKind::Seen, MarkKind::Vehicle, MarkKind::Rally, MarkKind::Fob, MarkKind::Hab]);
     }
 
     #[test]

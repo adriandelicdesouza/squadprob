@@ -12,7 +12,9 @@ data endpoint (`/api/v2`).
 Boot opens a **Welcome** screen with three modes and Settings: **Live Match** (the picker, then the match),
 **Scenario Builder** (build a setup, save, duplicate and run it in Plan mode) and **Planning Tool** (a match
 that opens with a plan already forked). The Scenario Builder chooses its map, layer, sides and units with the
-same visual picker as Live. Saved scenarios open without the homeserver, and saves and deletes made offline
+same visual picker as Live. Squads, vehicles, FOBs, HABs, rallies and waves are placed by clicking on that map
+and moved by dragging them; success flags are ticked from the layer's own flags, in the list or on the map.
+Saved scenarios open without the homeserver, and saves and deletes made offline
 are sent when it is back.
 
 ## Live mode & map features
@@ -59,7 +61,7 @@ are sent when it is back.
   draw their routes on the map, in 2D or 3D. Routes follow the way people really go (roads, round water, over
   bridges), are coloured by risk and mark the riskiest moment. A scorecard compares plans by time to the
   objective, chance of being seen and expected losses. In a scenario, the enemy waves you set up count from
-  when they arrive.
+  when they arrive. Drag a unit to move it (2D map); its route is found again from there.
 - **Saving**: every change is written to a local cache first and synced to the homeserver in the
   background, so a dropped connection loses nothing. Export a match with the save button on the map; import by
   dropping a `.json` onto the window.
