@@ -17,7 +17,7 @@
 use crate::data::{Layer, Shape};
 use crate::fobhunt::Search;
 use crate::flags::{situation, slot_view, snap};
-use crate::mortar::{self, GRAVITY};
+use crate::mortar;
 use crate::session::FlagState;
 use std::collections::BTreeMap;
 
@@ -48,8 +48,7 @@ pub const GUNS: [(&str, &str); 3] = [("Mortar", "Mortar"), ("HellCannon", "Hell 
 /// (min, max) range in metres of one of `GUNS`.
 pub fn gun_range(gun: usize) -> (f32, f32) {
     let w = mortar::weapon(GUNS.get(gun).map_or("Mortar", |g| g.1));
-    let max = w.velocity * w.velocity / (GRAVITY * w.gravity_scale.max(0.01));
-    (w.min_distance, max.min(RANGE_CAP))
+    (w.min_distance, mortar::max_range(&w, w.velocity).min(RANGE_CAP))
 }
 
 /// One logged weapon spot, in layer metres. `gun` indexes `GUNS`.
@@ -436,7 +435,7 @@ mod tests {
     fn ranges_come_from_the_weapon() {
         let (min, max) = gun_range(0);
         assert_eq!(min, 51.0);
-        assert!((max - 110.0 * 110.0 / GRAVITY).abs() < 1.0);
+        assert!((max - 110.0 * 110.0 / mortar::GRAVITY).abs() < 1.0);
         assert!(gun_range(1).1 < max);
         assert!(gun_range(2).1 <= RANGE_CAP);
     }

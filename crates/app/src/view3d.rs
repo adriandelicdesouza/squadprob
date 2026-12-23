@@ -1164,20 +1164,18 @@ fn downsample(src: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
     out
 }
 
-/// High-angle shell path from `a` to `b` (map x, y, ground height in m) for muzzle speed `v`,
-/// elevation `mils` and gravity scale `gscale`: points along the arc as (x, y, height), and the
-/// time of flight in seconds.
-pub fn trajectory(a: (f32, f32, f32), b: (f32, f32, f32), v: f32, mils: f32, gscale: f32, n: usize) -> (Vec<(f32, f32, f32)>, f32) {
+/// Shell path from `a` to `b` (map x, y, ground height in m) for weapon `w`, muzzle speed `v` and
+/// barrel elevation `mils`, including the weapon's braking: points along the arc as
+/// (x, y, height), and the time of flight in seconds.
+pub fn trajectory(a: (f32, f32, f32), b: (f32, f32, f32), w: &squadprob_core::mortar::Weapon, v: f32, mils: f32, n: usize) -> (Vec<(f32, f32, f32)>, f32) {
     let theta = mils / squadprob_core::mortar::MILS_PER_RAD;
-    let g = squadprob_core::mortar::GRAVITY * gscale;
     let d = (b.0 - a.0).hypot(b.1 - a.1);
-    let (vx, vy) = (v * theta.cos(), v * theta.sin());
-    let tof = if vx > 1e-3 { d / vx } else { 0.0 };
+    let tof = squadprob_core::mortar::flight_at(w, v, theta, d).map_or(0.0, |p| p.1);
     let pts = (0..=n)
         .map(|k| {
             let f = k as f32 / n as f32;
-            let t = tof * f;
-            (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f, a.2 + vy * t - 0.5 * g * t * t)
+            let h = squadprob_core::mortar::flight_at(w, v, theta, d * f).map_or(0.0, |p| p.0);
+            (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f, a.2 + h)
         })
         .collect();
     (pts, tof)
@@ -1257,7 +1255,8 @@ mod tests {
         let b = (800.0, 0.0, 20.0);
         let v = 110.0;
         let m = squadprob_core::mortar::elevation_mils(v, 800.0, 20.0).unwrap();
-        let (pts, tof) = trajectory(a, b, v, m, 1.0, 64);
+        let w = squadprob_core::mortar::weapon("Mortar");
+        let (pts, tof) = trajectory(a, b, &w, v, m, 64);
         let last = pts.last().unwrap();
         assert!((last.2 - 20.0).abs() < 0.5, "lands at {}", last.2);
         assert!(tof > 10.0 && tof < 30.0);

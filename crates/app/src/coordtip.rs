@@ -183,16 +183,21 @@ impl Live {
             rows.push(row("Mortar", format!("{d:.0} m  ·  {}  ·  {dh:+.0} m", bearing_text(dx, dy))));
             let charges = &self.mortar_speed_cache;
             let mut any = false;
+            let mut err = squadprob_core::mortar::AimError::OutOfRange;
             for (i, v) in charges.iter().enumerate() {
-                if let Some(m) = self.mils(*v, d, dh) {
-                    any = true;
-                    let label = if charges.len() > 1 { format!("charge {}: ", i + 1) } else { String::new() };
-                    let c = if i == self.mortar_charge { style::ACTIVE } else { style::TEXT };
-                    rows.push(TipRow { label: "", text: format!("{label}{m:.0} mil  ({:.1}°)", squadprob_core::mortar::mils_to_degrees(m)), color: c });
+                match self.aim(*v, d, dh) {
+                    Ok(m) => {
+                        any = true;
+                        let r = self.readout(m);
+                        let label = if charges.len() > 1 { format!("charge {}: ", i + 1) } else { String::new() };
+                        let c = if i == self.mortar_charge { style::ACTIVE } else { style::TEXT };
+                        rows.push(TipRow { label: "", text: format!("{label}{r:.0} mil  ({:.1}°)", squadprob_core::mortar::mils_to_degrees(r)), color: c });
+                    }
+                    Err(e) => err = e,
                 }
             }
             if !any {
-                rows.push(TipRow { label: "", text: "out of range".into(), color: style::TEXT_DIM });
+                rows.push(TipRow { label: "", text: err.message().into(), color: style::TEXT_DIM });
             }
         }
 
