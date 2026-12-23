@@ -169,7 +169,7 @@ impl Live {
                 painter.add(Shape::line(run, Stroke::new(2.0, style::FRIEND)));
             }
             if let Some(p) = at(o.x, o.y) {
-                style::draw_mark(painter, p, MarkKind::Friendly, Some(FriendlyKind::Hab), 11.0, 0.5, false);
+                style::draw_mark(painter, p, MarkKind::Friendly, Some(FriendlyKind::Hab), style::msize(11.0, self.marker_size), 0.5, false);
             }
         }
     }

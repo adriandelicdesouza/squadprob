@@ -317,6 +317,8 @@ pub struct Live {
     cones3d: cones3d::Cones3d,
     /// Vertical exaggeration of the 3D terrain.
     exag3d: f32,
+    /// Marker size factor, copied from the settings each frame (#277).
+    pub(super) marker_size: f32,
     /// Which view the open radial menu belongs to.
     radial_3d: bool,
     /// Size of the heat image in `rgba` and a counter that moves when it changes.
@@ -436,6 +438,7 @@ impl Live {
             base_rev: 0,
             cones3d: Default::default(),
             exag3d: 1.0,
+            marker_size: 1.0,
             radial_3d: false,
             heat_dims: (0, 0),
             heat_rev: 0,
@@ -931,6 +934,15 @@ impl Live {
         ui.add_enabled(has_nd, egui::Checkbox::new(&mut settings.show_no_deploy,
             if has_nd { "No-deploy zones (until a phase)" } else { "No-deploy zones (none on this layer)" }))
             .on_disabled_hover_text("Only Destruction layers have no-deploy zones.");
+        ui.horizontal(|ui| {
+            let mut pct = settings.marker_size * 100.0;
+            if ui.add(egui::Slider::new(&mut pct, 50.0..=200.0).suffix("%").text("Marker size")).changed() {
+                settings.marker_size = (pct / 100.0).clamp(0.5, 2.0);
+            }
+            if ui.button("100%").on_hover_text("Reset marker size to 100%").clicked() {
+                settings.marker_size = 1.0;
+            }
+        });
         ui.checkbox(&mut settings.show_coord_tip, "Cursor tooltip (grid, height, heat, zone, mortar)");
         ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
         ui.label(RichText::new(format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell,
@@ -1863,7 +1875,7 @@ impl Live {
             }
             let p = self.to_screen(rect, m.x, m.y);
             let d = p.distance(pos);
-            if d <= 14.0 && best.is_none_or(|(bd, _)| d < bd) {
+            if d <= style::hit_px(14.0, self.marker_size) && best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, m.id));
             }
         }
@@ -1891,6 +1903,7 @@ impl Live {
     }
 
     fn map(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        self.marker_size = settings.marker_size;
         let ctx = ui.ctx().clone();
         let rect = ui.available_rect_before_wrap();
         self.map_rect = rect;
@@ -2226,7 +2239,7 @@ impl Live {
                 if let Some(m) = self.session.mark(*id) {
                     let p = self.to_screen(rect, to.0, to.1);
                     painter.line_segment([self.to_screen(rect, m.x, m.y), p], Stroke::new(1.0, style::ACCENT));
-                    style::draw_mark(&painter, p, m.kind, m.friendly, 10.0, 1.0, true);
+                    style::draw_mark(&painter, p, m.kind, m.friendly, style::msize(10.0, self.marker_size), 1.0, true);
                 }
             }
             Drag::PlanItem { id, to, .. } => {
@@ -2242,7 +2255,7 @@ impl Live {
                     let from = self.to_screen(rect, m.x, m.y);
                     let p = self.to_screen(rect, m.x + dx, m.y + dy);
                     painter.line_segment([from, p], Stroke::new(1.0, style::ACCENT));
-                    style::draw_mark(&painter, p, m.kind, m.friendly, 10.0, 1.0, true);
+                    style::draw_mark(&painter, p, m.kind, m.friendly, style::msize(10.0, self.marker_size), 1.0, true);
                 }
             }
             Drag::Marquee { from, to } => {
@@ -2266,7 +2279,7 @@ impl Live {
                         if *kind == MarkKind::Friendly && self.friendly_kind == FriendlyKind::Fob {
                             self.fob_rings(&painter, a);
                         }
-                        style::draw_mark(&painter, a, *kind, Some(self.friendly_kind), 10.0, 1.0, false);
+                        style::draw_mark(&painter, a, *kind, Some(self.friendly_kind), style::msize(10.0, self.marker_size), 1.0, false);
                     }
                     // velocity tooltip: what the drag means, live while held
                     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
@@ -2300,7 +2313,7 @@ impl Live {
                 if k == MarkKind::Friendly && self.friendly_kind == FriendlyKind::Fob {
                     self.fob_rings(&painter, h);
                 }
-                style::draw_mark(&painter, h + Vec2::new(16.0, 16.0), k, Some(self.friendly_kind), 7.0, 0.8, false);
+                style::draw_mark(&painter, h + Vec2::new(16.0, 16.0), k, Some(self.friendly_kind), style::msize(7.0, self.marker_size), 0.8, false);
             }
         }
         if let Some(mut menu) = self.radial.take() {
@@ -2533,7 +2546,8 @@ impl Live {
     fn draw_marks(&self, painter: &egui::Painter, rect: Rect) {
         let t = self.view_t;
         let z = self.view.zoom;
-        let s = (8.0 + z * 14.0).clamp(7.0, 13.0);
+        let k = self.marker_size;
+        let s = style::msize((8.0 + z * 14.0).clamp(7.0, 13.0), k);
         let mut marks: Vec<&Mark> = self.session.state.marks.iter().filter(|m| m.t <= t + 0.5).collect();
         // areas first, then spawns, then contacts, friendlies on top
         marks.sort_by_key(|m| match m.kind {
@@ -2576,7 +2590,7 @@ impl Live {
             }
             // known heading
             if let (Some(h), true) = (m.heading, m.kind.is_contact()) {
-                let len = if m.speed == Some(0.0) { 0.0 } else { 26.0 };
+                let len = if m.speed == Some(0.0) { 0.0 } else { style::msize(26.0, k) };
                 if len > 0.0 {
                     painter.arrow(p, Vec2::new(h.cos(), h.sin()) * len, Stroke::new(2.0, style::ENEMY.gamma_multiply(fade)));
                 }
@@ -2620,7 +2634,7 @@ impl Live {
             let lbl = lbl.trim();
             if !lbl.is_empty() {
                 let c = if m.kind == MarkKind::Friendly { style::FRIEND } else { style::TEXT };
-                style::label(painter, p + Vec2::new(s + 3.0, -s * 0.2), Align2::LEFT_CENTER, lbl, 11.0, c.gamma_multiply(0.5 + 0.5 * fade));
+                style::label(painter, p + Vec2::new(s + 3.0, -s * 0.2), Align2::LEFT_CENTER, lbl, style::label_pt(11.0, k), c.gamma_multiply(0.5 + 0.5 * fade));
             }
         }
     }

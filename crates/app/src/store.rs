@@ -126,6 +126,9 @@ pub struct Settings {
     pub cam_collide: bool,
     /// Tooltip at the cursor with the data for the point under it (#106).
     pub show_coord_tip: bool,
+    /// Map marker size factor (#277): 1.0 = as before, 0.5..=2.0.
+    #[serde(default = "one")]
+    pub marker_size: f32,
     /// Keep the enemy vehicle board on the map (#247), and play a sound when a heavy one can be out.
     pub pin_vehicles: bool,
     pub vehicle_sound: bool,
@@ -146,6 +149,10 @@ pub struct Settings {
     /// Fallback token storage on platforms without a credential store (development only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_token: Option<(String, String)>,
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 fn yes() -> bool {
@@ -176,6 +183,7 @@ impl Default for Settings {
             ground_brightness: 1.0,
             cam_collide: true,
             show_coord_tip: true,
+            marker_size: 1.0,
             pin_vehicles: false,
             vehicle_sound: true,
             // placeholder speeds: replace with values checked against the game

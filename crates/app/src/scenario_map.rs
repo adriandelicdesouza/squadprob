@@ -46,6 +46,8 @@ struct Map {
 type Drawing = ((usize, bool, u8),Job<egui::ColorImage>);
 
 pub struct ScenarioMap {
+    /// Marker size factor from the settings, kept each frame (#277).
+    marker_size: f32,
     /// Raw name of the layer that is shown or loading.
     raw: String,
     load: Option<Job<Loaded>>,
@@ -68,6 +70,7 @@ pub struct ScenarioMap {
 impl Default for ScenarioMap {
     fn default() -> Self {
         ScenarioMap {
+            marker_size: 1.0,
             raw: String::new(),
             load: None,
             error: None,
@@ -249,9 +252,10 @@ impl ScenarioMap {
 
     /// The nearest item under the pointer.
     fn hit(&self, sc: &Scenario, pos: Pos2) -> Option<ScenarioItem> {
+        let hit_px = style::hit_px(HIT_PX, self.marker_size);
         let d = |i: &ScenarioItem| sc.item_pos(*i).map_or(f32::MAX, |(x, y)| self.view.to_screen(self.rect, x, y).distance(pos));
         // the last one drawn is on top
-        sc.items().into_iter().rev().filter(|i| d(i) <= HIT_PX).min_by(|a, b| d(a).total_cmp(&d(b)))
+        sc.items().into_iter().rev().filter(|i| d(i) <= hit_px).min_by(|a, b| d(a).total_cmp(&d(b)))
     }
 
     /// A world point, kept on the map.
@@ -329,6 +333,7 @@ impl ScenarioMap {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &Settings, sc: &mut Scenario) {
+        self.marker_size = settings.marker_size;
         let ctx = ui.ctx().clone();
         let rect = ui.available_rect_before_wrap();
         self.rect = rect;
@@ -391,7 +396,7 @@ impl ScenarioMap {
             if let (Some(what), None, None) = (self.armed, self.hit(sc, h), self.drag) {
                 if !self.outside(w) {
                     let (k, f) = icon(*self.side(), placing_kind(what));
-                    style::draw_mark(&painter, h + Vec2::splat(16.0), k, f, 7.0, 0.8, false);
+                    style::draw_mark(&painter, h + Vec2::splat(16.0), k, f, style::msize(7.0, self.marker_size), 0.8, false);
                 }
             }
             ctx.set_cursor_icon(match (self.drag, self.hit(sc, h), self.armed) {
@@ -440,13 +445,14 @@ impl ScenarioMap {
                 mapview::fob_rings(painter, p, view.zoom, m.meta.fob_exclusion, if ours { style::FRIEND } else { style::ENEMY });
             }
             let (k, f) = icon(ours, kind);
-            style::draw_mark(painter, p, k, f, 10.0, 1.0, on);
+            let ms = self.marker_size;
+            style::draw_mark(painter, p, k, f, style::msize(10.0, ms), 1.0, on);
             if matches!(item, ScenarioItem::Wave(_)) {
                 // not there yet: a yellow ring, and when it comes in the label
-                painter.circle_stroke(p, 14.0, Stroke::new(3.5, Color32::from_black_alpha(160)));
-                painter.circle_stroke(p, 14.0, Stroke::new(2.0, style::ACTIVE));
+                painter.circle_stroke(p, style::msize(14.0, ms), Stroke::new(3.5, Color32::from_black_alpha(160)));
+                painter.circle_stroke(p, style::msize(14.0, ms), Stroke::new(2.0, style::ACTIVE));
             }
-            style::label(painter, p + Vec2::new(0.0, 18.0), Align2::CENTER_TOP, &label, 11.5, if ours { style::FRIEND_TEXT } else { style::ENEMY_TEXT });
+            style::label(painter, p + Vec2::new(0.0, style::msize(18.0, ms)), Align2::CENTER_TOP, &label, style::label_pt(11.5, ms), if ours { style::FRIEND_TEXT } else { style::ENEMY_TEXT });
         }
     }
 

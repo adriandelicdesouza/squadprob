@@ -456,3 +456,42 @@ mod tests {
         assert_eq!(mark_palette(MarkKind::Seen, None).0, ENEMY);
     }
 }
+
+/// Marker size factor limits (#277).
+pub const MARKER_SIZE: std::ops::RangeInclusive<f32> = 0.5..=2.0;
+
+/// A size in points scaled by the user's marker size (#277). Callers scale; `draw_mark` does not.
+pub fn msize(base: f32, k: f32) -> f32 {
+    base * k.clamp(*MARKER_SIZE.start(), *MARKER_SIZE.end())
+}
+
+/// A click distance: grows with larger markers, never below today's baseline.
+pub fn hit_px(base: f32, k: f32) -> f32 {
+    base * k.clamp(1.0, *MARKER_SIZE.end())
+}
+
+/// A label font size scaled with the markers, at least 10 pt.
+pub fn label_pt(base: f32, k: f32) -> f32 {
+    msize(base, k).max(10.0)
+}
+
+#[cfg(test)]
+mod marker_size_tests {
+    use super::*;
+
+    #[test]
+    fn hit_distance_never_shrinks() {
+        assert_eq!(hit_px(14.0, 0.5), 14.0);
+        assert_eq!(hit_px(14.0, 1.0), 14.0);
+        assert_eq!(hit_px(14.0, 2.0), 28.0);
+        assert_eq!(hit_px(14.0, 9.0), 28.0);
+    }
+
+    #[test]
+    fn scaling_is_clamped() {
+        assert_eq!(msize(10.0, 0.1), 5.0);
+        assert_eq!(msize(10.0, 5.0), 20.0);
+        assert_eq!(label_pt(11.0, 0.5), 10.0);
+        assert_eq!(label_pt(11.0, 2.0), 22.0);
+    }
+}
