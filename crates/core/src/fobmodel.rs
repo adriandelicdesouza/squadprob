@@ -1097,4 +1097,25 @@ mod tests {
         let f2 = m.locate(&enemy("Y"), &live(&l, &marks, 600.0));
         assert!(f2.within(a.0, a.1, 75.0) > 2.0 * f2.within(b.0, b.1, 75.0));
     }
+
+    #[test]
+    fn every_enemy_deployable_kind_points_at_a_hidden_fob() {
+        use crate::session::DeployableKind;
+        let (a, b) = ((2200.0, 900.0), (2200.0, 2100.0));
+        let games: Vec<PastMatch> =
+            (0..4).map(|i| { let s = if i % 2 == 0 { a } else { b }; game(&i.to_string(), 2, ["X", "Y"], vec![ours(1, s.0, s.1, 60.0)]) }).collect();
+        let m = learn(&games);
+        let l = layer();
+        for d in DeployableKind::ALL {
+            // 100 m from `a`, inside the emplacement radius, whatever the kind
+            let marks = [Mark { deployable: Some(d), ..mark(1, MarkKind::Weapon, 2300.0, 900.0, 550.0) }];
+            let f = m.locate(&enemy("Y"), &live(&l, &marks, 600.0));
+            assert!(f.within(a.0, a.1, 75.0) > 2.0 * f.within(b.0, b.1, 75.0), "{d:?}");
+
+            // a known FOB beside it explains the deployable: it no longer counts as built
+            let known = [marks[0].clone(), mark(2, MarkKind::Fob, 2320.0, 900.0, 550.0)];
+            let g = m.locate(&enemy("Y"), &live(&l, &known, 600.0));
+            assert_eq!(g.sightings, 0, "{d:?}");
+        }
+    }
 }
