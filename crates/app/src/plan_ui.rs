@@ -41,8 +41,7 @@ impl Live {
                 let label = format!("{} {n}", kind.label());
                 let id = p.add_item(kind, &label, w.0, w.1);
                 self.plan_selected_item = Some(id);
-                self.plan_rev += 1;
-                self.after_change(None);
+                self.plan_changed();
             }
             return true;
         }
@@ -75,14 +74,35 @@ impl Live {
                         } else {
                             let _ = &mut pts;
                         }
-                        self.plan_rev += 1;
-                        self.after_change(None);
+                        self.plan_changed();
                         return true;
                     }
                 }
             }
         }
         false
+    }
+
+    /// A plan was edited: score it again and save the match.
+    fn plan_changed(&mut self) {
+        self.plan_rev += 1;
+        self.after_change(None);
+    }
+
+    fn clear_plan_route(&mut self, plan_id: u64, item: u64) {
+        if self.session.plans.get_mut(plan_id).is_some_and(|p| p.set_route(item, Vec::new())) {
+            self.plan_changed();
+        }
+    }
+
+    fn remove_plan_item(&mut self, plan_id: u64, item: u64) {
+        if self.session.plans.get_mut(plan_id).is_some_and(|p| p.remove_item(item)) {
+            if self.plan_selected_item == Some(item) {
+                self.plan_selected_item = None;
+                self.plan_drawing_route = false;
+            }
+            self.plan_changed();
+        }
     }
 
     pub(super) fn draw_plan_overlay(&self, painter: &egui::Painter, rect: Rect) {
@@ -132,8 +152,7 @@ impl Live {
                 let id = self.session.plans.fork(&self.session.state, t, &name);
                 self.plan_view = Some(id);
                 self.follow = false;
-                self.plan_rev += 1;
-                self.after_change(None);
+                self.plan_changed();
             }
             if self.plan_view.is_some() && ui.button("Return to Live (L)").clicked() {
                 self.plan_view = None;
@@ -180,8 +199,7 @@ impl Live {
         if let Some(id) = dup_id {
             if let Some(new_id) = self.session.plans.duplicate(id) {
                 self.plan_view = Some(new_id);
-                self.plan_rev += 1;
-                self.after_change(None);
+                self.plan_changed();
             }
         }
         if let Some(id) = del_id {
@@ -189,8 +207,7 @@ impl Live {
             if self.plan_view == Some(id) {
                 self.plan_view = None;
             }
-            self.plan_rev += 1;
-            self.after_change(None);
+            self.plan_changed();
         }
 
         if let Some(plan_id) = self.plan_view {
@@ -206,9 +223,9 @@ impl Live {
                 }
             });
 
-            if let Some(plan) = self.session.plans.get_mut(plan_id) {
-                let mut remove_item = None;
-                let mut clear_route = None;
+            let mut remove_item = None;
+            let mut clear_route = None;
+            if let Some(plan) = self.session.plans.get(plan_id) {
                 for item in &plan.items {
                     let sel = self.plan_selected_item == Some(item.id);
                     ui.horizontal(|ui| {
@@ -223,17 +240,12 @@ impl Live {
                         }
                     });
                 }
-                if let Some(id) = clear_route {
-                    plan.set_route(id, Vec::new());
-                    self.plan_rev += 1;
-                }
-                if let Some(id) = remove_item {
-                    plan.remove_item(id);
-                    if self.plan_selected_item == Some(id) {
-                        self.plan_selected_item = None;
-                    }
-                    self.plan_rev += 1;
-                }
+            }
+            if let Some(id) = clear_route {
+                self.clear_plan_route(plan_id, id);
+            }
+            if let Some(id) = remove_item {
+                self.remove_plan_item(plan_id, id);
             }
 
             if self.plan_selected_item.is_some() {
@@ -287,5 +299,38 @@ impl Live {
                 ui.label(RichText::new(format!("Quick estimate: {:.1} ms", last.elapsed_ms)).size(10.5).color(style::TEXT_DIM));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testlive;
+    use super::*;
+
+    /// The saved state after an edit: a new revision, waiting to be written.
+    fn saved(l: &mut Live, what: &str, f: impl FnOnce(&mut Live)) {
+        l.dirty_save = None;
+        let rev = l.session.revision;
+        f(l);
+        assert!(l.session.revision > rev && l.dirty_save.is_some(), "{what} is not saved");
+    }
+
+    #[test]
+    fn every_plan_edit_is_saved() {
+        let (mut l, _) = testlive::live();
+        saved(&mut l, "forking", |l| {
+            l.fork_plan_now();
+        });
+        let plan = l.plan_view.unwrap();
+        l.plan_placing = Some(PlanKind::Squad);
+        saved(&mut l, "placing", |l| assert!(l.plan_click((500.0, 500.0))));
+        let item = l.plan_selected_item.unwrap();
+        l.plan_drawing_route = true;
+        saved(&mut l, "a waypoint", |l| assert!(l.plan_click((800.0, 500.0))));
+        assert!(l.session.plans.get(plan).unwrap().item(item).unwrap().route.len() >= 2);
+        saved(&mut l, "clearing the route", |l| l.clear_plan_route(plan, item));
+        assert!(l.session.plans.get(plan).unwrap().item(item).unwrap().route.is_empty());
+        saved(&mut l, "removing the unit", |l| l.remove_plan_item(plan, item));
+        assert!(l.session.plans.get(plan).unwrap().items.is_empty() && !l.plan_drawing_route);
     }
 }
