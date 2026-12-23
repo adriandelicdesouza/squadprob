@@ -62,6 +62,11 @@ impl MarkKind {
     pub fn is_spawn(self) -> bool {
         matches!(self, MarkKind::Rally | MarkKind::Hab | MarkKind::Fob)
     }
+    /// Whether a dragged direction (heading and speed) means anything for this mark.
+    /// Only moving contacts take one; spawns (rally, HAB, FOB), areas and our own units are stationary.
+    pub fn takes_heading(self) -> bool {
+        self.is_contact()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -726,6 +731,16 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fob_and_hab_marks_take_no_heading() {
+        for kind in [MarkKind::Fob, MarkKind::Hab, MarkKind::Rally, MarkKind::Friendly, MarkKind::Cleared] {
+            assert!(!kind.takes_heading(), "{kind:?} must not take a heading");
+        }
+        for kind in [MarkKind::Seen, MarkKind::Sound, MarkKind::Vehicle] {
+            assert!(kind.takes_heading(), "{kind:?} should take a heading");
+        }
+    }
 
     #[test]
     fn tickets_and_respawn_follow_losses() {

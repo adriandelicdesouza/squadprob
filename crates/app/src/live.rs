@@ -569,7 +569,8 @@ impl Live {
             *next += 1;
             new_id = id;
             let mut m = Mark::new(id, kind, x, y, t);
-            if let Some(hd) = heading {
+            // only moving contacts and vehicles take a heading; a FOB or HAB never does (#227)
+            if let Some(hd) = heading.filter(|_| kind.takes_heading()) {
                 m.heading = Some(hd);
                 m.speed = speed;
             }
@@ -1950,7 +1951,7 @@ impl Live {
                         } else if let Some(id) = self.mark_hit(rect, start) {
                             self.selected = Some(id);
                             let m = self.session.mark(id).unwrap();
-                            if aim && (m.kind.is_contact() || m.kind == MarkKind::Vehicle) {
+                            if aim && m.kind.takes_heading() {
                                 Drag::Place { kind: m.kind, from: (m.x, m.y), to: w } // re-aim heading and speed
                             } else {
                                 Drag::Move { id, grab: Vec2::new(w.0 - m.x, w.1 - m.y), to: (m.x, m.y) }
@@ -2021,7 +2022,7 @@ impl Live {
                         } else {
                             self.poly.push(from);
                         }
-                    } else if moved && kind.is_contact() {
+                    } else if moved && kind.takes_heading() {
                         self.place(kind, from.0, from.1, Some((dy.atan2(dx), speed_for_drag(kind, len * self.view.zoom))), None);
                     } else {
                         self.place(kind, from.0, from.1, None, None);
@@ -2144,7 +2145,9 @@ impl Live {
                 if *kind == MarkKind::Cleared && self.tool != Tool::Select {
                     painter.circle(a, a.distance(b), style::CLEARED.gamma_multiply(0.15), Stroke::new(2.0, style::CLEARED));
                 } else {
-                    painter.arrow(a, b - a, Stroke::new(2.5, style::ACCENT));
+                    if kind.takes_heading() {
+                        painter.arrow(a, b - a, Stroke::new(2.5, style::ACCENT));
+                    }
                     if self.tool != Tool::Select {
                         if *kind == MarkKind::Friendly && self.friendly_kind == FriendlyKind::Fob {
                             self.fob_rings(&painter, a);
@@ -2154,7 +2157,7 @@ impl Live {
                     // velocity tooltip: what the drag means, live while held
                     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
                     let px = dx.hypot(dy) * self.view.zoom;
-                    if (kind.is_contact() || *kind == MarkKind::Vehicle) && px > 8.0 {
+                    if kind.takes_heading() && px > 8.0 {
                         let h = dy.atan2(dx);
                         let bearing = radial::bearing_of_heading(h);
                         let text = format!("{} {:03.0}° · {:.1} m/s", radial::compass_name(bearing), bearing, speed_for_drag(*kind, px));
