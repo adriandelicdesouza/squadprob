@@ -199,8 +199,11 @@ def sc_to_uv(lat: float, lng: float) -> tuple[float, float] | None:
     return min(max(u, 0.0), 1.0), min(max(v, 0.0), 1.0)
 
 
-def density_grid(points, res: int, sigma_cells: float = 1.5):
-    """Weighted points (u, v, w) -> res x res grid, Gaussian-smoothed, peak 1.0. Row-major, v down."""
+def density_grid(points, res: int, sigma_cells: float = 1.5, cap_tops: int = 0):
+    """Weighted points (u, v, w) -> res x res grid, Gaussian-smoothed, peak 1.0. Row-major, v down.
+
+    `cap_tops` > 0 normalises to 1.5x the mean of the top local maxima instead of the single highest
+    peak, so one runaway cluster does not wash out the other popular spots (#317)."""
     g = [0.0] * (res * res)
     for u, v, w in points:
         i = min(res - 1, int(u * res))
@@ -228,7 +231,19 @@ def density_grid(points, res: int, sigma_cells: float = 1.5):
                     s += tmp[jj * res + i] * k[d + r]
             out[j * res + i] = s
     peak = max(out) or 1.0
-    return [round(x / peak, 4) for x in out]
+    if cap_tops > 0:
+        maxima = []
+        for j in range(res):
+            for i in range(res):
+                v = out[j * res + i]
+                if v > 0 and all(out[jj * res + ii] <= v
+                                 for jj in range(max(0, j - 1), min(res, j + 2))
+                                 for ii in range(max(0, i - 1), min(res, i + 2))):
+                    maxima.append(v)
+        tops = sorted(maxima, reverse=True)[:cap_tops]
+        if tops:
+            peak = min(peak, max(peak * 0.2, 1.5 * sum(tops) / len(tops)))
+    return [round(min(1.0, x / peak), 4) for x in out]
 
 
 def priors_from(weapons, targets, res: int):
@@ -249,9 +264,9 @@ def priors_from(weapons, targets, res: int):
     return {
         "res": res,
         "coords": "u,v fractions of the minimap (u east, v south)",
-        "weapons": {"count": len(wp), "grid": density_grid(wp, res) if wp else None,
+        "weapons": {"count": len(wp), "grid": density_grid(wp, res, 0.8, 6) if wp else None,
                     "points": [[round(u, 4), round(v, 4), round(w, 3)] for u, v, w in wp[:2000]]},
-        "targets": {"count": len(tp), "grid": density_grid(tp, res) if tp else None,
+        "targets": {"count": len(tp), "grid": density_grid(tp, res, 0.8, 6) if tp else None,
                     "points": [[round(u, 4), round(v, 4), round(w, 3)] for u, v, w in tp[:2000]]},
     }
 
