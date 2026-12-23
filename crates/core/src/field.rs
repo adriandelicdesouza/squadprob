@@ -610,8 +610,8 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
     // our positions are contacts: nearby enemies get pulled toward the fight
     let mut targets = sit.targets.clone();
     for m in &marks {
-        // a FOB/HAB we removed is no place to fight: it pulls no one (#225)
-        if m.kind != MarkKind::Friendly || m.removed {
+        // a FOB/HAB we removed is no place to fight from then on (#225); while it stood, it was
+        if m.kind != MarkKind::Friendly || (m.removed && !m.active_at(t)) {
             continue;
         }
         let kind = m.friendly.unwrap_or_default();
@@ -985,6 +985,16 @@ mod tests {
         let destroyed = mass_near(&evaluate(&test_input(vec![friendly_fob(1, 800.0, 800.0, 100.0, 400.0, false)]), t), 800.0, 800.0, 80.0);
         assert!(destroyed > removed + 0.05, "destroyed {destroyed} removed {removed}");
         assert!((removed - none).abs() < 0.05, "removed {removed} vs no mark {none}");
+    }
+
+    /// Removing a FOB changes nothing about the time it still stood.
+    #[test]
+    fn removing_a_fob_leaves_the_past_alone() {
+        let mut standing = friendly_fob(1, 800.0, 800.0, 100.0, 400.0, false);
+        standing.end = None;
+        let before = evaluate(&test_input(vec![standing]), 300.0);
+        let after = evaluate(&test_input(vec![friendly_fob(1, 800.0, 800.0, 100.0, 400.0, true)]), 300.0);
+        assert!(before.expected.iter().zip(after.expected.iter()).all(|(a, b)| (a - b).abs() < 1e-6));
     }
 
     /// The presence from a destroyed FOB fades with time, like a sighting does.
