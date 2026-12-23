@@ -559,8 +559,23 @@ impl Live {
             let (pts, tof) = trajectory((a.0, a.1, ha), (b.0, b.1, ha + dh), &wpn, v, mils, 96);
             let apex = pts.iter().map(|p| p.2).fold(f32::MIN, f32::max) - ha;
             let scr: Vec<Pos2> = pts.iter().filter_map(|p| v3.project(glam::Vec3::new(p.0, p.2 * v3.exag, p.1))).collect();
-            if scr.len() >= 2 {
-                painter.add(Shape::line(scr, stroke));
+            let block = self.shot_obstruction(a, b, v, dh).filter(|_| d > 0.0).map(|(od, _)| (od / d * 96.0).ceil() as usize);
+            match block {
+                Some(k) if k < pts.len() => {
+                    let red = Color32::from_rgb(235, 50, 40);
+                    let proj = |s: &[(f32, f32, f32)]| -> Vec<Pos2> { s.iter().filter_map(|p| v3.project(glam::Vec3::new(p.0, p.2 * v3.exag, p.1))).collect() };
+                    let (ok, bad) = (proj(&pts[..=k]), proj(&pts[k..]));
+                    if ok.len() >= 2 {
+                        painter.add(Shape::line(ok, stroke));
+                    }
+                    if bad.len() >= 2 {
+                        painter.add(Shape::line(bad, Stroke::new(stroke.width, red)));
+                    }
+                }
+                _ if scr.len() >= 2 => {
+                    painter.add(Shape::line(scr, stroke));
+                }
+                _ => {}
             }
             Some((mils, tof, apex))
         };

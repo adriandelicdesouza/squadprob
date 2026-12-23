@@ -1667,6 +1667,9 @@ impl Live {
                         ui.end_row();
                     }
                 });
+                if let Some((od, clear)) = self.shot_obstruction(a, b, self.settings_mortar_speed(), self.mortar_dh) {
+                    ui.label(RichText::new(format!("⚠ Shot blocked by terrain {od:.0} m from the firing point ({:.0} m short of the target); the shell is {:.0} m below the ground there.", (d - od).max(0.0), -clear)).color(Color32::from_rgb(255, 90, 70)).strong());
+                }
             }
             // damage radii of the standard mortar (SquadCalc's values, editable later with the other weapons)
             {
@@ -1960,6 +1963,20 @@ impl Live {
         }
     }
 
+    /// Where the shell from `a` to `b` first meets the terrain (heightmap sampled along the bearing):
+    /// `(ground distance m, clearance m (<= 0))`. None when clear, or without a heightmap or solution.
+    pub(super) fn shot_obstruction(&self, a: (f32, f32), b: (f32, f32), v: f32, dh: f32) -> Option<(f32, f32)> {
+        let ha = self.data.height_at(a.0, a.1)?;
+        let d = (b.0 - a.0).hypot(b.1 - a.1);
+        let mils = self.mils(v, d, dh)?;
+        let w = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
+        let theta = mils / squadprob_core::mortar::MILS_PER_RAD;
+        squadprob_core::mortar::path_obstruction(&w, v, theta, d, 5.0, |s| {
+            let f = if d > 0.0 { s / d } else { 0.0 };
+            self.data.height_at(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f).map_or(f32::NEG_INFINITY, |h| h - ha)
+        })
+    }
+
     /// The sight readout in mils for a barrel elevation.
     fn readout(&self, barrel_mils: f32) -> f32 {
         squadprob_core::mortar::readout_mils(&squadprob_core::mortar::weapon(&self.mortar_weapon_name), barrel_mils)
@@ -2189,7 +2206,17 @@ impl Live {
         // mortar calculator: firing point, target and the line between
         if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
             let (pa, pb) = (self.to_screen(rect, a.0, a.1), self.to_screen(rect, b.0, b.1));
-            painter.line_segment([pa, pb], Stroke::new(1.5, style::ACCENT));
+            let dd = (b.0 - a.0).hypot(b.1 - a.1);
+            match self.shot_obstruction(a, b, self.settings_mortar_speed(), self.mortar_dh) {
+                Some((od, _)) if dd > 0.0 => {
+                    let f = od / dd;
+                    let pm = self.to_screen(rect, a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f);
+                    painter.line_segment([pa, pm], Stroke::new(1.5, style::ACCENT));
+                    painter.line_segment([pm, pb], Stroke::new(2.0, Color32::from_rgb(235, 50, 40)));
+                    painter.circle_stroke(pm, 5.0, Stroke::new(2.0, Color32::from_rgb(235, 50, 40)));
+                }
+                _ => { painter.line_segment([pa, pb], Stroke::new(1.5, style::ACCENT)); }
+            }
             painter.circle_filled(pa, 5.0, style::FRIEND);
             painter.circle_filled(pb, 5.0, style::ENEMY);
             if self.mortar_real_range {
