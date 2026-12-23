@@ -133,6 +133,50 @@ enum ROp {
 const LOSS_RING_FLAT_MAX: usize = 9;
 
 /// One vehicle per name, sorted by class then name.
+/// A commander asset, in the shape of the game's actions.json: a name, what it is, and its timers.
+/// `None` timers mean the figure is not in our data yet; fill them in as they are sourced.
+struct CommanderAsset {
+    name: &'static str,
+    kind: &'static str,
+    initial_delay: Option<f32>,
+    cooldown: Option<f32>,
+}
+
+impl CommanderAsset {
+    fn tooltip(&self) -> String {
+        let t = |v: Option<f32>| v.map(|s| format!("{s:.0}s")).unwrap_or_else(|| "unknown".into());
+        format!("{} · initial delay {} · cooldown {}", self.kind, t(self.initial_delay), t(self.cooldown))
+    }
+}
+
+/// Add rows here to extend the list; every team shows the same set.
+const COMMANDER_ASSETS: &[CommanderAsset] = &[
+    CommanderAsset { name: "Recon drone", kind: "Recon", initial_delay: None, cooldown: None },
+    CommanderAsset { name: "Supply drop", kind: "Logistics", initial_delay: None, cooldown: None },
+    CommanderAsset { name: "Artillery strike", kind: "Fire support", initial_delay: None, cooldown: None },
+    CommanderAsset { name: "Air support", kind: "Fire support", initial_delay: None, cooldown: None },
+];
+
+fn url_slug(name: &str, sep: char) -> String {
+    let mut out = String::new();
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with(sep) {
+            out.push(sep);
+        }
+    }
+    out.trim_matches(sep).to_string()
+}
+
+fn wiki_url(name: &str) -> String {
+    format!("https://squad.fandom.com/wiki/{}", url_slug(name, '_'))
+}
+
+fn squad_armor_url(name: &str) -> String {
+    format!("https://squadarmor.com/?s={}", url_slug(name, '+'))
+}
+
 fn roster_list(vehicles: impl IntoIterator<Item = Vehicle>) -> Vec<Vehicle> {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<Vehicle> = vehicles.into_iter().filter(|v| seen.insert(v.name.clone())).collect();
@@ -257,6 +301,9 @@ pub struct Live {
     /// An outcome waiting for the map click that says where it happened.
     pending_outcome: Option<OutcomeKind>,
     mortar_open: bool,
+    /// The matchup drawer is open, and the vehicle row picked in it (team, name).
+    matchup_open: bool,
+    matchup_sel: Option<(u8, String)>,
     /// The calculator was open last frame (to arm the first pick on opening, #272).
     mortar_was_open: bool,
     /// The open option list, if any, and where each picker's button was drawn last frame.
@@ -398,6 +445,8 @@ impl Live {
             outcomes_open: false,
             pending_outcome: None,
             mortar_open: false,
+            matchup_open: false,
+            matchup_sel: None,
             mortar_was_open: false,
             picker: None,
             picker_anchor: [Rect::NOTHING; 7],
@@ -809,6 +858,7 @@ impl Live {
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus, settings_ui: &mut dyn FnMut(&mut egui::Ui)) -> LiveEvent {
         self.no_deploy_on = settings.show_no_deploy;
         self.mortar_panel(ui.ctx(), settings);
+        self.matchup_drawer(ui.ctx());
         let ctx = ui.ctx().clone();
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.25);
         self.last_frame = std::time::Instant::now();
@@ -3022,6 +3072,9 @@ impl Live {
                     self.toggle_picker(Picker::Heat);
                 }
                 ui.add_space(12.0);
+                if style::map_button(ui, style::ToolIcon::Text("M"), self.matchup_open, "Matchup: both teams' vehicles and commander assets").clicked() {
+                    self.matchup_open = !self.matchup_open;
+                }
                 if style::map_button(ui, style::ToolIcon::Crosshair, self.mortar_open, "Mortar calculator").clicked() {
                     self.mortar_open = !self.mortar_open;
                 }
@@ -3061,6 +3114,73 @@ impl Live {
                 }
             });
         ev
+    }
+
+    /// Collapsible Team 1 vs Team 2 drawer (#290): vehicles, a detail card with Wiki / Squad Armor
+    /// links, and commander assets. Closed, it draws nothing so the map stays clear.
+    fn matchup_drawer(&mut self, ctx: &egui::Context) {
+        if !self.matchup_open || !self.map_rect.is_positive() {
+            return;
+        }
+        let rect = self.map_rect;
+        let mut sel = self.matchup_sel.clone();
+        egui::Area::new(egui::Id::new("matchup-drawer"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(rect.left() + 12.0, rect.top() + 12.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_height((rect.height() - 40.0).max(120.0));
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            for team in [1u8, 2] {
+                                ui.vertical(|ui| {
+                                    ui.set_width(250.0);
+                                    let unit = self.session.unit_of(team).and_then(|u| self.units.get(u));
+                                    let mine = if team == self.session.my_team { " (ours)" } else { "" };
+                                    ui.label(RichText::new(format!("Team {team}{mine}")).strong());
+                                    let label = unit.map(|u| u.label()).unwrap_or_else(|| "no unit chosen".into());
+                                    ui.label(RichText::new(label).size(11.0).color(style::TEXT_DIM));
+                                    ui.label(RichText::new("Commander assets").size(11.0).strong());
+                                    for a in COMMANDER_ASSETS {
+                                        ui.label(RichText::new(format!("• {}", a.name)).size(11.0)).on_hover_text(a.tooltip());
+                                    }
+                                    ui.separator();
+                                    let roster = self.team_roster(team);
+                                    if roster.is_empty() {
+                                        ui.label(RichText::new("No vehicles in the data.").size(11.0).color(style::TEXT_DIM));
+                                    }
+                                    for v in &roster {
+                                        let on = sel.as_ref() == Some(&(team, v.name.clone()));
+                                        let tix = v.tickets.map(|t| format!(" · {t:.0} tix")).unwrap_or_default();
+                                        let text = format!("{} {} x{}{} · {:.0}s", v.veh_type, v.name, v.count, tix, v.respawn);
+                                        let r = ui.selectable_label(on, RichText::new(text).size(11.0));
+                                        if v.delay > 0.0 {
+                                            ui.label(RichText::new(format!("   initial delay {:.0}s", v.delay)).size(10.0).color(Color32::from_rgb(230, 70, 70)));
+                                        }
+                                        if r.clicked() {
+                                            sel = if on { None } else { Some((team, v.name.clone())) };
+                                        }
+                                        if on {
+                                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                                if v.seats > 0 {
+                                                    ui.label(RichText::new(format!("Crew: {}", v.seats)).size(11.0));
+                                                } else {
+                                                    ui.label(RichText::new("Crew: unknown").size(11.0).color(style::TEXT_DIM));
+                                                }
+                                                ui.horizontal(|ui| {
+                                                    ui.hyperlink_to("Wiki", wiki_url(&v.name));
+                                                    ui.hyperlink_to("Squad Armor", squad_armor_url(&v.name));
+                                                });
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+                });
+            });
+        self.matchup_sel = sel;
     }
 
     fn toggle_picker(&mut self, p: Picker) {
