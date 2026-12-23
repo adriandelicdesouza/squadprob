@@ -123,6 +123,9 @@ pub struct Settings {
     pub cam_collide: bool,
     /// Tooltip at the cursor with the data for the point under it (#106).
     pub show_coord_tip: bool,
+    /// Keep the enemy vehicle board on the map (#247), and play a sound when a heavy one can be out.
+    pub pin_vehicles: bool,
+    pub vehicle_sound: bool,
     /// Muzzle speed (m/s) of each mortar charge, for the calculator.
     pub mortar_charges: Vec<f32>,
     /// The weapon the mortar window solves for (a name from squadprob_core::mortar::WEAPONS).
@@ -165,6 +168,8 @@ impl Default for Settings {
             ground_brightness: 1.0,
             cam_collide: true,
             show_coord_tip: true,
+            pin_vehicles: false,
+            vehicle_sound: true,
             // placeholder speeds: replace with values checked against the game
             mortar_charges: vec![110.0],
             mortar_weapon: "Mortar".into(),

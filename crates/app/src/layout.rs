@@ -32,7 +32,7 @@ impl Tab {
     }
 }
 
-const GAP: f32 = 12.0;
+pub(super) const GAP: f32 = 12.0;
 /// Height of the top bar and of the mark bar.
 const BAR_H: f32 = 44.0;
 const PANEL_W: f32 = 320.0;
@@ -61,6 +61,7 @@ enum Do {
     Heat(HeatMode),
     Act(Action),
     Tab(Tab),
+    PinVehicles,
     Mortar,
     Fit,
     Export,
@@ -130,6 +131,7 @@ impl Live {
         let mut ev = self.top_bar(ctx, keymap, sync);
         self.tab_panel(ctx, settings, settings_ui);
         self.mark_bar(ctx, keymap);
+        self.vehicles_card(ctx, settings);
         self.details_card(ctx);
         let e = self.find_box(ctx, settings, keymap);
         if !matches!(e, LiveEvent::None) {
@@ -225,6 +227,8 @@ impl Live {
                     }
                     Tab::Flags => self.flags_section(ui),
                     Tab::Losses => {
+                        self.vehicles_section(ui, settings);
+                        ui.separator();
                         ui.label(RichText::new("Vehicle losses").strong());
                         self.losses_section(ui);
                         ui.separator();
@@ -452,6 +456,7 @@ impl Live {
         add("Exposure tool".into(), keymap.text(Action::Exposure), Do::Act(Action::Exposure));
         add("Route tool".into(), keymap.text(Action::Route), Do::Act(Action::Route));
         add("Mortar calculator".into(), String::new(), Do::Mortar);
+        add(if settings.pin_vehicles { "Unpin the enemy vehicle board" } else { "Pin the enemy vehicle board to the map" }.into(), String::new(), Do::PinVehicles);
         add("Fit the map to the window".into(), String::new(), Do::Fit);
         add("Jump to now".into(), keymap.text(Action::Now), Do::Act(Action::Now));
         add("Undo".into(), keymap.text(Action::Undo), Do::Act(Action::Undo));
@@ -558,6 +563,7 @@ impl Live {
             Do::Heat(m) => settings.heat_mode = m,
             Do::Act(a) => return self.handle_actions(&[a], settings),
             Do::Tab(t) => self.tab = Some(t),
+            Do::PinVehicles => settings.pin_vehicles = !settings.pin_vehicles,
             Do::Mortar => self.mortar_open = true,
             Do::Fit => self.view.fitted = false,
             Do::Export => return LiveEvent::Export,
