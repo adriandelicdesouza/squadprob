@@ -391,40 +391,19 @@ impl eframe::App for App {
             live.gpu = frame.wgpu_render_state().cloned();
             let keymap = self.settings.keymap.clone();
             let status = self.sync.status.lock().clone();
-            let mut view = self.settings.clone();
+            let before = self.settings.clone();
+            let mut view = before.clone();
             let ev = {
                 let this = &mut *self;
                 let mut sui = |ui: &mut egui::Ui| this.settings_ui(ui);
                 live.ui(ui, &mut view, &keymap, &status, &mut sui)
             };
-            // the live UI owns the view options; the settings panel owns the rest
-            let s = &mut self.settings;
-            // every view option the live UI edits must come back here, or the next frame's clone resets it
-            if (s.heat_mode, s.heat_opacity, s.show_grid, s.show_vehicles, s.map_look, s.future_span, s.show_buildings, s.show_trees, s.ground_brightness, s.cam_collide)
-                != (view.heat_mode, view.heat_opacity, view.show_grid, view.show_vehicles, view.map_look, view.future_span, view.show_buildings, view.show_trees, view.ground_brightness, view.cam_collide)
-            {
-                s.show_buildings = view.show_buildings;
-                s.show_trees = view.show_trees;
-                s.ground_brightness = view.ground_brightness;
-                s.cam_collide = view.cam_collide;
-                s.heat_mode = view.heat_mode;
-                s.heat_opacity = view.heat_opacity;
-                s.show_grid = view.show_grid;
-                s.show_vehicles = view.show_vehicles;
-                s.map_look = view.map_look;
-                s.future_span = view.future_span;
-                self.settings_dirty = true;
-            }
-            // the mortar window's weapon picker and charge speeds edit the same clone (#117)
-            if (&s.mortar_weapon, &s.mortar_charges) != (&view.mortar_weapon, &view.mortar_charges) {
-                s.mortar_weapon = view.mortar_weapon.clone();
-                s.mortar_charges = view.mortar_charges.clone();
-                self.settings_dirty = true;
-            }
-            if (&s.game_server, s.server_headcount) != (&view.game_server, view.server_headcount) {
-                s.game_server = view.game_server.clone();
-                s.server_headcount = view.server_headcount;
-                self.picker.server_addr = view.game_server.clone();
+            // the live UI edits a copy, while the settings panel inside it edits the real ones: bring over
+            // whatever the live UI changed, so no option can be left behind (#235, #238)
+            if self.settings.merge_changes(&before, &view) {
+                if view.game_server != before.game_server {
+                    self.picker.server_addr = view.game_server.clone();
+                }
                 self.settings_dirty = true;
             }
             match ev {
