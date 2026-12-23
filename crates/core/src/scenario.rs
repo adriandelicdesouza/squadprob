@@ -303,7 +303,7 @@ impl Scenario {
         }
 
         let plan_name = if self.name.trim().is_empty() { "Scenario Plan" } else { self.name.trim() };
-        let plan_id = s.plans.fork(&s.state, 0.0, plan_name);
+        let plan_id = s.fork_plan(0.0, plan_name);
         if let Some(plan) = s.plans.get_mut(plan_id) {
             for u in &self.start_positions {
                 if u.team == self.my_team {
@@ -364,6 +364,20 @@ mod tests {
         assert!(back.is_real());
         back.name = "Scenario: What if".into();
         assert!(!back.is_real());
+    }
+
+    #[test]
+    fn a_plan_expects_the_waves_that_are_set_to_arrive() {
+        let mut sc = Scenario::new("s1".into(), "Waves", 1000);
+        sc.reinforcements.push(ReinforcementWave { t: 300.0, team: 2, kind: PlanKind::Squad, label: "W".into(), x: 5.0, y: 5.0, count: 9 });
+        let (mut s, id) = sc.to_session("m1".into(), 2000);
+        assert_eq!(s.plans.get(id).unwrap().snapshot.marks.iter().map(|m| (m.t, m.count)).collect::<Vec<_>>(), [(300.0, 9)]);
+        // also a plan forked later in the same run, but not in a real match
+        let again = s.fork_plan(60.0, "B");
+        assert_eq!(s.plans.get(again).unwrap().snapshot.marks.len(), 1);
+        s.origin = Origin::Match;
+        let real = s.fork_plan(60.0, "C");
+        assert!(s.plans.get(real).unwrap().snapshot.marks.is_empty());
     }
 
     #[test]
@@ -450,7 +464,7 @@ mod tests {
         assert_eq!(plan.name, "Harju Push");
         assert_eq!(plan.items.len(), 1);
         assert_eq!(plan.items[0].label, "SQ1");
-        // Snapshot at t=0 has initial marks (3), not the t=300 reinforcement wave
-        assert_eq!(plan.snapshot.marks.len(), 3);
+        // the plan starts from the 3 initial marks and expects the t=300 reinforcement wave
+        assert_eq!(plan.snapshot.marks.iter().map(|m| m.t).collect::<Vec<_>>(), [0.0, 0.0, 0.0, 300.0]);
     }
 }

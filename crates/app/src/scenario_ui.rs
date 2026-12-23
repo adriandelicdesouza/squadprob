@@ -273,6 +273,7 @@ impl ScenarioBuilder {
                                 ui.radio_value(&mut self.editing.contact_rule, r, r.label());
                             }
                         });
+                        ui.label(RichText::new("Saved with the scenario, but the time limit, tickets, respawn timers and contact rule don't change a plan's odds yet.").size(11.0).color(style::TEXT_DIM));
 
                         ui.separator();
                         // Success flags

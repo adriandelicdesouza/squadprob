@@ -701,6 +701,18 @@ impl Session {
             revision: 0,
         }
     }
+    /// Fork a plan from the marks at match time `t`. In a scenario the marks after that are waves set to
+    /// arrive, so the plan expects them too (#244); in a match nobody knows them yet.
+    pub fn fork_plan(&mut self, t: f32, name: &str) -> u64 {
+        let id = self.plans.fork(&self.state, t, name);
+        if self.origin == Origin::Scenario {
+            if let Some(p) = self.plans.get_mut(id) {
+                p.snapshot.marks.extend(self.state.marks.iter().filter(|m| m.t > t).cloned());
+            }
+        }
+        id
+    }
+
     /// Whether this was played, so its marks say something about real enemies. A scenario run never
     /// was, and a Planning Tool match only once its clock was started (#237).
     /// server.py's `is_real` follows the same rules.
