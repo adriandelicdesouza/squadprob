@@ -92,6 +92,8 @@ pub struct Spot {
     pub x: f32,
     pub y: f32,
     pub share: f32,
+    /// Weighted spread of the cluster (metres), 25..=FOB_RADIUS: how big a ring should be.
+    pub radius: f32,
 }
 
 pub struct Sharpened {
@@ -290,7 +292,7 @@ pub fn fitted(logged: &[Logged], inp: &Inputs) -> (Vec<(f32, f32, f32)>, usize) 
 
 /// Score the logged spots against the match and build the sharpened picture.
 pub fn sharpen(logged: &[Logged], inp: &Inputs, res: usize) -> Sharpened {
-    let res = res.clamp(16, 256);
+    let res = res.clamp(16, 512);
     let (mut pts, kept) = fitted(logged, inp);
     let wmax = pts.iter().map(|p| p.2).fold(0.0, f32::max);
     // an emplacement seen this match outweighs anything logged
@@ -300,8 +302,8 @@ pub fn sharpen(logged: &[Logged], inp: &Inputs, res: usize) -> Sharpened {
 
     let mut grid = vec![0.0f32; res * res];
     let (cw, ch) = (inp.width / res as f32, inp.height / res as f32);
-    // ~30 m blur: tight enough to read a spot, wide enough to merge a cluster
-    let sigma_m = 30.0f32;
+    // ~7 m blur: tight enough to read a single emplacement, still merging near-duplicates
+    let sigma_m = 7.0f32;
     let (sx, sy) = ((sigma_m / cw).max(0.6), (sigma_m / ch).max(0.6));
     let (rx, ry) = ((sx * 3.0).ceil() as isize, (sy * 3.0).ceil() as isize);
     for &(x, y, w) in &pts {
@@ -318,8 +320,19 @@ pub fn sharpen(logged: &[Logged], inp: &Inputs, res: usize) -> Sharpened {
     let spots = find_spots(&pts);
     let peak = grid.iter().copied().fold(0.0, f32::max);
     if peak > 0.0 {
+        // cap the normalisation at 1.5x the typical spot peak, so one runaway cluster does not
+        // flatten the other popular spots; the rest clips to 1
+        let tops: Vec<f32> = spots
+            .iter()
+            .map(|s| {
+                let i = ((s.x / cw) as isize).clamp(0, res as isize - 1) as usize;
+                let j = ((s.y / ch) as isize).clamp(0, res as isize - 1) as usize;
+                grid[j * res + i]
+            })
+            .collect();
+        let cap = if tops.is_empty() { peak } else { (1.5 * tops.iter().sum::<f32>() / tops.len() as f32).clamp(peak * 0.2, peak) };
         for v in &mut grid {
-            *v /= peak;
+            *v = (*v / cap).min(1.0);
         }
     }
     Sharpened { grid, res, spots, kept, total: logged.len() }
@@ -348,7 +361,9 @@ fn find_spots(pts: &[(f32, f32, f32)]) -> Vec<Spot> {
         let sw: f32 = near.iter().map(|p| p.2).sum::<f32>().max(1e-9);
         let x = near.iter().map(|p| p.0 * p.2).sum::<f32>() / sw;
         let y = near.iter().map(|p| p.1 * p.2).sum::<f32>() / sw;
-        out.push(Spot { x, y, share });
+        let var = near.iter().map(|p| p.2 * ((p.0 - x).powi(2) + (p.1 - y).powi(2))).sum::<f32>() / sw;
+        let radius = (2.0 * var.sqrt()).clamp(25.0, R);
+        out.push(Spot { x, y, share, radius });
         // clear a wider ring so the next spot is a separate cluster, not the edge of this one
         left.retain(|p| (p.0 - best.0).hypot(p.1 - best.1) > 1.7 * R);
     }
