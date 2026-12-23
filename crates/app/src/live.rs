@@ -1075,6 +1075,8 @@ impl Live {
             }
         });
         ui.checkbox(&mut settings.show_coord_tip, "Cursor tooltip (grid, height, heat, zone, mortar)");
+        ui.checkbox(&mut settings.show_respawn_cam, "Respawn screen camera")
+            .on_hover_text("Camera dot and view wedge where the respawn screen looks: the selected mark's spot and heading, else the view centre");
         ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
         ui.label(RichText::new(format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell,
             if self.data.has_heights { "" } else { " · no heightmap for this map" })).size(11.0).color(style::TEXT_DIM));
@@ -1963,6 +1965,15 @@ impl Live {
         self.view.to_screen(rect, x, y)
     }
 
+    /// Where the respawn screen camera sits and which way it looks (#271): the selected mark's spot and
+    /// heading if there is one, else `fallback` (the view centre in 2D, the spot under the camera in 3D).
+    fn respawn_cam_pose(&self, fallback: (f32, f32, f32)) -> (f32, f32, f32) {
+        match self.selected.and_then(|id| self.session.mark(id)) {
+            Some(m) => (m.x, m.y, m.heading.unwrap_or(-std::f32::consts::FRAC_PI_2)),
+            None => fallback,
+        }
+    }
+
     fn to_world(&self, rect: Rect, p: Pos2) -> (f32, f32) {
         self.view.to_world(rect, p)
     }
@@ -2134,6 +2145,14 @@ impl Live {
         self.draw_route(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);
         self.draw_plan_overlay(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);
         self.draw_marks(&painter, rect);
+        if settings.show_respawn_cam {
+            let (x, y, h) = self.respawn_cam_pose((self.view.center.0, self.view.center.1, -std::f32::consts::FRAC_PI_2));
+            // 2D wedge: fixed on screen so it reads at any zoom; screen and world directions agree
+            let apex = self.to_screen(rect, x, y);
+            let (l, r) = (h - RESPAWN_CAM_HALF_FOV, h + RESPAWN_CAM_HALF_FOV);
+            let edge = |a: f32| apex + Vec2::new(a.cos(), a.sin()) * RESPAWN_CAM_SCREEN_LEN;
+            draw_respawn_cam(&painter, apex, edge(l), edge(r));
+        }
         // mortar calculator: firing point, target and the line between
         if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
             let (pa, pb) = (self.to_screen(rect, a.0, a.1), self.to_screen(rect, b.0, b.1));
@@ -3672,7 +3691,21 @@ impl Live {
 }
 
 /// The exposure range list's labels, matching `exposure::RANGES`.
-const EXPOSURE_RANGE_LABELS: [&str; 5] = ["300 m", "600 m", "1 km", "1.5 km", "2.5 km"];
+/// Respawn screen camera indicator (#271): half the view angle, the wedge length on the 2D map (screen
+/// points) and on the 3D map (metres).
+const RESPAWN_CAM_HALF_FOV: f32 = 0.49;
+const RESPAWN_CAM_SCREEN_LEN: f32 = 46.0;
+const RESPAWN_CAM_WORLD_LEN: f32 = 150.0;
+
+/// Camera dot at `apex` with a translucent view wedge out to `left` and `right` (#271).
+fn draw_respawn_cam(painter: &egui::Painter, apex: Pos2, left: Pos2, right: Pos2) {
+    let col = style::ACCENT;
+    painter.add(Shape::convex_polygon(vec![apex, left, right], col.gamma_multiply(0.14), Stroke::new(1.0, col.gamma_multiply(0.8))));
+    painter.circle_filled(apex, 4.0, col);
+    painter.circle_stroke(apex, 4.0, Stroke::new(1.0, Color32::from_black_alpha(200)));
+}
+
+const EXPOSURE_RANGE_LABELS: [&str; 5] =["300 m", "600 m", "1 km", "1.5 km", "2.5 km"];
 
 /// The map styles, in the order the map style list shows them (`Settings.map_look`).
 const MAP_STYLES: [&str; 4] = ["Game picture", "Topographic", "Topographic, dark", "Topographic, height colours"];

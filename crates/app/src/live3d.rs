@@ -704,6 +704,17 @@ impl Live {
             let dt = painter.ctx().input(|i| i.stable_dt).max(1e-4);
             style::label(painter, rect.left_top() + Vec2::new(10.0, 10.0), Align2::LEFT_TOP, &format!("{:.0} FPS", 1.0 / dt), 12.0, style::TEXT);
         }
+        // respawn screen camera (#271): a wedge on the ground at the selected mark, else under the camera
+        if settings.show_respawn_cam {
+            let ahead = v3.cam.ahead();
+            let eye = v3.cam.eye();
+            let (x, y, h) = self.respawn_cam_pose((eye.x, eye.z, ahead.z.atan2(ahead.x)));
+            let ground = |a: f32, len: f32| v3.project(v3.on_ground(x + len * a.cos(), y + len * a.sin(), 1.5));
+            let apex = ground(0.0, 0.0);
+            if let (Some(apex), Some(l), Some(r)) = (apex, ground(h - RESPAWN_CAM_HALF_FOV, RESPAWN_CAM_WORLD_LEN), ground(h + RESPAWN_CAM_HALF_FOV, RESPAWN_CAM_WORLD_LEN)) {
+                draw_respawn_cam(painter, apex, l, r);
+            }
+        }
         // minimap inset, bottom right, with the camera position and heading
         if let Some(t) = self.base_texture(settings).filter(|_| settings.show3d_minimap) {
             let side = (rect.width().min(rect.height()) * 0.22).clamp(110.0, 220.0);
