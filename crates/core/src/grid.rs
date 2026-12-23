@@ -156,7 +156,10 @@ impl Grid {
     /// first [`Grid::geodesic`], and before seeding travel grids.
     pub fn apply_roads(&mut self, roads: &Roads, cfg: &Config) {
         self.road = vec![0; self.w * self.h];
-        for l in &roads.lines {
+        for (idx, l) in roads.lines.iter().enumerate() {
+            if roads.kind(idx) == crate::roads::RoadKind::Railroad {
+                continue;
+            }
             for s in l.windows(2) {
                 let len = (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1);
                 let k = (len / (self.cell * 0.4)).ceil().max(1.0) as usize;
@@ -408,7 +411,7 @@ mod tests {
         }
         let cfg = Config::default();
         let mut g = Grid::build(&meta(2560.0), None, &t, &[], &cfg);
-        g.apply_roads(&Roads { lines: vec![vec![(200.0, 300.0), (2400.0, 300.0)]] }, &cfg);
+        g.apply_roads(&Roads { lines: vec![vec![(200.0, 300.0), (2400.0, 300.0)]], ..Default::default() }, &cfg);
         g
     }
 
@@ -426,7 +429,7 @@ mod tests {
     fn vehicles_detour_onto_a_road_and_soldiers_do_not() {
         let cfg = Config::default();
         let mut g = Grid::build(&meta(2560.0), None, &TerrainMap::empty(), &[], &cfg);
-        g.apply_roads(&Roads { lines: vec![vec![(100.0, 1100.0), (2400.0, 1100.0)]] }, &cfg);
+        g.apply_roads(&Roads { lines: vec![vec![(100.0, 1100.0), (2400.0, 1100.0)]], ..Default::default() }, &cfg);
         let on_road = |mode| {
             let (p, _) = g.path((200.0, 1000.0), (2300.0, 1000.0), mode).unwrap();
             p.iter().filter(|&&c| g.is_road(c)).count() as f32 / p.len() as f32

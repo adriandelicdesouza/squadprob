@@ -89,7 +89,7 @@ fn classify(data: &Path, meta: &VariantMeta, heights: Option<(&[f32], usize, usi
 }
 
 /// The variant's roads, read again only when the picture, the borders or the detector changed.
-fn roads(a: &Args, meta: &VariantMeta, out: &Path, layers: &[String]) -> Result<(Option<Roads>, bool), String> {
+fn roads(a: &Args, meta: &VariantMeta, hs: Option<(&[f32], usize, usize)>, out: &Path, layers: &[String]) -> Result<(Option<Roads>, bool), String> {
     let mpath = out.join("manifest.json");
     let mut m: VariantManifest = std::fs::read(&mpath)
         .map_err(|e| e.to_string())
@@ -113,11 +113,16 @@ fn roads(a: &Args, meta: &VariantMeta, out: &Path, layers: &[String]) -> Result<
     }
     let p = a.data.join("variants").join(&meta.id).join(&img.file);
     let (w, h) = detect::working_size(meta.width, meta.height);
-    let rgb = image::open(&p)
-        .map_err(|e| format!("{}: {e}", p.display()))?
+    let dyn_img = image::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let wet = meta.world_corners.and_then(|corners| {
+        let rgba = dyn_img.to_rgba8();
+        squadprob_core::water::find(&meta.map_id, (rgba.as_raw(), rgba.width() as usize, rgba.height() as usize), hs, corners)
+    });
+    let rgb = dyn_img
         .resize_exact(w as u32, h as u32, image::imageops::FilterType::Triangle)
         .to_rgb8();
-    let r = detect::detect(rgb.as_raw(), (w, h), (meta.width, meta.height), &borders, colours, traced::traced(&meta.map_id));
+    let water_ref = wet.as_deref().map(|m| (m, squadprob_core::water::RES));
+    let r = detect::detect(rgb.as_raw(), (w, h), (meta.width, meta.height), &borders, colours, traced::traced(&meta.map_id), water_ref);
     write(&out.join("roads.json"), &r.encode())?;
     m.roads = Some("roads.json".into());
     m.roads_inputs = inputs;
@@ -181,7 +186,7 @@ fn variant(a: &Args, vid: &str, layers: &[String]) -> Result<(usize, usize), Str
             (t, true)
         }
     };
-    let (roads, roads_built) = roads(a, &meta, &out, layers)?;
+    let (roads, roads_built) = roads(a, &meta, hs, &out, layers)?;
     let variant_built = variant_built || roads_built;
     // layers: travel distance from each main, on the app's default grid
     let cfg = Config::default();

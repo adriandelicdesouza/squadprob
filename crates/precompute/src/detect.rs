@@ -5,7 +5,7 @@
 //! map whose road colours aren't in [`palette`] gets no roads rather than wrong ones.
 
 use squadprob_core::grid::point_in_poly;
-use squadprob_core::roads::Roads;
+use squadprob_core::roads::{RoadKind, Roads};
 use super::traced::Traced;
 use rayon::prelude::*;
 
@@ -14,7 +14,7 @@ pub const PX_M: f32 = 2.0;
 pub const MAX_SIDE: usize = 2048;
 const DIRS: usize = 16;
 /// Bump when a change here should rebuild every map's roads.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// A map id without its punctuation and capitals.
 pub fn plain_id(map_id: &str) -> String {
@@ -58,27 +58,53 @@ pub fn palette(map_id: &str) -> Option<&'static [[u8; 3]]> {
 }
 
 /// How much a colour looks like one of the road colours, 0..1. Hue counts for more than brightness,
-/// which shading changes along a road.
+/// which shading and tree canopies change along a road (#197).
 fn closeness(c: [f32; 3], roads: &[[u8; 3]]) -> f32 {
     let split = |c: [f32; 3]| {
         let l = (c[0] + c[1] + c[2]) / 3.0;
-        [(c[0] - l) * 2.0, (c[1] - l) * 2.0, (c[2] - l) * 2.0, l * 0.6]
+        [(c[0] - l) * 2.0, (c[1] - l) * 2.0, (c[2] - l) * 2.0, l]
     };
     let a = split(c);
     let d2 = roads
         .iter()
         .map(|r| {
             let b = split([r[0] as f32, r[1] as f32, r[2] as f32]);
-            (0..4).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>()
+            let dl = a[3] - b[3];
+            // Dark shadows on a road are penalized more gently than bright sunlit patches.
+            let lw = if dl < 0.0 { 0.22 } else { 0.35 };
+            (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>() + (dl * lw).powi(2)
         })
         .fold(f32::MAX, f32::min);
     (-d2 / (2.0 * 9.0 * 9.0)).exp()
 }
 
+/// Resamples a square water mask `(mask, n)` to `(w, h)`.
+fn resample_water(water: (&[bool], usize), w: usize, h: usize) -> Vec<bool> {
+    let (mask, n) = water;
+    (0..w * h)
+        .map(|i| {
+            let x = ((i % w) as f32 + 0.5) / w as f32 * n as f32;
+            let y = ((i / w) as f32 + 0.5) / h as f32 * n as f32;
+            let xi = (x as usize).min(n - 1);
+            let yi = (y as usize).min(n - 1);
+            mask[yi * n + xi]
+        })
+        .collect()
+}
+
 /// The roads of a map `width` x `height` metres, from its picture resampled to [`working_size`]
 /// (RGB8). `borders` are the playable areas of the map's layers: roads are only looked for inside
-/// one, and the border line some pictures draw is left out.
-pub fn detect(rgb: &[u8], (w, h): (usize, usize), (width, height): (f32, f32), borders: &[Vec<(f32, f32)>], colours: &[[u8; 3]], by_hand: Option<&Traced>) -> Roads {
+/// one, and the border line some pictures draw is left out. `water` (from `water::find`) suppresses
+/// dirt riverbank false positives and guides bridge straightening.
+pub fn detect(
+    rgb: &[u8],
+    (w, h): (usize, usize),
+    (width, height): (f32, f32),
+    borders: &[Vec<(f32, f32)>],
+    colours: &[[u8; 3]],
+    by_hand: Option<&Traced>,
+    water: Option<(&[bool], usize)>,
+) -> Roads {
     let (sx, sy) = (width / w as f32, height / h as f32);
     let mut borders: Vec<Vec<(f32, f32)>> = borders.iter().filter(|b| b.len() >= 3).cloned().collect();
     if borders.is_empty() {
@@ -86,31 +112,42 @@ pub fn detect(rgb: &[u8], (w, h): (usize, usize), (width, height): (f32, f32), b
         let (a, b) = (width * 0.02, height * 0.02);
         borders.push(vec![(a, b), (width - a, b), (width - a, height - b), (a, height - b)]);
     }
+    let water_px = water.filter(|(m, n)| *n > 0 && m.len() == n * n).map(|wm| resample_water(wm, w, h));
     let mut hand: Vec<Vec<(f32, f32)>> = Vec::new();
     if let Some(t) = by_hand {
         // short pieces of line: these roads wind, and their course is known roughly already
-        let (s, _) = ribbons(rgb, w, h, colours, 3);
+        let (s, _) = ribbons(rgb, w, h, colours, 3, water_px.as_deref());
         let px = |p: (f32, f32)| (p.0 / 100.0 * w as f32, p.1 / 100.0 * h as f32);
         hand = t.roads.iter().map(|r| follow(&s, w, h, &r.iter().map(|p| px(*p)).collect::<Vec<_>>())).collect();
         hand.iter_mut().flatten().for_each(|p| *p = ((p.0 + 0.5) * sx, (p.1 + 0.5) * sy));
         match t.keep {
             Some(k) => borders = vec![k.iter().map(|p| (p.0 / 100.0 * width, p.1 / 100.0 * height)).collect()],
             // only the hand-given ones
-            None => return Roads { lines: hand.iter().map(|l| simplify(l, 1.5)).collect() },
+            None => {
+                let lines: Vec<_> = hand.iter().map(|l| simplify(l, 1.5)).collect();
+                let kinds = classify_lines(&lines, rgb, w, h, width, height, colours, &vec![5.5; lines.len()]);
+                let widths = kinds.iter().map(|k| default_kind_width(*k, 5.5)).collect();
+                return Roads { lines, kinds, widths, paved: Vec::new() };
+            }
         }
     }
     let without: Vec<Vec<(f32, f32)>> =
         by_hand.map(|t| t.without.iter().map(|b| b.iter().map(|p| (p.0 / 100.0 * width, p.1 / 100.0 * height)).collect()).collect()).unwrap_or_default();
-    let (mut s, dir) = ribbons(rgb, w, h, colours, 10);
+    let (mut s, dir) = ribbons(rgb, w, h, colours, 10, water_px.as_deref());
+    let (paved_mask, paved) = detect_paved(rgb, w, h, sx, sy, colours, water_px.as_deref(), &borders, &without);
     s.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
         for (i, v) in row.iter_mut().enumerate() {
+            if paved_mask[j * w + i] {
+                *v = 0.0;
+                continue;
+            }
             let inside = |b: &Vec<(f32, f32)>| point_in_poly((i as f32 + 0.5) * sx, (j as f32 + 0.5) * sy, b);
             if *v > 0.0 && (!borders.iter().any(inside) || without.iter().any(inside)) {
                 *v = 0.0;
             }
         }
     });
-    let lines = trace(&s, &dir, w, h, &Params::default())
+    let mut lines: Vec<Vec<(f32, f32)>> = trace(&s, &dir, w, h, &Params::default())
         .into_iter()
         .map(|l| l.into_iter().map(|(x, y)| ((x + 0.5) * sx, (y + 0.5) * sy)).collect::<Vec<_>>())
         .filter(|l| {
@@ -118,7 +155,38 @@ pub fn detect(rgb: &[u8], (w, h): (usize, usize), (width, height): (f32, f32), b
             along * 2 < l.len()
         })
         .collect();
-    Roads { lines: connected(lines, 300.0).iter().chain(&hand).map(|l| simplify(l, 1.0)).collect() }
+    if let Some(wm) = water_px.as_deref() {
+        lines.retain(|l| !is_riverbank_line(l, wm, w, h, sx, sy));
+    }
+    lines = bridge_gaps(lines, 56.0);
+    lines = connected(lines, 300.0);
+    let (mut lines, mut widths) = merge_parallel(lines);
+    if let Some(wm) = water_px.as_deref() {
+        for l in &mut lines {
+            straighten_bridges(l, wm, w, h, sx, sy);
+        }
+    }
+    snap_junctions(&mut lines, 14.0);
+    for l in &mut lines {
+        *l = smooth_line(l);
+    }
+    lines.extend(hand.iter().cloned());
+    widths.resize(lines.len(), 5.5);
+    let mut lines: Vec<Vec<(f32, f32)>> = lines.into_iter().map(|l| simplify(&l, 1.0)).collect();
+    let mut kinds = classify_lines(&lines, rgb, w, h, width, height, colours, &widths);
+    for (k, w_out) in kinds.iter().zip(widths.iter_mut()) {
+        *w_out = default_kind_width(*k, *w_out);
+    }
+
+    // Detect railroad tracks separately and keep those that don't duplicate existing roads.
+    let rails = detect_railroads(rgb, w, h, sx, sy, &borders, &without, water_px.as_deref(), &lines);
+    for r in rails {
+        lines.push(simplify(&r, 1.0));
+        kinds.push(RoadKind::Railroad);
+        widths.push(3.0);
+    }
+
+    Roads { lines, kinds, widths, paved }
 }
 
 /// The likeliest course of a road through `points` (pixels): between each pair the path that stays
@@ -285,7 +353,7 @@ pub fn working_size(width: f32, height: f32) -> (usize, usize) {
 }
 
 /// Ribbon strength per pixel, and which way it runs.
-fn ribbons(rgb: &[u8], w: usize, h: usize, colours: &[[u8; 3]], half: i32) -> (Vec<f32>, Vec<u8>) {
+fn ribbons(rgb: &[u8], w: usize, h: usize, colours: &[[u8; 3]], half: i32, water: Option<&[bool]>) -> (Vec<f32>, Vec<u8>) {
     let n = w * h;
     let offs = [3.0f32, 5.0, 8.0, 12.0];
     let mut best = vec![0f32; n];
@@ -324,12 +392,19 @@ fn ribbons(rgb: &[u8], w: usize, h: usize, colours: &[[u8; 3]], half: i32) -> (V
                 }
                 for &o in &offs {
                     let (ox, oy) = ((-uy * o).round() as i32, (ux * o).round() as i32);
-                    let at = |sx: i32| {
+                    let idx_at = |sx: i32| {
                         let xx = (x as i32 + ox * sx).clamp(0, w as i32 - 1) as usize;
                         let yy = (y as i32 + oy * sx).clamp(0, h as i32 - 1) as usize;
-                        line[yy * w + xx]
+                        yy * w + xx
                     };
-                    let (l, r) = (at(1), at(-1));
+                    let (i1, i2) = (idx_at(1), idx_at(-1));
+                    if let Some(wm) = water {
+                        // A land pixel with water on one side and land on the other is a shoreline/riverbank, not a road.
+                        if !wm[y * w + x] && wm[i1] != wm[i2] {
+                            continue;
+                        }
+                    }
+                    let (l, r) = (line[i1], line[i2]);
                     let (mut dot, mut ll, mut rr) = (0f32, 0f32, 0f32);
                     for k in 0..3 {
                         let (a, b) = (c[k] - l[k], c[k] - r[k]);
@@ -453,6 +528,558 @@ fn trace(s: &[f32], dir: &[u8], w: usize, h: usize, p: &Params) -> Vec<Vec<(f32,
     out
 }
 
+/// Returns true if a line hugs a water shoreline without ever crossing water.
+fn is_riverbank_line(l: &[(f32, f32)], wm: &[bool], w: usize, h: usize, sx: f32, sy: f32) -> bool {
+    if l.is_empty() {
+        return false;
+    }
+    let to_px = |p: (f32, f32)| {
+        (
+            ((p.0 / sx).floor() as isize).clamp(0, w as isize - 1) as usize,
+            ((p.1 / sy).floor() as isize).clamp(0, h as isize - 1) as usize,
+        )
+    };
+    let mut on_water = 0usize;
+    let mut near_water = 0usize;
+    let rad = 5isize; // ~10 m at 2 m/px
+    for &p in l {
+        let (px, py) = to_px(p);
+        if wm[py * w + px] {
+            on_water += 1;
+            continue;
+        }
+        'search: for dy in -rad..=rad {
+            for dx in -rad..=rad {
+                if dx * dx + dy * dy > rad * rad {
+                    continue;
+                }
+                let nx = px as isize + dx;
+                let ny = py as isize + dy;
+                if nx >= 0 && ny >= 0 && nx < w as isize && ny < h as isize && wm[ny as usize * w + nx as usize] {
+                    near_water += 1;
+                    break 'search;
+                }
+            }
+        }
+    }
+    on_water == 0 && near_water * 4 >= l.len() * 3
+}
+
+fn end_tangent(l: &[(f32, f32)], from_start: bool) -> Option<(f32, f32)> {
+    if l.len() < 2 {
+        return None;
+    }
+    let p0 = if from_start { l[0] } else { *l.last().unwrap() };
+    let mut p1 = if from_start { l[1] } else { l[l.len() - 2] };
+    let iter: Box<dyn Iterator<Item = &(f32, f32)>> = if from_start {
+        Box::new(l.iter().skip(1))
+    } else {
+        Box::new(l.iter().rev().skip(1))
+    };
+    for &q in iter {
+        p1 = q;
+        if (q.0 - p0.0).hypot(q.1 - p0.1) >= 12.0 {
+            break;
+        }
+    }
+    let (dx, dy) = (p0.0 - p1.0, p0.1 - p1.1);
+    let len = dx.hypot(dy);
+    (len > 1e-3).then_some((dx / len, dy / len))
+}
+
+/// Bridges collinear gaps (e.g. tree/terrain shadows or railroad crossings) between endpoints.
+fn bridge_gaps(mut lines: Vec<Vec<(f32, f32)>>, max_gap: f32) -> Vec<Vec<(f32, f32)>> {
+    loop {
+        let mut best: Option<(f32, usize, bool, usize, bool)> = None;
+        for i in 0..lines.len() {
+            if lines[i].len() < 2 {
+                continue;
+            }
+            for start_i in [true, false] {
+                let Some(ti) = end_tangent(&lines[i], start_i) else { continue };
+                let pi = if start_i { lines[i][0] } else { *lines[i].last().unwrap() };
+                for j in (i + 1)..lines.len() {
+                    if lines[j].len() < 2 {
+                        continue;
+                    }
+                    for start_j in [true, false] {
+                        let pj = if start_j { lines[j][0] } else { *lines[j].last().unwrap() };
+                        let (dx, dy) = (pj.0 - pi.0, pj.1 - pi.1);
+                        let d = dx.hypot(dy);
+                        if d < 1.0 || d > max_gap {
+                            continue;
+                        }
+                        let Some(tj) = end_tangent(&lines[j], start_j) else { continue };
+                        let (ux, uy) = (dx / d, dy / d);
+                        if ti.0 * ux + ti.1 * uy >= 0.88 && (-tj.0) * ux + (-tj.1) * uy >= 0.88 {
+                            if best.is_none_or(|b| d < b.0) {
+                                best = Some((d, i, start_i, j, start_j));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some((_, i, start_i, j, start_j)) = best else { break };
+        let mut lj = lines.remove(j);
+        let mut li = lines.remove(i);
+        if start_i {
+            li.reverse();
+        }
+        if !start_j {
+            lj.reverse();
+        }
+        li.extend(lj);
+        lines.push(li);
+    }
+    lines
+}
+
+fn line_len(l: &[(f32, f32)]) -> f32 {
+    l.windows(2).map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1)).sum()
+}
+
+fn nearest_on_line(p: (f32, f32), l: &[(f32, f32)]) -> (f32, (f32, f32), (f32, f32)) {
+    let mut best = (f32::MAX, p, (1.0f32, 0.0f32));
+    for s in l.windows(2) {
+        let (dx, dy) = (s[1].0 - s[0].0, s[1].1 - s[0].1);
+        let l2 = dx * dx + dy * dy;
+        if l2 < 1e-6 {
+            continue;
+        }
+        let u = (((p.0 - s[0].0) * dx + (p.1 - s[0].1) * dy) / l2).clamp(0.0, 1.0);
+        let q = (s[0].0 + u * dx, s[0].1 + u * dy);
+        let d = (q.0 - p.0).hypot(q.1 - p.1);
+        if d < best.0 {
+            let sl = l2.sqrt();
+            best = (d, q, (dx / sl, dy / sl));
+        }
+    }
+    best
+}
+
+/// Merges parallel nearby ribbons (e.g. split two-lane or divided highways) into one centreline.
+fn merge_parallel(mut lines: Vec<Vec<(f32, f32)>>) -> (Vec<Vec<(f32, f32)>>, Vec<f32>) {
+    lines.sort_by(|a, b| line_len(b).total_cmp(&line_len(a)));
+    let mut widths = vec![5.5f32; lines.len()];
+    let mut drop = vec![false; lines.len()];
+    for i in 0..lines.len() {
+        if drop[i] || lines[i].len() < 2 {
+            continue;
+        }
+        for j in (i + 1)..lines.len() {
+            if drop[j] || lines[j].len() < 2 {
+                continue;
+            }
+            let mut hits = 0usize;
+            let mut sum_sep = 0.0f32;
+            for (k, &p) in lines[j].iter().enumerate() {
+                let (d, _, dir_i) = nearest_on_line(p, &lines[i]);
+                if (6.0..=28.0).contains(&d) {
+                    let p_prev = lines[j][k.saturating_sub(1)];
+                    let p_next = lines[j][(k + 1).min(lines[j].len() - 1)];
+                    let (dx, dy) = (p_next.0 - p_prev.0, p_next.1 - p_prev.1);
+                    let dl = dx.hypot(dy);
+                    if dl > 1e-3 && ((dx / dl) * dir_i.0 + (dy / dl) * dir_i.1).abs() > 0.85 {
+                        hits += 1;
+                        sum_sep += d;
+                    }
+                }
+            }
+            if hits * 5 >= lines[j].len() * 3 {
+                let avg_sep = sum_sep / hits as f32;
+                let lj = lines[j].clone();
+                for p in &mut lines[i] {
+                    let (d, q, _) = nearest_on_line(*p, &lj);
+                    if (6.0..=28.0).contains(&d) {
+                        *p = ((p.0 + q.0) * 0.5, (p.1 + q.1) * 0.5);
+                    }
+                }
+                widths[i] = widths[i].max(avg_sep.clamp(8.0, 12.0));
+                drop[j] = true;
+            }
+        }
+    }
+    let out_lines: Vec<_> = lines.iter().zip(&drop).filter(|(_, d)| !**d).map(|(l, _)| l.clone()).collect();
+    let out_widths: Vec<_> = widths.into_iter().zip(drop).filter(|(_, d)| !*d).map(|(w, _)| w).collect();
+    (out_lines, out_widths)
+}
+
+/// Straightens road segments that cross water (bridges) so shoreline edges don't kink them.
+fn straighten_bridges(l: &mut Vec<(f32, f32)>, wm: &[bool], w: usize, h: usize, sx: f32, sy: f32) {
+    if l.len() < 3 {
+        return;
+    }
+    let is_wet = |p: (f32, f32)| {
+        let xi = ((p.0 / sx).floor() as isize).clamp(0, w as isize - 1) as usize;
+        let yi = ((p.1 / sy).floor() as isize).clamp(0, h as isize - 1) as usize;
+        wm[yi * w + xi]
+    };
+    let mut out = Vec::with_capacity(l.len());
+    let mut i = 0;
+    while i < l.len() {
+        out.push(l[i]);
+        if i + 1 < l.len() && !is_wet(l[i]) && is_wet(l[i + 1]) {
+            if let Some(exit) = (i + 2..l.len()).find(|&k| !is_wet(l[k])) {
+                let span = (l[exit].0 - l[i].0).hypot(l[exit].1 - l[i].1);
+                if span < 250.0 {
+                    i = exit;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    *l = out;
+}
+
+/// Snaps road endpoints that terminate just short of another road segment onto that segment.
+fn snap_junctions(lines: &mut [Vec<(f32, f32)>], max_snap: f32) {
+    let snapshot: Vec<Vec<(f32, f32)>> = lines.to_vec();
+    for i in 0..lines.len() {
+        if lines[i].len() < 2 {
+            continue;
+        }
+        for is_start in [true, false] {
+            let p = if is_start { lines[i][0] } else { *lines[i].last().unwrap() };
+            let mut best: Option<(f32, (f32, f32))> = None;
+            for (j, other) in snapshot.iter().enumerate() {
+                if i == j || other.len() < 2 {
+                    continue;
+                }
+                let (d, q, _) = nearest_on_line(p, other);
+                if d > 0.5 && d <= max_snap && best.is_none_or(|b| d < b.0) {
+                    best = Some((d, q));
+                }
+            }
+            if let Some((_, q)) = best {
+                if is_start {
+                    lines[i].insert(0, q);
+                } else {
+                    lines[i].push(q);
+                }
+            }
+        }
+    }
+}
+
+/// Gentle corner smoothing while keeping endpoints fixed.
+fn smooth_line(l: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    if l.len() < 3 {
+        return l.to_vec();
+    }
+    let mut out = Vec::with_capacity(l.len());
+    out.push(l[0]);
+    for w in l.windows(3) {
+        out.push((
+            0.25 * w[0].0 + 0.5 * w[1].0 + 0.25 * w[2].0,
+            0.25 * w[0].1 + 0.5 * w[1].1 + 0.25 * w[2].1,
+        ));
+    }
+    out.push(*l.last().unwrap());
+    out
+}
+
+/// Detects large contiguous low-variance paved regions (parking lots) and returns (pixel_mask, polygons_in_m).
+fn detect_paved(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    sx: f32,
+    sy: f32,
+    colours: &[[u8; 3]],
+    water: Option<&[bool]>,
+    borders: &[Vec<(f32, f32)>],
+    without: &[Vec<(f32, f32)>],
+) -> (Vec<bool>, Vec<Vec<(f32, f32)>>) {
+    let n = w * h;
+    let mut cand = vec![false; n];
+    cand.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, out) in row.iter_mut().enumerate() {
+            if water.is_some_and(|wm| wm[y * w + x]) {
+                continue;
+            }
+            let p = &rgb[(y * w + x) * 3..(y * w + x) * 3 + 3];
+            let c = [p[0] as f32, p[1] as f32, p[2] as f32];
+            if closeness(c, colours) < 0.35 {
+                continue;
+            }
+            // Check low local spread in 3x3 neighbourhood.
+            let mut sum = 0f32;
+            let mut sum2 = 0f32;
+            let mut cnt = 0f32;
+            for dy in -1..=1i32 {
+                for dx in -1..=1i32 {
+                    let xx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                    let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                    let q = &rgb[(yy * w + xx) * 3..(yy * w + xx) * 3 + 3];
+                    let l = (q[0] as f32 + q[1] as f32 + q[2] as f32) / 3.0;
+                    sum += l;
+                    sum2 += l * l;
+                    cnt += 1.0;
+                }
+            }
+            let var = (sum2 / cnt - (sum / cnt).powi(2)).max(0.0);
+            if var < 100.0 {
+                *out = true;
+            }
+        }
+    });
+
+    // Morphological erosion (r = 6 px = 12 m radius) erases all roads while keeping wide paved lots.
+    let erode_r = 6i32;
+    let mut eroded = vec![false; n];
+    eroded.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        if (y as i32) < erode_r || (y as i32) >= h as i32 - erode_r {
+            return;
+        }
+        for x in (erode_r as usize)..w.saturating_sub(erode_r as usize) {
+            let mut all = true;
+            'outer: for dy in -erode_r..=erode_r {
+                for dx in -erode_r..=erode_r {
+                    if dx * dx + dy * dy <= erode_r * erode_r && !cand[(y as i32 + dy) as usize * w + (x as i32 + dx) as usize] {
+                        all = false;
+                        break 'outer;
+                    }
+                }
+            }
+            row[x] = all;
+        }
+    });
+    if !eroded.iter().any(|b| *b) {
+        return (vec![false; n], Vec::new());
+    }
+
+    // Dilate surviving cores back by r = 7 px.
+    let dilate_r = 7i32;
+    let mut opened = vec![false; n];
+    for y in 0..h {
+        for x in 0..w {
+            if !eroded[y * w + x] {
+                continue;
+            }
+            for dy in -dilate_r..=dilate_r {
+                for dx in -dilate_r..=dilate_r {
+                    if dx * dx + dy * dy <= dilate_r * dilate_r {
+                        let nx = x as i32 + dx;
+                        let ny = y as i32 + dy;
+                        if nx >= 0 && ny >= 0 && nx < w as i32 && ny < h as i32 {
+                            opened[ny as usize * w + nx as usize] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Connected components of `opened`: keep large non-road paved lots.
+    let mut seen = vec![false; n];
+    let mut mask = vec![false; n];
+    let mut polys = Vec::new();
+    for start in 0..n {
+        if !opened[start] || seen[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(c) = stack.pop() {
+            comp.push(c);
+            let (x, y) = (c % w, c / w);
+            for (nx, ny) in [
+                (x.wrapping_sub(1), y),
+                (x + 1, y),
+                (x, y.wrapping_sub(1)),
+                (x, y + 1),
+            ] {
+                if nx < w && ny < h {
+                    let ni = ny * w + nx;
+                    if opened[ni] && !seen[ni] {
+                        seen[ni] = true;
+                        stack.push(ni);
+                    }
+                }
+            }
+        }
+        if comp.len() < 220 {
+            continue;
+        }
+        let (mut mx, mut my) = (0.0f32, 0.0f32);
+        for &c in &comp {
+            mx += (c % w) as f32 + 0.5;
+            my += (c / w) as f32 + 0.5;
+        }
+        mx = mx / comp.len() as f32 * sx;
+        my = my / comp.len() as f32 * sy;
+        if !borders.iter().any(|b| point_in_poly(mx, my, b)) || without.iter().any(|b| point_in_poly(mx, my, b)) {
+            continue;
+        }
+        for &c in &comp {
+            mask[c] = true;
+        }
+        // Convex hull of boundary pixels gives a clean polygon for rendering.
+        let mut pts: Vec<(f32, f32)> = comp
+            .iter()
+            .filter(|&&c| {
+                let (x, y) = (c % w, c / w);
+                x == 0 || y == 0 || x + 1 == w || y + 1 == h || !opened[c - 1] || !opened[c + 1] || !opened[c - w] || !opened[c + w]
+            })
+            .map(|&c| (((c % w) as f32 + 0.5) * sx, ((c / w) as f32 + 0.5) * sy))
+            .collect();
+        if pts.len() >= 3 {
+            pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            let cross = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0);
+            let mut hull = Vec::new();
+            for &p in &pts {
+                while hull.len() >= 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+                    hull.pop();
+                }
+                hull.push(p);
+            }
+            let lower_len = hull.len();
+            for &p in pts.iter().rev() {
+                while hull.len() > lower_len && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+                    hull.pop();
+                }
+                hull.push(p);
+            }
+            hull.pop();
+            if hull.len() >= 3 {
+                polys.push(hull);
+            }
+        }
+    }
+    (mask, polys)
+}
+
+/// Detects dark neutral low-curvature railroad tracks that don't duplicate existing roads.
+fn detect_railroads(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    sx: f32,
+    sy: f32,
+    borders: &[Vec<(f32, f32)>],
+    without: &[Vec<(f32, f32)>],
+    water: Option<&[bool]>,
+    existing_roads: &[Vec<(f32, f32)>],
+) -> Vec<Vec<(f32, f32)>> {
+    let rail_colours = &[[52, 52, 52], [72, 70, 68]];
+    let (mut s, dir) = ribbons(rgb, w, h, rail_colours, 12, water);
+    s.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
+        for (i, v) in row.iter_mut().enumerate() {
+            if *v <= 0.0 {
+                continue;
+            }
+            let p = &rgb[(j * w + i) * 3..(j * w + i) * 3 + 3];
+            let max_c = p[0].max(p[1]).max(p[2]);
+            let min_c = p[0].min(p[1]).min(p[2]);
+            let l = (p[0] as f32 + p[1] as f32 + p[2] as f32) / 3.0;
+            // Railroads are dark and nearly neutral (low chroma).
+            if max_c - min_c > 24 || l < 22.0 || l > 105.0 {
+                *v = 0.0;
+                continue;
+            }
+            let inside = |b: &Vec<(f32, f32)>| point_in_poly((i as f32 + 0.5) * sx, (j as f32 + 0.5) * sy, b);
+            if !borders.iter().any(inside) || without.iter().any(inside) {
+                *v = 0.0;
+            }
+        }
+    });
+    let rail_params = Params { seed: 1.8, low: 0.6, mean: 1.15, min_len: 90.0, gap: 12.0 };
+    let mut rails: Vec<Vec<(f32, f32)>> = trace(&s, &dir, w, h, &rail_params)
+        .into_iter()
+        .map(|l| l.into_iter().map(|(x, y)| ((x + 0.5) * sx, (y + 0.5) * sy)).collect::<Vec<_>>())
+        .filter(|l| line_len(l) >= 240.0)
+        .collect();
+    rails = bridge_gaps(rails, 45.0);
+    // Keep only low-curvature tracks that don't overlap existing roads.
+    rails.retain(|l| {
+        if l.len() < 3 {
+            return false;
+        }
+        let straight = (l.last().unwrap().0 - l[0].0).hypot(l.last().unwrap().1 - l[0].1);
+        let total = line_len(l).max(1.0);
+        if straight / total < 0.65 {
+            return false;
+        }
+        let overlap = l
+            .iter()
+            .filter(|&&p| existing_roads.iter().any(|r| nearest_on_line(p, r).0 < 12.0))
+            .count();
+        overlap * 3 < l.len()
+    });
+    rails
+}
+
+fn default_kind_width(kind: RoadKind, est: f32) -> f32 {
+    match kind {
+        RoadKind::Highway => est.max(9.0),
+        RoadKind::Secondary => 5.5,
+        RoadKind::Minor => 3.5,
+        RoadKind::Railroad => 3.0,
+    }
+}
+
+fn classify_lines(
+    lines: &[Vec<(f32, f32)>],
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    width: f32,
+    height: f32,
+    colours: &[[u8; 3]],
+    widths: &[f32],
+) -> Vec<RoadKind> {
+    let sample = |x: f32, y: f32| -> [f32; 3] {
+        let xi = ((x / width) * w as f32).floor().clamp(0.0, w as f32 - 1.0) as usize;
+        let yi = ((y / height) * h as f32).floor().clamp(0.0, h as f32 - 1.0) as usize;
+        let p = &rgb[(yi * w + xi) * 3..(yi * w + xi) * 3 + 3];
+        [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0]
+    };
+    lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            if widths.get(i).copied().unwrap_or(5.5) >= 8.0 {
+                return RoadKind::Highway;
+            }
+            let mut red_hits = 0.0f32;
+            let mut all = 0.0f32;
+            let mut mean_rgb = [0.0f32; 3];
+            let mut cnt = 0.0f32;
+            for s in l.windows(2) {
+                let len = (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1);
+                for k in 0..4 {
+                    let t = k as f32 / 4.0;
+                    let c = sample(s[0].0 + (s[1].0 - s[0].0) * t, s[0].1 + (s[1].1 - s[0].1) * t);
+                    all += len;
+                    if c[0] - (c[1] + c[2]) * 0.5 > 0.32 * c[0].max(0.2) && (c[1] - c[2]).abs() < 0.16 * c[0] {
+                        red_hits += len;
+                    }
+                    for ch in 0..3 {
+                        mean_rgb[ch] += c[ch] * 255.0;
+                    }
+                    cnt += 1.0;
+                }
+            }
+            if red_hits > all * 0.5 {
+                return RoadKind::Highway;
+            }
+            if cnt > 0.0 && colours.len() > 1 {
+                mean_rgb = mean_rgb.map(|v| v / cnt);
+                let luma = (mean_rgb[0] + mean_rgb[1] + mean_rgb[2]) / 3.0;
+                let warm = mean_rgb[0] - mean_rgb[2];
+                // Warm/dark dirt tones vs pale/neutral paved tones.
+                if luma < 115.0 && warm > 14.0 {
+                    return RoadKind::Minor;
+                }
+            }
+            RoadKind::Secondary
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,7 +1109,7 @@ mod tests {
     #[test]
     fn finds_the_road_and_not_the_river() {
         let (rgb, n) = picture();
-        let r = detect(&rgb, (n, n), (800.0, 800.0), &[], &[[180, 170, 150]], None);
+        let r = detect(&rgb, (n, n), (800.0, 800.0), &[], &[[180, 170, 150]], None, None);
         let len: f32 = r.lines.iter().flat_map(|l| l.windows(2)).map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1)).sum();
         assert!((650.0..950.0).contains(&len), "length {len}");
         for (x, y) in r.lines.iter().flatten() {
@@ -505,9 +1132,98 @@ mod tests {
     fn only_looks_inside_the_border() {
         let (rgb, n) = picture();
         let half = vec![(0.0, 0.0), (400.0, 0.0), (400.0, 800.0), (0.0, 800.0)];
-        let r = detect(&rgb, (n, n), (800.0, 800.0), &[half], &[[180, 170, 150]], None);
+        let r = detect(&rgb, (n, n), (800.0, 800.0), &[half], &[[180, 170, 150]], None, None);
         assert!(!r.lines.is_empty());
         assert!(r.lines.iter().flatten().all(|p| p.0 < 440.0));
+    }
+
+    #[test]
+    fn suppresses_dirt_riverbank_using_water_mask() {
+        let n = 400;
+        let mut rgb = Vec::with_capacity(n * n * 3);
+        let mut water = vec![false; n * n];
+        for y in 0..n {
+            for x in 0..n {
+                // River along y = 180..220, dirt riverbank along y = 175..180 matching road palette.
+                let is_water = (180..220).contains(&y);
+                water[y * n + x] = is_water;
+                let c = if is_water {
+                    [50, 75, 110]
+                } else if (175..180).contains(&y) {
+                    [106, 88, 75]
+                } else {
+                    [85, 105, 55]
+                };
+                rgb.extend_from_slice(&c);
+            }
+        }
+        let r = detect(&rgb, (n, n), (800.0, 800.0), &[], &[[106, 88, 75]], None, Some((&water, n)));
+        assert!(r.lines.is_empty(), "expected riverbank to be suppressed, got {:?}", r.lines);
+    }
+
+    #[test]
+    fn bridges_collinear_shadow_gap_and_merges_parallel_ribbons() {
+        let lines = vec![
+            vec![(0.0, 100.0), (100.0, 100.0)],
+            vec![(135.0, 100.0), (250.0, 100.0)],
+        ];
+        let bridged = bridge_gaps(lines, 56.0);
+        assert_eq!(bridged.len(), 1);
+        assert_eq!(bridged[0].len(), 4);
+
+        let parallel = vec![
+            vec![(0.0, 100.0), (100.0, 100.0), (200.0, 100.0)],
+            vec![(0.0, 114.0), (100.0, 114.0), (200.0, 114.0)],
+        ];
+        let (merged, widths) = merge_parallel(parallel);
+        assert_eq!(merged.len(), 1);
+        assert!(widths[0] >= 8.0);
+        assert!((merged[0][1].1 - 107.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn separates_large_paved_parking_lot() {
+        let n = 400;
+        let mut rgb = Vec::with_capacity(n * n * 3);
+        for y in 0..n {
+            for x in 0..n {
+                let c = if (100..150).contains(&x) && (100..150).contains(&y) {
+                    [151, 135, 126]
+                } else {
+                    [80, 100, 50]
+                };
+                rgb.extend_from_slice(&c);
+            }
+        }
+        let r = detect(&rgb, (n, n), (800.0, 800.0), &[], &[[151, 135, 126]], None, None);
+        assert!(!r.paved.is_empty(), "expected parking lot polygon");
+        assert!(r.lines.is_empty(), "expected parking lot not to be traced as roads: {:?}", r.lines);
+    }
+
+    #[test]
+    fn detects_railroad_without_breaking_crossing_road() {
+        let n = 400;
+        let mut rgb = Vec::with_capacity(n * n * 3);
+        for y in 0..n {
+            for x in 0..n {
+                // Horizontal road along y = 200, vertical dark neutral railroad along x = 200.
+                let is_rail = (198..=201).contains(&x);
+                let is_road = (198..=201).contains(&y);
+                let c = if is_rail {
+                    [52, 52, 52]
+                } else if is_road {
+                    [180, 170, 150]
+                } else {
+                    [80, 100, 50]
+                };
+                rgb.extend_from_slice(&c);
+            }
+        }
+        let r = detect(&rgb, (n, n), (800.0, 800.0), &[], &[[180, 170, 150]], None, None);
+        assert!(r.kinds.contains(&RoadKind::Railroad), "expected a railroad: {:?}", r.kinds);
+        let road_pts: Vec<_> = r.lines.iter().zip(&r.kinds).filter(|(_, k)| **k != RoadKind::Railroad).flat_map(|(l, _)| l.iter()).collect();
+        assert!(!road_pts.is_empty(), "expected crossing road");
+        assert!(road_pts.iter().any(|p| p.0 < 100.0) && road_pts.iter().any(|p| p.0 > 700.0), "road should stay continuous across railroad: {road_pts:?}");
     }
 
     #[test]

@@ -31,7 +31,7 @@ fn main() {
         let img = image::open(d.join(&m.image.unwrap().file)).unwrap();
         let mut rgb = img.resize_exact(w as u32, h as u32, image::imageops::FilterType::Triangle).to_rgb8();
         let t = std::time::Instant::now();
-        let r = detect::detect(rgb.as_raw(), (w, h), (m.width, m.height), &borders, colours, traced::traced(&m.map_id));
+        let r = detect::detect(rgb.as_raw(), (w, h), (m.width, m.height), &borders, colours, traced::traced(&m.map_id), None);
         let km: f32 = r.lines.iter().flat_map(|l| l.windows(2)).map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1)).sum::<f32>() / 1000.0;
         println!("{v}: {} roads, {km:.1} km, {:.1}s", r.lines.len(), t.elapsed().as_secs_f32());
         rgb.pixels_mut().for_each(|p| p.0 = p.0.map(|c| c / 2));

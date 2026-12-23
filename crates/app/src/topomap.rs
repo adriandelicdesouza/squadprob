@@ -70,7 +70,7 @@ impl Live {
             let picture = pic.as_ref().map(|p| (p.as_raw().as_slice(), p.width() as usize, p.height() as usize));
             let heights = plan.ground.as_ref().or(coarse.as_ref()).map(|(v, a, b)| (v.as_slice(), *a, *b));
             let wet = picture.zip(corners).and_then(|(p, c)| water::find(&map, p, heights, c));
-            let roads = topo::roads(&roads.lines, picture, w, h);
+            let topo_roads = topo::roads_from(&roads, picture, w, h);
             let scene = topo::Scene {
                 width: w,
                 height: h,
@@ -79,7 +79,8 @@ impl Live {
                 water: wet.as_deref().map(|m| (m, water::RES)),
                 trees: &plan.trees,
                 buildings: &plan.buildings,
-                roads: &roads,
+                roads: &topo_roads,
+                paved: &roads.paved,
             };
             let (px, pw, ph) = topo::render(&scene, SIDE, [&topo::DAY, &topo::NIGHT][l]);
             Ok(egui::ColorImage::from_rgba_unmultiplied([pw, ph], &px))
