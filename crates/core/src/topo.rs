@@ -28,8 +28,6 @@ pub struct Scene<'a> {
     pub roads: &'a [Road],
     /// Large paved areas (e.g. parking lots), as polygons in metres.
     pub paved: &'a [Vec<(f32, f32)>],
-    /// Skip drawing elevation contour lines (relief shading still applies).
-    pub hide_contours: bool,
     /// The playable area as a box in metres (min x, min y, max x, max y). A height-coloured style
     /// spreads its ramp over the ground inside it and shows the game picture outside it.
     pub playable: Option<[f32; 4]>,
@@ -258,6 +256,105 @@ const PAINT: f32 = 22.0;
 /// drawn heavier.
 pub fn contour_step(range: f32) -> f32 {
     [1.0, 2.0, 2.5, 5.0, 10.0, 20.0, 25.0].into_iter().find(|s| range / s <= 28.0).unwrap_or(50.0)
+}
+
+impl Theme {
+    /// The colour of this style's contour lines, 0..=255.
+    pub fn contour_rgb(&self) -> [u8; 3] {
+        self.contour.map(|c| (c * 255.0).round().clamp(0.0, 255.0) as u8)
+    }
+}
+
+/// Contour lines as straight segments in metres: x0, y0, x1, y1.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Contours {
+    /// The ordinary lines.
+    pub minor: Vec<[f32; 4]>,
+    /// Every fifth line, drawn heavier.
+    pub major: Vec<[f32; 4]>,
+}
+
+/// Trace the contour lines of the scene's heights by marching squares, on slightly smoothed ground so
+/// a kerb or a crater rim doesn't fray them. Water, level ground and the wall where the ground data
+/// ends get none. Drawing them is up to the caller, at screen resolution.
+pub fn contour_lines(scene: &Scene) -> Contours {
+    let Some((h, w, ht)) = scene.heights else { return Contours::default() };
+    if w < 2 || ht < 2 || h.len() < w * ht {
+        return Contours::default();
+    }
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for v in h.iter().step_by(7) {
+        lo = lo.min(*v);
+        hi = hi.max(*v);
+    }
+    let step = contour_step((hi - lo).max(1.0));
+    let mut g = h[..w * ht].to_vec();
+    let mut tmp = Vec::new();
+    for _ in 0..2 {
+        box_blur(&mut g, w, ht, 1, &mut tmp);
+    }
+    let (dx, dy) = (scene.width / (w - 1) as f32, scene.height / (ht - 1) as f32);
+    let wet = |x: f32, y: f32| {
+        scene.water.is_some_and(|(m, n)| {
+            let (i, j) = (((x / scene.width * n as f32) as usize).min(n - 1), ((y / scene.height * n as f32) as usize).min(n - 1));
+            m.get(j * n + i).copied().unwrap_or(false)
+        })
+    };
+    let mut out = Contours::default();
+    for j in 0..ht - 1 {
+        for i in 0..w - 1 {
+            // corners clockwise from the top left
+            let z = [g[j * w + i], g[j * w + i + 1], g[(j + 1) * w + i + 1], g[(j + 1) * w + i]];
+            let (zmin, zmax) = z.iter().fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+            // steepest rise across the cell, metres per metre
+            let slope = (zmax - zmin) / dx.min(dy);
+            if !(0.01..=5.0).contains(&slope) {
+                continue;
+            }
+            let (x0, y0) = (i as f32 * dx, j as f32 * dy);
+            if wet(x0 + dx * 0.5, y0 + dy * 0.5) {
+                continue;
+            }
+            let p = [(x0, y0), (x0 + dx, y0), (x0 + dx, y0 + dy), (x0, y0 + dy)];
+            for n in (zmin / step).floor() as i64 + 1..=(zmax / step).floor() as i64 {
+                let level = n as f32 * step;
+                if level <= zmin || level > zmax {
+                    continue;
+                }
+                // where this level crosses each edge
+                let mut hits = Vec::with_capacity(4);
+                for e in 0..4 {
+                    let (a, b) = (z[e], z[(e + 1) % 4]);
+                    if (a < level) != (b < level) {
+                        let t = (level - a) / (b - a);
+                        let (pa, pb) = (p[e], p[(e + 1) % 4]);
+                        hits.push((pa.0 + (pb.0 - pa.0) * t, pa.1 + (pb.1 - pa.1) * t));
+                    }
+                }
+                let mut seg = |a: (f32, f32), b: (f32, f32)| {
+                    let line = [a.0, a.1, b.0, b.1];
+                    if n % 5 == 0 { out.major.push(line) } else { out.minor.push(line) }
+                };
+                match hits[..] {
+                    [a, b] => seg(a, b),
+                    // a saddle: join by the centre value so the two lines don't cross
+                    [a, b, c, d] => {
+                        let centre = z.iter().sum::<f32>() / 4.0;
+                        if (centre < level) == (z[0] < level) {
+                            // corners 0 and 2 join through the middle, 1 and 3 are cut off
+                            seg(a, b);
+                            seg(c, d);
+                        } else {
+                            seg(a, d);
+                            seg(b, c);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -553,7 +650,6 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
     }
     let range = (hi - lo).max(1.0);
     let ramp_span = theme.ramp.zip(scene.heights).map(|(_, h)| ramp_range(h, scene.water, scene.playable, (scene.width, scene.height)));
-    let step = contour_step(range);
     // flat maps get their slopes steepened, so the lie of the land still shows
     let steep = (220.0 / range).clamp(1.3, 3.5);
     let tone = scene.picture.map(|p| tone(p, scene.water));
@@ -715,23 +811,6 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                     let wall = smoothstep(7.0, 10.0, gx.hypot(gy) / steep);
                     let f = (1.0 + (lit - 1.0) * theme.relief * (1.0 - wall)).clamp(0.5, 1.13);
                     px[i] = px[i].map(|c| c * (f + (1.0 - f) * wet[i]));
-                }
-                if !scene.hide_contours {
-                    // contours run on slightly smoother ground, so a kerb or a crater rim doesn't fray them
-                    box_blur(&mut h, n, n, 2, &mut tmp);
-                    box_blur(&mut h, n, n, 2, &mut tmp);
-                    for i in 0..n * n {
-                        let (gx, gy) = slope(&h, i);
-                        let g = gx.hypot(gy).max(1e-6);
-                        for (s, width, ink) in [(step, 0.5, 0.6), (step * 5.0, 0.95, 0.85)] {
-                            let q = h[i] / s;
-                            let off = (q - q.round()).abs() * s / g;
-                            // on level ground a line would spread into a blot
-                            // and the wall where the ground data ends is no slope at all
-                            let ink = ink * smoothstep(0.001, 0.004, g) * (1.0 - smoothstep(4.0, 7.0, g * k)) * (1.0 - wet[i]);
-                            mix(&mut px[i], theme.contour, (width + 0.5 - off).clamp(0.0, 1.0) * ink);
-                        }
-                    }
                 }
             }
 
@@ -899,26 +978,64 @@ mod tests {
 
     #[test]
     fn contours_follow_the_height() {
-        // a plane rising 100 m from west to east: 5 m lines every 50 m
+        // a plane rising 100 m west to east over 1000 m: a 5 m line every 50 m, every 5th heavier
         let h: Vec<f32> = (0..101 * 101).map(|i| (i % 101) as f32).collect();
         let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&h, 101, 101)), ..Default::default() };
         assert_eq!(contour_step(100.0), 5.0);
-        let img = render(&s, 1000, &DAY);
-        let row: Vec<u8> = (0..1000).map(|x| px(&img, x, 400)[2]).collect();
-        for x in [150usize, 250, 500, 750] {
-            assert!(row[x] < row[x + 20] && row[x] < row[x - 20], "no line at {x}");
+        let c = contour_lines(&s);
+        assert!(!c.minor.is_empty() && !c.major.is_empty());
+        for l in c.minor.iter().chain(&c.major) {
+            assert!((l[0] - l[2]).abs() < 0.01, "not vertical: {l:?}");
+            let r = (l[0] / 50.0).fract();
+            assert!(r < 0.02 || r > 0.98, "off a 5 m level: {l:?}");
         }
-        assert_eq!(row[170], row[180]);
+        assert!(c.major.iter().all(|l| ((l[0] / 250.0).round() * 250.0 - l[0]).abs() < 1.0));
+        assert!(c.major.iter().any(|l| (l[0] - 250.0).abs() < 1.0));
+        assert!(!c.minor.iter().any(|l| (l[0] - 250.0).abs() < 1.0));
+        assert!(c.minor.iter().any(|l| (l[0] - 300.0).abs() < 1.0));
     }
 
     #[test]
-    fn hide_contours_omits_contour_lines() {
+    fn rendering_draws_no_contour_lines() {
         let h: Vec<f32> = (0..101 * 101).map(|i| (i % 101) as f32).collect();
-        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&h, 101, 101)), hide_contours: true, ..Default::default() };
+        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&h, 101, 101)), ..Default::default() };
         let img = render(&s, 1000, &DAY);
         let row: Vec<u8> = (0..1000).map(|x| px(&img, x, 400)[2]).collect();
         assert_eq!(row[150], row[170]);
         assert_eq!(row[500], row[520]);
+    }
+
+    #[test]
+    fn contours_skip_water_flat_ground_and_walls() {
+        let h: Vec<f32> = (0..101 * 101).map(|i| (i % 101) as f32).collect();
+        let wet = vec![true; 16];
+        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&h, 101, 101)), water: Some((&wet, 4)), ..Default::default() };
+        assert_eq!(contour_lines(&s), Contours::default());
+        let flat = vec![3.0; 101 * 101];
+        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&flat, 101, 101)), ..Default::default() };
+        assert_eq!(contour_lines(&s), Contours::default());
+        // a 500 m cliff in one cell is the edge of the data, not a slope
+        let wall: Vec<f32> = (0..101 * 101).map(|i| if i % 101 < 50 { 0.0 } else { 500.0 }).collect();
+        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&wall, 101, 101)), ..Default::default() };
+        assert_eq!(contour_lines(&s), Contours::default());
+        assert_eq!(contour_lines(&Scene::default()), Contours::default());
+    }
+
+    #[test]
+    fn contours_close_around_a_hill() {
+        // a cone 60 m high at (500, 500)
+        let h: Vec<f32> = (0..101 * 101).map(|i| 60.0 - ((i % 101) as f32 - 50.0).hypot((i / 101) as f32 - 50.0)).collect();
+        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&h, 101, 101)), ..Default::default() };
+        let c = contour_lines(&s);
+        assert!(c.minor.len() > 40 && !c.major.is_empty());
+        for l in c.minor.iter().chain(&c.major) {
+            let d = (l[0] - 500.0).hypot(l[1] - 500.0);
+            // the heights range over about 70 m, so the step is 2.5 m: a ring every 25 m of radius
+            // (the rounded summit is left out)
+            if d > 50.0 {
+                assert!((d - (d / 25.0).round() * 25.0).abs() < 6.0, "off a ring: {l:?}");
+            }
+        }
     }
 
     #[test]

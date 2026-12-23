@@ -16,7 +16,12 @@ struct Drawn {
     tex: egui::TextureHandle,
     /// Which inputs it was drawn from.
     rev: u32,
-    contours: bool,
+    /// The contour lines, traced from the same ground; drawn at screen resolution by the 2D map.
+    lines: Arc<topo::Contours>,
+    /// The picture with the lines painted in, for the 3D ground: made when first wanted.
+    lined: std::cell::OnceCell<Arc<egui::ColorImage>>,
+    size: (f32, f32),
+    look: usize,
     detail: u8,
 }
 
@@ -31,7 +36,7 @@ pub(super) struct TopoMap {
     /// Goes up when better inputs arrive.
     rev: u32,
     drawn: [Option<Drawn>; LOOKS],
-    job: Option<(usize, u32, bool, u8, Job<egui::ColorImage>)>,
+    job: Option<(usize, u32, u8, Job<(egui::ColorImage, topo::Contours)>)>,
 }
 
 /// Roads and buildings a drawing shows: 0 none, 1 roads, 2 roads and buildings. Only the height
@@ -76,8 +81,9 @@ pub fn border_box(border: &[(f32, f32)]) -> Option<[f32; 4]> {
 }
 
 impl Source {
-    /// Draw the map in a `look` (see `look`). Takes seconds: call it off the UI thread.
-    pub fn draw(&self, plan: &Plan, look: usize, contours: bool, detail: u8) -> egui::ColorImage {
+    /// Draw the map in a `look` (see `look`), and trace its contour lines. Takes seconds: call it off
+    /// the UI thread. The lines are not in the picture: they are drawn on top at screen resolution.
+    pub fn draw(&self, plan: &Plan, look: usize, detail: u8) -> (egui::ColorImage, topo::Contours) {
         let (w, h) = self.size;
         let picture = self.picture.as_ref().map(|p| (p.as_raw().as_slice(), p.width() as usize, p.height() as usize));
         let heights = plan.ground.as_ref().or(self.heights.as_ref()).map(|(v, a, b)| (v.as_slice(), *a, *b));
@@ -93,11 +99,10 @@ impl Source {
             buildings: if detail >= 2 { &plan.buildings } else { &[] },
             roads: if detail >= 1 { &topo_roads } else { &[] },
             paved: if detail >= 1 { &self.roads.paved } else { &[] },
-            hide_contours: !contours,
             playable: if look == HEIGHT_LOOK { self.playable } else { None },
         };
         let (px, pw, ph) = topo::render(&scene, SIDE, [&topo::DAY, &topo::NIGHT, &topo::HEIGHT][look]);
-        egui::ColorImage::from_rgba_unmultiplied([pw, ph], &px)
+        (egui::ColorImage::from_rgba_unmultiplied([pw, ph], &px), topo::contour_lines(&scene))
     }
 }
 
@@ -105,21 +110,21 @@ impl Live {
     /// Start or collect the drawing the chosen style needs.
     pub(super) fn update_topo(&mut self, ctx: &egui::Context, settings: &Settings) {
         let t = &mut self.topo;
-        if let Some((l, rev, contours, detail, r)) = t.job.as_mut().and_then(|(l, rev, c, d, j)| j.take().map(|r| (*l, *rev, *c, *d, r))) {
+        if let Some((l, rev, detail, r)) = t.job.as_mut().and_then(|(l, rev, d, j)| j.take().map(|r| (*l, *rev, *d, r))) {
             t.job = None;
             match r {
-                Ok(img) => {
+                Ok((img, lines)) => {
+                    let size = (self.data.meta.width, self.data.meta.height);
                     let img = Arc::new(img);
                     let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
-                    t.drawn[l] = Some(Drawn { tex: ctx.load_texture(format!("topo{l}"), img.clone(), opts), img, rev, contours, detail });
+                    t.drawn[l] = Some(Drawn { tex: ctx.load_texture(format!("topo{l}"), img.clone(), opts), img, rev, lines: Arc::new(lines), lined: Default::default(), size, look: l, detail });
                 }
                 Err(e) => self.notice = Some(format!("Couldn't draw the map: {e}")),
             }
         }
         let Some(l) = look(settings) else { return };
-        let contours = settings.show_contours;
         let detail = detail(settings);
-        if t.job.is_some() || t.drawn[l].as_ref().is_some_and(|d| d.rev == t.rev && d.contours == contours && d.detail == detail) {
+        if t.job.is_some() || t.drawn[l].as_ref().is_some_and(|d| d.rev == t.rev && d.detail == detail) {
             return;
         }
         let d = &self.data;
@@ -134,8 +139,8 @@ impl Live {
             roads: d.roads.clone(),
             playable: border_box(&d.layer.border),
         };
-        let job = Job::spawn("topo", ctx, move || Ok(from.draw(plan.as_deref().unwrap_or(&Plan::default()), l, contours, detail)));
-        t.job = Some((l, t.rev, contours, detail, job));
+        let job = Job::spawn("topo", ctx, move || Ok(from.draw(plan.as_deref().unwrap_or(&Plan::default()), l, detail)));
+        t.job = Some((l, t.rev, detail, job));
     }
 
     /// Regrade the 2D picture (and the 3D minimap inset) when contrast or brightness changed (#276).
@@ -160,8 +165,76 @@ impl Live {
     /// The drawing for the 3D ground, with a key that changes when the picture does.
     pub(super) fn topo_image(&self, settings: &Settings) -> Option<(Arc<egui::ColorImage>, u32)> {
         let l = look(settings)?;
-        self.topo.drawn[l].as_ref().map(|d| (d.img.clone(), topo_key(d.rev, l, d.contours, d.detail)))
+        let contours = settings.show_contours;
+        self.topo.drawn[l].as_ref().map(|d| {
+            let img = if contours { d.lined.get_or_init(|| Arc::new(bake(&d.img, &d.lines, d.size, d.look))).clone() } else { d.img.clone() };
+            (img, topo_key(d.rev, l, contours, d.detail))
+        })
     }
+
+    /// The contour lines to draw over the 2D map, and their colour; none when switched off.
+    pub(super) fn contour_lines(&self, settings: &Settings) -> Option<(Arc<topo::Contours>, egui::Color32)> {
+        let l = look(settings).filter(|_| settings.show_contours)?;
+        self.topo.drawn[l].as_ref().map(|d| (d.lines.clone(), line_color(d.look)))
+    }
+}
+
+/// The colour of a look's contour lines.
+pub fn line_color(look: usize) -> egui::Color32 {
+    let [r, g, b] = [&topo::DAY, &topo::NIGHT, &topo::HEIGHT][look].contour_rgb();
+    egui::Color32::from_rgb(r, g, b)
+}
+
+/// Screen points per metre below which the ordinary lines are left out: they would only be a haze.
+const MINOR_FROM_ZOOM: f32 = 0.12;
+/// More lines than this on screen and the ordinary ones are left out, whatever the zoom.
+const MAX_LINES: usize = 60_000;
+
+/// Draw contour lines over a map, anti-aliased at a constant width on the screen. `to_screen` maps
+/// metres to screen points, `zoom` is points per metre and `clip` the visible area.
+pub fn paint_contours(painter: &egui::Painter, lines: &topo::Contours, colour: egui::Color32, zoom: f32, clip: egui::Rect, to_screen: impl Fn(f32, f32) -> egui::Pos2) {
+    let seen = |l: &&[f32; 4]| clip.intersects(egui::Rect::from_two_pos(to_screen(l[0], l[1]), to_screen(l[2], l[3])));
+    let shape = |l: &[f32; 4], stroke: egui::Stroke| egui::Shape::line_segment([to_screen(l[0], l[1]), to_screen(l[2], l[3])], stroke);
+    let major: Vec<egui::Shape> = lines.major.iter().filter(seen).map(|l| shape(l, egui::Stroke::new(1.4, colour.gamma_multiply(0.9)))).collect();
+    let minor: Vec<egui::Shape> = if zoom >= MINOR_FROM_ZOOM && major.len() < MAX_LINES {
+        lines.minor.iter().filter(seen).take(MAX_LINES).map(|l| shape(l, egui::Stroke::new(0.8, colour.gamma_multiply(0.6)))).collect()
+    } else {
+        Vec::new()
+    };
+    painter.extend(minor);
+    painter.extend(major);
+}
+
+/// The picture with the contour lines painted in, for the 3D ground.
+fn bake(img: &egui::ColorImage, lines: &topo::Contours, size: (f32, f32), look: usize) -> egui::ColorImage {
+    let mut out = img.clone();
+    let [w, h] = out.resolution();
+    let (kx, ky) = (w as f32 / size.0, h as f32 / size.1);
+    let c = line_color(look);
+    for (set, half, alpha) in [(&lines.minor, 0.6f32, 0.55f32), (&lines.major, 1.0, 0.85)] {
+        for l in set {
+            let (a, b) = ([l[0] * kx, l[1] * ky], [l[2] * kx, l[3] * ky]);
+            let n = ((b[0] - a[0]).hypot(b[1] - a[1]) * 2.0).ceil().max(1.0) as usize;
+            for s in 0..=n {
+                let t = s as f32 / n as f32;
+                let (x, y) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+                let (x0, y0) = ((x - half - 1.0).floor().max(0.0) as usize, (y - half - 1.0).floor().max(0.0) as usize);
+                for j in y0..=(y + half + 1.0).ceil().max(0.0) as usize {
+                    for i in x0..=(x + half + 1.0).ceil().max(0.0) as usize {
+                        if i >= w || j >= h {
+                            continue;
+                        }
+                        let d = (i as f32 + 0.5 - x).hypot(j as f32 + 0.5 - y);
+                        let cover = (half + 0.5 - d).clamp(0.0, 1.0) * alpha;
+                        let p = &mut out.pixels_mut()[j * w + i];
+                        let mix = |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * cover) as u8;
+                        *p = egui::Color32::from_rgb(mix(p.r(), c.r()), mix(p.g(), c.g()), mix(p.b(), c.b()));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The 3D overlay's cache key: changes whenever the drawing does (inputs, style, contour lines or

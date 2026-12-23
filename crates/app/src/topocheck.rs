@@ -121,7 +121,6 @@ fn draw_every_map() {
             buildings: &plan.buildings,
             roads: &roads,
             paved: &[],
-            hide_contours: false,
             playable: None,
         };
         if std::env::var("TOPO_TREES").is_ok() {
@@ -169,14 +168,12 @@ fn draw_every_map() {
         if let Some(hs) = hs {
             let (lo, hi) = hs.0.iter().step_by(7).fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
             step = topo::contour_step((hi - lo).max(1.0));
-            let lines = topo::Scene { picture: None, water: None, trees: &[], buildings: &[], roads: &[], ..scene };
-            let (l, _, _) = topo::render(&lines, SIDE, &topo::DAY);
-            for (i, c) in l.chunks_exact(4).enumerate() {
-                if c[0] as i32 - c[2] as i32 > 75 {
-                    let z = topo::height_at(hs, ((i % pw) as f32 + 0.5) / pw as f32, ((i / pw) as f32 + 0.5) / ph as f32) / (step * 5.0);
-                    errs.push((z - z.round()).abs() * step * 5.0);
-                    far[i / pw * 8 / ph * 8 + i % pw * 8 / pw] += (errs[errs.len() - 1] > step) as u32;
-                }
+            let lines = topo::contour_lines(&scene);
+            for l in &lines.major {
+                let (x, y) = ((l[0] + l[2]) * 0.5 / w, (l[1] + l[3]) * 0.5 / h);
+                let z = topo::height_at(hs, x, y) / (step * 5.0);
+                errs.push((z - z.round()).abs() * step * 5.0);
+                far[((y * 8.0) as usize).min(7) * 8 + ((x * 8.0) as usize).min(7)] += (errs[errs.len() - 1] > step) as u32;
             }
             errs.sort_by(|a, b| a.total_cmp(b));
         }

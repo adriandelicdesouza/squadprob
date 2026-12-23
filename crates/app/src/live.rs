@@ -1974,6 +1974,9 @@ impl Live {
         } else {
             painter.rect_filled(map_rect, 0.0, Color32::from_rgb(52, 58, 50));
         }
+        if let Some((lines, col)) = self.contour_lines(settings) {
+            topomap::paint_contours(&painter, &lines, col, self.view.zoom, rect, |x, y| self.to_screen(rect, x, y));
+        }
         if let Some(t) = &self.heat_tex {
             let g = &self.data.grid;
             let hr = Rect::from_min_max(self.to_screen(rect, 0.0, 0.0), self.to_screen(rect, g.w as f32 * g.cell, g.h as f32 * g.cell));
