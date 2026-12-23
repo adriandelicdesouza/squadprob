@@ -98,6 +98,13 @@ fn make_remote(s: &Settings, paths: &Paths) -> Remote {
     Remote::new(&s.server, tok, s.local_data.as_ref().map(PathBuf::from), paths)
 }
 
+/// Mouse actions on the 2D map in Select mode, listed under the hotkeys. They can't be rebound.
+const MOUSE_HELP: [(&str, &str); 3] = [
+    ("Select several marks", "Shift+drag on empty ground"),
+    ("Move marks", "drag one of them"),
+    ("Mark menu", "right click"),
+];
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, local_data: Option<String>) -> App {
         style::apply(&cc.egui_ctx);
@@ -267,6 +274,11 @@ impl App {
                     if ui.button(txt).clicked() {
                         self.rebinding = Some(a);
                     }
+                    ui.end_row();
+                }
+                for (what, how) in MOUSE_HELP {
+                    ui.label(egui::RichText::new(what).size(12.0));
+                    ui.label(egui::RichText::new(how).size(12.0).color(style::TEXT_DIM));
                     ui.end_row();
                 }
             });

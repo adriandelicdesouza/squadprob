@@ -63,7 +63,9 @@ Space play/pause · N now · ←/→ scrub 10 s · M likelihood/headcount · K g
 Ctrl+K quick find · Ctrl+Z / Ctrl+Y undo/redo · P plan · L back to live.
 
 Mouse: left click places or selects, left drag moves a mark (or pans on empty map), right or
-middle drag pans, wheel zooms, right click opens the radial menu.
+middle drag pans, wheel zooms, right click opens the radial menu. Shift+drag on empty ground in Select mode
+draws a box that selects every mark in it (2D map): drag one of them to move them all, Del removes them,
+Esc clears the selection.
 
 ## Layout
 - `crates/core` – map data types, session, flag reasoning, terrain from minimap and heightmap,

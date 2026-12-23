@@ -466,7 +466,7 @@ pub fn estimate_plan_with_field(
         - item_estimates
             .iter()
             .fold(1.0f32, |acc, it| acc * (1.0 - it.detection_chance));
-    let expected_losses = item_estimates.iter().map(|it| it.expected_losses).sum();
+    let expected_losses = item_estimates.iter().fold(0.0, |acc, it| acc + it.expected_losses); // sum() of nothing is -0.0
     let time_to_objective = item_estimates
         .iter()
         .filter_map(|it| it.time_to_objective)
@@ -655,6 +655,14 @@ mod tests {
         let r = &p.item(u).unwrap().route;
         assert_eq!((r.len(), r.last().unwrap().x), (n + 1, 2504.0));
         assert!((r.last().unwrap().t - t - 1.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_plan_without_routes_loses_nothing() {
+        let mut plans = Plans::default();
+        let id = plans.fork(&EditState::default(), 0.0, "");
+        let sc = estimate_plan(plans.get(id).unwrap(), &make_4km_input(&EditState::default()), None);
+        assert_eq!(format!("{:.1}", sc.expected_losses), "0.0");
     }
 
     #[test]
