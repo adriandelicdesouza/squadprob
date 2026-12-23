@@ -2,6 +2,7 @@
 //! Access service token (Windows Credential Manager on Windows).
 
 use serde::{Deserialize, Serialize};
+use squadprob_core::scenario::Scenario;
 use squadprob_core::session::Session;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ impl Paths {
             .or_else(|| directories::ProjectDirs::from("com", "delicsouza", "squadprob").map(|p| p.data_local_dir().to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("squadprob-data"));
         let p = Paths { root };
-        for d in [p.sessions(), p.cache(), p.exports()] {
+        for d in [p.sessions(), p.scenarios(), p.cache(), p.exports()] {
             let _ = std::fs::create_dir_all(d);
         }
         p
@@ -40,6 +41,12 @@ impl Paths {
     }
     pub fn session(&self, id: &str) -> PathBuf {
         self.sessions().join(format!("{id}.json"))
+    }
+    pub fn scenarios(&self) -> PathBuf {
+        self.root.join("scenarios")
+    }
+    pub fn scenario(&self, id: &str) -> PathBuf {
+        self.scenarios().join(format!("{id}.json"))
     }
     pub fn sync_state(&self) -> PathBuf {
         self.root.join("sync.json")
@@ -224,6 +231,39 @@ pub fn new_session_id() -> String {
     format!("m{ms:x}{:06x}", r & 0xff_ffff)
 }
 
+pub fn new_scenario_id() -> String {
+    let ms = wall_ms();
+    let r: u32 = (std::process::id() ^ (ms as u32).rotate_left(7)).wrapping_mul(2654435761);
+    format!("s{ms:x}{:06x}", r & 0xff_ffff)
+}
+
+pub fn save_scenario_local(p: &Paths, s: &Scenario) -> std::io::Result<()> {
+    let b = serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?;
+    atomic_write(&p.scenario(&s.id), &b)
+}
+
+pub fn load_scenario_local(p: &Paths, id: &str) -> Option<Scenario> {
+    std::fs::read(p.scenario(id)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+pub fn delete_scenario_local(p: &Paths, id: &str) {
+    let _ = std::fs::remove_file(p.scenario(id));
+}
+
+/// Local scenarios, newest first.
+pub fn list_scenarios_local(p: &Paths) -> Vec<Scenario> {
+    let mut out: Vec<Scenario> = std::fs::read_dir(p.scenarios())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|b| serde_json::from_slice(&b).ok())
+        .collect();
+    out.sort_by_key(|s: &Scenario| -s.updated);
+    out
+}
+
 // ---- Cloudflare Access service token ----
 
 const KEYRING_SERVICE: &str = "squadprob-cf-access";
@@ -276,4 +316,35 @@ pub fn load_token(s: &Settings) -> Token {
 pub fn store_token(s: &mut Settings, t: &Token) -> Result<(), String> {
     s.dev_token = if t.is_set() { Some((t.client_id.clone(), t.client_secret.clone())) } else { None };
     Ok(())
+}
+
+#[cfg(test)]
+mod scenario_store_tests {
+    use super::*;
+
+    #[test]
+    fn scenario_local_cache_saves_lists_reloads_and_deletes() {
+        let dir = std::env::temp_dir().join(format!("squadprob_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths { root: dir.clone() };
+        std::fs::create_dir_all(paths.scenarios()).unwrap();
+
+        let mut s1 = Scenario::new("sc_a".into(), "Alpha", 100);
+        s1.layer = "Harju_RAAS_v1".into();
+        let mut s2 = Scenario::new("sc_b".into(), "Beta", 200);
+        s2.layer = "Narva_RAAS_v1".into();
+
+        save_scenario_local(&paths, &s1).unwrap();
+        save_scenario_local(&paths, &s2).unwrap();
+
+        assert_eq!(load_scenario_local(&paths, "sc_a").unwrap().name, "Alpha");
+        let list = list_scenarios_local(&paths);
+        assert_eq!(list.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["sc_b", "sc_a"]);
+
+        delete_scenario_local(&paths, "sc_a");
+        assert!(load_scenario_local(&paths, "sc_a").is_none());
+        assert_eq!(list_scenarios_local(&paths).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -2,10 +2,15 @@
 //! timed waypoint routes. A plan owns a copy of the snapshot it was forked from, so editing a plan
 //! never touches the live marks, and several plans can be kept from one snapshot.
 
+use crate::field::{evaluate, Field, ModelInput};
 use crate::grid::Grid;
 use crate::navmesh::NavMesh;
-use crate::session::{EditState, Snapshot};
+use crate::route::point_threat;
+use crate::session::{EditState, FlagEvent, Snapshot};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
 
 /// Infantry walking speed (m/s) used to turn route cost into time when no speed is given.
 pub const WALK_MPS: f32 = 4.0;
@@ -202,6 +207,220 @@ pub fn mesh_route(grid: &Grid, nav: &NavMesh, t0: f32, pts: &[(f32, f32)], speed
     time_route(t0, speed, pts, |a, b| nav.route(grid, a, b).map(|r| r.cost))
 }
 
+/// Radius (m) around a route segment within which enemy density contributes to detection/engagement risk.
+const PLAN_THREAT_RANGE_M: f32 = 800.0;
+/// Maximum sub-segment length (m) when evaluating route risk so long legs still colour smoothly.
+const SEGMENT_STEP_M: f32 = 100.0;
+/// Objective arrival radius (m) when checking time to objective.
+const OBJECTIVE_RADIUS_M: f32 = 150.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SegmentRisk {
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub t_start: f32,
+    pub t_end: f32,
+    /// Chance (0..=1) of being detected or engaged on this segment.
+    pub risk: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RiskiestMoment {
+    pub item_id: u64,
+    pub item_label: String,
+    pub x: f32,
+    pub y: f32,
+    pub t: f32,
+    pub risk: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemEstimate {
+    pub item_id: u64,
+    pub segments: Vec<SegmentRisk>,
+    pub detection_chance: f32,
+    pub expected_losses: f32,
+    pub time_to_objective: Option<f32>,
+    pub riskiest: Option<RiskiestMoment>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanScorecard {
+    pub plan_id: u64,
+    pub plan_name: String,
+    /// Seconds from `fork_t` to objective (or route end if no objective is reached).
+    pub time_to_objective: Option<f32>,
+    /// Overall chance (0..=1) that at least one routed unit is detected or engaged.
+    pub detection_chance: f32,
+    /// Expected losses in headcount-equivalents across the plan's routed units.
+    pub expected_losses: f32,
+    /// Peak-risk moment across all routed units.
+    pub riskiest: Option<RiskiestMoment>,
+    pub items: Vec<ItemEstimate>,
+    /// Wall-clock milliseconds spent computing this estimate.
+    pub elapsed_ms: f32,
+}
+
+fn item_loss_weight(kind: PlanKind) -> f32 {
+    match kind {
+        PlanKind::Squad => 9.0 * 0.45,
+        PlanKind::Vehicle => 3.0 * 0.45,
+        PlanKind::Hab => 2.0 * 0.45,
+        PlanKind::Rally | PlanKind::Fob => 1.0 * 0.45,
+    }
+}
+
+/// Build a [`ModelInput`] from a plan's own snapshot so evaluating it never reads live marks.
+pub fn plan_model_input(plan: &Plan, base: &ModelInput) -> ModelInput {
+    let flag_events = plan
+        .snapshot
+        .flags
+        .iter()
+        .map(|(k, &state)| FlagEvent { t: 0.0, key: k.clone(), state })
+        .collect();
+    let state = EditState {
+        marks: plan.snapshot.marks.clone(),
+        flag_events,
+        ..EditState::default()
+    };
+    ModelInput {
+        state: Arc::new(state),
+        ..base.clone()
+    }
+}
+
+/// Quick odds estimate for `plan` against the enemy field over time.
+/// Evaluates `field::evaluate` at a small set of time buckets along the route span so a typical
+/// plan on a 4 km map finishes well under 1 s.
+pub fn estimate_plan(plan: &Plan, base: &ModelInput, objective: Option<(f32, f32)>) -> PlanScorecard {
+    let inp = plan_model_input(plan, base);
+    let (mut t_min, mut t_max) = (plan.fork_t, plan.fork_t);
+    for it in &plan.items {
+        for w in &it.route {
+            t_min = t_min.min(w.t);
+            t_max = t_max.max(w.t);
+        }
+    }
+    let step = ((t_max - t_min) / 6.0).max(20.0);
+    let mut cache: HashMap<i64, Arc<Field>> = HashMap::new();
+    estimate_plan_with_field(plan, objective, |t| {
+        let bucket = ((t - t_min) / step).round() as i64;
+        cache
+            .entry(bucket)
+            .or_insert_with(|| Arc::new(evaluate(&inp, t_min + bucket as f32 * step)))
+            .clone()
+    })
+}
+
+/// Evaluate a plan's routes using a caller-supplied `field_at(t)` provider.
+pub fn estimate_plan_with_field(
+    plan: &Plan,
+    objective: Option<(f32, f32)>,
+    mut field_at: impl FnMut(f32) -> Arc<Field>,
+) -> PlanScorecard {
+    let t0 = Instant::now();
+    let mut item_estimates = Vec::new();
+
+    for item in &plan.items {
+        if item.route.len() < 2 {
+            continue;
+        }
+        let mut segments = Vec::new();
+        let mut worst: Vec<f32> = Vec::new();
+        let mut riskiest: Option<RiskiestMoment> = None;
+        let mut obj_time: Option<f32> = None;
+
+        if let Some((ox, oy)) = objective {
+            if (item.route[0].x - ox).hypot(item.route[0].y - oy) <= OBJECTIVE_RADIUS_M {
+                obj_time = Some((item.route[0].t - plan.fork_t).max(0.0));
+            }
+        }
+
+        for leg in item.route.windows(2) {
+            let dist = (leg[1].x - leg[0].x).hypot(leg[1].y - leg[0].y);
+            let n = ((dist / SEGMENT_STEP_M).ceil() as usize).clamp(1, 32);
+            for k in 0..n {
+                let f0 = k as f32 / n as f32;
+                let f1 = (k + 1) as f32 / n as f32;
+                let mix = |a: f32, b: f32, f: f32| a + (b - a) * f;
+                let from = (mix(leg[0].x, leg[1].x, f0), mix(leg[0].y, leg[1].y, f0));
+                let to = (mix(leg[0].x, leg[1].x, f1), mix(leg[0].y, leg[1].y, f1));
+                let t_start = mix(leg[0].t, leg[1].t, f0);
+                let t_end = mix(leg[0].t, leg[1].t, f1);
+
+                let mx = (from.0 + to.0) * 0.5;
+                let my = (from.1 + to.1) * 0.5;
+                let mt = (t_start + t_end) * 0.5;
+
+                let f = field_at(mt);
+                let seg_risk = point_threat(&f, mx, my, PLAN_THREAT_RANGE_M, &mut worst, |_, _, _| 1.0);
+
+                if riskiest.as_ref().is_none_or(|r| seg_risk > r.risk) {
+                    riskiest = Some(RiskiestMoment {
+                        item_id: item.id,
+                        item_label: item.label.clone(),
+                        x: mx,
+                        y: my,
+                        t: mt,
+                        risk: seg_risk,
+                    });
+                }
+
+                if obj_time.is_none() {
+                    if let Some((ox, oy)) = objective {
+                        if (to.0 - ox).hypot(to.1 - oy) <= OBJECTIVE_RADIUS_M {
+                            obj_time = Some((t_end - plan.fork_t).max(0.0));
+                        }
+                    }
+                }
+
+                segments.push(SegmentRisk { from, to, t_start, t_end, risk: seg_risk });
+            }
+        }
+
+        let detection_chance = 1.0 - (-worst.iter().sum::<f32>()).exp();
+        let expected_losses = item_loss_weight(item.kind) * detection_chance;
+        let time_to_objective = obj_time.or_else(|| {
+            item.route.last().map(|w| (w.t - plan.fork_t).max(0.0))
+        });
+
+        item_estimates.push(ItemEstimate {
+            item_id: item.id,
+            segments,
+            detection_chance,
+            expected_losses,
+            time_to_objective,
+            riskiest,
+        });
+    }
+
+    let detection_chance = 1.0
+        - item_estimates
+            .iter()
+            .fold(1.0f32, |acc, it| acc * (1.0 - it.detection_chance));
+    let expected_losses = item_estimates.iter().map(|it| it.expected_losses).sum();
+    let time_to_objective = item_estimates
+        .iter()
+        .filter_map(|it| it.time_to_objective)
+        .min_by(f32::total_cmp);
+    let riskiest = item_estimates
+        .iter()
+        .filter_map(|it| it.riskiest.as_ref())
+        .max_by(|a, b| a.risk.total_cmp(&b.risk))
+        .cloned();
+
+    PlanScorecard {
+        plan_id: plan.id,
+        plan_name: plan.name.clone(),
+        time_to_objective,
+        detection_chance,
+        expected_losses,
+        riskiest,
+        items: item_estimates,
+        elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +508,109 @@ mod tests {
         v.as_object_mut().unwrap().remove("plans");
         let old: Session = serde_json::from_value(v).unwrap();
         assert!(old.plans.is_empty());
+    }
+
+    fn make_4km_input(st: &EditState) -> ModelInput {
+        use crate::data::{Layer, VariantMeta};
+        use crate::rules::{Config, Rules};
+        use crate::terrain::TerrainMap;
+        let meta = VariantMeta {
+            id: "test4k".into(),
+            map_id: "test4k".into(),
+            map_name: "Test 4km".into(),
+            width: 4000.0,
+            height: 4000.0,
+            image: None,
+            heightmap: None,
+            fob_exclusion: 400.0,
+            world_corners: None,
+            squadcalc3d: None,
+        };
+        let cfg = Config::default();
+        let grid = Grid::build(&meta, None, &TerrainMap::empty(), &[], &cfg);
+        let layer: Layer = serde_json::from_str(
+            r#"{"rawName":"Test_4km","name":"Test 4km","variant":"test4k","gamemode":"AAS","slots":[]}"#,
+        )
+        .unwrap();
+        ModelInput {
+            grid: Arc::new(grid),
+            layer: Arc::new(layer),
+            my_team: 1,
+            state: Arc::new(st.clone()),
+            rules: Rules::default(),
+            cfg,
+            enemy_vehicles: Arc::new(HashMap::new()),
+            sight: None,
+        }
+    }
+
+    #[test]
+    fn route_through_dense_enemy_heat_scores_worse_than_around_it_and_under_1s_on_4km() {
+        let mut st = EditState::default();
+        let mut m1 = Mark::new(1, MarkKind::Seen, 2000.0, 2000.0, 100.0);
+        m1.count = 9;
+        let mut m2 = Mark::new(2, MarkKind::Hab, 2050.0, 2000.0, 60.0);
+        m2.count = 4;
+        st.marks.push(m1);
+        st.marks.push(m2);
+
+        let base = make_4km_input(&st);
+        let mut plans = Plans::default();
+
+        let direct_id = plans.fork(&st, 120.0, "Direct");
+        {
+            let p = plans.get_mut(direct_id).unwrap();
+            let u = p.add_item(PlanKind::Squad, "SQ1", 1000.0, 2000.0);
+            let r = time_route(120.0, WALK_MPS, &[(1000.0, 2000.0), (2000.0, 2000.0), (3000.0, 2000.0)], |a, b| {
+                Some(((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt())
+            })
+            .unwrap();
+            p.set_route(u, r);
+        }
+
+        let flank_id = plans.fork(&st, 120.0, "Flank");
+        {
+            let p = plans.get_mut(flank_id).unwrap();
+            let u = p.add_item(PlanKind::Squad, "SQ1", 1000.0, 2000.0);
+            let r = time_route(120.0, WALK_MPS, &[(1000.0, 2000.0), (2000.0, 400.0), (3000.0, 2000.0)], |a, b| {
+                Some(((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt())
+            })
+            .unwrap();
+            p.set_route(u, r);
+        }
+
+        let objective = Some((3000.0, 2000.0));
+        let sc_direct = estimate_plan(plans.get(direct_id).unwrap(), &base, objective);
+        let sc_flank = estimate_plan(plans.get(flank_id).unwrap(), &base, objective);
+
+        assert!(
+            sc_direct.elapsed_ms < 1000.0,
+            "quick estimate on 4km map took {:.1} ms, expected < 1000 ms",
+            sc_direct.elapsed_ms
+        );
+        assert!(
+            sc_flank.elapsed_ms < 1000.0,
+            "quick estimate on 4km map took {:.1} ms, expected < 1000 ms",
+            sc_flank.elapsed_ms
+        );
+        assert!(
+            sc_direct.detection_chance > sc_flank.detection_chance,
+            "direct ({:.3}) should have higher detection chance than flank ({:.3})",
+            sc_direct.detection_chance,
+            sc_flank.detection_chance
+        );
+        assert!(
+            sc_direct.expected_losses > sc_flank.expected_losses,
+            "direct ({:.3}) should have higher expected losses than flank ({:.3})",
+            sc_direct.expected_losses,
+            sc_flank.expected_losses
+        );
+        let r_direct = sc_direct.riskiest.as_ref().unwrap();
+        let r_flank = sc_flank.riskiest.as_ref().unwrap();
+        assert!(r_direct.risk > r_flank.risk);
+        // riskiest moment on direct route is near the enemy cluster at (2000, 2000)
+        assert!((r_direct.x - 2000.0).hypot(r_direct.y - 2000.0) < 350.0);
+        // flank takes longer to reach the objective
+        assert!(sc_flank.time_to_objective.unwrap() > sc_direct.time_to_objective.unwrap());
     }
 }

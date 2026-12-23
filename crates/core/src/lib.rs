@@ -19,6 +19,7 @@ pub mod roads;
 pub mod route;
 pub mod refine;
 pub mod rules;
+pub mod scenario;
 pub mod session;
 pub mod sight;
 pub mod stamina;

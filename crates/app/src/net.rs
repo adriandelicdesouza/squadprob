@@ -4,8 +4,11 @@
 //! cache first and uploaded to `/api/v2/matches/<id>` by a background thread, which retries until
 //! the connection is back. A dropped connection mid-match loses nothing.
 
-use crate::store::{atomic_write, wall_ms, Paths, SyncState, Token};
+use crate::store::{
+    atomic_write, delete_scenario_local, list_scenarios_local, save_scenario_local, wall_ms, Paths, SyncState, Token,
+};
 use parking_lot::{Mutex, RwLock};
+use squadprob_core::scenario::Scenario;
 use squadprob_core::session::Session;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -112,6 +115,56 @@ impl Remote {
             .send(body)
             .map(|_| ())
             .map_err(|e| describe(&e))
+    }
+
+    pub fn api_delete(&self, path: &str) -> Result<(), String> {
+        if self.base.is_empty() {
+            return Err("no server configured".into());
+        }
+        self.auth(self.agent.delete(&self.url(&format!("api/v2/{path}"))))
+            .call()
+            .map(|_| ())
+            .map_err(|e| describe(&e))
+    }
+
+    /// Save a scenario to the local cache first, then upload to the homeserver.
+    /// Returns `Ok(true)` if synced to server, `Ok(false)` if saved to local cache only.
+    pub fn save_scenario(&self, paths: &Paths, s: &Scenario) -> Result<bool, String> {
+        save_scenario_local(paths, s).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(s).map_err(|e| e.to_string())?;
+        match self.api_put(&format!("scenarios/{}", s.id), &bytes) {
+            Ok(()) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// List scenarios from the homeserver, merged with the local cache as fallback.
+    pub fn list_scenarios(&self, paths: &Paths) -> Vec<Scenario> {
+        let mut by_id: HashMap<String, Scenario> = HashMap::new();
+        for s in list_scenarios_local(paths) {
+            by_id.insert(s.id.clone(), s);
+        }
+        if let Ok(b) = self.api_get("scenarios") {
+            if let Ok(remote_list) = serde_json::from_slice::<Vec<Scenario>>(&b) {
+                for s in remote_list {
+                    let take = by_id
+                        .get(&s.id)
+                        .is_none_or(|cur| (s.revision, s.updated) > (cur.revision, cur.updated));
+                    if take {
+                        let _ = save_scenario_local(paths, &s);
+                        by_id.insert(s.id.clone(), s);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<Scenario> = by_id.into_values().collect();
+        out.sort_by_key(|s| -s.updated);
+        out
+    }
+
+    pub fn delete_scenario(&self, paths: &Paths, id: &str) {
+        delete_scenario_local(paths, id);
+        let _ = self.api_delete(&format!("scenarios/{id}"));
     }
 
     pub fn health(&self) -> Result<(), String> {

@@ -8,6 +8,8 @@ retired; it is preserved in the v1.0.0 release. Its saved data was archived on t
   GET  /api/v2/health
   GET  /api/v2/matches                 list of matches (newest first)
   GET|PUT /api/v2/matches/<id>         one match session; an older revision never overwrites a newer one
+  GET  /api/v2/scenarios               list of scenarios (newest first)
+  GET|PUT|DELETE /api/v2/scenarios/<id> one scenario; an older revision never overwrites a newer one
   GET  /api/v2/outcomes?layer=<raw>    logged outcomes with their match context
   GET  /api/v2/weights?layer=<raw>     learned rule weights: global, layer, and the layer's outcome count
   PUT  /api/v2/weights/global
@@ -197,6 +199,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(out)
         if len(p) == 2 and p[0] == "matches" and SAFE.match(p[1]):
             f = self.v2_dir("matches", f"{p[1]}.json")
+            return self.send_file(f, "no-store") if f.exists() else self.send_json({"error": "not found"}, 404)
+        if p == ["scenarios"]:
+            out = []
+            sdir = self.v2_dir("scenarios")
+            if sdir.exists():
+                for f in sdir.glob("*.json"):
+                    try:
+                        out.append(json.loads(f.read_text()))
+                    except (OSError, ValueError):
+                        continue
+            out.sort(key=lambda s: -(s.get("updated") or 0))
+            return self.send_json(out)
+        if len(p) == 2 and p[0] == "scenarios" and SAFE.match(p[1]):
+            f = self.v2_dir("scenarios", f"{p[1]}.json")
             return self.send_file(f, "no-store") if f.exists() else self.send_json({"error": "not found"}, 404)
         if p == ["outcomes"]:
             out = []
@@ -407,6 +423,18 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             atomic_write(f, json.dumps(body).encode())
             return self.send_json({"ok": True})
+        if len(p) == 2 and p[0] == "scenarios" and SAFE.match(p[1]):
+            if not isinstance(body, dict) or body.get("id") != p[1]:
+                return self.send_json({"error": "id mismatch"}, 400)
+            f = self.v2_dir("scenarios", f"{p[1]}.json")
+            try:
+                cur = json.loads(f.read_text())
+                if int(cur.get("revision", 0)) > int(body.get("revision", 0)):
+                    return self.send_json({"ok": True, "kept": "newer"})
+            except (OSError, ValueError, TypeError):
+                pass
+            atomic_write(f, json.dumps(body).encode())
+            return self.send_json({"ok": True})
         if p == ["weights", "global"] and isinstance(body, dict):
             self.put_weights(self.v2_dir("weights", "global.json"), body)
             return self.send_json({"ok": True})
@@ -451,6 +479,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "not found"}, 404)
 
     def do_DELETE(self):
+        p = self.route()
+        if len(p) == 4 and p[:3] == ["api", "v2", "scenarios"] and SAFE.match(p[3]):
+            f = self.v2_dir("scenarios", f"{p[3]}.json")
+            if f.exists():
+                f.unlink()
+                return self.send_json({"ok": True})
+            return self.send_json({"error": "not found"}, 404)
         self.send_json({"error": "not found"}, 404)
 
 
@@ -466,6 +501,7 @@ def main():
     Handler.feeds = Feeds(Handler.store, Handler.data, bm_token=os.environ.get("BATTLEMETRICS_TOKEN") or None,
                           steam_key=os.environ.get("STEAM_API_KEY") or None)
     (Handler.store / "v2" / "matches").mkdir(parents=True, exist_ok=True)
+    (Handler.store / "v2" / "scenarios").mkdir(parents=True, exist_ok=True)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print(f"squadprob on http://{a.host}:{a.port}", flush=True)
     srv.serve_forever()
