@@ -24,7 +24,7 @@
 //! picks what best predicts each past match from the others, and measures how often that works.
 
 use crate::data::Layer;
-use crate::emplacement::{buildable, FOB_RADIUS};
+use crate::emplacement::{buildable, fob_coupling, FOB_EMPLACEMENT_RADIUS, FOB_RADIUS};
 use crate::flags::{flags_at, situation, Target};
 use crate::grid::point_in_poly;
 use crate::session::{EditState, FlagEvent, FlagState, FriendlyKind, Mark, MarkKind};
@@ -179,6 +179,26 @@ fn alike(a: &[Target], b: &[Target]) -> f32 {
 
 fn gauss(d: f32, sigma: f32) -> f32 {
     (-0.5 * (d / sigma) * (d / sigma)).exp()
+}
+
+/// Relevance (0.08..=1.0) of a FOB at `(x, y)` to the active/contested objectives `targets`.
+/// Peaks for FOBs supporting the objective within ~350 m and decays beyond that so top FOBs
+/// highlight where the fight is actually happening.
+fn objective_relevance(x: f32, y: f32, targets: &[Target]) -> f32 {
+    if targets.is_empty() {
+        return 1.0;
+    }
+    let tw: f32 = targets.iter().map(|t| t.w).sum::<f32>().max(1e-6);
+    let r: f32 = targets
+        .iter()
+        .map(|t| {
+            let d = (x - t.x).hypot(y - t.y);
+            let rel = if d <= 350.0 { 1.0 } else { gauss(d - 350.0, 450.0) };
+            t.w * rel
+        })
+        .sum::<f32>()
+        / tw;
+    0.08 + 0.92 * r.clamp(0.0, 1.0)
 }
 
 /// Chance density (per m²) of a FOB at distance `d` from a past one: mostly the same spot, some spill.
@@ -447,6 +467,10 @@ pub struct Live<'a> {
     pub blocked: Option<Blocked<'a>>,
     /// Earliest time the enemy can be in each cell (`field::arrival_times`), on `blocked`'s grid.
     pub arrival: Option<&'a [f32]>,
+    /// Fitted SquadCalc emplacement spots (x, y, weight) coupled within `FOB_EMPLACEMENT_RADIUS` (400 m).
+    pub guns: &'a [(f32, f32, f32)],
+    /// Past enemy HAB/FOB/rally spots (x, y, weight) from match history.
+    pub past_spawns: &'a [(f32, f32, f32)],
 }
 
 /// A likely FOB position and what speaks for it.
@@ -692,25 +716,53 @@ impl Model {
             open.fill(true);
         }
         let past = self.weighted(ctx);
-        let before = self.blend(&g, &open, &self.habit.spread(&g, &open, ctx), &past);
+        let mut before = self.blend(&g, &open, &self.habit.spread(&g, &open, ctx), &past);
+        if !live.past_spawns.is_empty() {
+            let area = g.cell * g.cell;
+            let smax = live.past_spawns.iter().map(|s| s.2).fold(0.0f32, f32::max).max(1e-9);
+            for &(px, py, pw) in live.past_spawns {
+                let w = (pw / smax) * self.params.habit.max(1.0) * 0.5;
+                for c in g.disc(px, py, 9.0 * self.params.sigma) {
+                    if open[c] {
+                        let (cx, cy) = g.at(c);
+                        before[c] += w * area * kernel((cx - px).hypot(cy - py), self.params.sigma);
+                    }
+                }
+            }
+        }
+        if !ctx.targets.is_empty() {
+            for c in 0..before.len() {
+                if before[c] > 0.0 {
+                    let (x, y) = g.at(c);
+                    before[c] *= objective_relevance(x, y, &ctx.targets);
+                }
+            }
+        }
+        normalise(&mut before);
         let evidence = self.here.iter().zip(&past).filter(|(s, _)| Fit::of(s, ctx).same_side()).map(|(_, p)| p.2).sum();
         let mut out = Located { w: g.w, h: g.h, cell: g.cell, p: before.clone(), peak: 0.0, spots: Vec::new(), evidence, sightings: 0 };
 
         let active = |m: &&Mark| m.active_at(live.t);
         let fobs: Vec<&Mark> = live.marks.iter().filter(active).filter(|m| m.kind == MarkKind::Fob).collect();
         let near_known = |x: f32, y: f32, r: f32| fobs.iter().any(|f| (f.x - x).hypot(f.y - y) <= r);
-        // what only a radio we haven't found explains, and how surely
-        let built: Vec<(&Mark, f32)> = live
+        // what only a radio we haven't found explains, and how surely (emplacements within 400 m, HABs within 150 m)
+        let built: Vec<(&Mark, f32, f32)> = live
             .marks
             .iter()
             .filter(active)
             .filter_map(|m| match m.kind {
-                MarkKind::Weapon => Some((m, 0.03)),
-                MarkKind::Hab => Some((m, 0.01)),
+                MarkKind::Weapon => Some((m, 0.03, FOB_EMPLACEMENT_RADIUS)),
+                MarkKind::Hab => Some((m, 0.01, FOB_RADIUS)),
                 _ => None,
             })
-            .filter(|(m, _)| !near_known(m.x, m.y, FOB_RADIUS))
+            .filter(|(m, _, r)| !near_known(m.x, m.y, *r))
             .collect();
+        let guns: Vec<(f32, f32, f32)> = if seen {
+            live.guns.iter().copied().filter(|(gx, gy, _)| !near_known(*gx, *gy, FOB_EMPLACEMENT_RADIUS)).collect()
+        } else {
+            Vec::new()
+        };
+        let gmax = guns.iter().map(|g| g.2).fold(0.0f32, f32::max).max(1e-9);
         let came = if seen { origins(live.marks, live.t) } else { Vec::new() };
         if seen {
             let known: Vec<&Mark> = live.marks.iter().filter(active).filter(|m| m.kind.is_spawn()).collect();
@@ -736,11 +788,24 @@ impl Model {
                 for (o, other) in came.iter().zip(&other) {
                     l += o.w * ((o.from(x, y) + other) / other).ln();
                 }
-                for (m, miss) in &built {
-                    // marks are a little off: fade over the last metres
+                for (m, miss, r) in &built {
+                    // marks are a little off: fade over the last metres; weapons couple out to 400 m
                     let d = (m.x - x).hypot(m.y - y);
-                    let inside = 1.0 / (1.0 + ((d - FOB_RADIUS) / 8.0).exp());
+                    let inside = if *r > FOB_RADIUS {
+                        0.65 / (1.0 + ((d - FOB_RADIUS) / 15.0).exp()) + 0.35 / (1.0 + ((d - FOB_EMPLACEMENT_RADIUS) / 20.0).exp())
+                    } else {
+                        1.0 / (1.0 + ((d - FOB_RADIUS) / 8.0).exp())
+                    };
                     l += (miss + (1.0 - miss) * inside).ln();
+                }
+                if !guns.is_empty() {
+                    let gs: f32 = guns
+                        .iter()
+                        .map(|&(gx, gy, gw)| (gw / gmax) * fob_coupling((gx - x).hypot(gy - y)))
+                        .fold(0.0f32, f32::max);
+                    if gs > 0.0 {
+                        l += (1.0 + 2.5 * gs).ln();
+                    }
                 }
                 for k in &cleared {
                     let inside = if k.poly.len() >= 3 { point_in_poly(x, y, &k.poly) } else { (k.x - x).hypot(k.y - y) <= k.r.unwrap_or(75.0) };
@@ -772,7 +837,7 @@ impl Model {
                     past_enemy: count((true, false)),
                     past_other: here.iter().filter(|h| !h.0).count(),
                     contacts: came.iter().filter(|o| o.points_at(x, y)).count(),
-                    built: if seen { built.iter().filter(|(m, _)| (m.x - x).hypot(m.y - y) <= FOB_RADIUS).count() } else { 0 },
+                    built: if seen { built.iter().filter(|(m, _, r)| (m.x - x).hypot(m.y - y) <= *r).count() } else { 0 },
                 }
             })
             .collect();
@@ -821,7 +886,7 @@ mod tests {
     }
 
     fn live<'a>(layer: &'a Layer, marks: &'a [Mark], t: f32) -> Live<'a> {
-        Live { layer, t, marks, fob_spacing: 400.0, blocked: None, arrival: None }
+        Live { layer, t, marks, fob_spacing: 400.0, blocked: None, arrival: None, guns: &[], past_spawns: &[] }
     }
 
     /// The enemy is team 2 in the match being played.
@@ -987,5 +1052,47 @@ mod tests {
             (0..60).map(|i| game(&i.to_string(), 2, ["X", "Y"], vec![ours(1, 100.0 + 2800.0 * rnd(&mut seed), 100.0 + 2800.0 * rnd(&mut seed), 60.0)])).collect();
         let a = learn(&games).accuracy.unwrap();
         assert!(a.top3 < 0.2, "{a:?}");
+    }
+
+    #[test]
+    fn active_objective_weights_fob_ranking() {
+        let l = layer();
+        // Two past FOBs logged when C (2000, 1500) was the target:
+        // one at (2200, 1500) (200 m from C, supporting the fight) and one at (800, 1500) (1200 m away).
+        let mut st = EditState::default();
+        st.flag_events.push(FlagEvent { t: 10.0, key: crate::session::point_key("C", "C"), state: FlagState::Active });
+        let games: Vec<PastMatch> = (0..4)
+            .map(|i| {
+                let mut g = game(&i.to_string(), 2, ["X", "Y"], vec![ours(1, 2200.0, 1500.0, 60.0), ours(2, 800.0, 1500.0, 60.0)]);
+                g.flag_events = st.flag_events.clone();
+                g
+            })
+            .collect();
+        let m = learn(&games);
+        let ctx = Context::at(&l, &st, 1, 2, faction("Y"), 100.0);
+        let f = m.locate(&ctx, &live(&l, &[], 100.0));
+        assert!(!f.spots.is_empty());
+        assert!((f.spots[0].x - 2200.0).hypot(f.spots[0].y - 1500.0) < 75.0, "{:?}", f.spots);
+        assert!(f.within(2200.0, 1500.0, 100.0) > 4.0 * f.within(800.0, 1500.0, 100.0));
+    }
+
+    #[test]
+    fn emplacements_and_past_spawns_couple_within_400m() {
+        let (a, b) = ((2200.0, 900.0), (2200.0, 2100.0));
+        let games: Vec<PastMatch> =
+            (0..4).map(|i| { let s = if i % 2 == 0 { a } else { b }; game(&i.to_string(), 2, ["X", "Y"], vec![ours(1, s.0, s.1, 60.0)]) }).collect();
+        let m = learn(&games);
+        let l = layer();
+        // A SquadCalc emplacement 300 m from `a` (within 400 m) and a past spawn at `a` pull the FOB to `a`.
+        let guns = [(2500.0, 900.0, 2.0)];
+        let past_spawns = [(2200.0, 900.0, 1.0)];
+        let v = Live { guns: &guns, past_spawns: &past_spawns, ..live(&l, &[], 600.0) };
+        let f = m.locate(&enemy("Y"), &v);
+        assert!(f.within(a.0, a.1, 75.0) > 2.0 * f.within(b.0, b.1, 75.0));
+
+        // A live Weapon mark 300 m from `a` (inside 400 m, outside 150 m) also pulls `a` ahead of `b`.
+        let marks = [mark(1, MarkKind::Weapon, 2500.0, 900.0, 550.0)];
+        let f2 = m.locate(&enemy("Y"), &live(&l, &marks, 600.0));
+        assert!(f2.within(a.0, a.1, 75.0) > 2.0 * f2.within(b.0, b.1, 75.0));
     }
 }

@@ -14,7 +14,7 @@
 //! With none of that known, every buildable spot in range is equally likely.
 
 use crate::data::Layer;
-use crate::emplacement::{buildable, FOB_RADIUS};
+use crate::emplacement::{buildable, fob_coupling, FOB_EMPLACEMENT_RADIUS, FOB_RADIUS};
 use crate::grid::point_in_poly;
 use crate::session::{FriendlyKind, Mark, MarkId, MarkKind};
 
@@ -176,7 +176,12 @@ fn search_group(inp: &Inputs, habs: &[(MarkId, f32, f32, f32)]) -> Search {
     let fobs: Vec<&Mark> = inp.marks.iter().filter(|m| m.kind == MarkKind::Fob && m.active_at(inp.t)).collect();
     let seen: Vec<&Mark> = inp.marks.iter().filter(|m| m.kind == MarkKind::Weapon && m.active_at(inp.t)).collect();
     let cleared: Vec<&Mark> = inp.marks.iter().filter(|m| m.kind == MarkKind::Cleared && m.t <= inp.t).collect();
-    let near = |x: f32, y: f32| x > x0 - FOB_RADIUS && y > y0 - FOB_RADIUS && x < x0 + w as f32 * CELL + FOB_RADIUS && y < y0 + h as f32 * CELL + FOB_RADIUS;
+    let near = |x: f32, y: f32| {
+        x > x0 - FOB_EMPLACEMENT_RADIUS
+            && y > y0 - FOB_EMPLACEMENT_RADIUS
+            && x < x0 + w as f32 * CELL + FOB_EMPLACEMENT_RADIUS
+            && y < y0 + h as f32 * CELL + FOB_EMPLACEMENT_RADIUS
+    };
     let guns: Vec<_> = inp.guns.iter().filter(|g| near(g.0, g.1)).collect();
     // against the best spot around here, not on the map: the HAB already says the FOB is here
     let gmax = guns.iter().map(|g| g.2).fold(0.0, f32::max).max(1e-9);
@@ -192,15 +197,21 @@ fn search_group(inp: &Inputs, habs: &[(MarkId, f32, f32, f32)]) -> Search {
             return 0.0;
         }
         let mut v = 1.0;
-        // a logged spot counts by how well it fits this match, falling off away from the guns
-        let g: f32 = guns.iter().map(|g| ((g.0 - x).hypot(g.1 - y), g.2)).filter(|(d, _)| *d <= FOB_RADIUS).map(|(d, gw)| gw / gmax * gauss(d, 60.0)).sum();
+        // a logged spot counts by how well it fits this match, coupled within 400 m of the FOB
+        let g: f32 = guns
+            .iter()
+            .map(|g| ((g.0 - x).hypot(g.1 - y), g.2))
+            .filter(|(d, _)| *d <= FOB_EMPLACEMENT_RADIUS)
+            .map(|(d, gw)| gw / gmax * fob_coupling(d) * gauss(d, 60.0))
+            .sum();
         v *= 1.0 + 4.0 * g / (g + 1.0);
         // a radio on the same spot as in a past match; marks are rarely better than 40 m
         let o: f32 = past.iter().map(|p| p.2 * gauss((p.0 - x).hypot(p.1 - y), 40.0)).sum();
         v *= 1.0 + 3.0 * o.min(4.0);
         for m in &seen {
-            if (m.x - x).hypot(m.y - y) <= FOB_RADIUS {
-                v *= SHARED;
+            let c = fob_coupling((m.x - x).hypot(m.y - y));
+            if c > 0.0 {
+                v *= 1.0 + (SHARED - 1.0) * c;
             }
         }
         v
@@ -451,5 +462,17 @@ mod tests {
         i.fob_spacing = 400.0;
         let s = &search(&i)[0];
         inside_build_range(s);
+    }
+
+    #[test]
+    fn seen_weapon_within_400m_pulls_hidden_fob_search() {
+        let l = layer();
+        // HAB at (1000, 1000); seen weapon at (1300, 1000) is 300 m from HAB,
+        // so it is within 400 m of the eastern side of the build circle (1100, 1000)
+        // and > 400 m from the western side (870, 1000).
+        let m = [mark(1, MarkKind::Hab, 1000.0, 1000.0, 100.0), mark(2, MarkKind::Weapon, 1300.0, 1000.0, 100.0)];
+        let s = &search(&inputs(&l, &m))[0];
+        inside_build_range(s);
+        assert!(s.within(1100.0, 1000.0, 40.0) > s.within(880.0, 1000.0, 40.0));
     }
 }

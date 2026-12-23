@@ -277,6 +277,8 @@ pub struct Intel {
     guns: Option<Job<Vec<(usize, Vec<[f32; 3]>)>>>,
     /// The logged emplacement spots, minimap fractions, and how many each weapon had.
     logged: Vec<(f32, f32, f32, usize)>,
+    /// Past enemy HAB/FOB/rally spots from match history, minimap fractions [u, v, w].
+    past_spawns: Vec<(f32, f32, f32)>,
     gun_counts: [usize; 3],
     /// The all-weapons, all-layers picture as SquadCalc logs it, for the raw view.
     raw_weapons: Option<(Vec<f32>, usize, String)>,
@@ -322,6 +324,7 @@ impl Default for Intel {
             server_job: None,
             guns: None,
             logged: Vec::new(),
+            past_spawns: Vec::new(),
             gun_counts: [0; 3],
             raw_weapons: None,
             show_raw: false,
@@ -415,6 +418,11 @@ impl Intel {
         self.logged.iter().map(|&(u, v, wt, gun)| squadprob_core::emplacement::Logged { x: u * w, y: v * h, w: wt, gun }).collect()
     }
 
+    /// Past enemy HAB/FOB/rally spots in layer metres.
+    pub fn past_spawns_m(&self, w: f32, h: f32) -> Vec<(f32, f32, f32)> {
+        self.past_spawns.iter().map(|&(u, v, wt)| (u * w, v * h, wt)).collect()
+    }
+
     /// Take in finished downloads. Called every frame, so they arrive with the Intel section closed.
     pub fn poll_jobs(&mut self) {
         if let Some(r) = self.fobs.as_mut().and_then(|j| j.take()) {
@@ -474,6 +482,9 @@ impl Intel {
             match r {
                 Ok(h) => {
                     let m = h.matches;
+                    self.past_spawns = h.spawns.points.iter().map(|p| (p[0], p[1], p[2])).collect();
+                    self.sharp_key = None;
+                    self.data_rev += 1;
                     self.overlays[IDX_SPAWNS].set(h.spawns.grid, h.res, format!("{} marks from {m} match(es) with the enemy on this side", h.spawns.count));
                     self.overlays[IDX_CONTACTS].set(h.contacts.grid, h.res, format!("{} marks from {m} match(es)", h.contacts.count));
                 }
@@ -681,7 +692,7 @@ impl Intel {
         let detail = if s.kept == 0 && inp.seen.is_empty() {
             format!("none of SquadCalc's {} logged spots ({}) fit this match yet", s.total, names.join(", "))
         } else {
-            format!("{} of {} logged spots ({}) fit now: buildable, enemy side, in range, cover", s.kept, s.total, names.join(", "))
+            format!("{} of {} logged spots ({}) fit now: buildable, enemy side, in range, 400 m FOB, cover", s.kept, s.total, names.join(", "))
         };
         let any = s.grid.iter().any(|v| *v > 0.0);
         self.overlays[IDX_WEAPONS].set(any.then_some(s.grid), s.res, detail);

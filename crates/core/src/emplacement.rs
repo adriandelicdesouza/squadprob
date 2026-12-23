@@ -23,8 +23,24 @@ use std::collections::BTreeMap;
 
 /// Emplacements must be built within this radius of a FOB radio.
 pub const FOB_RADIUS: f32 = 150.0;
+/// Maximum search/coupling radius (m) between a FOB radio and an enemy mortar/emplacement spot.
+pub const FOB_EMPLACEMENT_RADIUS: f32 = 400.0;
 /// Weapon ranges are capped here: past it nobody sets up to shell a flag.
 const RANGE_CAP: f32 = 1600.0;
+
+/// Coupling strength (0..1) between a FOB and an emplacement at distance `d` (m).
+/// Full strength inside `FOB_RADIUS` (150 m), tapering out to `FOB_EMPLACEMENT_RADIUS` (400 m),
+/// and 0 beyond 400 m.
+pub fn fob_coupling(d: f32) -> f32 {
+    if d <= FOB_RADIUS {
+        1.0
+    } else if d <= FOB_EMPLACEMENT_RADIUS {
+        let t = (d - FOB_RADIUS) / (FOB_EMPLACEMENT_RADIUS - FOB_RADIUS);
+        1.0 - 0.85 * t
+    } else {
+        0.0
+    }
+}
 
 /// The emplacement weapons SquadCalc logs, by SquadCalc's API name and ours (mortar::WEAPONS).
 pub const GUNS: [(&str, &str); 3] = [("Mortar", "Mortar"), ("HellCannon", "Hell Cannon"), ("UB-32", "UB-32")];
@@ -56,6 +72,10 @@ pub struct Inputs<'a> {
     pub enemy_fobs: Vec<(f32, f32)>,
     /// Search areas for radios we know exist from their HABs but haven't found (#157).
     pub hidden: &'a [Search],
+    /// Likely FOB spots from the FOB model / past matches (x, y, weight), in layer metres.
+    pub fob_spots: &'a [(f32, f32, f32)],
+    /// Past enemy HAB/FOB/rally spots from match history (x, y, weight), in layer metres.
+    pub past_spawns: &'a [(f32, f32, f32)],
     /// Emplacements seen this match (Weapon marks) still standing.
     pub seen: Vec<(f32, f32)>,
     /// Our marked units and FOBs: things the enemy shells.
@@ -172,21 +192,49 @@ fn score(inp: &Inputs, ctx: &Ctx, l: &Logged) -> f32 {
         let r: f32 = ctx.targets.iter().map(|t| t.2 * band((t.0 - l.x).hypot(t.1 - l.y), min, max)).sum::<f32>() / tw;
         0.04 + 0.96 * r
     };
-    // a FOB to build at
-    let fob = if inp.enemy_fobs.is_empty() && inp.hidden.is_empty() {
+    // a FOB to build at (400 m FOB-emplacement coupling constraint)
+    let has_fob_evidence = !inp.enemy_fobs.is_empty() || !inp.hidden.is_empty() || !inp.fob_spots.is_empty();
+    let fob = if !has_fob_evidence {
         1.0
     } else {
-        let d = nearest(&inp.enemy_fobs, l.x, l.y);
-        let known: f32 = if d <= FOB_RADIUS {
-            3.0
-        } else if d <= 2.0 * FOB_RADIUS {
-            1.0
+        let known = if inp.enemy_fobs.is_empty() {
+            0.0
         } else {
-            0.3
+            3.0 * fob_coupling(nearest(&inp.enemy_fobs, l.x, l.y))
         };
-        // a hidden radio counts by the chance that this spot is in its build range
-        let hidden = inp.hidden.iter().map(|s| s.within(l.x, l.y, FOB_RADIUS)).fold(0.0, f32::max);
-        known.max(0.3 + 2.7 * hidden)
+        // a hidden radio counts by the chance that this spot is within 400 m (and 150 m build range)
+        let hidden = inp
+            .hidden
+            .iter()
+            .map(|s| 0.4 * s.within(l.x, l.y, FOB_EMPLACEMENT_RADIUS) + 2.6 * s.within(l.x, l.y, FOB_RADIUS))
+            .fold(0.0, f32::max);
+        let modeled = if inp.fob_spots.is_empty() {
+            0.0
+        } else {
+            let fmax = inp.fob_spots.iter().map(|s| s.2).fold(0.0f32, f32::max).max(1e-9);
+            let m = inp
+                .fob_spots
+                .iter()
+                .map(|&(fx, fy, fw)| (fw / fmax) * fob_coupling((fx - l.x).hypot(fy - l.y)))
+                .fold(0.0f32, f32::max);
+            3.0 * m
+        };
+        let best = known.max(hidden).max(modeled);
+        if best <= 0.0 {
+            return 0.0;
+        }
+        best
+    };
+    let spawn_boost = if inp.past_spawns.is_empty() {
+        1.0
+    } else {
+        let pmax = inp.past_spawns.iter().map(|s| s.2).fold(0.0f32, f32::max).max(1e-9);
+        let b = inp
+            .past_spawns
+            .iter()
+            .map(|&(px, py, pw)| (pw / pmax) * fob_coupling((px - l.x).hypot(py - l.y)))
+            .fold(0.0f32, f32::max);
+        1.0 + 0.8 * b
     };
     // cover
     let cover = match inp.exposure {
@@ -198,7 +246,7 @@ fn score(inp: &Inputs, ctx: &Ctx, l: &Logged) -> f32 {
         }
         _ => 1.0,
     };
-    side * reach * fob * cover
+    side * reach * fob * spawn_boost * cover
 }
 
 struct Ctx {
@@ -342,7 +390,21 @@ mod tests {
     }
 
     fn inputs<'a>(l: &'a Layer, f: &'a BTreeMap<String, FlagState>) -> Inputs<'a> {
-        Inputs { width: 4000.0, height: 1000.0, layer: l, flags: f, my_team: 1, enemy_fobs: vec![], hidden: &[], seen: vec![], ours: vec![], exposure: None, blocked: None }
+        Inputs {
+            width: 4000.0,
+            height: 1000.0,
+            layer: l,
+            flags: f,
+            my_team: 1,
+            enemy_fobs: vec![],
+            hidden: &[],
+            fob_spots: &[],
+            past_spawns: &[],
+            seen: vec![],
+            ours: vec![],
+            exposure: None,
+            blocked: None,
+        }
     }
 
     fn at(x: f32) -> Logged {
@@ -441,5 +503,36 @@ mod tests {
         inp.blocked = Some((&b, 40, 10, 100.0));
         let s = sharpen(&[at(2850.0)], &inp, 64);
         assert_eq!(s.kept, 0);
+    }
+
+    #[test]
+    fn enforces_400m_fob_emplacement_constraint() {
+        let l = layer();
+        let mut f = BTreeMap::new();
+        f.insert(point_key("B", "B"), FlagState::Active);
+        let mut inp = inputs(&l, &f);
+        inp.enemy_fobs = vec![(2900.0, 500.0)];
+        // 3250 is 350 m from the FOB (within 400 m); 3400 is 500 m (> 400 m, ruled out).
+        let s = sharpen(&[at(3250.0), at(3400.0)], &inp, 128);
+        assert_eq!(s.kept, 1);
+        assert!(value(&s, 3250.0) > 0.9);
+        assert_eq!(value(&s, 3400.0), 0.0);
+    }
+
+    #[test]
+    fn fob_spots_and_past_spawns_reinforce_emplacements() {
+        let l = layer();
+        let mut f = BTreeMap::new();
+        f.insert(point_key("B", "B"), FlagState::Active);
+        let fob_spots = [(2800.0, 500.0, 0.8)];
+        let past_spawns = [(2800.0, 500.0, 1.0)];
+        let mut inp = inputs(&l, &f);
+        inp.fob_spots = &fob_spots;
+        inp.past_spawns = &past_spawns;
+        // 2850 is 50 m from the modeled FOB + past spawn; 3300 is 500 m away (> 400 m).
+        let s = sharpen(&[at(2850.0), at(3300.0)], &inp, 128);
+        assert_eq!(s.kept, 1);
+        assert!(value(&s, 2850.0) > 0.9);
+        assert_eq!(value(&s, 3300.0), 0.0);
     }
 }
