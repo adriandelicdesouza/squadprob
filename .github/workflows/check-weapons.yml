@@ -1,0 +1,47 @@
+name: check-weapons
+
+# Weekly drift check of the mortar calculator's WEAPONS table (crates/core/src/mortar.rs) with tools/check_weapons.py.
+# Runs the table's sanity checks every time. When the repository variable WEAPONS_UPSTREAM_URL is set, it also
+# compares the table against that upstream JSON. Read-only: it reports and never edits or pushes.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"   # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests for the checker
+        run: python3 -m unittest tools/test_check_weapons.py
+
+      - name: Check the WEAPONS table
+        env:
+          UPSTREAM_URL: ${{ vars.WEAPONS_UPSTREAM_URL }}
+        run: |
+          # GitHub runs bash with -e, so capture the exit code explicitly to still write the summary
+          code=0
+          if [ -n "$UPSTREAM_URL" ]; then
+            python3 tools/check_weapons.py --fetch "$UPSTREAM_URL" > report.txt 2>&1 || code=$?
+          else
+            python3 tools/check_weapons.py > report.txt 2>&1 || code=$?
+          fi
+          cat report.txt
+          {
+            echo "### Weapon table check"
+            echo '```'
+            cat report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
