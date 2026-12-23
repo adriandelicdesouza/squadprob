@@ -54,7 +54,7 @@ impl Live {
         let e = &self.exposure;
         // the exposure tool's shading, else where the route is seen from (#121)
         let exposure = e.has_image().then(|| (e.img.as_slice(), e.img_w, e.img_h, e.rev, e.img_rect)).or(self.route.image());
-        let zones = self.zone_volumes(&v3);
+        let zones = if settings.show3d_zones { self.zone_volumes(&v3) } else { Vec::new() };
         let units = self.units3d();
         let scene = Scene { minimap: self.data.minimap.as_deref(), overlay, heat, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, zones: &zones, units: &units };
         v3.paint(ui, rect, rs, &scene);
@@ -63,7 +63,7 @@ impl Live {
         if settings.show_grid {
             Self::draw3d_grid_labels(&v3, &painter);
         }
-        self.draw3d_layer(&v3, &painter);
+        self.draw3d_layer(&v3, &painter, settings.show3d_flag_order);
         self.draw3d_exposure(&v3, &painter);
         self.draw3d_cones(&v3, &painter);
         let at = |x: f32, y: f32| v3.project(v3.on_ground(x, y, 1.5));
@@ -76,8 +76,12 @@ impl Live {
         self.draw_hunts(&painter, at, ring);
         self.draw_route(&painter, at, |l| Self::draped(&v3, l, false, 1.5));
         self.draw_plan_overlay(&painter, at, |l| Self::draped(&v3, l, false, 1.5));
-        self.draw3d_marks(&v3, &painter);
-        self.draw3d_mortar(&v3, &painter);
+        if settings.show3d_marks {
+            self.draw3d_marks(&v3, &painter);
+        }
+        if settings.show3d_arcs {
+            self.draw3d_mortar(&v3, &painter);
+        }
 
         // dragging an existing exposure point in 3D (onto ground or building surfaces, #199)
         if resp.drag_started_by(PointerButton::Primary) && matches!(self.tool, Tool::Exposure | Tool::Select) {
@@ -402,7 +406,7 @@ impl Live {
         out
     }
 
-    fn draw3d_layer(&self, v3: &View3d, painter: &egui::Painter) {
+    fn draw3d_layer(&self, v3: &View3d, painter: &egui::Painter, flag_order: bool) {
         let layer = &self.data.layer;
         if layer.border.len() >= 3 {
             for run in Self::draped(v3, &layer.border, true, 2.0) {
@@ -454,7 +458,7 @@ impl Live {
             if let (Some(a), Some(b)) = (v3.project(foot), v3.project(top)) {
                 painter.line_segment([a, b], Stroke::new(2.0, col));
                 // the flag's number in the capture sequence from our main, as on the 2D map (#118)
-                let name = match number {
+                let name = match number.filter(|_| flag_order) {
                     Some(n) => format!("{n}  {}", pt.name),
                     None => pt.name.clone(),
                 };
@@ -690,8 +694,18 @@ impl Live {
             painter.arrow(c - d * 12.0, d * 24.0, Stroke::new(2.0, style::ENEMY));
             style::label(painter, c + d * 26.0, Align2::CENTER_CENTER, "N", 11.0, style::TEXT);
         }
+        if settings.show3d_crosshair {
+            let c = rect.center();
+            let st = Stroke::new(1.5, Color32::from_white_alpha(200));
+            painter.line_segment([c - Vec2::new(8.0, 0.0), c + Vec2::new(8.0, 0.0)], st);
+            painter.line_segment([c - Vec2::new(0.0, 8.0), c + Vec2::new(0.0, 8.0)], st);
+        }
+        if settings.show3d_fps {
+            let dt = painter.ctx().input(|i| i.stable_dt).max(1e-4);
+            style::label(painter, rect.left_top() + Vec2::new(10.0, 10.0), Align2::LEFT_TOP, &format!("{:.0} FPS", 1.0 / dt), 12.0, style::TEXT);
+        }
         // minimap inset, bottom right, with the camera position and heading
-        if let Some(t) = self.base_texture(settings) {
+        if let Some(t) = self.base_texture(settings).filter(|_| settings.show3d_minimap) {
             let side = (rect.width().min(rect.height()) * 0.22).clamp(110.0, 220.0);
             let (mw, mh) = (self.data.meta.width, self.data.meta.height);
             let sz = if mw >= mh { Vec2::new(side, side * mh / mw) } else { Vec2::new(side * mw / mh, side) };
