@@ -162,6 +162,7 @@ python3 server/server.py --data <data> --store <store>   # local endpoint
 ```
 
 ## License
-All rights reserved: no copying, modifying, releasing or redistributing without written permission. See
-[LICENSE](LICENSE). Third-party parts keep their own terms, listed in
+Study only. You may clone this repository to learn how the modelling works, but you may not use the app, or
+use its code or algorithms in other projects. There is no warranty, and nobody but you is responsible if you
+are banned for using it. See [LICENSE](LICENSE). Third-party parts keep their own terms, listed in
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
