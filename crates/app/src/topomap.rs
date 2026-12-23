@@ -99,6 +99,32 @@ impl Live {
     /// The drawing for the 3D ground, with a key that changes when the picture does.
     pub(super) fn topo_image(&self, settings: &Settings) -> Option<(Arc<egui::ColorImage>, u32)> {
         let l = look(settings)?;
-        self.topo.drawn[l].as_ref().map(|d| (d.img.clone(), d.rev * 2 + l as u32))
+        self.topo.drawn[l].as_ref().map(|d| (d.img.clone(), topo_key(d.rev, l, d.contours)))
+    }
+}
+
+/// The 3D overlay's cache key: changes whenever the drawing does (inputs, style or contour lines).
+fn topo_key(rev: u32, look: usize, contours: bool) -> u32 {
+    rev.wrapping_mul(4).wrapping_add((look as u32) * 2).wrapping_add(u32::from(contours))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::topo_key;
+
+    #[test]
+    fn key_changes_when_contours_toggle() {
+        for rev in [0, 1, 7] {
+            for look in 0..2 {
+                assert_ne!(topo_key(rev, look, false), topo_key(rev, look, true));
+            }
+        }
+    }
+
+    #[test]
+    fn key_changes_with_rev_and_look() {
+        assert_ne!(topo_key(1, 0, true), topo_key(2, 0, true));
+        assert_ne!(topo_key(1, 0, true), topo_key(1, 1, true));
+        assert_ne!(topo_key(1, 0, false), topo_key(1, 1, false));
     }
 }
