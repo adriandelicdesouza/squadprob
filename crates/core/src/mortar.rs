@@ -113,6 +113,34 @@ pub fn flight_at(w: &Weapon, v: f32, theta: f32, d: f32) -> Option<(f32, f32)> {
     Some((s * theta.sin() - 0.5 * gravity_of(w) * t * t, t))
 }
 
+/// First point where the shell's path is blocked: `(ground distance m, shell height above the
+/// obstruction m (<= 0))`. `ground(d)` returns the obstruction height (terrain or building top)
+/// relative to the muzzle at ground distance `d` from the weapon. The path is sampled every
+/// `step` m up to `range`, skipping the launch point; None means the line of fire is clear.
+pub fn path_obstruction(
+    w: &Weapon,
+    v: f32,
+    theta: f32,
+    range: f32,
+    step: f32,
+    ground: impl Fn(f32) -> f32,
+) -> Option<(f32, f32)> {
+    if range <= 0.0 || step <= 0.0 {
+        return None;
+    }
+    let n = (range / step).floor() as u32;
+    // stop just short of the target so a target on a slope doesn't count as a hit
+    for i in 1..n {
+        let d = i as f32 * step;
+        let (h, _) = flight_at(w, v, theta, d)?;
+        let clearance = h - ground(d);
+        if clearance <= 0.0 {
+            return Some((d, clearance));
+        }
+    }
+    None
+}
+
 fn height_at(w: &Weapon, v: f32, theta: f32, d: f32) -> f32 {
     flight_at(w, v, theta, d).map_or(f32::NEG_INFINITY, |p| p.0)
 }
@@ -396,6 +424,20 @@ mod tests {
         let d = v * v / GRAVITY;
         let m = elevation_mils(v, d, 0.0).unwrap();
         assert!((m - 800.0).abs() < 1.0, "{m}");
+    }
+
+    #[test]
+    fn open_path_is_clear_and_hill_blocks() {
+        let w = weapon("");
+        let v = 100.0;
+        let d = 600.0;
+        let theta = aim_rad(&w, v, d, 0.0, Arc::High).unwrap();
+        // flat ground at muzzle level: clear
+        assert!(path_obstruction(&w, v, theta, d, 10.0, |_| 0.0).is_none());
+        // a tall hill mid-path blocks the shell
+        let hill = |x: f32| if (280.0..320.0).contains(&x) { 5000.0 } else { 0.0 };
+        let hit = path_obstruction(&w, v, theta, d, 10.0, hill).unwrap();
+        assert!((280.0..320.0).contains(&hit.0) && hit.1 <= 0.0);
     }
 
     #[test]
