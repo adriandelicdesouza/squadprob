@@ -167,6 +167,10 @@ pub struct Mark {
     /// For a HAB: the FOB radio it was built at (a FOB mark's id). A faction can have several HABs on one FOB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fob: Option<MarkId>,
+    /// A friendly FOB/HAB that `end` marks as taken down by us (dug down or relocated), not by the
+    /// enemy. Such an end is not enemy presence. Unset means destroyed (#225).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub removed: bool,
 }
 
 /// Squad's match time limit (#108): every vanilla round is capped at two hours. Not a setting.
@@ -208,6 +212,14 @@ impl Mark {
             friendly: if kind == MarkKind::Friendly { Some(FriendlyKind::Squad) } else { None },
             label: String::new(),
             fob: None,
+            removed: false,
+        }
+    }
+    /// A friendly FOB or HAB the enemy took down at `end` (#225): enemy presence at its spot.
+    pub fn friendly_destroyed_at(&self) -> Option<f32> {
+        match (self.kind, self.friendly) {
+            (MarkKind::Friendly, Some(FriendlyKind::Fob | FriendlyKind::Hab)) if !self.removed => self.end,
+            _ => None,
         }
     }
     /// Enemies of this mark still alive at time t, after flagged kills.
@@ -851,5 +863,41 @@ mod tests {
         let j = serde_json::to_string(&s).unwrap();
         let back: Session = serde_json::from_str(&j).unwrap();
         assert_eq!(back, s);
+    }
+}
+
+#[cfg(test)]
+mod removed_tests {
+    use super::*;
+
+    fn friendly(kind: FriendlyKind, end: Option<f32>, removed: bool) -> Mark {
+        let mut m = Mark::new(1, MarkKind::Friendly, 0.0, 0.0, 0.0);
+        m.friendly = Some(kind);
+        m.end = end;
+        m.removed = removed;
+        m
+    }
+
+    #[test]
+    fn destroyed_vs_removed_friendly_fob_hab() {
+        assert_eq!(friendly(FriendlyKind::Fob, Some(50.0), false).friendly_destroyed_at(), Some(50.0));
+        assert_eq!(friendly(FriendlyKind::Hab, Some(50.0), false).friendly_destroyed_at(), Some(50.0));
+        assert_eq!(friendly(FriendlyKind::Fob, Some(50.0), true).friendly_destroyed_at(), None);
+        assert_eq!(friendly(FriendlyKind::Hab, None, false).friendly_destroyed_at(), None);
+        // other friendly marks ending is not an enemy presence
+        assert_eq!(friendly(FriendlyKind::Squad, Some(50.0), false).friendly_destroyed_at(), None);
+    }
+
+    #[test]
+    fn removed_defaults_false_and_round_trips() {
+        let m = Mark::new(1, MarkKind::Friendly, 0.0, 0.0, 0.0);
+        assert!(!m.removed);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(!json.contains("removed"), "unset flag is not written: {json}");
+        let back: Mark = serde_json::from_str(&json).unwrap();
+        assert!(!back.removed);
+        let r = Mark { removed: true, end: Some(9.0), ..m };
+        let back: Mark = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert!(back.removed);
     }
 }

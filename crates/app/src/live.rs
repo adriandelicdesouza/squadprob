@@ -165,6 +165,8 @@ enum MOp {
     Delete,
     /// Destroyed / left now (true) or back (false).
     SetEnd(bool),
+    /// A friendly FOB/HAB taken down now: destroyed by the enemy (false) or removed by us (true) (#225).
+    EndFriendly { removed: bool },
     Kill(u32),
     UndoKill,
     Count(u32),
@@ -1052,7 +1054,33 @@ impl Live {
                 MarkKind::Seen | MarkKind::Sound => "Gone",
                 _ => "",
             };
-            if !what.is_empty() {
+            if matches!(m.kind, MarkKind::Friendly) && matches!(m.friendly, Some(FriendlyKind::Fob | FriendlyKind::Hab)) {
+                // standing, destroyed by the enemy, or removed by us (#225)
+                let mut state = match (e.end.is_some(), e.removed) {
+                    (false, _) => 0,
+                    (true, false) => 1,
+                    (true, true) => 2,
+                };
+                let before = state;
+                ui.radio_value(&mut state, 0, "Standing");
+                ui.radio_value(&mut state, 1, "Destroyed").on_hover_text("The enemy took it down: counts as enemy presence");
+                ui.radio_value(&mut state, 2, "Removed").on_hover_text("We dug it down or moved it: not enemy presence");
+                if state != before {
+                    match state {
+                        0 => {
+                            e.end = None;
+                            e.removed = false;
+                        }
+                        s => {
+                            e.end = Some(e.end.unwrap_or_else(|| self.stamp_t()).max(e.t));
+                            e.removed = s == 2;
+                        }
+                    }
+                }
+                if let Some(t) = e.end {
+                    ui.label(RichText::new(format!("at {}", fmt_clock(t))).color(style::TEXT_DIM));
+                }
+            } else if !what.is_empty() {
                 let mut ended = e.end.is_some();
                 if ui.checkbox(&mut ended, what).changed() {
                     e.end = if ended { Some(self.stamp_t().max(e.t)) } else { None };
@@ -2953,7 +2981,10 @@ impl Live {
                     let c = [1u32, 2, 3, 4, 5, 6, 8, 9].iter().map(|&n| Node::leaf(n.to_string(), style::FRIEND, mk(MOp::Count(n)))).collect();
                     items.push(Node::sub("Count", style::FRIEND, Ring::new("How many of us", c)).titled(format!("Set how many ({} now)", m.count)));
                 }
-                if m.end.is_none() {
+                if m.end.is_none() && matches!(m.friendly, Some(FriendlyKind::Fob | FriendlyKind::Hab)) {
+                    items.push(Node::leaf("Destroyed", style::ENEMY, mk(MOp::EndFriendly { removed: false })).titled("The enemy took it down: counts as enemy presence here"));
+                    items.push(Node::leaf("Removed", style::FRIEND, mk(MOp::EndFriendly { removed: true })).titled("We dug it down or moved it: not enemy presence"));
+                } else if m.end.is_none() {
                     items.push(Node::leaf("Left now", style::FRIEND, mk(MOp::SetEnd(true))).titled("We left this spot"));
                     if self.mark_roster_vehicle(m).is_some() {
                         items.push(Node::leaf("Lost", style::ENEMY, ROp::LoseMark(id)).titled("Destroyed: log our vehicle lost (tickets, respawn)"));
@@ -3018,7 +3049,14 @@ impl Live {
             match op {
                 MOp::Delete => {}
                 MOp::SetEnd(true) => m.end = Some(t.max(m.t)),
-                MOp::SetEnd(false) => m.end = None,
+                MOp::SetEnd(false) => {
+                    m.end = None;
+                    m.removed = false;
+                }
+                MOp::EndFriendly { removed } => {
+                    m.end = Some(m.end.unwrap_or(t).max(m.t));
+                    m.removed = removed;
+                }
                 MOp::Kill(n) => m.kills.push(Kill { t: t.max(m.t), n }),
                 MOp::UndoKill => {
                     m.kills.pop();

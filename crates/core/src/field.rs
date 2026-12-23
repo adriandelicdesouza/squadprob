@@ -610,7 +610,8 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
     // our positions are contacts: nearby enemies get pulled toward the fight
     let mut targets = sit.targets.clone();
     for m in &marks {
-        if m.kind != MarkKind::Friendly {
+        // a FOB/HAB we removed is no place to fight: it pulls no one (#225)
+        if m.kind != MarkKind::Friendly || m.removed {
             continue;
         }
         let kind = m.friendly.unwrap_or_default();
@@ -646,6 +647,14 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
 
     for m in &marks {
         let age = t - m.t;
+        // a friendly FOB/HAB the enemy destroyed is a contact at its spot, fading like a sighting (#225).
+        // One we removed ourselves (dug down) is not.
+        if let Some(e) = m.friendly_destroyed_at().filter(|&e| e <= t) {
+            let mass = rules.fob_spawn * (-(t - e) / cfg.info_seen).exp();
+            mark_mass += mass;
+            add_kernel(&ctx, &mut acc, m.x, m.y, t - e, cfg.sigma_seen, mass, 0.0, 0.0, &inf(rules.spread_speed));
+            continue;
+        }
         match m.kind {
             MarkKind::Cleared | MarkKind::Friendly | MarkKind::Impact | MarkKind::Weapon => continue,
             MarkKind::Rally | MarkKind::Hab | MarkKind::Fob => {
@@ -955,6 +964,36 @@ mod tests {
         let inp = test_input(vec![]);
         let f = evaluate(&inp, 300.0);
         assert!((f.total - inp.cfg.enemy_count).abs() < 1.0, "total {}", f.total);
+    }
+
+    fn friendly_fob(id: u64, x: f32, y: f32, t: f32, end: f32, removed: bool) -> Mark {
+        let mut m = Mark::new(id, MarkKind::Friendly, x, y, t);
+        m.friendly = Some(FriendlyKind::Fob);
+        m.end = Some(end);
+        m.removed = removed;
+        m
+    }
+
+    /// A friendly FOB the enemy destroyed reads as enemy presence at its spot; one we removed
+    /// ourselves (dug down) does not (#225).
+    #[test]
+    fn destroyed_friendly_fob_is_enemy_presence_removed_is_not() {
+        // just after the end: the destroyed presence is still local (info_seen is 240 s)
+        let t = 450.0;
+        let none = mass_near(&evaluate(&test_input(vec![]), t), 800.0, 800.0, 80.0);
+        let removed = mass_near(&evaluate(&test_input(vec![friendly_fob(1, 800.0, 800.0, 100.0, 400.0, true)]), t), 800.0, 800.0, 80.0);
+        let destroyed = mass_near(&evaluate(&test_input(vec![friendly_fob(1, 800.0, 800.0, 100.0, 400.0, false)]), t), 800.0, 800.0, 80.0);
+        assert!(destroyed > removed + 0.05, "destroyed {destroyed} removed {removed}");
+        assert!((removed - none).abs() < 0.05, "removed {removed} vs no mark {none}");
+    }
+
+    /// The presence from a destroyed FOB fades with time, like a sighting does.
+    #[test]
+    fn destroyed_friendly_fob_presence_fades() {
+        let inp = test_input(vec![friendly_fob(1, 800.0, 800.0, 100.0, 400.0, false)]);
+        let soon = mass_near(&evaluate(&inp, 450.0), 800.0, 800.0, 80.0);
+        let late = mass_near(&evaluate(&inp, 3000.0), 800.0, 800.0, 80.0);
+        assert!(soon > late, "soon {soon} late {late}");
     }
 
     #[test]
