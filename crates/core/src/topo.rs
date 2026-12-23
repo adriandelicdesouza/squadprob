@@ -30,6 +30,9 @@ pub struct Scene<'a> {
     pub paved: &'a [Vec<(f32, f32)>],
     /// Skip drawing elevation contour lines (relief shading still applies).
     pub hide_contours: bool,
+    /// The playable area as a box in metres (min x, min y, max x, max y). A height-coloured style
+    /// spreads its ramp over the ground inside it and shows the game picture outside it.
+    pub playable: Option<[f32; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +137,8 @@ pub struct Theme {
     outline: Rgb,
     /// How strongly slopes shade the ground.
     relief: f32,
+    /// Colours of the ground by height, low to high, instead of the picture's ground.
+    ramp: Option<[Rgb; 4]>,
 }
 
 pub const DAY: Theme = Theme {
@@ -154,6 +159,7 @@ pub const DAY: Theme = Theme {
     building: hex(0x5a4b43),
     outline: hex(0x332a26),
     relief: 0.38,
+    ramp: None,
 };
 
 pub const NIGHT: Theme = Theme {
@@ -174,7 +180,68 @@ pub const NIGHT: Theme = Theme {
     building: hex(0xdcd6c8),
     outline: hex(0x14171b),
     relief: 0.6,
+    ramp: None,
 };
+
+/// Height colours, as SquadCalc draws them: dark green low, then light green, yellow and orange high.
+pub const HEIGHT: Theme = Theme {
+    ground: 0.6,
+    spread: 0.0,
+    chroma: 0.0,
+    forest: hex(0x3f8a3f),
+    tree: hex(0x3f8a3f),
+    contour: hex(0x3b3427),
+    water: hex(0xb4dcf0),
+    shore: hex(0x6fa8c8),
+    road: hex(0xffffff),
+    minor_road: hex(0xf3ead7),
+    main_road: hex(0xf7b267),
+    rail: hex(0x4a4642),
+    paved: hex(0xd5d0c8),
+    casing: hex(0x4a4238),
+    building: hex(0x5a4b43),
+    outline: hex(0x332a26),
+    relief: 0.9,
+    ramp: Some([hex(0x1f5a2c), hex(0x8fcf6a), hex(0xf1e35a), hex(0xe8862a)]),
+};
+
+/// The ramp's colour at `t` (0 low, 1 high).
+fn ramp_colour(ramp: &[Rgb; 4], t: f32) -> Rgb {
+    let x = t.clamp(0.0, 1.0) * 3.0;
+    let i = (x as usize).min(2);
+    let f = x - i as f32;
+    std::array::from_fn(|c| ramp[i][c] * (1.0 - f) + ramp[i + 1][c] * f)
+}
+
+/// The heights the ramp spreads over: the ground inside the playable area and out of the water,
+/// without the extreme 2 % at either end.
+fn ramp_range(h: (&[f32], usize, usize), water: Option<(&[bool], usize)>, playable: Option<[f32; 4]>, (mw, mh): (f32, f32)) -> (f32, f32) {
+    let (hv, hw, hh) = h;
+    let mut v = Vec::new();
+    for y in (0..hh).step_by(2) {
+        for x in (0..hw).step_by(2) {
+            let (u, w) = (x as f32 / (hw - 1).max(1) as f32, y as f32 / (hh - 1).max(1) as f32);
+            if let Some([x0, y0, x1, y1]) = playable {
+                if u * mw < x0 || u * mw > x1 || w * mh < y0 || w * mh > y1 {
+                    continue;
+                }
+            }
+            if let Some((m, r)) = water {
+                let (i, j) = (((u * r as f32) as usize).min(r - 1), ((w * r as f32) as usize).min(r - 1));
+                if m.get(j * r + i).copied().unwrap_or(false) {
+                    continue;
+                }
+            }
+            v.push(hv[y * hw + x]);
+        }
+    }
+    if v.len() < 2 {
+        return (0.0, 1.0);
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let (lo, hi) = (v[v.len() * 2 / 100], v[(v.len() - 1) * 98 / 100]);
+    (lo, hi.max(lo + 1.0))
+}
 
 const TILE: usize = 256;
 /// Margin round each tile: wider than all the blurs of one tile together.
@@ -485,6 +552,7 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
         hi = hi.max(*v);
     }
     let range = (hi - lo).max(1.0);
+    let ramp_span = theme.ramp.zip(scene.heights).map(|(_, h)| ramp_range(h, scene.water, scene.playable, (scene.width, scene.height)));
     let step = contour_step(range);
     // flat maps get their slopes steepened, so the lie of the land still shows
     let steep = (220.0 / range).clamp(1.3, 3.5);
@@ -633,6 +701,11 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                     let (u, d) = (y.saturating_sub(1), (y + 1).min(n - 1));
                     ((h[y * n + r] - h[y * n + l]) / (r - l) as f32, (h[d * n + x] - h[u * n + x]) / (d - u) as f32)
                 };
+                if let (Some(r), Some((a, b))) = (&theme.ramp, ramp_span) {
+                    for i in 0..n * n {
+                        px[i] = ramp_colour(r, (h[i] - a) / (b - a));
+                    }
+                }
                 for i in 0..n * n {
                     let (gx, gy) = slope(&h, i);
                     let (gx, gy) = (gx * k * steep, gy * k * steep);
@@ -733,6 +806,17 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                     mix(&mut px[i], theme.outline, (edge[i] * 2.2).min(1.0));
                     // a pixel ringed by building is roof; the rest is its outline
                     mix(&mut px[i], theme.building, smoothstep(0.7, 1.0, edge[i]));
+                }
+            }
+
+            // outside the playable area the game's own picture shows
+            if let (Some(_), Some([x0, y0, x1, y1]), Some(p)) = (&theme.ramp, scene.playable, scene.picture) {
+                for i in 0..n * n {
+                    let (x, y) = at(i);
+                    let (wx, wy) = (x / k, y / k);
+                    if wx < x0 || wx > x1 || wy < y0 || wy > y1 {
+                        px[i] = picture_at(p, x / pw as f32, y / ph as f32);
+                    }
                 }
             }
 
