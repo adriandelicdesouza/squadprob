@@ -9,6 +9,7 @@ mod feeds;
 mod keys;
 mod live;
 mod mapview;
+mod mortargrid;
 mod marquee;
 mod net;
 mod picker;

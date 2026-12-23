@@ -584,21 +584,41 @@ impl Live {
                     let wide = squadprob_core::mortar::spread_horizontal_moa(v, rad, self.mortar_moa) / 2.0;
                     if d > 1.0 {
                         let (ux, uy) = ((b.0 - a.0) / d, (b.1 - a.1) / d);
-                        let ell: Vec<(f32, f32)> = (0..48).map(|k| {
-                            let t = k as f32 / 48.0 * std::f32::consts::TAU;
-                            let (c, s) = (t.cos() * deep, t.sin() * wide);
-                            (b.0 + ux * c - uy * s, b.1 + uy * c + ux * s)
-                        }).collect();
-                        for run in Self::draped(v3, &ell, true, 1.0) {
-                            painter.add(Shape::line(run, Stroke::new(2.0, style::ACCENT)));
+                        let ellipse = |deep: f32, wide: f32| -> Vec<(f32, f32)> {
+                            (0..48).map(|k| {
+                                let t = k as f32 / 48.0 * std::f32::consts::TAU;
+                                let (c, s) = (t.cos() * deep, t.sin() * wide);
+                                (b.0 + ux * c - uy * s, b.1 + uy * c + ux * s)
+                            }).collect()
+                        };
+                        let (show_grid, show_spread, show_damage) = self.mortar_show;
+                        if show_grid {
+                            let w = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
+                            let g = crate::mortargrid::grid(&w, v, a, b, self.mortar_dh);
+                            for (lines, alpha) in [(&g.other, 70u8), (&g.lines, 190u8)] {
+                                for l in lines {
+                                    let col = if l.middle { Color32::from_rgba_unmultiplied(255, 200, 40, alpha) } else { Color32::from_rgba_unmultiplied(235, 235, 235, alpha / 2) };
+                                    for run in Self::draped(v3, &l.pts, false, 1.0) {
+                                        painter.add(Shape::line(run, Stroke::new(if l.middle { 1.5 } else { 1.0 }, col)));
+                                    }
+                                }
+                            }
                         }
-                    }
-                    let dm = squadprob_core::mortar::weapon(&self.mortar_weapon_name).damage;
-                    for (hp, alpha) in [(100.0, 200u8), (25.0, 110u8)] {
-                        let r = dm.distance_for(hp);
-                        if r > 0.5 {
-                            for run in Self::draped(v3, &Self::ground_ring(v3, b, r), true, 1.0) {
-                                painter.add(Shape::line(run, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 60, 50, alpha))));
+                        if show_spread {
+                            for run in Self::draped(v3, &ellipse(deep, wide), true, 1.0) {
+                                painter.add(Shape::line(run, Stroke::new(2.0, style::ACCENT)));
+                            }
+                        }
+                        if show_damage {
+                            // the spread grown by the damage radius
+                            let dm = squadprob_core::mortar::weapon(&self.mortar_weapon_name).damage;
+                            for (hp, alpha) in [(100.0, 200u8), (25.0, 110u8)] {
+                                let r = dm.distance_for(hp);
+                                if r > 0.5 {
+                                    for run in Self::draped(v3, &ellipse(deep + r, wide + r), true, 1.0) {
+                                        painter.add(Shape::line(run, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 60, 50, alpha))));
+                                    }
+                                }
                             }
                         }
                     }

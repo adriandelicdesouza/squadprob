@@ -17,6 +17,11 @@ pub fn elevation_mils(v: f32, d: f32, dh: f32) -> Option<f32> {
 
 /// As `elevation_mils`, with gravity scaled by `gscale` (SquadCalc's per-weapon gravityScale).
 pub fn elevation_mils_g(v: f32, d: f32, dh: f32, gscale: f32) -> Option<f32> {
+    elevation_mils_arc(v, d, dh, gscale, Arc::High)
+}
+
+/// As `elevation_mils_g`, for either arc: the steep (high) or the flat (low) solution.
+pub fn elevation_mils_arc(v: f32, d: f32, dh: f32, gscale: f32, arc: Arc) -> Option<f32> {
     if v <= 0.0 || d <= 0.0 || gscale <= 0.0 {
         return None;
     }
@@ -27,8 +32,46 @@ pub fn elevation_mils_g(v: f32, d: f32, dh: f32, gscale: f32) -> Option<f32> {
     if disc < 0.0 {
         return None;
     }
-    let u = (d + disc.sqrt()) / (2.0 * a);
+    let root = match arc {
+        Arc::High => disc.sqrt(),
+        Arc::Low => -disc.sqrt(),
+    };
+    let u = (d + root) / (2.0 * a);
     Some(u.atan() * MILS_PER_RAD)
+}
+
+/// Ground distance (m) at which a shell fired at `mils` elevation comes down on a point `dh` m
+/// higher (negative: lower) than the muzzle: the inverse of `elevation_mils_arc`, valid for both
+/// arcs. It is the descending crossing of the height, so the larger root. None when the shell
+/// never reaches that height or the elevation is not a forward shot.
+pub fn distance_for_elevation(v: f32, mils: f32, dh: f32, gscale: f32) -> Option<f32> {
+    if v <= 0.0 || gscale <= 0.0 || !(0.0..1600.0).contains(&mils) {
+        return None;
+    }
+    let u = (mils / MILS_PER_RAD).tan();
+    // y(d) = d·u − k·d²·(1+u²) = dh with k = g·gs/(2v²): k(1+u²)·d² − u·d + dh = 0
+    let k = GRAVITY * gscale / (2.0 * v * v);
+    let q = k * (1.0 + u * u);
+    let disc = u * u - 4.0 * q * dh;
+    if disc < 0.0 {
+        return None;
+    }
+    let d = (u + disc.sqrt()) / (2.0 * q);
+    if d > 0.0 { Some(d) } else { None }
+}
+
+/// Which of the two trajectories a weapon is normally fired on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arc {
+    High,
+    Low,
+}
+
+/// How a weapon's elevation is read off its sight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AimUnit {
+    Mils,
+    Degrees,
 }
 
 /// Degrees for a mil value (6400 mil per circle, so 360° = 6400 mil).
@@ -116,17 +159,21 @@ pub struct Weapon {
     pub min_distance: f32,
     pub moa: f32,
     pub damage: Damage,
+    /// Elevation shown in mils or degrees.
+    pub unit: AimUnit,
+    /// The arc this weapon is normally fired on.
+    pub arc: Arc,
 }
 
 pub const WEAPONS: [Weapon; 8] = [
-    Weapon { name: "Mortar", velocity: 110.0, gravity_scale: 1.0, min_distance: 51.0, moa: 50.0, damage: Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 } },
-    Weapon { name: "Tech.Mortar", velocity: 110.0, gravity_scale: 1.0, min_distance: 51.0, moa: 50.0, damage: Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 } },
-    Weapon { name: "M1064 M121 (impact)", velocity: 142.0, gravity_scale: 1.0, min_distance: 340.0, moa: 40.0, damage: Damage { max: 400.0, start: 0.0, end: 40.0, falloff: 7.0 } },
-    Weapon { name: "Hell Cannon", velocity: 95.0, gravity_scale: 1.0, min_distance: 0.0, moa: 100.0, damage: Damage { max: 125.0, start: 1.0, end: 50.0, falloff: 1.0 } },
-    Weapon { name: "BM-21 Grad", velocity: 200.0, gravity_scale: 2.0, min_distance: 0.0, moa: 200.0, damage: Damage { max: 140.0, start: 1.0, end: 35.0, falloff: 1.0 } },
-    Weapon { name: "UB-32", velocity: 300.0, gravity_scale: 2.0, min_distance: 0.0, moa: 300.0, damage: Damage { max: 115.0, start: 5.0, end: 18.0, falloff: 1.0 } },
-    Weapon { name: "Mk19", velocity: 230.0, gravity_scale: 1.0, min_distance: 10.0, moa: 50.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 } },
-    Weapon { name: "BTR-4 AGS", velocity: 190.0, gravity_scale: 1.0, min_distance: 0.0, moa: 15.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 } },
+    Weapon { name: "Mortar", velocity: 110.0, gravity_scale: 1.0, min_distance: 51.0, moa: 50.0, damage: Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 }, unit: AimUnit::Mils, arc: Arc::High },
+    Weapon { name: "Tech.Mortar", velocity: 110.0, gravity_scale: 1.0, min_distance: 51.0, moa: 50.0, damage: Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 }, unit: AimUnit::Mils, arc: Arc::High },
+    Weapon { name: "M1064 M121 (impact)", velocity: 142.0, gravity_scale: 1.0, min_distance: 340.0, moa: 40.0, damage: Damage { max: 400.0, start: 0.0, end: 40.0, falloff: 7.0 }, unit: AimUnit::Mils, arc: Arc::High },
+    Weapon { name: "Hell Cannon", velocity: 95.0, gravity_scale: 1.0, min_distance: 0.0, moa: 100.0, damage: Damage { max: 125.0, start: 1.0, end: 50.0, falloff: 1.0 }, unit: AimUnit::Mils, arc: Arc::High },
+    Weapon { name: "BM-21 Grad", velocity: 200.0, gravity_scale: 2.0, min_distance: 0.0, moa: 200.0, damage: Damage { max: 140.0, start: 1.0, end: 35.0, falloff: 1.0 }, unit: AimUnit::Degrees, arc: Arc::Low },
+    Weapon { name: "UB-32", velocity: 300.0, gravity_scale: 2.0, min_distance: 0.0, moa: 300.0, damage: Damage { max: 115.0, start: 5.0, end: 18.0, falloff: 1.0 }, unit: AimUnit::Degrees, arc: Arc::Low },
+    Weapon { name: "Mk19", velocity: 230.0, gravity_scale: 1.0, min_distance: 10.0, moa: 50.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 }, unit: AimUnit::Degrees, arc: Arc::Low },
+    Weapon { name: "BTR-4 AGS", velocity: 190.0, gravity_scale: 1.0, min_distance: 0.0, moa: 15.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 }, unit: AimUnit::Degrees, arc: Arc::Low },
 ];
 
 /// Weapon by its name, falling back to the standard mortar.
@@ -176,6 +223,28 @@ mod tests {
         let wide = spread_horizontal(110.0, elev);
         assert!((deep - 31.0).abs() < 2.0, "vertical {deep}");
         assert!((wide - 19.9).abs() < 1.0, "horizontal {wide}");
+    }
+
+    #[test]
+    fn distance_for_elevation_round_trips() {
+        for (v, d, dh, g) in [(110.0, 600.0, 0.0, 1.0), (110.0, 400.0, 30.0, 1.0), (230.0, 900.0, -20.0, 1.0), (200.0, 1200.0, 0.0, 2.0)] {
+            for arc in [Arc::High, Arc::Low] {
+                let m = elevation_mils_arc(v, d, dh, g, arc).unwrap();
+                let back = distance_for_elevation(v, m, dh, g).unwrap();
+                assert!((back - d).abs() < 0.5, "{arc:?} {d} -> {m} mil -> {back}");
+            }
+        }
+        assert!(distance_for_elevation(110.0, 100.0, 5000.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn low_arc_is_flatter_and_weapons_carry_their_arc() {
+        let hi = elevation_mils_arc(230.0, 800.0, 0.0, 1.0, Arc::High).unwrap();
+        let lo = elevation_mils_arc(230.0, 800.0, 0.0, 1.0, Arc::Low).unwrap();
+        assert!(lo < 800.0 && hi > 800.0);
+        assert_eq!(weapon("Mk19").arc, Arc::Low);
+        assert_eq!(weapon("UB-32").unit, AimUnit::Degrees);
+        assert_eq!((weapon("Mortar").arc, weapon("Mortar").unit), (Arc::High, AimUnit::Mils));
     }
 
     #[test]
