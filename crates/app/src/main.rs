@@ -7,6 +7,9 @@ mod assets;
 mod changelog;
 mod chime;
 mod feeds;
+// icon key registry (#274); the drawn icons in style.rs don't use it yet
+#[allow(dead_code)]
+mod icons;
 mod keys;
 mod live;
 mod mapview;
