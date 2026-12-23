@@ -33,7 +33,7 @@ use parking_lot::RwLock;
 use picker::{Picker, PickerOutcome};
 use welcome::WelcomeOutcome;
 use squadprob_core::rules::{Config, Rules, WeightSet};
-use squadprob_core::session::Session;
+use squadprob_core::session::{Origin, Session};
 use std::path::PathBuf;
 use std::sync::Arc;
 use store::{Paths, Recent, Settings, Token};
@@ -175,6 +175,9 @@ impl App {
     fn new_session(&mut self, r: &Recent) -> Session {
         let mut s = Session::new(store::new_session_id(), &r.layer, &r.variant, r.my_team, r.units.clone(), store::wall_ms());
         s.name = r.layer_name.clone();
+        if self.mode == Mode::Planning {
+            s.origin = Origin::Planning;
+        }
         s
     }
 
@@ -346,8 +349,11 @@ impl eframe::App for App {
                         let enemy = live.session.enemy_team();
                         let layer = live.session.layer.clone();
                         let exposure = live.data.exposure.clone();
-                        // every match on this PC teaches the FOB model (#62)
-                        let past = store::list_sessions_local(&self.paths)
+                        // every match played on this PC teaches the FOB model (#62); made-up ones don't,
+                        // and the homeserver's copies of those are left out too (#237)
+                        let (played, made_up): (Vec<Session>, Vec<Session>) = store::list_sessions_local(&self.paths).into_iter().partition(|s| s.is_real());
+                        let skip = made_up.into_iter().map(|s| s.id).collect();
+                        let past = played
                             .into_iter()
                             .rev()
                             .map(|s| squadprob_core::fobmodel::PastMatch {
@@ -360,7 +366,7 @@ impl eframe::App for App {
                                 flag_events: s.state.flag_events,
                             })
                             .collect();
-                        live.learn_fobs(&ctx, self.remote.read().clone(), past);
+                        live.learn_fobs(&ctx, self.remote.read().clone(), past, skip);
                         live.intel.start(&ctx, self.remote.read().clone(), &layer, enemy, exposure, &self.settings);
                         if let Some(plan_id) = self.pending_plan.take() {
                             live.open_plan(plan_id);

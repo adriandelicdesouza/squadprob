@@ -396,6 +396,10 @@ impl Clock {
         self.start_wall_ms = Some(wall_ms);
         self.offset = match_s.max(0.0);
     }
+    /// Whether the match got under way: the clock runs, or was stopped with time on it.
+    pub fn started(&self) -> bool {
+        self.running() || self.offset > 0.0
+    }
     pub fn stop(&mut self, wall_ms: i64) {
         self.offset = self.now(wall_ms);
         self.start_wall_ms = None;
@@ -630,6 +634,24 @@ pub struct TeamPick {
     pub unit: Option<String>,
 }
 
+/// Where a session came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    #[default]
+    Match,
+    /// Opened from the Planning Tool.
+    Planning,
+    /// Run from the Scenario Builder: every mark in it is made up.
+    Scenario,
+}
+
+impl Origin {
+    fn is_match(&self) -> bool {
+        *self == Origin::Match
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -640,6 +662,8 @@ pub struct Session {
     pub my_team: u8,
     pub team1: TeamPick,
     pub team2: TeamPick,
+    #[serde(default, skip_serializing_if = "Origin::is_match")]
+    pub origin: Origin,
     #[serde(default)]
     pub clock: Clock,
     #[serde(flatten)]
@@ -667,6 +691,7 @@ impl Session {
             my_team,
             team1: TeamPick { unit: u1 },
             team2: TeamPick { unit: u2 },
+            origin: Origin::default(),
             clock: Clock::default(),
             state: EditState::default(),
             next_id: 1,
@@ -674,6 +699,17 @@ impl Session {
             created: wall_ms,
             updated: wall_ms,
             revision: 0,
+        }
+    }
+    /// Whether this was played, so its marks say something about real enemies. A scenario run never
+    /// was, and a Planning Tool match only once its clock was started (#237).
+    /// server.py's `is_real` follows the same rules.
+    pub fn is_real(&self) -> bool {
+        match self.origin {
+            Origin::Scenario => false,
+            Origin::Planning => self.clock.started(),
+            // scenario runs saved before the origin was kept are known by their name
+            Origin::Match => !(self.name == "Scenario" || self.name.starts_with("Scenario: ")),
         }
     }
     pub fn enemy_team(&self) -> u8 {
