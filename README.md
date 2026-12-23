@@ -71,8 +71,10 @@ are sent when it is back.
   gun carrier is announced with a short sound, which can be switched off. It works from the unit data's timers
   and your entries, so it says "can be", never "is".
 - **Outcome log & weight refinement**: squads, vehicles and FOBs lost (ours or theirs) and the match
-  result, each saved with the full map state at that moment so enemy rule weights can be refined from
-  logged outcomes (with bounded fit and undo).
+  result, each saved with the full map state at that moment. When you leave a match, the outcomes that have a
+  place on the map refit the enemy rule weights in the background, for that layer and globally, once there are
+  at least 8 of them (`MIN_OUTCOMES`). Outcomes without a place, scenario runs and unstarted plans don't count.
+  The new weights are used from the next match, and the Outcomes panel's undo button takes back the last update.
 - **Plan mode**: `P` forks the live match at that moment into a plan, and `L` returns to live. Place units and
   draw their routes on the map, in 2D or 3D. Routes follow the way people really go (roads, round water, over
   bridges), are coloured by risk and mark the riskiest moment. A scorecard compares plans by time to the
