@@ -41,7 +41,18 @@ use store::{Paths, Recent, Settings, Token};
 
 struct PendingMatch {
     session: Session,
+    open: Open,
     job: Job<MatchData>,
+}
+
+/// What a match opens on once its map is ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Open {
+    Live,
+    /// Fork a plan at the start (Planning Tool).
+    NewPlan,
+    /// The plan that came with it (a scenario run).
+    Plan(u64),
 }
 
 /// Which pre-match screen is showing (the Scenario Builder and the match picker sit under `Picker`).
@@ -63,8 +74,6 @@ struct App {
     paths: Paths,
     screen: Screen,
     mode: Mode,
-    /// Fork a plan as soon as the next started match loads (Planning Tool).
-    fork_on_load: bool,
     settings: Settings,
     token_edit: Token,
     remote: Arc<RwLock<Remote>>,
@@ -76,7 +85,6 @@ struct App {
     scenario_builder: Option<scenario_ui::ScenarioBuilder>,
     live: Option<Live>,
     pending: Option<PendingMatch>,
-    pending_plan: Option<u64>,
     weights: Option<(String, Job<WeightSet>)>,
     health: Option<Job<()>>,
     health_msg: Option<String>,
@@ -108,7 +116,6 @@ impl App {
             scenarios,
             screen: Screen::Welcome,
             mode: Mode::Live,
-            fork_on_load: false,
             thumbs: Thumbs::new(remote.clone()),
             paths,
             settings,
@@ -120,7 +127,6 @@ impl App {
             scenario_builder: None,
             live: None,
             pending: None,
-            pending_plan: None,
             weights: None,
             health: None,
             health_msg: None,
@@ -148,12 +154,11 @@ impl App {
         self.toast = Some((s.into(), std::time::Instant::now()));
     }
 
-    fn start_match(&mut self, ctx: &egui::Context, session: Session) {
-        self.fork_on_load = false;
+    fn start_match(&mut self, ctx: &egui::Context, session: Session, open: Open) {
         let r = self.remote.read().clone();
         let layer = session.layer.clone();
         let cfg = Config::default();
-        self.pending = Some(PendingMatch { session, job: Job::spawn("match", ctx, move || load_match(&r, &layer, &cfg)) });
+        self.pending = Some(PendingMatch { session, open, job: Job::spawn("match", ctx, move || load_match(&r, &layer, &cfg)) });
         self.fetch_weights(ctx, &self.pending.as_ref().unwrap().session.layer.clone());
     }
 
@@ -300,7 +305,7 @@ impl App {
                     self.sync.push(&s);
                     self.toast(format!("Imported match {}", s.id));
                     if self.live.is_none() {
-                        self.start_match(ctx, s);
+                        self.start_match(ctx, s, Open::Live);
                     }
                 }
                 None => self.toast("That file isn't a squadprob match."),
@@ -373,11 +378,10 @@ impl eframe::App for App {
                             .collect();
                         live.learn_fobs(&ctx, self.remote.read().clone(), past, skip);
                         live.intel.start(&ctx, self.remote.read().clone(), &layer, enemy, exposure, &self.settings);
-                        if let Some(plan_id) = self.pending_plan.take() {
-                            live.open_plan(plan_id);
-                        }
-                        if std::mem::take(&mut self.fork_on_load) {
-                            live.fork_plan_now();
+                        match p.open {
+                            Open::Live => {}
+                            Open::NewPlan => drop(live.fork_plan_now()),
+                            Open::Plan(id) => live.open_plan(id),
                         }
                         let _ = store::save_session_local(&self.paths, &live.session);
                         self.sync.push(&live.session);
@@ -540,8 +544,7 @@ impl eframe::App for App {
                                 let (session, plan_id) = sc.to_session(store::new_session_id(), store::wall_ms());
                                 self.scenario_builder = None;
                                 self.screen = Screen::Picker;
-                                self.pending_plan = Some(plan_id);
-                                self.start_match(&ctx, session);
+                                self.start_match(&ctx, session, Open::Plan(plan_id));
                             }
                             None => {}
                         }
@@ -550,12 +553,12 @@ impl eframe::App for App {
                                 self.settings.push_recent(r.clone());
                                 self.settings_dirty = true;
                                 let s = self.new_session(&r);
-                                self.start_match(&ctx, s);
-                                self.fork_on_load = self.mode == Mode::Planning;
+                                let open = if self.mode == Mode::Planning { Open::NewPlan } else { Open::Live };
+                                self.start_match(&ctx, s, open);
                             }
                             Some(PickerOutcome::Resume(id)) => {
                                 if let Some(s) = store::load_session_local(&self.paths, &id) {
-                                    self.start_match(&ctx, s);
+                                    self.start_match(&ctx, s, Open::Live);
                                 }
                             }
                             Some(PickerOutcome::Welcome) => {

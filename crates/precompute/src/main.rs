@@ -197,7 +197,7 @@ fn variant(a: &Args, vid: &str, layers: &[String]) -> Result<(usize, usize), Str
         let layer_sig = file_sig(&lpath);
         if !variant_built && !a.force {
             if let Some(old) = std::fs::read(&lm_path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
-                if old.get("layer_sig").and_then(|v| v.as_str()) == Some(layer_sig.as_str()) {
+                if current(&old, &layer_sig) {
                     continue;
                 }
             }
@@ -231,6 +231,7 @@ fn variant(a: &Args, vid: &str, layers: &[String]) -> Result<(usize, usize), Str
             cell: grid.cell,
             scale: TRAVEL_SCALE,
             roads: roads.is_some(),
+            movement: MOVEMENT,
             travel,
         };
         let mut v = serde_json::to_value(&m).unwrap();
@@ -239,6 +240,11 @@ fn variant(a: &Args, vid: &str, layers: &[String]) -> Result<(usize, usize), Str
         built += 1;
     }
     Ok((variant_built as usize, built))
+}
+
+/// Whether a layer's travel grids are still good: same layer file, same walking rules.
+fn current(old: &serde_json::Value, layer_sig: &str) -> bool {
+    old.get("layer_sig").and_then(|v| v.as_str()) == Some(layer_sig) && old.get("movement").and_then(|v| v.as_u64()) == Some(MOVEMENT as u64)
 }
 
 fn main() {
@@ -280,5 +286,19 @@ fn main() {
     println!("done: {v} variant(s) and {l} layer(s) built, {failed} failed, {:.0}s", t0.elapsed().as_secs_f32());
     if failed > 0 {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn travel_grids_are_rebuilt_when_the_walking_rules_change() {
+        let j = |m: Option<u32>| serde_json::json!({"layer_sig": "a", "movement": m});
+        assert!(current(&j(Some(MOVEMENT)), "a"));
+        assert!(!current(&j(Some(MOVEMENT)), "b"));
+        assert!(!current(&j(Some(MOVEMENT - 1)), "a"));
+        assert!(!current(&serde_json::json!({"layer_sig": "a"}), "a"), "files from before it was written down");
     }
 }
