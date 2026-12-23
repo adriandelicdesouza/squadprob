@@ -88,7 +88,7 @@ pub enum HeatMode {
     Headcount,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Homeserver base URL (serves /data and /api/v2).
@@ -183,6 +183,29 @@ impl Settings {
     pub fn save(&self, p: &Paths) {
         if let Ok(b) = serde_json::to_vec_pretty(self) {
             let _ = atomic_write(&p.settings(), &b);
+        }
+    }
+    /// Take over every option that differs between `before` and `after`, two states of a copy of these
+    /// settings. Options the copy left alone keep their value here. Returns whether anything changed.
+    ///
+    /// It goes through the saved form, so an option added to the struct is covered without a list of names.
+    pub fn merge_changes(&mut self, before: &Settings, after: &Settings) -> bool {
+        use serde_json::Value;
+        if before == after {
+            return false;
+        }
+        let (Ok(Value::Object(mut mine)), Ok(Value::Object(old)), Ok(Value::Object(new))) = (serde_json::to_value(&*self), serde_json::to_value(before), serde_json::to_value(after)) else { return false };
+        for (k, v) in &new {
+            if old.get(k) != Some(v) {
+                mine.insert(k.clone(), v.clone());
+            }
+        }
+        match serde_json::from_value(Value::Object(mine)) {
+            Ok(s) => {
+                *self = s;
+                true
+            }
+            Err(_) => false,
         }
     }
     pub fn push_recent(&mut self, r: Recent) {
@@ -324,6 +347,63 @@ pub fn load_token(s: &Settings) -> Token {
 pub fn store_token(s: &mut Settings, t: &Token) -> Result<(), String> {
     s.dev_token = if t.is_set() { Some((t.client_id.clone(), t.client_secret.clone())) } else { None };
     Ok(())
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn view_options_changed_in_a_match_are_kept() {
+        let mut s = Settings::default();
+        let before = s.clone();
+        let mut view = before.clone();
+        view.show_contours = !view.show_contours;
+        view.show_no_deploy = !view.show_no_deploy;
+        view.show_coord_tip = !view.show_coord_tip;
+        assert!(s.merge_changes(&before, &view));
+        assert_eq!(s, view);
+        // and they are still there after a restart
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(back, view);
+        assert!(!s.merge_changes(&view, &view.clone()));
+    }
+
+    /// Flips each switch and moves each number in turn, so an option added later is covered too.
+    #[test]
+    fn no_option_is_left_behind() {
+        let base = Settings::default();
+        let all = serde_json::to_value(&base).unwrap();
+        let mut tried = 0;
+        for (k, v) in all.as_object().unwrap() {
+            let mut changed = all.clone();
+            changed[k] = match v {
+                Value::Bool(b) => Value::Bool(!b),
+                Value::Number(n) if n.is_f64() => Value::from(n.as_f64().unwrap() + 1.0),
+                Value::Number(n) => Value::from(n.as_u64().unwrap() + 1),
+                Value::String(x) if k != "heat_mode" => Value::from(format!("{x}!")),
+                _ => continue,
+            };
+            let view: Settings = serde_json::from_value(changed).unwrap();
+            let mut s = base.clone();
+            assert!(s.merge_changes(&base, &view), "{k}");
+            assert_eq!(s, view, "{k}");
+            tried += 1;
+        }
+        assert!(tried >= 15, "{tried}");
+    }
+
+    #[test]
+    fn the_settings_panel_keeps_its_own_edits() {
+        let before = Settings::default();
+        let mut s = before.clone();
+        s.server = "http://localhost:1".into();
+        let mut view = before.clone();
+        view.show_grid = false;
+        assert!(s.merge_changes(&before, &view));
+        assert_eq!((s.server.as_str(), s.show_grid), ("http://localhost:1", false));
+    }
 }
 
 #[cfg(test)]
