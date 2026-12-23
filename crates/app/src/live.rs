@@ -1230,7 +1230,7 @@ impl Live {
                 MarkKind::Seen | MarkKind::Sound => "Gone",
                 _ => "",
             };
-            if matches!(m.kind, MarkKind::Friendly) && matches!(m.friendly, Some(FriendlyKind::Fob | FriendlyKind::Hab)) {
+            if matches!(m.kind, MarkKind::Friendly) && matches!(m.friendly, Some(FriendlyKind::Fob | FriendlyKind::Hab | FriendlyKind::Deployable)) {
                 // standing, destroyed by the enemy, or removed by us (#225)
                 let mut state = match (e.end.is_some(), e.removed) {
                     (false, _) => 0,
@@ -3064,7 +3064,7 @@ impl Live {
                     let c = [1u32, 2, 3, 4, 5, 6, 8, 9].iter().map(|&n| Node::leaf(n.to_string(), style::FRIEND, mk(MOp::Count(n)))).collect();
                     items.push(Node::sub("Count", style::FRIEND, Ring::new("How many of us", c)).titled(format!("Set how many ({} now)", m.count)));
                 }
-                if m.end.is_none() && matches!(m.friendly, Some(FriendlyKind::Fob | FriendlyKind::Hab)) {
+                if m.end.is_none() && matches!(m.friendly, Some(FriendlyKind::Fob | FriendlyKind::Hab | FriendlyKind::Deployable)) {
                     items.push(Node::leaf("Destroyed", style::ENEMY, mk(MOp::EndFriendly { removed: false })).titled("The enemy took it down: counts as enemy presence here"));
                     items.push(Node::leaf("Removed", style::FRIEND, mk(MOp::EndFriendly { removed: true })).titled("We dug it down or moved it: not enemy presence"));
                 } else if m.end.is_none() {
@@ -3761,6 +3761,22 @@ mod move_tests {
         assert!(old.end.is_some() && old.removed);
         assert!(!l.session.mark(4).unwrap().removed);
         assert_eq!(l.selected, Some(4));
+    }
+
+    #[test]
+    fn a_friendly_deployable_can_be_removed_or_deleted() {
+        let mut l = live();
+        let id = l.place_deployable(DeployableKind::Hmg, true, 500.0, 1000.0);
+        let ring = l.mark_menu(id).expect("menu for a friendly deployable");
+        let labels: Vec<String> = ring.items.iter().map(|n| n.label.to_string()).collect();
+        assert!(labels.iter().any(|s| s == "Removed") && labels.iter().any(|s| s == "Delete"), "{labels:?}");
+        l.apply_mop(id, MOp::EndFriendly { removed: true });
+        let m = l.session.mark(id).unwrap();
+        assert!(m.end.is_some() && m.removed);
+        l.selected = Some(id);
+        l.apply_mop(id, MOp::Delete);
+        assert!(l.session.mark(id).is_none());
+        assert_eq!(l.selected, None);
     }
 
     #[test]
