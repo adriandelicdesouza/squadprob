@@ -72,6 +72,11 @@ struct ChainInfo {
     manual: bool,
 }
 
+/// When each contact among `marks` was seen again further on, for those that were.
+pub(crate) fn superseded_at(marks: &[&Mark], cfg: &Config) -> HashMap<MarkId, f32> {
+    compute_chains(marks, cfg).into_iter().filter_map(|(id, c)| Some((id, c.superseded?))).collect()
+}
+
 fn compute_chains(marks: &[&Mark], cfg: &Config) -> HashMap<MarkId, ChainInfo> {
     let mut movers: Vec<&Mark> = marks.iter().copied().filter(|m| m.kind.is_contact()).collect();
     movers.sort_by(|a, b| a.t.total_cmp(&b.t));

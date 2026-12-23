@@ -39,6 +39,8 @@ mod coordtip;
 mod layout;
 #[path = "topomap.rs"]
 mod topomap;
+#[path = "vehicleboard.rs"]
+mod vehicleboard;
 #[cfg(test)]
 #[path = "testlive.rs"]
 mod testlive;
@@ -332,6 +334,8 @@ pub struct Live {
     /// The open panel under the top bar, and the find box (#175).
     tab: Option<layout::Tab>,
     find: Option<layout::Find>,
+    /// What the enemy vehicle board has announced (#247).
+    veh_watch: vehicleboard::Watch,
 }
 
 /// Whether a mark is still on the map at `t` as far as its end goes: an old position of ours goes at
@@ -412,6 +416,7 @@ impl Live {
             map_rect: Rect::NOTHING,
             tab: Some(layout::Tab::Contacts),
             find: None,
+            veh_watch: Default::default(),
             mortar_charge: 0,
             mortar_speed_cache: vec![110.0],
             mortar_gscale: 1.0,
@@ -837,6 +842,7 @@ impl Live {
         self.update_fobs(&ctx);
         self.update_plan_scores(&ctx);
         self.update_topo(&ctx, settings);
+        self.watch_vehicles(settings.vehicle_sound);
 
         egui::Panel::bottom("timeline").exact_size(112.0).show(ui, |ui| {
             self.timeline(ui, settings);

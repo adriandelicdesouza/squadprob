@@ -25,5 +25,6 @@ pub mod sight;
 pub mod stamina;
 pub mod terrain;
 pub mod topo;
+pub mod vehicles;
 pub mod viewshed;
 pub mod water;

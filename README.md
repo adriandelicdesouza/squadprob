@@ -48,6 +48,10 @@ same visual picker as Live.
   that an enemy sees it there, with the worst spot marked. On foot, it goes cross-country instead.
 - **Movement**: enemies spread at travel speed over the terrain: vehicles are faster along roads, and
   everyone goes round water and over bridges. Your squads only clear ground they can see.
+- **Enemy vehicle board** (Losses panel, can be pinned to the map): which of the enemy unit's vehicles can be
+  out now, the earliest first spawn of the rest, and when the ones you logged lost can be back. A tank, IFV or
+  gun carrier is announced with a short sound, which can be switched off. It works from the unit data's timers
+  and your entries, so it says "can be", never "is".
 - **Outcome log & weight refinement**: squads, vehicles and FOBs lost (ours or theirs) and the match
   result, each saved with the full map state at that moment so enemy rule weights can be refined from
   logged outcomes (with bounded fit and undo).
