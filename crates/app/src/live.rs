@@ -999,12 +999,14 @@ impl Live {
         ui.add(egui::Slider::new(&mut settings.heat_opacity, 0.1..=1.0).text("Opacity"));
         ui.checkbox(&mut settings.show_vehicles, "Include enemy vehicles in heat");
         ui.checkbox(&mut settings.show_grid, "Grid and keypads");
-        ui.checkbox(&mut settings.show_flags, "Flags");
-        ui.checkbox(&mut settings.show_mains, "Main zones and assets");
+        egui::CollapsingHeader::new("Flags").id_salt("view-flags").default_open(true).show(ui, |ui| {
+            ui.checkbox(&mut settings.show_flags, "Flags");
+            ui.checkbox(&mut settings.show_mains, "Main zones and assets");
+            ui.checkbox(&mut settings.show_lanes, "Lane lines");
+            ui.checkbox(&mut settings.show_next_chances, "Next-flag chances (lane percentages)");
+            ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show3d_flag_order, "Flag order (3D)"));
+        });
         ui.checkbox(&mut settings.show_border, "Map border");
-        ui.checkbox(&mut settings.show_lanes, "Lane lines");
-        ui.checkbox(&mut settings.show_distances, "Distances (mortar calculator)");
-        ui.checkbox(&mut settings.show_next_chances, "Next-flag chances (lane percentages)");
         ui.checkbox(&mut self.mortar_open, "Mortar calculator");
         ui.checkbox(&mut self.show_hunts, "Search areas for hidden FOBs")
             .on_hover_text("An enemy HAB with no FOB mark within 150 m means a radio nearby that nobody found: shade where it could be");
@@ -1050,7 +1052,6 @@ impl Live {
                 let on = self.show_3d;
                 ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_zones, "Capture zones"));
                 ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_minimap, "Corner map"));
-                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_flag_order, "Flag order"));
                 ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_arcs, "Arcs"));
                 ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_marks, "Markers"));
                 ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_crosshair, "Crosshair"));
@@ -1658,10 +1659,13 @@ impl Live {
             }
             // what to draw around the target, in 2D and 3D (#273); saved with the settings
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut settings.mortar_show_grid, "Deviation grid").on_hover_text("7×7 lines around the target: azimuth every 2° and elevation every 10 mil (1° for weapons laid in degrees). Numbers show when zoomed in.");
-                ui.checkbox(&mut settings.mortar_show_spread, "Spread");
-                ui.checkbox(&mut settings.mortar_show_damage, "Damage outlines").on_hover_text("100 and 25 damage, as the spread plus the damage radius");
+            egui::CollapsingHeader::new("Overlays").id_salt("mortar-overlays").default_open(true).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut settings.show_distances, "Distances");
+                    ui.checkbox(&mut settings.mortar_show_grid, "Deviation grid").on_hover_text("7×7 lines around the target: azimuth every 2° and elevation every 10 mil (1° for weapons laid in degrees). Numbers show when zoomed in.");
+                    ui.checkbox(&mut settings.mortar_show_spread, "Spread");
+                    ui.checkbox(&mut settings.mortar_show_damage, "Damage outlines").on_hover_text("100 and 25 damage, as the spread plus the damage radius");
+                });
             });
             // shot sequencing: the current firing point and target, with a chosen charge, added in order
             ui.separator();
