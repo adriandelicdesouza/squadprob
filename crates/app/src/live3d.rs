@@ -231,7 +231,7 @@ impl Live {
                 let d = (b.0 - a.0).hypot(b.1 - a.1);
                 let apex = self
                     .mils(v, d, hb - ha)
-                    .map(|m| trajectory((a.0, a.1, ha), (b.0, b.1, hb), v, m, self.mortar_gscale, 64).0.iter().map(|p| p.2).fold(0.0, f32::max) - ha)
+                    .map(|m| trajectory((a.0, a.1, ha), (b.0, b.1, hb), &squadprob_core::mortar::weapon(&self.mortar_weapon_name), v, m, 64).0.iter().map(|p| p.2).fold(0.0, f32::max) - ha)
                     .unwrap_or(100.0);
                 v3.frame_shot(a, b, apex);
             }
@@ -550,13 +550,13 @@ impl Live {
     }
 
     fn draw3d_mortar(&self, v3: &View3d, painter: &egui::Painter) {
-        let gscale = self.mortar_gscale;
-        let arc = |a: (f32, f32), b: (f32, f32), v: f32, dh_manual: f32, stroke: Stroke| -> Option<(f32, f32, f32)> {
+        let wpn = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
+        let arc =|a: (f32, f32), b: (f32, f32), v: f32, dh_manual: f32, stroke: Stroke| -> Option<(f32, f32, f32)> {
             let (ha, hb) = (v3.ground.at(a.0, a.1), v3.ground.at(b.0, b.1));
             let dh = if self.mortar_auto && self.data.heights.is_some() { hb - ha } else { dh_manual };
             let d = (b.0 - a.0).hypot(b.1 - a.1);
             let mils = self.mils(v, d, dh)?;
-            let (pts, tof) = trajectory((a.0, a.1, ha), (b.0, b.1, ha + dh), v, mils, gscale, 96);
+            let (pts, tof) = trajectory((a.0, a.1, ha), (b.0, b.1, ha + dh), &wpn, v, mils, 96);
             let apex = pts.iter().map(|p| p.2).fold(f32::MIN, f32::max) - ha;
             let scr: Vec<Pos2> = pts.iter().filter_map(|p| v3.project(glam::Vec3::new(p.0, p.2 * v3.exag, p.1))).collect();
             if scr.len() >= 2 {
@@ -572,7 +572,7 @@ impl Live {
         let v = self.settings_mortar_speed();
         if let Some(a) = self.mortar_from {
             // max range around the firing point (flat ground)
-            let r = squadprob_core::mortar::max_range(v);
+            let r = squadprob_core::mortar::max_range(&wpn, v);
             for run in Self::draped(v3, &Self::ground_ring(v3, a, r), false, 2.0) {
                 painter.add(Shape::line(run, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 70, 60, 150))));
             }
@@ -591,8 +591,8 @@ impl Live {
                 Some((mils, tof, apex)) => {
                     // impact ellipse (depth along the line of fire, width across) and damage rings
                     let rad = mils / squadprob_core::mortar::MILS_PER_RAD;
-                    let deep = squadprob_core::mortar::spread_vertical_moa(v, rad, self.mortar_moa) / 2.0;
-                    let wide = squadprob_core::mortar::spread_horizontal_moa(v, rad, self.mortar_moa) / 2.0;
+                    let deep = squadprob_core::mortar::spread_vertical_moa(&wpn, v, rad, self.mortar_moa) / 2.0;
+                    let wide = squadprob_core::mortar::spread_horizontal_moa(&wpn, v, rad, self.mortar_moa) / 2.0;
                     if d > 1.0 {
                         let (ux, uy) = ((b.0 - a.0) / d, (b.1 - a.1) / d);
                         let ellipse = |deep: f32, wide: f32| -> Vec<(f32, f32)> {
@@ -634,7 +634,7 @@ impl Live {
                         }
                     }
                     if let Some(p) = tp {
-                        let txt = format!("{mils:.0} mil\n{d:.0} m · {tof:.1} s\napex {apex:.0} m");
+                        let txt = format!("{:.0} mil\n{d:.0} m · {tof:.1} s\napex {apex:.0} m", self.readout(mils));
                         let anchor = p + Vec2::new(0.0, -14.0);
                         let galley = painter.layout(txt, egui::FontId::proportional(13.0), style::TEXT, 200.0);
                         let r = Rect::from_center_size(anchor - Vec2::new(0.0, galley.size().y * 0.5), galley.size() + Vec2::new(12.0, 8.0));

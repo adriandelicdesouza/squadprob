@@ -344,7 +344,6 @@ pub struct Live {
     /// Copy of Settings.mortar_charges, so the map can draw the impact ellipse.
     mortar_speed_cache: Vec<f32>,
     /// Gravity scale of the selected mortar weapon (1.0 for the standard mortar).
-    mortar_gscale: f32,
     /// Dispersion of the selected mortar weapon, MOA.
     mortar_moa: f32,
     /// Copy of the mortar overlay toggles: deviation grid, spread, damage outlines (#273).
@@ -485,7 +484,6 @@ impl Live {
             veh_watch: Default::default(),
             mortar_charge: 0,
             mortar_speed_cache: vec![110.0],
-            mortar_gscale: 1.0,
             mortar_moa: 50.0,
             mortar_show: (true, true, true),
             hover_world: None,
@@ -1548,7 +1546,6 @@ impl Live {
         }
         self.mortar_speed_cache = settings.mortar_charges.clone();
         let wpn = squadprob_core::mortar::weapon(&settings.mortar_weapon);
-        self.mortar_gscale = wpn.gravity_scale;
         self.mortar_moa = wpn.moa;
         self.mortar_weapon_name = settings.mortar_weapon.clone();
         self.mortar_show = (settings.mortar_show_grid, settings.mortar_show_spread, settings.mortar_show_damage);
@@ -1634,17 +1631,18 @@ impl Live {
                     ui.end_row();
                     for (i, v) in settings.mortar_charges.iter().enumerate() {
                         ui.label(format!("{}", i + 1));
-                        ui.label(format!("{:.0} m", squadprob_core::mortar::max_range(*v)));
-                        match self.mils(*v, d, self.mortar_dh) {
-                            Some(m) => {
-                                ui.label(RichText::new(format!("{m:.0} mil")).color(style::ACCENT));
+                        let wpn = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
+                        ui.label(format!("{:.0} m", squadprob_core::mortar::max_range(&wpn, *v)));
+                        match self.aim(*v, d, self.mortar_dh) {
+                            Ok(m) => {
+                                ui.label(RichText::new(format!("{:.0} mil", self.readout(m))).color(style::ACCENT));
                                 let rad = m / squadprob_core::mortar::MILS_PER_RAD;
-                                let deep = squadprob_core::mortar::spread_vertical_moa(*v, rad, self.mortar_moa);
-                                let wide = squadprob_core::mortar::spread_horizontal_moa(*v, rad, self.mortar_moa);
+                                let deep = squadprob_core::mortar::spread_vertical_moa(&wpn, *v, rad, self.mortar_moa);
+                                let wide = squadprob_core::mortar::spread_horizontal_moa(&wpn, *v, rad, self.mortar_moa);
                                 ui.label(format!("{deep:.0} × {wide:.0} m"));
                             }
-                            None => {
-                                ui.label(RichText::new("out of range").color(style::TEXT_DIM));
+                            Err(e) => {
+                                ui.label(RichText::new(e.message()).color(style::TEXT_DIM));
                                 ui.label("");
                             }
                         };
@@ -1692,9 +1690,12 @@ impl Live {
             for (k, (a, b, ci, dh)) in self.mortar_missions.clone().iter().enumerate() {
                 let v = settings.mortar_charges.get(*ci).copied().unwrap_or(0.0);
                 let d = (b.0 - a.0).hypot(b.1 - a.1);
-                let text = match self.mils(v, d, *dh) {
-                    Some(m) => format!("{:>2}. {} → {}  charge {}  {:.0} mil ({:.1}°)  {:.0} m", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1, m, squadprob_core::mortar::mils_to_degrees(m), d),
-                    None => format!("{:>2}. {} → {}  charge {}  out of range", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1),
+                let text = match self.aim(v, d, *dh) {
+                    Ok(m) => {
+                        let r = self.readout(m);
+                        format!("{:>2}. {} → {}  charge {}  {:.0} mil ({:.1}°)  {:.0} m", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1, r, squadprob_core::mortar::mils_to_degrees(r), d)
+                    }
+                    Err(e) => format!("{:>2}. {} → {}  charge {}  {}", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1, e.message()),
                 };
                 ui.horizontal(|ui| {
                     if ui.small_button("✖").on_hover_text("Remove this mission").clicked() {
@@ -1912,9 +1913,18 @@ impl Live {
         });
     }
 
+    /// Barrel elevation in mils (not the sight readout: see `mortar::readout_mils`).
     fn mils(&self, v: f32, d: f32, dh: f32) -> Option<f32> {
-        let arc = squadprob_core::mortar::weapon(&self.mortar_weapon_name).arc;
-        squadprob_core::mortar::elevation_mils_arc(v, d, dh, self.mortar_gscale, arc)
+        self.aim(v, d, dh).ok()
+    }
+
+    fn aim(&self, v: f32, d: f32, dh: f32) -> Result<f32, squadprob_core::mortar::AimError> {
+        squadprob_core::mortar::aim(&squadprob_core::mortar::weapon(&self.mortar_weapon_name), v, d, dh)
+    }
+
+    /// The sight readout in mils for a barrel elevation.
+    fn readout(&self, barrel_mils: f32) -> f32 {
+        squadprob_core::mortar::readout_mils(&squadprob_core::mortar::weapon(&self.mortar_weapon_name), barrel_mils)
     }
 
     /// Draw the deviation grid around the target on the 2D map (#273). Lines of the other arc are
@@ -2132,8 +2142,9 @@ impl Live {
             let d = (b.0 - a.0).hypot(b.1 - a.1);
             if let Some(m) = self.mils(v, d, self.mortar_dh) {
                 let rad = m / squadprob_core::mortar::MILS_PER_RAD;
-                let deep = squadprob_core::mortar::spread_vertical_moa(v, rad, self.mortar_moa) / 2.0;
-                let wide = squadprob_core::mortar::spread_horizontal_moa(v, rad, self.mortar_moa) / 2.0;
+                let wpn = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
+                let deep = squadprob_core::mortar::spread_vertical_moa(&wpn, v, rad, self.mortar_moa) / 2.0;
+                let wide = squadprob_core::mortar::spread_horizontal_moa(&wpn, v, rad, self.mortar_moa) / 2.0;
                 if d > 1.0 {
                     let (ux, uy) = ((b.0 - a.0) / d, (b.1 - a.1) / d);
                     let (px, py) = (-uy, ux);

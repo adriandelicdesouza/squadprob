@@ -34,6 +34,11 @@ pub fn elev_step_mils(unit: AimUnit) -> f32 {
     }
 }
 
+/// Label for a barrel elevation as the weapon's sight reads it (readout offset applied).
+pub fn readout_text(w: &Weapon, barrel_mils: f32) -> String {
+    elev_text(w.unit, mortar::readout_mils(w, barrel_mils))
+}
+
 pub fn elev_text(unit: AimUnit, mils: f32) -> String {
     match unit {
         AimUnit::Mils => format!("{mils:.0}"),
@@ -48,11 +53,11 @@ fn arc_lines(w: &Weapon, v: f32, a: (f32, f32), b: (f32, f32), dh: f32, arc: Arc
     if d0 < 1.0 {
         return out;
     }
-    let Some(e0) = mortar::elevation_mils_arc(v, d0, dh, w.gravity_scale, arc) else { return out };
+    let Some(e0) = mortar::elevation_mils_weapon(w, v, d0, dh, arc) else { return out };
     let h0 = dy.atan2(dx);
     let step = elev_step_mils(w.unit);
     // distance of each elevation line; the high arc gets longer as the elevation drops
-    let dist: Vec<Option<f32>> = (-HALF..=HALF).map(|k| mortar::distance_for_elevation(v, e0 + k as f32 * step, dh, w.gravity_scale)).collect();
+    let dist: Vec<Option<f32>> = (-HALF..=HALF).map(|k| mortar::distance_for_elevation(w, v, e0 + k as f32 * step, dh)).collect();
     let (dmin, dmax) = {
         let ds: Vec<f32> = dist.iter().flatten().copied().collect();
         if ds.len() < 2 {
@@ -66,7 +71,7 @@ fn arc_lines(w: &Weapon, v: f32, a: (f32, f32), b: (f32, f32), dh: f32, arc: Arc
         let Some(d) = dist[i] else { continue };
         let e = e0 + k as f32 * step;
         let pts: Vec<(f32, f32)> = (0..=12).map(|j| at(d, (j as f32 / 12.0 * 2.0 - 1.0) * HALF as f32 * AZ_STEP_DEG)).collect();
-        out.push(Line { pts, label: elev_text(w.unit, e), label_at: at(d, HALF as f32 * AZ_STEP_DEG), middle: k == 0 });
+        out.push(Line { pts, label: readout_text(w, e), label_at: at(d, HALF as f32 * AZ_STEP_DEG), middle: k == 0 });
     }
     // azimuth lines: straight rays through the range band
     for j in -HALF..=HALF {
@@ -81,8 +86,8 @@ fn arc_lines(w: &Weapon, v: f32, a: (f32, f32), b: (f32, f32), dh: f32, arc: Arc
 pub fn grid(w: &Weapon, v: f32, a: (f32, f32), b: (f32, f32), dh: f32) -> Grid {
     let other = if w.arc == Arc::High { Arc::Low } else { Arc::High };
     let d0 = (b.0 - a.0).hypot(b.1 - a.1);
-    let step_m = mortar::elevation_mils_arc(v, d0, dh, w.gravity_scale, w.arc)
-        .and_then(|e| mortar::distance_for_elevation(v, e + elev_step_mils(w.unit), dh, w.gravity_scale))
+    let step_m = mortar::elevation_mils_weapon(w, v, d0, dh, w.arc)
+        .and_then(|e| mortar::distance_for_elevation(w, v, e + elev_step_mils(w.unit), dh))
         .map_or(0.0, |d| (d - d0).abs());
     Grid { lines: arc_lines(w, v, a, b, dh, w.arc), other: arc_lines(w, v, a, b, dh, other), step_m }
 }
