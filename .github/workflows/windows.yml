@@ -92,10 +92,19 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ matrix.target }}-
       - name: Test (x64 runner runs the tests natively)
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.target == 'x86_64-pc-windows-msvc' && needs.version.outputs.release != 'true'
+        run: cargo test --workspace
+      - name: Test release (release builds only)
+        if: matrix.target == 'x86_64-pc-windows-msvc' && needs.version.outputs.release == 'true'
         run: cargo test --workspace --release
-      - name: Build
+      - name: Check ARM64 compilation (non-release)
+        if: matrix.target == 'aarch64-pc-windows-msvc' && needs.version.outputs.release != 'true'
+        run: cargo check --target ${{ matrix.target }} -p squadprob
+      - name: Build release binary
+        if: needs.version.outputs.release == 'true'
         run: cargo build --release --target ${{ matrix.target }} -p squadprob
       # Authenticode signing with Azure Artifact Signing (#135). Off until the repository variable
       # AZURE_SIGNING_ENDPOINT is set; see docs/CODE-SIGNING.md for the one-time setup.
@@ -120,6 +129,7 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
       - name: Check version info is embedded
+        if: needs.version.outputs.release == 'true'
         shell: pwsh
         run: |
           $v = (Get-Item target/${{ matrix.target }}/release/squadprob.exe).VersionInfo
@@ -127,6 +137,7 @@ jobs:
           if ($v.ProductName -ne "squadprob" -or -not $v.FileVersion) { throw "version info missing from squadprob.exe" }
           Get-AuthenticodeSignature target/${{ matrix.target }}/release/squadprob.exe | Format-List Status, SignerCertificate
       - name: Package
+        if: needs.version.outputs.release == 'true'
         shell: pwsh
         run: |
           $arch = if ("${{ matrix.target }}" -like "aarch64*") { "arm64" } else { "x64" }
@@ -139,6 +150,7 @@ jobs:
           (Get-FileHash "squadprob-windows-$arch.zip" -Algorithm SHA256).Hash.ToLower() + "  squadprob-windows-$arch.zip" | Out-File -Encoding ascii "squadprob-windows-$arch.zip.sha256"
           "ARCH=$arch" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: actions/upload-artifact@v4
+        if: needs.version.outputs.release == 'true'
         with:
           name: squadprob-windows-${{ env.ARCH }}
           path: |
