@@ -453,6 +453,7 @@ impl Live {
         let name = format!("Plan {}", self.session.plans.list.len() + 1);
         let id = self.session.plans.fork(&self.session.state, t, &name);
         self.open_plan(id);
+        self.after_change(None);
         (name, t)
     }
 
