@@ -269,6 +269,44 @@ pub fn max_range(w: &Weapon, v: f32) -> f32 {
     landing_range(w, v, th)
 }
 
+/// Longest ground range (m) at speed `v` to a point `dh` m above (negative: below) the muzzle, within
+/// the weapon's elevation limits and counting either arc. 0 when nothing at that height is reachable.
+pub fn max_range_at(w: &Weapon, v: f32, dh: f32) -> f32 {
+    let (lo, hi) = (w.min_elev.to_radians(), w.max_elev.to_radians());
+    let reach = |t: f32| distance_for_elevation(w, v, t * MILS_PER_RAD, dh).unwrap_or(0.0);
+    const N: usize = 64;
+    let step = (hi - lo) / N as f32;
+    let (mut best, mut best_t) = (0.0f32, lo);
+    for k in 0..=N {
+        let t = lo + step * k as f32;
+        let r = reach(t);
+        if r > best {
+            (best, best_t) = (r, t);
+        }
+    }
+    if best <= 0.0 {
+        return 0.0;
+    }
+    let th = argmax(reach, (best_t - step).max(lo), (best_t + step).min(hi));
+    reach(th).max(best)
+}
+
+/// Elevation text with the thousands dropped (1193 → "193") when `last3` is on. Only mil weapons are
+/// ever shortened; degree weapons always get the full reading.
+pub fn short_elev_text(w: &Weapon, mils: f32, last3: bool) -> String {
+    match w.unit {
+        AimUnit::Degrees => format!("{:.1}°", mils_to_degrees(mils)),
+        AimUnit::Mils if last3 => format!("{:03}", (mils.round() as i32).unsigned_abs() % 1000),
+        AimUnit::Mils => format!("{:.0}", mils),
+    }
+}
+
+/// Both firing solutions for a target, as barrel mils: (low arc, high arc), each None when that arc has
+/// no valid solution within the weapon's limits.
+pub fn both_arcs(w: &Weapon, v: f32, d: f32, dh: f32) -> (Option<f32>, Option<f32>) {
+    (elevation_mils_weapon(w, v, d, dh, Arc::Low), elevation_mils_weapon(w, v, d, dh, Arc::High))
+}
+
 /// Mortar dispersion in mils-of-arc: the standard 50 MOA (about 0.01454 rad), as the SquadCalc wiki
 /// (Deducing Spread) uses for the regular mortar.
 pub const MORTAR_MOA: f32 = 50.0;
@@ -464,6 +502,21 @@ mod tests {
         assert!((r("UB-32") - 2082.0).abs() < 8.0, "{}", r("UB-32"));
         assert!((r("BM-21 Grad") - 2045.0).abs() < 3.0, "{}", r("BM-21 Grad"));
         assert!((r("Mortar") - 1237.0).abs() < 3.0, "{}", r("Mortar"));
+    }
+
+    #[test]
+    fn height_aware_range_and_short_text() {
+        let w = weapon("Mortar");
+        let flat = max_range(&w, w.velocity);
+        assert!((max_range_at(&w, w.velocity, 0.0) - flat).abs() < 3.0);
+        assert!(max_range_at(&w, w.velocity, -50.0) > flat);
+        assert!(max_range_at(&w, w.velocity, 50.0) < flat);
+        assert_eq!(short_elev_text(&w, 1193.0, true), "193");
+        assert_eq!(short_elev_text(&w, 1193.0, false), "1193");
+        let g = weapon("BM-21 Grad");
+        assert_eq!(short_elev_text(&g, 1193.0, true), "67.1°");
+        let (lo, hi) = both_arcs(&weapon("Hell Cannon"), 95.0, 400.0, 0.0);
+        assert!(lo.is_some() && hi.is_some());
     }
 
     #[test]
