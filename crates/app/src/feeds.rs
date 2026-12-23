@@ -430,6 +430,7 @@ impl Intel {
             if let Ok((m, err)) = r {
                 self.fob_model = Some(Arc::new(m));
                 self.fob_err = err;
+                self.sharp_key = None;
                 self.data_rev += 1;
             }
         }

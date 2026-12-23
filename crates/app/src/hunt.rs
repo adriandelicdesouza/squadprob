@@ -68,9 +68,8 @@ impl Live {
         } else {
             let flags = self.flags_at(t);
             let past_spawns = self.intel.past_spawns_m(self.data.meta.width, self.data.meta.height);
-            let fob_spots = self.fobs.spots();
-            let guns = self.intel.fitted_guns(&emplacement_inputs(&self.data, &self.session, &flags, &[], &fob_spots, &past_spawns, t));
-            let mut past = self.intel.fob_model.as_ref().map(|m| m.weighted(&self.fob_context(self.session.enemy_team(), t))).unwrap_or_default();
+            let guns = self.intel.fitted_guns(&emplacement_inputs(&self.data, &self.session, &flags, &[], &[], &past_spawns, t));
+            let mut past = self.enemy_fob_spots(t);
             past.extend(past_spawns);
             let g = &self.data.grid;
             fobhunt::search(&fobhunt::Inputs {
