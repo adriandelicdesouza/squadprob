@@ -35,6 +35,11 @@ impl Live {
         // WASD always fly the camera here, unless a text field or an open radial menu has the keys
         let keys = !ctx.egui_wants_keyboard_input() && self.radial.is_none();
         let allow_pan = !matches!(self.drag, Drag::Exposure { .. });
+        // the locked pointer is given back on Esc, lost window focus, or when a ring, text field or panel needs it
+        let release = ctx.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused) || !keys || !resp.hovered();
+        if release {
+            v3.set_lock(&ctx, false);
+        }
         let flying = v3.input(ui, &resp, keys, allow_pan, settings.show_buildings);
         self.hover_world = v3.hover_surface.map(|(x, y, _)| (x, y)).or(v3.hover);
         self.hover_elev = v3.hover_surface.map(|(_, _, e)| e).unwrap_or(0.0);
@@ -637,10 +642,16 @@ impl Live {
             }
         });
         self.draw_hint(painter, rect, readout);
+        if v3.locked {
+            let (c, s) = (rect.center(), Stroke::new(1.5, Color32::from_white_alpha(220)));
+            painter.line_segment([c - Vec2::new(7.0, 0.0), c + Vec2::new(7.0, 0.0)], s);
+            painter.line_segment([c - Vec2::new(0.0, 7.0), c + Vec2::new(0.0, 7.0)], s);
+        }
         // controls, bottom left (SquadCalc's 3D mode lists its keys the same way)
         let help = [
             "WASD  fly where you look  ·  Shift faster",
-            "Q/E  down/up",
+            "Q/E  turn left/right  ·  R/F  look up/down",
+            "Z/X  zoom in/out  ·  C  lock pointer (Esc frees it)",
             "Right drag  look around",
             "Drag  slide",
             "Wheel  move to pointer",
