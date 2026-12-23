@@ -45,9 +45,10 @@ pub struct Exposure {
     grid_job: Option<crate::assets::Job<Vec<u8>>>,
     grid_rev: u64,
     placed: Vec<Viewshed>,
-    placed_key: Option<(Vec<(f32, f32)>, u32, u64)>,
+    placed_key: Option<(Vec<(f32, f32)>, Vec<u32>, u32, u64)>,
     hover: Option<Viewshed>,
-    hover_key: Option<((f32, f32), u32, u64)>,
+    hover_elev: f32,
+    hover_key: Option<((f32, f32), u32, u32, u64)>,
     /// The composed shading: RGBA, size, extent on the map, and a counter that moves on change.
     pub img: Vec<u8>,
     pub img_w: usize,
@@ -70,6 +71,7 @@ impl Default for Exposure {
             placed: Vec::new(),
             placed_key: None,
             hover: None,
+            hover_elev: 0.0,
             hover_key: None,
             img: Vec::new(),
             img_w: 0,
@@ -103,12 +105,12 @@ impl Exposure {
         self.hover.as_ref().map(|v| v.share())
     }
 
-    fn params(&self, fine: bool, s: &Surface) -> ViewParams {
+    fn params(&self, fine: bool, s: &Surface, eye_ref: f32) -> ViewParams {
         let cell = (self.range / 300.0).clamp(2.0, 8.0);
         if fine {
-            ViewParams { eye_ref: EYE_M, eye_obs: EYE_M, range: self.range, cell, step: s.cell }
+            ViewParams { eye_ref, eye_obs: EYE_M, range: self.range, cell, step: s.cell }
         } else {
-            ViewParams { eye_ref: EYE_M, eye_obs: EYE_M, range: self.range, cell: cell * 2.0, step: (s.cell * 2.0).max(cell) }
+            ViewParams { eye_ref, eye_obs: EYE_M, range: self.range, cell: cell * 2.0, step: (s.cell * 2.0).max(cell) }
         }
     }
 
@@ -216,27 +218,42 @@ impl Live {
         };
         self.exposure.loading = false;
         let mut changed = false;
-        let key = (self.session.state.exposure_points.clone(), self.exposure.range.to_bits(), self.exposure.surface_rev);
+        let elevs: Vec<u32> = (0..self.session.state.exposure_points.len())
+            .map(|i| self.session.state.exposure_elev(i).to_bits())
+            .collect();
+        let key = (self.session.state.exposure_points.clone(), elevs, self.exposure.range.to_bits(), self.exposure.surface_rev);
         if self.exposure.placed_key.as_ref() != Some(&key) {
-            let p = self.exposure.params(true, &s);
-            self.exposure.placed = key.0.iter().map(|&at| viewshed(&s, at, &p)).collect();
+            self.exposure.placed = key
+                .0
+                .iter()
+                .enumerate()
+                .map(|(i, &at)| {
+                    let p = self.exposure.params(true, &s, EYE_M + self.session.state.exposure_elev(i));
+                    viewshed(&s, at, &p)
+                })
+                .collect();
             self.exposure.placed_key = Some(key);
             changed = true;
         }
         let hover = if active && matches!(self.drag, Drag::None) && self.radial.is_none() { self.hover_world } else { None };
         match hover {
             Some(at) => {
-                let p = self.exposure.params(false, &s);
-                let k = (at, self.exposure.range.to_bits(), self.exposure.surface_rev);
-                let moved = self.exposure.hover_key.is_none_or(|(o, r, sr)| (o.0 - at.0).hypot(o.1 - at.1) >= p.cell * 0.5 || r != k.1 || sr != k.2);
+                let elev = self.hover_elev;
+                let p = self.exposure.params(false, &s, EYE_M + elev);
+                let k = (at, elev.to_bits(), self.exposure.range.to_bits(), self.exposure.surface_rev);
+                let moved = self.exposure.hover_key.is_none_or(|(o, oe, r, sr)| {
+                    (o.0 - at.0).hypot(o.1 - at.1) >= p.cell * 0.5 || oe != k.1 || r != k.2 || sr != k.3
+                });
                 if moved {
                     self.exposure.hover = Some(viewshed(&s, at, &p));
+                    self.exposure.hover_elev = elev;
                     self.exposure.hover_key = Some(k);
                     changed = true;
                 }
             }
             None => {
                 if self.exposure.hover.take().is_some() {
+                    self.exposure.hover_elev = 0.0;
                     self.exposure.hover_key = None;
                     changed = true;
                 }
@@ -293,23 +310,21 @@ impl Live {
     }
 
     /// Place a reference point, or remove the placed one under the click.
-    pub(super) fn exposure_click(&mut self, w: (f32, f32), hit: Option<usize>) {
+    pub(super) fn exposure_click(&mut self, w: (f32, f32), elev: f32, hit: Option<usize>) {
         self.edit(|st, _| match hit {
-            Some(i) if i < st.exposure_points.len() => {
-                st.exposure_points.remove(i);
-            }
-            _ => st.exposure_points.push(w),
+            Some(i) if i < st.exposure_points.len() => st.remove_exposure(i),
+            _ => st.push_exposure(w.0, w.1, elev),
         });
     }
 
     /// The placed reference point drawn nearest a screen point, within `HIT_PX`.
-    pub(super) fn exposure_hit(&self, pos: Pos2, to_screen: impl Fn(f32, f32) -> Option<Pos2>) -> Option<usize> {
+    pub(super) fn exposure_hit(&self, pos: Pos2, to_screen: impl Fn(usize, f32, f32) -> Option<Pos2>) -> Option<usize> {
         self.session
             .state
             .exposure_points
             .iter()
             .enumerate()
-            .filter_map(|(i, p)| to_screen(p.0, p.1).map(|q| (i, q.distance(pos))))
+            .filter_map(|(i, p)| to_screen(i, p.0, p.1).map(|q| (i, q.distance(pos))))
             .filter(|(_, d)| *d <= HIT_PX)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i)
@@ -338,17 +353,24 @@ impl Live {
         }
     }
 
-    /// Reference points on the 3D ground (the shading is drawn by the terrain shader).
+    /// Reference points on the 3D ground or building surfaces (the shading is drawn by the terrain shader).
     pub(super) fn draw3d_exposure(&self, v3: &crate::view3d::View3d, painter: &egui::Painter) {
-        for p in &self.session.state.exposure_points {
-            if let Some(c) = v3.project(v3.on_ground(p.0, p.1, EYE_M)) {
-                draw_ref_point(painter, c, rgb(PLACED_RGB));
+        let draw_pt = |x: f32, y: f32, elev: f32, col: Color32| {
+            let eye = v3.project(v3.on_ground(x, y, elev + EYE_M));
+            let base = v3.project(v3.on_ground(x, y, elev));
+            if let (Some(a), Some(b)) = (base, eye) {
+                painter.line_segment([a, b], Stroke::new(1.5, col.gamma_multiply(0.85)));
+                painter.circle_filled(a, 2.5, col.gamma_multiply(0.85));
             }
+            if let Some(c) = eye {
+                draw_ref_point(painter, c, col);
+            }
+        };
+        for (i, p) in self.session.state.exposure_points.iter().enumerate() {
+            draw_pt(p.0, p.1, self.session.state.exposure_elev(i), rgb(PLACED_RGB));
         }
         if let (Some(v), true) = (&self.exposure.hover, self.tool == Tool::Exposure) {
-            if let Some(c) = v3.project(v3.on_ground(v.at.0, v.at.1, EYE_M)) {
-                draw_ref_point(painter, c, rgb(HOVER_RGB));
-            }
+            draw_pt(v.at.0, v.at.1, self.exposure.hover_elev, rgb(HOVER_RGB));
         }
     }
 

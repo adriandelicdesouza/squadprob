@@ -87,6 +87,8 @@ enum Drag {
     Vertex { id: MarkId, idx: usize, to: (f32, f32) },
     /// Moving a waypoint of the route.
     Waypoint { idx: usize, to: (f32, f32) },
+    /// Moving a placed exposure point (#199).
+    Exposure { idx: usize, to: (f32, f32), elev: f32 },
     /// Placing a mark while dragging out its heading (or a cleared circle's radius).
     Place { kind: MarkKind, from: (f32, f32), to: (f32, f32) },
     Pan,
@@ -105,6 +107,8 @@ enum ROp {
     LoseMark(MarkId),
     /// Remove a placed exposure point (#142), or all of them (None).
     Exposure(Option<usize>),
+    /// Change the exposure tool's range (#199).
+    ExposureRange(f32),
     /// Remove a waypoint of the route (#121), or the whole route (None).
     Route(Option<usize>),
     RouteMode(RouteMode),
@@ -266,6 +270,7 @@ pub struct Live {
     /// Dispersion of the selected mortar weapon, MOA.
     mortar_moa: f32,
     hover_world: Option<(f32, f32)>,
+    hover_elev: f32,
     last_frame: std::time::Instant,
     input_latency: Option<(std::time::Instant, f32)>,
     last_latency_ms: Option<f32>,
@@ -373,6 +378,7 @@ impl Live {
             mortar_gscale: 1.0,
             mortar_moa: 50.0,
             hover_world: None,
+            hover_elev: 0.0,
             last_frame: std::time::Instant::now(),
             input_latency: None,
             last_latency_ms: None,
@@ -1806,8 +1812,10 @@ impl Live {
                 self.view.center.1 += before.1 - after.1;
             }
             self.hover_world = Some(self.to_world(rect, hp));
+            self.hover_elev = 0.0;
         } else {
             self.hover_world = None;
+            self.hover_elev = 0.0;
         }
         // pan with right or middle drag (and left drag on empty map in select mode)
         // a left drag only pans in Select mode: with a placing tool it sets the speed and heading vector (#61)
@@ -1893,7 +1901,10 @@ impl Live {
                 self.drag = match self.tool {
                     Tool::Place(kind) if kind != MarkKind::Cleared || self.poly.is_empty() => Drag::Place { kind, from: w, to: w },
                     Tool::Place(_) => Drag::None,
-                    Tool::Exposure => Drag::Pan,
+                    Tool::Exposure => match self.exposure_hit(start, |_, x, y| Some(self.to_screen(rect, x, y))) {
+                        Some(idx) => Drag::Exposure { idx, to: w, elev: self.session.state.exposure_elev(idx) },
+                        None => Drag::Pan,
+                    },
                     Tool::Route => match self.route_hit(start, |x, y| Some(self.to_screen(rect, x, y))) {
                         Some(idx) => Drag::Waypoint { idx, to: w },
                         None => Drag::Pan,
@@ -1909,6 +1920,8 @@ impl Live {
                             } else {
                                 Drag::Move { id, grab: Vec2::new(w.0 - m.x, w.1 - m.y), to: (m.x, m.y) }
                             }
+                        } else if let Some(idx) = self.exposure_hit(start, |_, x, y| Some(self.to_screen(rect, x, y))) {
+                            Drag::Exposure { idx, to: w, elev: self.session.state.exposure_elev(idx) }
                         } else if let Some(idx) = self.route_hit(start, |x, y| Some(self.to_screen(rect, x, y))) {
                             Drag::Waypoint { idx, to: w }
                         } else {
@@ -1924,6 +1937,10 @@ impl Live {
                 match &mut self.drag {
                     Drag::Move { grab, to, .. } => *to = (w.0 - grab.x, w.1 - grab.y),
                     Drag::Vertex { to, .. } | Drag::Waypoint { to, .. } => *to = w,
+                    Drag::Exposure { to, elev, .. } => {
+                        *to = w;
+                        *elev = 0.0;
+                    }
                     Drag::Place { to, .. } => *to = w,
                     _ => {}
                 }
@@ -1937,6 +1954,9 @@ impl Live {
                     if let Some(p) = st.route.pts.get_mut(idx) {
                         *p = to;
                     }
+                }),
+                Drag::Exposure { idx, to, elev } => self.edit(|st, _| {
+                    st.move_exposure(idx, to.0, to.1, elev);
                 }),
                 Drag::Vertex { id, idx, to } => self.edit(|st, _| {
                     if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
@@ -2014,8 +2034,8 @@ impl Live {
                             self.place(kind, w.0, w.1, None, None);
                         }
                         Tool::Exposure => {
-                            let hit = self.exposure_hit(pp, |x, y| Some(self.to_screen(rect, x, y)));
-                            self.exposure_click(w, hit);
+                            let hit = self.exposure_hit(pp, |_, x, y| Some(self.to_screen(rect, x, y)));
+                            self.exposure_click(w, 0.0, hit);
                         }
                         Tool::Route => {
                             let hit = self.route_hit(pp, |x, y| Some(self.to_screen(rect, x, y)));
@@ -2030,7 +2050,7 @@ impl Live {
                                 self.radial = Some(Menu::new(pp, self.empty_menu(w)));
                             } else if let Some(id) = self.mark_hit(rect, pp) {
                                 self.selected = Some(id);
-                            } else if let Some(i) = self.exposure_hit(pp, |x, y| Some(self.to_screen(rect, x, y))) {
+                            } else if let Some(i) = self.exposure_hit(pp, |_, x, y| Some(self.to_screen(rect, x, y))) {
                                 self.radial = Some(Menu::new(pp, self.exposure_menu(i)));
                             } else if let Some(i) = self.route_hit(pp, |x, y| Some(self.to_screen(rect, x, y))) {
                                 self.radial = Some(Menu::new(pp, self.route_menu(i)));
@@ -2053,7 +2073,7 @@ impl Live {
                 } else if let Some(id) = self.mark_hit(rect, pp) {
                     self.selected = Some(id);
                     self.mark_menu(id)
-                } else if let Some(i) = self.exposure_hit(pp, |x, y| Some(self.to_screen(rect, x, y))) {
+                } else if let Some(i) = self.exposure_hit(pp, |_, x, y| Some(self.to_screen(rect, x, y))) {
                     Some(self.exposure_menu(i))
                 } else if let Some(i) = self.route_hit(pp, |x, y| Some(self.to_screen(rect, x, y))) {
                     Some(self.route_menu(i))
@@ -2580,10 +2600,21 @@ impl Live {
         Ring::new(self.data.layer.slots[slot].points[point].name.clone(), items)
     }
 
-    /// A placed exposure point's ring (#142): remove it, or every placed point.
+    /// A placed exposure point's ring (#142, #199): adjust range, remove it, or every placed point.
     fn exposure_menu(&self, i: usize) -> Ring<ROp> {
         let n = self.session.state.exposure_points.len();
-        let mut items = vec![Node::leaf("Remove", style::DANGER, ROp::Exposure(Some(i))).titled("Remove this visibility point")];
+        let range_items = exposure::RANGES
+            .iter()
+            .map(|&r| {
+                let lbl = format!("{r:.0} m");
+                Node::leaf(lbl, style::ACCENT, ROp::ExposureRange(r)).titled(format!("Set visibility range to {r:.0} m"))
+            })
+            .collect();
+        let mut items = vec![
+            Node::sub("Range", style::ACCENT, Ring::new(format!("Range ({:.0} m)", self.exposure.range), range_items))
+                .titled("Adjust visibility range"),
+            Node::leaf("Remove", style::DANGER, ROp::Exposure(Some(i))).titled("Remove this visibility point"),
+        ];
         if n > 1 {
             items.push(Node::leaf(format!("Remove all {n}"), style::DANGER, ROp::Exposure(None)).titled("Remove every placed visibility point"));
         }
@@ -2794,12 +2825,9 @@ impl Live {
             }
             ROp::Mark { id, op } => self.apply_mop(id, op),
             ROp::Loss(loss) => self.edit(|st, _| st.losses.push(loss)),
-            ROp::Exposure(Some(i)) => self.edit(|st, _| {
-                if i < st.exposure_points.len() {
-                    st.exposure_points.remove(i);
-                }
-            }),
-            ROp::Exposure(None) => self.edit(|st, _| st.exposure_points.clear()),
+            ROp::Exposure(Some(i)) => self.edit(|st, _| st.remove_exposure(i)),
+            ROp::Exposure(None) => self.edit(|st, _| st.clear_exposure()),
+            ROp::ExposureRange(r) => self.exposure.range = r,
             ROp::Route(Some(i)) => self.edit(|st, _| {
                 if i < st.route.pts.len() {
                     st.route.pts.remove(i);
@@ -3208,7 +3236,7 @@ impl Live {
                         self.tool = Tool::Exposure;
                         self.poly.clear();
                     } else {
-                        self.edit(|st, _| st.exposure_points.clear());
+                        self.edit(|st, _| st.clear_exposure());
                     }
                 }
             }
