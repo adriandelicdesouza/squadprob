@@ -3,7 +3,8 @@
 //! ellipse, damage rings and max range draped on the ground, as in SquadCalc's 3D mode.
 
 use super::*;
-use crate::view3d::{trajectory, Scene, View3d};
+use crate::scshapes::{classify_vehicle, UnitModel};
+use crate::view3d::{trajectory, Scene, UnitInstance, View3d};
 
 impl Live {
     pub(super) fn map3d(&mut self, ui: &mut egui::Ui, settings: &mut Settings, rs: &eframe::egui_wgpu::RenderState) {
@@ -30,8 +31,10 @@ impl Live {
         self.update_heat(&ctx, settings);
         // WASD always fly the camera here, unless a text field or an open radial menu has the keys
         let keys = !ctx.egui_wants_keyboard_input() && self.radial.is_none();
-        let flying = v3.input(ui, &resp, keys);
-        self.hover_world = v3.hover;
+        let allow_pan = !matches!(self.drag, Drag::Exposure { .. });
+        let flying = v3.input(ui, &resp, keys, allow_pan, settings.show_buildings);
+        self.hover_world = v3.hover_surface.map(|(x, y, _)| (x, y)).or(v3.hover);
+        self.hover_elev = v3.hover_surface.map(|(_, _, e)| e).unwrap_or(0.0);
         self.update_exposure(&ctx);
         self.update_route(&ctx);
         self.update_cones3d();
@@ -44,7 +47,8 @@ impl Live {
         // the exposure tool's shading, else where the route is seen from (#121)
         let exposure = e.has_image().then(|| (e.img.as_slice(), e.img_w, e.img_h, e.rev, e.img_rect)).or(self.route.image());
         let zones = self.zone_volumes(&v3);
-        let scene = Scene { minimap: self.data.minimap.as_deref(), overlay, heat, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, zones: &zones };
+        let units = self.units3d();
+        let scene = Scene { minimap: self.data.minimap.as_deref(), overlay, heat, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, zones: &zones, units: &units };
         v3.paint(ui, rect, rs, &scene);
 
         let painter = ui.painter_at(rect);
@@ -66,6 +70,33 @@ impl Live {
         self.draw3d_marks(&v3, &painter);
         self.draw3d_mortar(&v3, &painter);
 
+        // dragging an existing exposure point in 3D (onto ground or building surfaces, #199)
+        if resp.drag_started_by(PointerButton::Primary) && matches!(self.tool, Tool::Exposure | Tool::Select) {
+            if let Some(start) = ui.input(|i| i.pointer.press_origin()) {
+                if let Some(idx) = self.exposure_hit(start, |i, x, y| v3.project(v3.on_ground(x, y, self.session.state.exposure_elev(i) + super::exposure::EYE_M))) {
+                    self.radial = None;
+                    let pt = self.session.state.exposure_points[idx];
+                    let elev = self.session.state.exposure_elev(idx);
+                    self.drag = Drag::Exposure { idx, to: pt, elev };
+                }
+            }
+        }
+        if resp.dragged_by(PointerButton::Primary) {
+            if let Drag::Exposure { to, elev, .. } = &mut self.drag {
+                if let Some(pp) = resp.interact_pointer_pos() {
+                    if let Some((x, y, e)) = v3.pick_surface(pp, settings.show_buildings) {
+                        *to = (x, y);
+                        *elev = e;
+                    }
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            if let Drag::Exposure { idx, to, elev } = std::mem::replace(&mut self.drag, Drag::None) {
+                self.edit(|st, _| st.move_exposure(idx, to.0, to.1, elev));
+            }
+        }
+
         // double click flies to the point (and drops the ring its first click opened)
         let double = resp.double_clicked_by(PointerButton::Primary);
         if double {
@@ -81,7 +112,9 @@ impl Live {
         // the ring for a flag or the ground, or select a mark
         if resp.clicked_by(PointerButton::Primary) && !double {
             let pp = resp.interact_pointer_pos();
-            let hit = pp.and_then(|p| v3.pick(p));
+            let hit_surf = pp.and_then(|p| v3.pick_surface(p, settings.show_buildings));
+            let hit = hit_surf.map(|(x, y, _)| (x, y));
+            let hit_elev = hit_surf.map(|(_, _, e)| e).unwrap_or(0.0);
             let mods = ui.input(|i| i.modifiers);
             if let (Some(mut menu), Some(p)) = (self.radial.take(), pp) {
                 match menu.click(p) {
@@ -99,8 +132,8 @@ impl Live {
                     let units = self.encounter_units(w, t);
                     self.add_outcome(kind, t, Some(w), units);
                 } else if self.tool == Tool::Exposure {
-                    let hit = self.exposure_hit(p, |x, y| v3.project(v3.on_ground(x, y, super::exposure::EYE_M)));
-                    self.exposure_click(w, hit);
+                    let hit = self.exposure_hit(p, |i, x, y| v3.project(v3.on_ground(x, y, self.session.state.exposure_elev(i) + super::exposure::EYE_M)));
+                    self.exposure_click(w, hit_elev, hit);
                 } else if self.tool == Tool::Route {
                     let hit = self.route_hit(p, |x, y| v3.project(v3.on_ground(x, y, 1.5)));
                     self.route_click(w, hit);
@@ -117,7 +150,7 @@ impl Live {
                     self.radial = Some(Menu::new(p, self.empty_menu(w)).turned(turn));
                 } else if let Some(id) = self.mark_hit3d(&v3, p) {
                     self.selected = Some(id);
-                } else if let Some(i) = self.exposure_hit(p, |x, y| v3.project(v3.on_ground(x, y, super::exposure::EYE_M))) {
+                } else if let Some(i) = self.exposure_hit(p, |i, x, y| v3.project(v3.on_ground(x, y, self.session.state.exposure_elev(i) + super::exposure::EYE_M))) {
                     self.radial = Some(Menu::new(p, self.exposure_menu(i)).turned(turn));
                 } else if let Some(i) = self.route_hit(p, |x, y| v3.project(v3.on_ground(x, y, 1.5))) {
                     self.radial = Some(Menu::new(p, self.route_menu(i)).turned(turn));
@@ -137,7 +170,7 @@ impl Live {
             if let Some(p) = resp.interact_pointer_pos() {
                 let through = ui.input(|i| i.modifiers.alt);
                 let mark = if through { None } else { self.mark_hit3d(&v3, p) };
-                let expo = if through || mark.is_some() { None } else { self.exposure_hit(p, |x, y| v3.project(v3.on_ground(x, y, super::exposure::EYE_M))) };
+                let expo = if through || mark.is_some() { None } else { self.exposure_hit(p, |i, x, y| v3.project(v3.on_ground(x, y, self.session.state.exposure_elev(i) + super::exposure::EYE_M))) };
                 let way = if through || mark.is_some() || expo.is_some() { None } else { self.route_hit(p, |x, y| v3.project(v3.on_ground(x, y, 1.5))) };
                 let flag = if through || mark.is_some() || expo.is_some() || way.is_some() { None } else { self.flag_hit3d(&v3, p) };
                 let ring = if self.radial.take().is_some() {
@@ -582,8 +615,12 @@ impl Live {
 
     fn hud3d(&self, v3: &View3d, painter: &egui::Painter, rect: Rect, settings: &Settings, corner_readout: bool) {
         let readout = self.hover_world.filter(|_| corner_readout).map(|(x, y)| {
-            let h = v3.ground.at(x, y) + v3.ground.base;
-            format!("{}  ·  {h:.0} m", style::grid_ref(x, y))
+            let h = v3.ground.at(x, y) + v3.ground.base + self.hover_elev;
+            if self.hover_elev > 0.5 {
+                format!("{}  ·  {h:.0} m (+{:.0} m)", style::grid_ref(x, y), self.hover_elev)
+            } else {
+                format!("{}  ·  {h:.0} m", style::grid_ref(x, y))
+            }
         });
         self.draw_hint(painter, rect, readout);
         // controls, bottom left (SquadCalc's 3D mode lists its keys the same way)
@@ -629,4 +666,136 @@ impl Live {
             }
         }
     }
+
+    /// Collect 3D vehicle, infantry, and spawn models for live marks, plans, and recent outcomes (#200).
+    fn units3d(&self) -> Vec<UnitInstance> {
+        let mut out = Vec::new();
+        let t = self.view_t;
+        let to_tint = |c: Color32, k: f32| -> [f32; 3] {
+            let lin = |u: u8| crate::scshapes::srgb_to_linear(u as f32 / 255.0) * k;
+            [lin(c.r()), lin(c.g()), lin(c.b())]
+        };
+
+        // 1. Live / timeline marks
+        for m in self.visible_marks3d() {
+            let age = t - m.t;
+            let ended = m.end.is_some_and(|e| e <= t);
+            let fade = match m.kind {
+                MarkKind::Seen | MarkKind::Vehicle => (-age / 240.0).exp().max(0.45),
+                MarkKind::Sound | MarkKind::Death => (-age / 180.0).exp().max(0.35),
+                _ => 1.0,
+            } * if ended { 0.45 } else { 1.0 };
+            let col = if m.friendly.is_some() { style::FRIEND } else { style::ENEMY };
+            let tint = to_tint(col, fade);
+            let heading = m.heading.unwrap_or(0.0);
+            match m.kind {
+                MarkKind::Vehicle => {
+                    let model = classify_vehicle(m.vclass.as_deref(), m.vehicle.as_deref());
+                    let elev = if model == UnitModel::Heli { 8.0 } else { 0.0 };
+                    out.push(UnitInstance { model, x: m.x, y: m.y, elev, heading, scale: 1.8, tint });
+                }
+                MarkKind::Seen | MarkKind::Sound | MarkKind::Death => {
+                    push_infantry_cluster(&mut out, m.x, m.y, m.count, heading, tint, 2.5);
+                }
+                MarkKind::Friendly => match m.friendly.unwrap_or_default() {
+                    FriendlyKind::Vehicle => {
+                        let model = classify_vehicle(m.vclass.as_deref(), m.vehicle.as_deref());
+                        let elev = if model == UnitModel::Heli { 8.0 } else { 0.0 };
+                        out.push(UnitInstance { model, x: m.x, y: m.y, elev, heading, scale: 1.8, tint });
+                    }
+                    FriendlyKind::Squad | FriendlyKind::Fireteam | FriendlyKind::Player => {
+                        push_infantry_cluster(&mut out, m.x, m.y, m.count, heading, tint, 2.5);
+                    }
+                    FriendlyKind::Fob => out.push(UnitInstance { model: UnitModel::Fob, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                    FriendlyKind::Hab => out.push(UnitInstance { model: UnitModel::Hab, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                    FriendlyKind::Rally => out.push(UnitInstance { model: UnitModel::Rally, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                },
+                MarkKind::Fob => out.push(UnitInstance { model: UnitModel::Fob, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                MarkKind::Hab => out.push(UnitInstance { model: UnitModel::Hab, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                MarkKind::Rally => out.push(UnitInstance { model: UnitModel::Rally, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                _ => {}
+            }
+        }
+
+        // 2. Plan mode units & vehicles (#167, #200)
+        let plan_tint = to_tint(Color32::from_rgb(90, 220, 255), 0.95);
+        for plan in &self.session.plans.list {
+            for item in &plan.items {
+                let (x, y, heading) = plan_item_pose(item, t);
+                match item.kind {
+                    squadprob_core::plan::PlanKind::Squad => push_infantry_cluster(&mut out, x, y, 3, heading, plan_tint, 2.5),
+                    squadprob_core::plan::PlanKind::Vehicle => {
+                        let model = classify_vehicle(None, Some(&item.label));
+                        out.push(UnitInstance { model, x, y, elev: 0.0, heading, scale: 1.8, tint: plan_tint });
+                    }
+                    squadprob_core::plan::PlanKind::Fob => out.push(UnitInstance { model: UnitModel::Fob, x, y, elev: 0.0, heading, scale: 1.6, tint: plan_tint }),
+                    squadprob_core::plan::PlanKind::Hab => out.push(UnitInstance { model: UnitModel::Hab, x, y, elev: 0.0, heading, scale: 1.6, tint: plan_tint }),
+                    squadprob_core::plan::PlanKind::Rally => out.push(UnitInstance { model: UnitModel::Rally, x, y, elev: 0.0, heading, scale: 1.6, tint: plan_tint }),
+                }
+            }
+        }
+
+        // 3. Recent resolved outcomes / engagements (#170, #171, #200)
+        for o in &self.session.state.outcomes {
+            if o.t > t || t - o.t > 180.0 {
+                continue;
+            }
+            let Some((x, y)) = o.at else { continue };
+            let wreck_tint = [0.28, 0.26, 0.26];
+            match &o.kind {
+                OutcomeKind::VehicleLost { vehicle, vclass, .. } => {
+                    let model = classify_vehicle(vclass.as_deref(), vehicle.as_deref());
+                    out.push(UnitInstance { model, x, y, elev: 0.0, heading: 0.4, scale: 1.8, tint: wreck_tint });
+                }
+                OutcomeKind::SquadLost { .. } => {
+                    push_infantry_cluster(&mut out, x, y, 2, 0.0, wreck_tint, 2.2);
+                }
+                OutcomeKind::FobLost { .. } => {
+                    out.push(UnitInstance { model: UnitModel::Fob, x, y, elev: 0.0, heading: 0.0, scale: 1.6, tint: wreck_tint });
+                }
+                OutcomeKind::MatchResult { .. } => {}
+            }
+        }
+        out
+    }
+}
+
+fn push_infantry_cluster(out: &mut Vec<UnitInstance>, x: f32, y: f32, count: u32, heading: f32, tint: [f32; 3], scale: f32) {
+    let n = count.clamp(1, 5) as usize;
+    let (sn, c) = heading.sin_cos();
+    let offsets: [(f32, f32); 5] = [(0.0, 0.0), (-2.0, -1.8), (-2.0, 1.8), (-4.0, -3.2), (-4.0, 3.2)];
+    for &(ox, oz) in offsets.iter().take(n) {
+        out.push(UnitInstance {
+            model: UnitModel::Infantry,
+            x: x + ox * c - oz * sn,
+            y: y + ox * sn + oz * c,
+            elev: 0.0,
+            heading,
+            scale,
+            tint,
+        });
+    }
+}
+
+/// Position and heading of a planned unit along its timed route at match time `t`.
+fn plan_item_pose(item: &squadprob_core::plan::PlanItem, t: f32) -> (f32, f32, f32) {
+    let r = &item.route;
+    if r.is_empty() {
+        return (item.x, item.y, 0.0);
+    }
+    if t <= r[0].t || r.len() == 1 {
+        let h = if r.len() >= 2 { (r[1].y - r[0].y).atan2(r[1].x - r[0].x) } else { (r[0].y - item.y).atan2(r[0].x - item.x) };
+        return (r[0].x, r[0].y, h);
+    }
+    for w in r.windows(2) {
+        if t <= w[1].t {
+            let dt = (w[1].t - w[0].t).max(1e-3);
+            let f = ((t - w[0].t) / dt).clamp(0.0, 1.0);
+            let h = (w[1].y - w[0].y).atan2(w[1].x - w[0].x);
+            return (w[0].x + (w[1].x - w[0].x) * f, w[0].y + (w[1].y - w[0].y) * f, h);
+        }
+    }
+    let last = r[r.len() - 1];
+    let prev = r[r.len() - 2];
+    (last.x, last.y, (last.y - prev.y).atan2(last.x - prev.x))
 }

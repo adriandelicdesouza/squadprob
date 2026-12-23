@@ -426,9 +426,50 @@ pub struct EditState {
     /// Reference points placed with the exposure tool (#120), map metres.
     #[serde(default)]
     pub exposure_points: Vec<(f32, f32)>,
+    /// Height above bare ground (m) for each exposure point, when placed on an elevated surface (#199).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposure_elevs: Vec<f32>,
     /// The planned route (#121).
     #[serde(default, skip_serializing_if = "Route::is_empty")]
     pub route: Route,
+}
+
+impl EditState {
+    pub fn exposure_elev(&self, i: usize) -> f32 {
+        self.exposure_elevs.get(i).copied().unwrap_or(0.0).max(0.0)
+    }
+
+    pub fn push_exposure(&mut self, x: f32, y: f32, elev: f32) {
+        while self.exposure_elevs.len() < self.exposure_points.len() {
+            self.exposure_elevs.push(0.0);
+        }
+        self.exposure_points.push((x, y));
+        self.exposure_elevs.push(elev.max(0.0));
+    }
+
+    pub fn move_exposure(&mut self, i: usize, x: f32, y: f32, elev: f32) {
+        if i < self.exposure_points.len() {
+            while self.exposure_elevs.len() < self.exposure_points.len() {
+                self.exposure_elevs.push(0.0);
+            }
+            self.exposure_points[i] = (x, y);
+            self.exposure_elevs[i] = elev.max(0.0);
+        }
+    }
+
+    pub fn remove_exposure(&mut self, i: usize) {
+        if i < self.exposure_points.len() {
+            self.exposure_points.remove(i);
+            if i < self.exposure_elevs.len() {
+                self.exposure_elevs.remove(i);
+            }
+        }
+    }
+
+    pub fn clear_exposure(&mut self) {
+        self.exposure_points.clear();
+        self.exposure_elevs.clear();
+    }
 }
 
 /// A route as drawn (#121): its waypoints in map metres. The way between them follows the roads and

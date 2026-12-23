@@ -100,6 +100,7 @@ struct Gpu {
     zone_pipe: wgpu::RenderPipeline,
     inst_pipe: wgpu::RenderPipeline,
     scenery: Option<SceneryGpu>,
+    unit_meshes: Vec<(wgpu::Buffer, u32)>,
 }
 
 /// Buildings and trees on the GPU (#102).
@@ -133,6 +134,18 @@ pub type HeatImage<'a> = (&'a [u8], usize, usize, u64, (f32, f32));
 /// its extent on the map (x0, y0, x1, y1 metres).
 pub type ExposureImage<'a> = (&'a [u8], usize, usize, u64, [f32; 4]);
 
+/// One unit or vehicle 3D model instance to draw in the 3D scene (#200).
+#[derive(Clone, Copy, Debug)]
+pub struct UnitInstance {
+    pub model: crate::scshapes::UnitModel,
+    pub x: f32,
+    pub y: f32,
+    pub elev: f32,
+    pub heading: f32,
+    pub scale: f32,
+    pub tint: [f32; 3],
+}
+
 /// What the 3D view draws this frame.
 pub struct Scene<'a> {
     pub minimap: Option<&'a egui::ColorImage>,
@@ -147,6 +160,20 @@ pub struct Scene<'a> {
     pub trees: bool,
     /// Capture zone volumes (#119), see-through triangles from `zones3d`.
     pub zones: &'a [SVertex],
+    /// 3D vehicle and infantry unit models (#200).
+    pub units: &'a [UnitInstance],
+}
+
+/// Bounding box for a chunk of `Built::solid` triangles, for fast 3D surface picking (#199).
+struct SolidChunk {
+    tri_start: usize,
+    tri_end: usize,
+    lo_xz: [f32; 2],
+    hi_xz: [f32; 2],
+    min_y: f32,
+    max_y: f32,
+    min_a: f32,
+    max_a: f32,
 }
 
 pub struct View3d {
@@ -161,11 +188,15 @@ pub struct View3d {
     rect: Rect,
     /// Ground point under the pointer (map x, y), if any.
     pub hover: Option<(f32, f32)>,
+    /// Surface point under the pointer (map x, y, height above bare ground m), including buildings (#199).
+    pub hover_surface: Option<(f32, f32, f32)>,
     /// Keep the camera above the terrain (#138). Off lets it fly through the ground.
     pub collide: bool,
     /// Buildings and trees (#102), and whether they still need uploading.
     scenery: Option<Built>,
     scenery_new: bool,
+    solid_chunks: Vec<SolidChunk>,
+    group_bounds: Vec<(Vec3, Vec3)>,
     /// SquadCalc's full-size ground picture (#116), used in place of the minimap when loaded.
     ground_tex: Option<egui::ColorImage>,
     /// Multiplies the ground picture's brightness (1 = unchanged).
@@ -193,9 +224,12 @@ impl View3d {
             view_proj: Mat4::IDENTITY,
             rect: Rect::NOTHING,
             hover: None,
+            hover_surface: None,
             collide: true,
             scenery: None,
             scenery_new: false,
+            solid_chunks: Vec::new(),
+            group_bounds: Vec::new(),
             ground_tex: None,
             brightness: 1.0,
         }
@@ -218,6 +252,21 @@ impl View3d {
             self.heat_key = None;
             self.expo_key = None;
         }
+        self.solid_chunks = build_solid_chunks(&b);
+        self.group_bounds = b
+            .groups
+            .iter()
+            .map(|g| {
+                let mut lo = Vec3::splat(f32::MAX);
+                let mut hi = Vec3::splat(f32::MIN);
+                for v in &g.verts {
+                    let p = Vec3::from(v.pos);
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+                (lo, hi)
+            })
+            .collect();
         self.scenery = Some(b);
         self.scenery_new = true;
     }
@@ -241,25 +290,26 @@ impl View3d {
         Some(Pos2::new(self.rect.left() + (nx + 1.0) * 0.5 * self.rect.width(), self.rect.top() + (1.0 - ny) * 0.5 * self.rect.height()))
     }
 
-    /// The ground point (map x, y) under a screen position, by marching the view ray over the heights.
-    pub fn pick(&self, p: Pos2) -> Option<(f32, f32)> {
+    fn pick_ray(&self, p: Pos2) -> (Vec3, Vec3) {
         let inv = self.view_proj.inverse();
         let nx = (p.x - self.rect.left()) / self.rect.width() * 2.0 - 1.0;
         let ny = 1.0 - (p.y - self.rect.top()) / self.rect.height() * 2.0;
         let a = inv.project_point3(Vec3::new(nx, ny, 0.0));
         let b = inv.project_point3(Vec3::new(nx, ny, 1.0));
-        let dir = (b - a).normalize_or_zero();
+        (self.cam.eye(), (b - a).normalize_or_zero())
+    }
+
+    fn pick_ground_ray(&self, eye: Vec3, dir: Vec3) -> Option<(f32, f32, f32)> {
         let above = |q: Vec3| q.y - self.ground.at(q.x, q.z) * self.exag;
         let span = self.ground.w.max(self.ground.h);
         let step = self.ground.spacing().max(2.0);
-        let mut prev = self.cam.eye();
+        let mut prev = eye;
         let mut t = 0.0;
         while t < span * 4.0 {
             let ds = step * (1.0 + t / span * 6.0);
             t += ds;
-            let q = self.cam.eye() + dir * t;
+            let q = eye + dir * t;
             if above(q) < 0.0 {
-                // refine between prev and q
                 let (mut lo, mut hi) = (prev, q);
                 for _ in 0..20 {
                     let mid = (lo + hi) * 0.5;
@@ -270,11 +320,111 @@ impl View3d {
                 if x < -1.0 || z < -1.0 || x > self.ground.w + 1.0 || z > self.ground.h + 1.0 {
                     return None;
                 }
-                return Some((x, z));
+                let dist = (hi - eye).dot(dir).max(0.0);
+                return Some((x, z, dist));
             }
             prev = q;
         }
         None
+    }
+
+    /// The ground point (map x, y) under a screen position, by marching the view ray over the heights.
+    pub fn pick(&self, p: Pos2) -> Option<(f32, f32)> {
+        let (eye, dir) = self.pick_ray(p);
+        self.pick_ground_ray(eye, dir).map(|(x, z, _)| (x, z))
+    }
+
+    /// Pick a 3D surface point under `p`: `(map_x, map_y, elev_above_ground_m)`.
+    /// When `include_buildings` is true and scenery is loaded, building roofs, walls, towers, and
+    /// placed structures are tested alongside the terrain (#199).
+    pub fn pick_surface(&self, p: Pos2, include_buildings: bool) -> Option<(f32, f32, f32)> {
+        let (eye, dir) = self.pick_ray(p);
+        let ground_hit = self.pick_ground_ray(eye, dir);
+        let mut best_t = ground_hit.map(|(_, _, t)| t).unwrap_or(self.ground.w.max(self.ground.h) * 4.0);
+        let mut best_bldg: Option<Vec3> = None;
+
+        if include_buildings {
+            if let Some(sc) = &self.scenery {
+                let inv_dir = Vec3::new(
+                    if dir.x.abs() > 1e-8 { 1.0 / dir.x } else { f32::INFINITY },
+                    if dir.y.abs() > 1e-8 { 1.0 / dir.y } else { f32::INFINITY },
+                    if dir.z.abs() > 1e-8 { 1.0 / dir.z } else { f32::INFINITY },
+                );
+                let ex_off = self.exag - 1.0;
+                for ch in &self.solid_chunks {
+                    let lo = Vec3::new(ch.lo_xz[0], ch.min_y + ch.min_a * ex_off, ch.lo_xz[1]);
+                    let hi = Vec3::new(ch.hi_xz[0], ch.max_y + ch.max_a * ex_off, ch.hi_xz[1]);
+                    if !ray_aabb(eye, inv_dir, lo, hi, best_t) {
+                        continue;
+                    }
+                    for tri in ch.tri_start..ch.tri_end {
+                        let i0 = sc.solid_idx[tri * 3] as usize;
+                        let i1 = sc.solid_idx[tri * 3 + 1] as usize;
+                        let i2 = sc.solid_idx[tri * 3 + 2] as usize;
+                        let vtx = |idx: usize| {
+                            let v = &sc.solid[idx];
+                            Vec3::new(v.pos[0], v.pos[1] + v.anchor * ex_off, v.pos[2])
+                        };
+                        if let Some(t) = ray_tri(eye, dir, vtx(i0), vtx(i1), vtx(i2)) {
+                            if t > 0.1 && t < best_t {
+                                best_t = t;
+                                best_bldg = Some(eye + dir * t);
+                            }
+                        }
+                    }
+                }
+                for (gi, g) in sc.groups.iter().enumerate() {
+                    if !g.building || g.verts.len() < 3 {
+                        continue;
+                    }
+                    let Some(&(l_lo, l_hi)) = self.group_bounds.get(gi) else { continue };
+                    for inst in &g.inst {
+                        let xform = |p: Vec3| -> Vec3 {
+                            let r = &inst.rows;
+                            Vec3::new(
+                                r[0][0] * p.x + r[0][1] * p.y + r[0][2] * p.z + r[0][3],
+                                r[1][0] * p.x + r[1][1] * p.y + r[1][2] * p.z + r[1][3] + inst.anchor * ex_off,
+                                r[2][0] * p.x + r[2][1] * p.y + r[2][2] * p.z + r[2][3],
+                            )
+                        };
+                        let mut w_lo = Vec3::splat(f32::MAX);
+                        let mut w_hi = Vec3::splat(f32::MIN);
+                        for k in 0..8 {
+                            let c = Vec3::new(
+                                if k & 1 == 0 { l_lo.x } else { l_hi.x },
+                                if k & 2 == 0 { l_lo.y } else { l_hi.y },
+                                if k & 4 == 0 { l_lo.z } else { l_hi.z },
+                            );
+                            let wc = xform(c);
+                            w_lo = w_lo.min(wc);
+                            w_hi = w_hi.max(wc);
+                        }
+                        if !ray_aabb(eye, inv_dir, w_lo, w_hi, best_t) {
+                            continue;
+                        }
+                        for tri in g.verts.chunks_exact(3) {
+                            let a = xform(Vec3::from(tri[0].pos));
+                            let b = xform(Vec3::from(tri[1].pos));
+                            let c = xform(Vec3::from(tri[2].pos));
+                            if let Some(t) = ray_tri(eye, dir, a, b, c) {
+                                if t > 0.1 && t < best_t {
+                                    best_t = t;
+                                    best_bldg = Some(eye + dir * t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(hit) = best_bldg {
+            if hit.x >= -1.0 && hit.z >= -1.0 && hit.x <= self.ground.w + 1.0 && hit.z <= self.ground.h + 1.0 {
+                let elev = (hit.y - self.ground.at(hit.x, hit.z) * self.exag).max(0.0);
+                return Some((hit.x, hit.z, elev));
+            }
+        }
+        ground_hit.map(|(x, z, _)| (x, z, 0.0))
     }
 
     /// Side view of a shot: look across the line from `a` to `b` so the whole arc is in frame.
@@ -335,9 +485,9 @@ impl View3d {
     /// - The wheel moves towards (or away from) the point under the pointer.
     /// `keys` is false while something else owns the keyboard (a text field, an open radial menu).
     /// Returns true while a movement key is held.
-    pub fn input(&mut self, ui: &egui::Ui, resp: &Response, keys: bool) -> bool {
+    pub fn input(&mut self, ui: &egui::Ui, resp: &Response, keys: bool, allow_pan: bool, pick_buildings: bool) -> bool {
         let alt = self.altitude();
-        if resp.dragged_by(egui::PointerButton::Primary) {
+        if allow_pan && resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
             let k = alt.max(20.0) / self.rect.height().max(1.0) * 1.6;
             self.cam.pos += (-self.cam.right() * d.x + self.cam.ahead() * d.y) * k;
@@ -389,7 +539,8 @@ impl View3d {
             }
         }
         self.keep_in_bounds();
-        self.hover = resp.hover_pos().and_then(|p| self.pick(p));
+        self.hover_surface = resp.hover_pos().and_then(|p| self.pick_surface(p, pick_buildings));
+        self.hover = self.hover_surface.map(|(x, y, _)| (x, y));
         fly
     }
 
@@ -475,6 +626,39 @@ impl View3d {
         let zbuf = (!scene.zones.is_empty()).then(|| {
             rs.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d zones"), contents: bytemuck::cast_slice(scene.zones), usage: wgpu::BufferUsages::VERTEX })
         });
+        let unit_batches: Vec<(usize, wgpu::Buffer, u32)> = if scene.units.is_empty() {
+            Vec::new()
+        } else {
+            let mut by_model: [Vec<Inst>; crate::scshapes::UnitModel::ALL.len()] = Default::default();
+            for u in scene.units {
+                let g = self.ground.at(u.x, u.y);
+                let (sn, c) = u.heading.sin_cos();
+                let s = u.scale;
+                let y0 = g + u.elev;
+                by_model[u.model as usize].push(Inst {
+                    rows: [
+                        [s * c, 0.0, -s * sn, u.x],
+                        [0.0, s, 0.0, y0],
+                        [s * sn, 0.0, s * c, u.y],
+                    ],
+                    anchor: g,
+                    tint: u.tint,
+                });
+            }
+            by_model
+                .into_iter()
+                .enumerate()
+                .filter(|(_, insts)| !insts.is_empty())
+                .map(|(idx, insts)| {
+                    let ibuf = rs.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("view3d unit inst"),
+                        contents: bytemuck::cast_slice(&insts),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    (idx, ibuf, insts.len() as u32)
+                })
+                .collect()
+        };
         let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d") });
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -523,6 +707,15 @@ impl View3d {
                         pass.set_vertex_buffer(1, g.inst.slice(..));
                         pass.draw(0..g.n_verts, 0..g.n_inst);
                     }
+                }
+            }
+            if !unit_batches.is_empty() {
+                pass.set_pipeline(&gpu.inst_pipe);
+                for (idx, ibuf, n_inst) in &unit_batches {
+                    let (vbuf, n_verts) = &gpu.unit_meshes[*idx];
+                    pass.set_vertex_buffer(0, vbuf.slice(..));
+                    pass.set_vertex_buffer(1, ibuf.slice(..));
+                    pass.draw(0..*n_verts, 0..*n_inst);
                 }
             }
             if let Some(zb) = &zbuf {
@@ -762,7 +955,17 @@ impl Gpu {
         let heat = blank(rs);
         let expo = blank(rs);
         let bind = make_bind(rs, &layout, &sampler, &ubuf, &base, &overlay, &heat, &expo, &heights, &normals);
-        Gpu { pipeline, sky, layout, sampler, ubuf, walls, n_walls: wall_verts.len() as u32, wall_pipe, patch, patch_idx, n_patch_idx: pi.len() as u32, heights, normals, base, overlay, heat, expo, bind, target: None, rs: rs.clone(), solid_pipe, zone_pipe, inst_pipe, scenery: None }
+        let unit_meshes = crate::scshapes::UnitModel::ALL
+            .iter()
+            .map(|&m| {
+                let geo = crate::scshapes::unit_mesh(m);
+                let verts: Vec<IVertex> = geo.pos.into_iter().zip(geo.col).map(|(pos, color)| IVertex { pos, color }).collect();
+                let n = verts.len() as u32;
+                let vbuf = buf("unit mesh", bytemuck::cast_slice(&verts), wgpu::BufferUsages::VERTEX);
+                (vbuf, n)
+            })
+            .collect();
+        Gpu { pipeline, sky, layout, sampler, ubuf, walls, n_walls: wall_verts.len() as u32, wall_pipe, patch, patch_idx, n_patch_idx: pi.len() as u32, heights, normals, base, overlay, heat, expo, bind, target: None, rs: rs.clone(), solid_pipe, zone_pipe, inst_pipe, scenery: None, unit_meshes }
     }
 
     fn rebind(&mut self, rs: &RenderState) {
@@ -931,6 +1134,70 @@ pub fn trajectory(a: (f32, f32, f32), b: (f32, f32, f32), v: f32, mils: f32, gsc
     (pts, tof)
 }
 
+fn build_solid_chunks(b: &Built) -> Vec<SolidChunk> {
+    const CHUNK_TRIS: usize = 64;
+    let n_tris = b.solid_idx.len() / 3;
+    let mut out = Vec::with_capacity(n_tris.div_ceil(CHUNK_TRIS));
+    for start in (0..n_tris).step_by(CHUNK_TRIS) {
+        let end = (start + CHUNK_TRIS).min(n_tris);
+        let (mut lx, mut lz) = (f32::MAX, f32::MAX);
+        let (mut hx, mut hz) = (f32::MIN, f32::MIN);
+        let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
+        let (mut min_a, mut max_a) = (f32::MAX, f32::MIN);
+        for tri in start..end {
+            for k in 0..3 {
+                let v = &b.solid[b.solid_idx[tri * 3 + k] as usize];
+                lx = lx.min(v.pos[0]);
+                hx = hx.max(v.pos[0]);
+                lz = lz.min(v.pos[2]);
+                hz = hz.max(v.pos[2]);
+                min_y = min_y.min(v.pos[1]);
+                max_y = max_y.max(v.pos[1]);
+                min_a = min_a.min(v.anchor);
+                max_a = max_a.max(v.anchor);
+            }
+        }
+        out.push(SolidChunk { tri_start: start, tri_end: end, lo_xz: [lx, lz], hi_xz: [hx, hz], min_y, max_y, min_a, max_a });
+    }
+    out
+}
+
+fn ray_aabb(orig: Vec3, inv_dir: Vec3, lo: Vec3, hi: Vec3, max_t: f32) -> bool {
+    let t1 = (lo.x - orig.x) * inv_dir.x;
+    let t2 = (hi.x - orig.x) * inv_dir.x;
+    let t3 = (lo.y - orig.y) * inv_dir.y;
+    let t4 = (hi.y - orig.y) * inv_dir.y;
+    let t5 = (lo.z - orig.z) * inv_dir.z;
+    let t6 = (hi.z - orig.z) * inv_dir.z;
+    let tmin = t1.min(t2).max(t3.min(t4)).max(t5.min(t6));
+    let tmax = t1.max(t2).min(t3.max(t4)).min(t5.max(t6));
+    tmax >= 0.0 && tmin <= tmax && tmin <= max_t
+}
+
+/// Two-sided Möller–Trumbore ray-triangle intersection, returning ray distance `t > 0`.
+fn ray_tri(orig: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    let e1 = b - a;
+    let e2 = c - a;
+    let p = dir.cross(e2);
+    let det = e1.dot(p);
+    if det.abs() < 1e-7 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = orig - a;
+    let u = inv * s.dot(p);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = inv * dir.dot(q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = inv * e2.dot(q);
+    (t > 1e-4).then_some(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,5 +1253,44 @@ mod cam_tests {
         v.cam.pos.y = 0.0;
         v.keep_in_bounds();
         assert_eq!(v.cam.pos.y, 0.0);
+    }
+
+    #[test]
+    fn pick_surface_hits_elevated_building_roof() {
+        let mut v = View3d::new(1000.0, 1000.0, None);
+        v.rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+        v.cam = Camera { pos: Vec3::new(500.0, 40.0, 560.0), yaw: 0.0, pitch: 0.4 };
+        let proj = Mat4::perspective_rh(50f32.to_radians(), 800.0 / 600.0, 0.5, 2000.0);
+        let view = Mat4::look_at_rh(v.cam.eye(), v.cam.eye() + v.cam.forward(), Vec3::Y);
+        v.view_proj = proj * view;
+
+        // Place a 20x20 m flat roof at height 15 m centred on (500, 500)
+        let mut built = Built {
+            solid: vec![
+                SVertex { pos: [490.0, 15.0, 490.0], anchor: 0.0, color: [200, 200, 200, 255] },
+                SVertex { pos: [510.0, 15.0, 490.0], anchor: 0.0, color: [200, 200, 200, 255] },
+                SVertex { pos: [510.0, 15.0, 510.0], anchor: 0.0, color: [200, 200, 200, 255] },
+                SVertex { pos: [490.0, 15.0, 510.0], anchor: 0.0, color: [200, 200, 200, 255] },
+            ],
+            solid_idx: vec![0, 1, 2, 0, 2, 3],
+            groups: Vec::new(),
+            buildings: 1,
+            trees: 0,
+            ground: None,
+            texture: None,
+            plan: Default::default(),
+            note: None,
+        };
+        let _ = &mut built;
+        v.set_scenery(built);
+
+        let roof_screen = v.project(Vec3::new(500.0, 15.0, 500.0)).unwrap();
+        let (x, y, elev) = v.pick_surface(roof_screen, true).unwrap();
+        assert!((x - 500.0).abs() < 0.5 && (y - 500.0).abs() < 0.5, "got ({x}, {y})");
+        assert!((elev - 15.0).abs() < 0.5, "expected ~15 m roof, got {elev}");
+
+        // Without buildings, it falls through to bare ground (elev == 0).
+        let (_, _, ground_elev) = v.pick_surface(roof_screen, false).unwrap();
+        assert_eq!(ground_elev, 0.0);
     }
 }

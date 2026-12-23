@@ -768,6 +768,249 @@ pub fn canopy_color(label: &str) -> u32 {
     if l.contains("snowy") { 0xaabc82 } else if l.contains("fall") { 0x705c3a } else { 0x4a7c3f }
 }
 
+// ---------------------------------------------------------------- unit & vehicle 3D models (#200)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum UnitModel {
+    Infantry = 0,
+    Tank = 1,
+    Ifv = 2,
+    Truck = 3,
+    Car = 4,
+    Heli = 5,
+    Boat = 6,
+    Fob = 7,
+    Hab = 8,
+    Rally = 9,
+}
+
+impl UnitModel {
+    pub const ALL: [UnitModel; 10] = [
+        UnitModel::Infantry,
+        UnitModel::Tank,
+        UnitModel::Ifv,
+        UnitModel::Truck,
+        UnitModel::Car,
+        UnitModel::Heli,
+        UnitModel::Boat,
+        UnitModel::Fob,
+        UnitModel::Hab,
+        UnitModel::Rally,
+    ];
+}
+
+/// Classify a vehicle mark or roster entry by its `vclass` / `rawType` into a 3D model.
+pub fn classify_vehicle(vclass: Option<&str>, name: Option<&str>) -> UnitModel {
+    let s = format!("{} {}", vclass.unwrap_or(""), name.unwrap_or("")).to_ascii_uppercase();
+    if s.contains("HELI") || s.contains("HELO") || s.contains("CHOPPER") || s.contains("UH-60") || s.contains("MI-8") || s.contains("NH90") || s.contains("Z-8") {
+        UnitModel::Heli
+    } else if s.contains("BOAT") || s.contains("RHIB") {
+        UnitModel::Boat
+    } else if s.contains("MBT") || s.contains("TANK") || s.contains("ABRAMS") || s.contains("LEOPARD") || s.contains("CHALLENGER") || s.contains("T-72") || s.contains("T-90") || s.contains("T-62") {
+        UnitModel::Tank
+    } else if s.contains("IFV") || s.contains("APC") || s.contains("AAV") || s.contains("BTR") || s.contains("BMP") || s.contains("LAV") || s.contains("STRYKER") || s.contains("BRADLEY") || s.contains("WARRIOR") || s.contains("MTLB") || s.contains("BMD") {
+        UnitModel::Ifv
+    } else if s.contains("TRUCK") || s.contains("LOGI") || s.contains("TRANSPORT") || s.contains("URAL") || s.contains("M939") || s.contains("HX60") || s.contains("KAMAZ") {
+        UnitModel::Truck
+    } else if s.contains("JEEP") || s.contains("MRAP") || s.contains("CAR") || s.contains("TECH") || s.contains("TIGR") || s.contains("MATV") || s.contains("TAPV") || s.contains("BRDM") || s.contains("SCOUT") || s.contains("QUAD") || s.contains("BIKE") {
+        UnitModel::Car
+    } else {
+        UnitModel::Ifv
+    }
+}
+
+/// Build the low-poly 3D mesh for a [`UnitModel`] (facing `+X`, standing on `y = 0`).
+pub fn unit_mesh(m: UnitModel) -> Geo {
+    match m {
+        UnitModel::Infantry => infantry_figure(),
+        UnitModel::Tank => vehicle_tank(),
+        UnitModel::Ifv => vehicle_ifv(),
+        UnitModel::Truck => vehicle_truck(),
+        UnitModel::Car => vehicle_car(),
+        UnitModel::Heli => vehicle_heli(),
+        UnitModel::Boat => vehicle_boat(),
+        UnitModel::Fob => structure_fob(),
+        UnitModel::Hab => structure_hab(),
+        UnitModel::Rally => structure_rally(),
+    }
+}
+
+/// Standing infantry soldier (~1.8 m tall, facing `+X`).
+pub fn infantry_figure() -> Geo {
+    let dark = hex(0x3a3e38);
+    let vest = hex(0xb8b29e);
+    let skin = hex(0xd4b292);
+    let gun = hex(0x282a2c);
+    Geo::merge(vec![
+        // boots + legs
+        boxg(0.22, 0.78, 0.16).translate(0.0, 0.39, -0.11).color(dark),
+        boxg(0.22, 0.78, 0.16).translate(0.0, 0.39, 0.11).color(dark),
+        // torso / plate carrier
+        boxg(0.30, 0.62, 0.44).translate(0.0, 1.09, 0.0).color(vest),
+        // arms
+        boxg(0.16, 0.48, 0.13).translate(0.05, 1.08, -0.28).color(vest),
+        boxg(0.16, 0.48, 0.13).translate(0.05, 1.08, 0.28).color(vest),
+        // head + helmet
+        boxg(0.22, 0.22, 0.22).translate(0.0, 1.52, 0.0).color(skin),
+        boxg(0.28, 0.16, 0.28).translate(-0.01, 1.66, 0.0).color(vest),
+        // rifle pointing +X
+        boxg(0.85, 0.10, 0.08).translate(0.45, 1.12, 0.10).color(gun),
+    ])
+}
+
+/// Main Battle Tank (~7.2 m hull, turret + barrel facing `+X`).
+pub fn vehicle_tank() -> Geo {
+    let body = hex(0xb6b29a);
+    let dark = hex(0x2e302c);
+    let gun = hex(0x4a4c46);
+    Geo::merge(vec![
+        // left and right tracks
+        boxg(6.8, 0.95, 0.75).translate(0.0, 0.475, -1.45).color(dark),
+        boxg(6.8, 0.95, 0.75).translate(0.0, 0.475, 1.45).color(dark),
+        // main hull
+        boxg(7.0, 0.95, 2.3).translate(0.0, 1.10, 0.0).color(body),
+        // sloped front glacis
+        boxg(1.2, 0.55, 2.2).translate(3.2, 0.95, 0.0).color(body),
+        // turret
+        boxg(2.9, 0.80, 2.0).translate(-0.2, 1.95, 0.0).color(body),
+        // cupola
+        cylinder(0.38, 0.40, 0.28, 8).translate(-0.7, 2.48, -0.45).color(dark),
+        // main gun barrel pointing +X
+        boxg(4.2, 0.22, 0.22).translate(3.1, 1.95, 0.0).color(gun),
+    ])
+}
+
+/// IFV / APC (~6.4 m hull, 8 wheels + autocannon turret facing `+X`).
+pub fn vehicle_ifv() -> Geo {
+    let body = hex(0x9ca28e);
+    let dark = hex(0x2a2c28);
+    let gun = hex(0x464842);
+    let mut parts = vec![
+        // hull
+        boxg(6.2, 1.15, 2.5).translate(0.0, 1.15, 0.0).color(body),
+        // nose
+        boxg(0.9, 0.75, 2.3).translate(3.1, 1.0, 0.0).color(body),
+        // turret + autocannon
+        boxg(1.8, 0.65, 1.45).translate(0.2, 2.05, 0.0).color(body),
+        boxg(2.3, 0.14, 0.14).translate(2.0, 2.05, 0.0).color(gun),
+    ];
+    for x in [-2.1, -0.7, 0.7, 2.1] {
+        for z in [-1.25, 1.25] {
+            parts.push(cylinder(0.55, 0.55, 0.36, 8).rotate_x_half_pi().translate(x, 0.55, z).color(dark));
+        }
+    }
+    Geo::merge(parts)
+}
+
+/// Logistics / Transport Truck (~6.6 m, cab + cargo bed facing `+X`).
+pub fn vehicle_truck() -> Geo {
+    let body = hex(0x8e967c);
+    let canvas = hex(0xa89f82);
+    let dark = hex(0x282a28);
+    let glass = hex(0x4c6270);
+    let mut parts = vec![
+        // chassis
+        boxg(6.4, 0.45, 2.2).translate(0.0, 0.72, 0.0).color(dark),
+        // cab
+        boxg(1.9, 1.55, 2.25).translate(2.0, 1.70, 0.0).color(body),
+        // windshield
+        boxg(0.10, 0.65, 1.95).translate(2.96, 1.95, 0.0).color(glass),
+        // cargo bed
+        boxg(4.1, 1.65, 2.35).translate(-1.1, 1.75, 0.0).color(canvas),
+    ];
+    for x in [-2.2, -1.0, 2.0] {
+        for z in [-1.1, 1.1] {
+            parts.push(cylinder(0.52, 0.52, 0.34, 8).rotate_x_half_pi().translate(x, 0.52, z).color(dark));
+        }
+    }
+    Geo::merge(parts)
+}
+
+/// Light tactical vehicle / MRAP / technical (~4.8 m, facing `+X`).
+pub fn vehicle_car() -> Geo {
+    let body = hex(0xa49c82);
+    let dark = hex(0x282a28);
+    let glass = hex(0x4c6270);
+    let mut parts = vec![
+        // body
+        boxg(4.6, 0.85, 1.95).translate(0.0, 0.90, 0.0).color(body),
+        // cabin
+        boxg(2.2, 0.75, 1.80).translate(-0.2, 1.68, 0.0).color(body),
+        boxg(0.10, 0.55, 1.60).translate(0.92, 1.65, 0.0).color(glass),
+    ];
+    for x in [-1.45, 1.45] {
+        for z in [-0.98, 0.98] {
+            parts.push(cylinder(0.45, 0.45, 0.30, 8).rotate_x_half_pi().translate(x, 0.45, z).color(dark));
+        }
+    }
+    Geo::merge(parts)
+}
+
+/// Transport helicopter (~11 m, hovering slightly above ground, facing `+X`).
+pub fn vehicle_heli() -> Geo {
+    let body = hex(0x7c8476);
+    let dark = hex(0x2c2e30);
+    let glass = hex(0x4c6270);
+    Geo::merge(vec![
+        // skids
+        boxg(4.4, 0.14, 0.16).translate(0.4, 0.15, -1.05).color(dark),
+        boxg(4.4, 0.14, 0.16).translate(0.4, 0.15, 1.05).color(dark),
+        // fuselage
+        boxg(5.6, 1.75, 2.1).translate(0.5, 1.55, 0.0).color(body),
+        // cockpit nose
+        boxg(1.6, 1.25, 1.8).translate(3.6, 1.35, 0.0).color(glass),
+        // tail boom + fin
+        boxg(5.2, 0.55, 0.55).translate(-4.6, 1.85, 0.0).color(body),
+        boxg(0.75, 1.35, 0.18).translate(-7.1, 2.40, 0.0).color(body),
+        // rotor mast + blades
+        cylinder(0.22, 0.25, 0.65, 8).translate(0.4, 2.75, 0.0).color(dark),
+        boxg(10.5, 0.08, 0.35).translate(0.4, 3.08, 0.0).color(dark),
+        boxg(0.35, 0.08, 10.5).translate(0.4, 3.08, 0.0).color(dark),
+    ])
+}
+
+/// Patrol / RHIB boat (~6.8 m, facing `+X`).
+pub fn vehicle_boat() -> Geo {
+    let hull = hex(0x5a6266);
+    let cabin = hex(0x9ea4a0);
+    Geo::merge(vec![
+        boxg(5.6, 0.75, 2.2).translate(-0.4, 0.45, 0.0).color(hull),
+        boxg(1.8, 0.60, 1.4).translate(2.8, 0.50, 0.0).color(hull),
+        boxg(1.4, 0.90, 1.3).translate(-0.4, 1.25, 0.0).color(cabin),
+    ])
+}
+
+/// FOB radio station prop.
+pub fn structure_fob() -> Geo {
+    let crate_c = hex(0x887c64);
+    let mast = hex(0x3a3e3c);
+    Geo::merge(vec![
+        boxg(2.4, 1.3, 1.8).translate(0.0, 0.65, 0.0).color(crate_c),
+        cylinder(0.08, 0.08, 4.2, 6).translate(0.7, 2.75, 0.0).color(mast),
+    ])
+}
+
+/// HAB sandbag bunker prop.
+pub fn structure_hab() -> Geo {
+    let bag = hex(0xb0a07c);
+    let roof = hex(0x6e6858);
+    Geo::merge(vec![
+        boxg(4.2, 1.8, 3.8).translate(0.0, 0.9, 0.0).color(bag),
+        boxg(4.5, 0.35, 4.1).translate(0.0, 1.95, 0.0).color(roof),
+    ])
+}
+
+/// Rally point prop (pack + small antenna).
+pub fn structure_rally() -> Geo {
+    let pack = hex(0x7c8468);
+    let mast = hex(0x3a3e3c);
+    Geo::merge(vec![
+        boxg(1.1, 0.9, 1.1).translate(0.0, 0.45, 0.0).color(pack),
+        cylinder(0.05, 0.05, 2.2, 6).translate(0.25, 1.3, 0.0).color(mast),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,5 +1049,23 @@ mod tests {
         assert_eq!(wall_color("CAF_industrial_office1"), 0x636963);
         assert_eq!(canopy_color("SM_BirchLarge03_Fall"), 0x705c3a);
         assert!((hex(0xffffff)[0] - 1.0).abs() < 1e-6 && (hex(0x808080)[1] - 0.2158605).abs() < 1e-5);
+    }
+
+    #[test]
+    fn unit_meshes_valid_and_classified() {
+        for m in UnitModel::ALL {
+            let g = unit_mesh(m);
+            assert!(!g.pos.is_empty());
+            assert_eq!(g.pos.len() % 3, 0);
+            assert_eq!(g.pos.len(), g.col.len());
+            let (lo, _) = g.bbox();
+            assert!(lo[1] >= -0.05, "model {m:?} below ground: {}", lo[1]);
+        }
+        assert_eq!(classify_vehicle(Some("MBT"), None), UnitModel::Tank);
+        assert_eq!(classify_vehicle(Some("IFV"), Some("BTR-82A")), UnitModel::Ifv);
+        assert_eq!(classify_vehicle(Some("Truck"), None), UnitModel::Truck);
+        assert_eq!(classify_vehicle(Some("Helicopter"), None), UnitModel::Heli);
+        assert_eq!(classify_vehicle(Some("Boat"), None), UnitModel::Boat);
+        assert_eq!(classify_vehicle(Some("Jeep"), Some("MATV")), UnitModel::Car);
     }
 }
