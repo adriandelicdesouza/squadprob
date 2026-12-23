@@ -34,6 +34,9 @@ struct Map {
     meta: VariantMeta,
     picture: Option<Arc<image::RgbaImage>>,
     tex: Option<egui::TextureHandle>,
+    /// The picture as loaded, and the (contrast, brightness) `tex` is graded with (#276).
+    shown: Option<Arc<egui::ColorImage>>,
+    graded: (f32, f32),
     /// The redrawn map, for the look and contour setting it was drawn with; no texture when that failed.
     topo: Option<((usize, bool), Option<egui::TextureHandle>)>,
     /// The capture zones for the success flags and side they were worked out with.
@@ -219,13 +222,21 @@ impl ScenarioMap {
             self.load = None;
             match r {
                 Ok(l) => {
-                    let tex = l.shown.map(|i| ctx.load_texture("scenario-map", i, texture_options()));
-                    self.map = Some(Map { layer: l.layer, meta: l.meta, picture: l.picture, tex, topo: None, zones: Vec::new(), flags: BTreeMap::new(), zones_for: None });
+                    let g = (settings.map_contrast, settings.ground_brightness);
+                    let tex = l.shown.as_ref().map(|i| ctx.load_texture("scenario-map", crate::tone::grade(i, g.0, g.1), texture_options()));
+                    self.map = Some(Map { layer: l.layer, meta: l.meta, picture: l.picture, tex, shown: l.shown, graded: g, topo: None, zones: Vec::new(), flags: BTreeMap::new(), zones_for: None });
                 }
                 Err(e) => self.error = Some(e),
             }
         }
         let Some(m) = &mut self.map else { return };
+        let g = (settings.map_contrast, settings.ground_brightness);
+        if g != m.graded {
+            m.graded = g;
+            if let (Some(i), Some(t)) = (&m.shown, &mut m.tex) {
+                t.set(crate::tone::grade(i, g.0, g.1), texture_options());
+            }
+        }
         if m.zones_for.as_ref().is_none_or(|(f, t)| *f != sc.success_flags || *t != sc.my_team) {
             // as a run will read them
             let state = EditState { flag_events: sc.flag_events(), ..Default::default() };

@@ -220,6 +220,8 @@ pub struct Live {
     cfg: Config,
     cache: FrameCache,
     minimap_tex: Option<egui::TextureHandle>,
+    /// The (contrast, brightness) the minimap texture is graded with (#276); the original picture stays in the data.
+    minimap_grade: (f32, f32),
     /// Mirrors Settings.show_no_deploy for the map draw (#30).
     no_deploy_on: bool,
     /// The redrawn map (#174).
@@ -362,6 +364,7 @@ impl Live {
             cfg: Config::default(),
             cache: FrameCache::new(threads),
             minimap_tex,
+            minimap_grade: (1.0, 1.0),
             no_deploy_on: false,
             topo: Default::default(),
             heat_tex: None,
@@ -906,8 +909,15 @@ impl Live {
                 ui.checkbox(&mut self.show_3d, "3D view");
                 ui.add_enabled(self.show_3d, egui::Slider::new(&mut self.exag3d, 1.0..=3.0).text("Height ×"));
             });
-            ui.add_enabled(self.show_3d, egui::Slider::new(&mut settings.ground_brightness, 0.5..=3.0).text("Ground brightness"))
-                .on_hover_text("Extra brightness for the 3D ground. Dark map pictures are brightened by themselves.");
+            ui.horizontal(|ui| {
+                ui.add(egui::Slider::new(&mut settings.map_contrast, 0.5..=2.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("Map contrast"))
+                    .on_hover_text("Contrast of the map picture, in 2D and 3D. Heat, grid, zones and marks are not touched.");
+                if ui.small_button("Reset").on_hover_text("Back to 100%").clicked() {
+                    settings.map_contrast = 1.0;
+                }
+            });
+            ui.add(egui::Slider::new(&mut settings.ground_brightness, 0.5..=3.0).text("Map brightness"))
+                .on_hover_text("Extra brightness for the map picture, in 2D and 3D. Dark map pictures are brightened by themselves.");
             ui.horizontal(|ui| {
                 ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_buildings, "Buildings"));
                 ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_trees, "Trees"));
@@ -1909,6 +1919,7 @@ impl Live {
         }
 
         self.update_heat(&ctx, settings);
+        self.grade_minimap(&ctx, settings);
         self.update_exposure(&ctx);
         self.update_route(&ctx);
         self.update_cones3d(&ctx);

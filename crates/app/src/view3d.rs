@@ -201,6 +201,8 @@ pub struct View3d {
     ground_tex: Option<egui::ColorImage>,
     /// Multiplies the ground picture's brightness (1 = unchanged).
     pub brightness: f32,
+    /// Contrast of the ground picture (1 = unchanged).
+    pub contrast: f32,
 }
 
 /// Keys that move the 3D camera (WASD, Q/E down/up). In 3D they are not mark hotkeys.
@@ -232,6 +234,7 @@ impl View3d {
             group_bounds: Vec::new(),
             ground_tex: None,
             brightness: 1.0,
+            contrast: 1.0,
         }
     }
 
@@ -604,7 +607,7 @@ impl View3d {
         let u = Uniforms {
             view_proj: self.view_proj.to_cols_array_2d(),
             cam: [eye.x, eye.y, eye.z, self.exag],
-            sun: [-0.45, 0.75, 0.35, 0.0],
+            sun: [-0.45, 0.75, 0.35, self.contrast],
             fog: [0.55, 0.62, 0.70, self.brightness],
             map: [self.ground.w, self.ground.h, heat_ext.0, heat_ext.1],
             flags: [(scene.minimap.is_some() || self.ground_tex.is_some()) as u32 as f32, scene.overlay.is_some() as u32 as f32, scene.heat.is_some() as u32 as f32, scene.grid as u32 as f32],

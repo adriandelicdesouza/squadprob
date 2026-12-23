@@ -119,6 +119,8 @@ pub struct Settings {
     /// a value set to rescue a dark map before the lift existed starts again at 1.
     #[serde(rename = "ground_brightness_extra")]
     pub ground_brightness: f32,
+    /// Contrast of the map picture, 2D and 3D (#276): 1 = unchanged, pivoting on the middle brightness.
+    pub map_contrast: f32,
     /// 3D free cam (#138): keep the camera above the terrain.
     pub cam_collide: bool,
     /// Tooltip at the cursor with the data for the point under it (#106).
@@ -166,6 +168,7 @@ impl Default for Settings {
             show_buildings: true,
             show_trees: true,
             ground_brightness: 1.0,
+            map_contrast: 1.0,
             cam_collide: true,
             show_coord_tip: true,
             pin_vehicles: false,

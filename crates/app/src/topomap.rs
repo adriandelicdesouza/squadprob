@@ -113,6 +113,20 @@ impl Live {
         t.job = Some((l, t.rev, contours, job));
     }
 
+    /// Regrade the 2D picture (and the 3D minimap inset) when contrast or brightness changed (#276).
+    pub(super) fn grade_minimap(&mut self, ctx: &egui::Context, settings: &Settings) {
+        let want = (settings.map_contrast, settings.ground_brightness);
+        if want == self.minimap_grade {
+            return;
+        }
+        self.minimap_grade = want;
+        if let (Some(img), Some(t)) = (&self.data.minimap, &mut self.minimap_tex) {
+            let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+            t.set(crate::tone::grade(img, want.0, want.1), opts);
+        }
+        ctx.request_repaint();
+    }
+
     /// The picture under everything else on the 2D map.
     pub(super) fn base_texture(&self, settings: &Settings) -> Option<&egui::TextureHandle> {
         look(settings).and_then(|l| self.topo.drawn[l].as_ref()).map(|d| &d.tex).or(self.minimap_tex.as_ref())

@@ -5,7 +5,7 @@ struct U {
     view_proj: mat4x4<f32>,
     // xyz: camera position, w: vertical exaggeration
     cam: vec4<f32>,
-    // xyz: direction towards the sun, w: overlay opacity
+    // xyz: direction towards the sun, w: map picture contrast
     sun: vec4<f32>,
     // rgb: haze colour, a: haze density per metre
     fog: vec4<f32>,
@@ -59,16 +59,24 @@ fn vs_wall(@location(0) pos: vec3<f32>) -> VOut {
     return o;
 }
 
+// contrast (pivot: middle brightness 130/255, in display space) and brightness of the map picture (#276)
+fn grade(c: vec3<f32>) -> vec3<f32> {
+    let pivot = 130.0 / 255.0;
+    let g = pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+    let k = clamp((g - pivot) * u.sun.w + pivot, vec3<f32>(0.0), vec3<f32>(1.0));
+    return pow(k, vec3<f32>(2.2)) * u.fog.w;
+}
+
 @fragment
 fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
     let uv = vec2<f32>(i.world.x / u.map.x, i.world.z / u.map.y);
     var col = vec3<f32>(0.22, 0.26, 0.20);
     if (u.flags.x > 0.5) {
-        col = textureSample(base_tex, samp, uv).rgb * u.fog.w;
+        col = grade(textureSample(base_tex, samp, uv).rgb);
     }
     if (u.flags.y > 0.5) {
         // the redrawn map (#174) in place of the picture
-        col = textureSample(overlay_tex, samp, uv).rgb * u.fog.w;
+        col = grade(textureSample(overlay_tex, samp, uv).rgb);
     }
     if (u.flags.z > 0.5) {
         let huv = vec2<f32>(i.world.x / u.map.z, i.world.z / u.map.w);
