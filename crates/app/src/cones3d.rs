@@ -12,8 +12,11 @@ use std::hash::{Hash, Hasher};
 
 /// Radius the cones reach out to (m).
 const RADIUS_M: f32 = 300.0;
-/// Cones weaker than this are not drawn.
-const MIN_WEIGHT: f32 = 0.15;
+/// Cones weaker than this (relative to the strongest bin of the same post) are not drawn.
+const MIN_WEIGHT: f32 = 0.30;
+/// Cones holding less than this share of all presence within the radius are not drawn. An even
+/// spread over the 12 bins gives each about 8%, so this keeps the weak sectors out (#223).
+const MIN_SHARE: f32 = 0.12;
 
 #[derive(Default)]
 pub struct Cones3d {
@@ -131,7 +134,7 @@ impl Live {
 
     fn cone_fans(&self) -> impl Iterator<Item = (Vec<(f32, f32)>, Color32)> + '_ {
         self.cones3d.list.iter().flat_map(|(at, cones)| {
-            cones.iter().filter(|c| c.weight >= MIN_WEIGHT).map(move |c| {
+            cones.iter().filter(|c| c.weight >= MIN_WEIGHT && c.share >= MIN_SHARE).map(move |c| {
                 let arc = 4;
                 let mut pts = Vec::with_capacity(arc + 3);
                 pts.push(*at);
@@ -168,6 +171,21 @@ impl Live {
 mod tests {
     use super::*;
     use squadprob_core::viewshed::Surface;
+
+    #[test]
+    fn only_strong_sectors_are_drawn() {
+        // a post with one dominant direction and a faint even background: the faint bins fall below
+        // both thresholds, the dominant one stays
+        let at = (1000.0f32, 1000.0f32);
+        let density = |x: f32, y: f32| if x > 1000.0 && (y - 1000.0).abs() < 60.0 { 1.0 } else { 0.01 };
+        let cones = attack_cones(at, density, |_, _| true, &ConeParams::default());
+        let kept: Vec<&Cone> = cones.iter().filter(|c| c.weight >= MIN_WEIGHT && c.share >= MIN_SHARE).collect();
+        assert!(!kept.is_empty() && kept.len() < cones.len());
+        assert!(kept.iter().all(|c| c.share >= MIN_SHARE && c.weight >= MIN_WEIGHT));
+        // an even ~8% sector is rejected even though its relative weight is 1.0
+        let even = attack_cones(at, |_, _| 1.0, |_, _| true, &ConeParams::default());
+        assert!(even.iter().all(|c| c.weight >= MIN_WEIGHT && c.share < MIN_SHARE));
+    }
 
     #[test]
     fn viewshed_cache_persists_across_scrub_and_clears_on_surface_rev() {
