@@ -92,7 +92,10 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
         let lm = 1.0 - clamp(min(major.x, major.y) - 0.5, 0.0, 1.0);
         let fade = clamp(1.0 - fwidth(p.x) / 4.0, 0.0, 1.0);
         let lk = (1.0 - clamp(min(minor.x, minor.y) - 0.3, 0.0, 1.0)) * fade;
-        col = mix(col, vec3<f32>(0.0), max(lm * 0.55, lk * 0.25));
+        let sub = abs(fract(p / (100.0 / 3.0) + 0.5) - 0.5) * (100.0 / 3.0) / fwidth(p);
+        let sfade = clamp(1.0 - fwidth(p.x) / 1.5, 0.0, 1.0);
+        let ls = (1.0 - clamp(min(sub.x, sub.y) - 0.3, 0.0, 1.0)) * sfade;
+        col = mix(col, vec3<f32>(0.0), max(max(lm * 0.55, lk * 0.25), ls * 0.12));
     }
     // the ground's normal at full height detail, steepened by the exaggeration. Level ground keeps the
     // picture's own brightness (#174), slopes are shaded against it by SquadCalc's lights

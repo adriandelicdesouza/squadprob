@@ -52,7 +52,7 @@ impl Live {
         let mut rows = Vec::new();
         let (mw, mh) = (self.data.meta.width, self.data.meta.height);
         let on_map = x >= 0.0 && y >= 0.0 && x <= mw && y <= mh;
-        rows.push(TipRow { label: "Grid", text: format!("{}   ({x:.0}, {y:.0}) m", style::grid_ref(x.max(0.0), y.max(0.0))), color: style::ACTIVE });
+        rows.push(TipRow { label: "Grid", text: format!("{}   ({x:.0}, {y:.0}) m", style::grid_ref_sub(x.max(0.0), y.max(0.0))), color: style::ACTIVE });
         if !on_map {
             rows.push(TipRow { label: "Zone", text: "off the map".into(), color: style::TEXT_DIM });
             return rows;

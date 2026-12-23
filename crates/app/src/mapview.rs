@@ -71,6 +71,8 @@ pub fn draw_grid(painter: &egui::Painter, view: &MapView, rect: Rect, (mw, mh): 
     let major = Stroke::new(1.0, Color32::from_black_alpha(140));
     let minor = Stroke::new(0.5, Color32::from_black_alpha(70));
     let show_keypads = 100.0 * z > 22.0;
+    let show_subs = 100.0 / 3.0 * z > 22.0;
+    let faint = Stroke::new(0.5, Color32::from_black_alpha(40));
     let mut x = 0.0;
     let mut i = 0usize;
     while x <= mw + 0.1 {
@@ -84,6 +86,12 @@ pub fn draw_grid(painter: &egui::Painter, view: &MapView, rect: Rect, (mw, mh): 
             for k in 1..3 {
                 let kx = view.to_screen(rect, x + 100.0 * k as f32, 0.0).x;
                 painter.line_segment([Pos2::new(kx, map_rect.top()), Pos2::new(kx, map_rect.bottom())], minor);
+            }
+            if show_subs {
+                for k in (1..9).filter(|k| k % 3 != 0) {
+                    let kx = view.to_screen(rect, x + 100.0 / 3.0 * k as f32, 0.0).x;
+                    painter.line_segment([Pos2::new(kx, map_rect.top()), Pos2::new(kx, map_rect.bottom())], faint);
+                }
             }
         }
         x += 300.0;
@@ -102,6 +110,12 @@ pub fn draw_grid(painter: &egui::Painter, view: &MapView, rect: Rect, (mw, mh): 
             for k in 1..3 {
                 let ky = view.to_screen(rect, 0.0, y + 100.0 * k as f32).y;
                 painter.line_segment([Pos2::new(map_rect.left(), ky), Pos2::new(map_rect.right(), ky)], minor);
+            }
+            if show_subs {
+                for k in (1..9).filter(|k| k % 3 != 0) {
+                    let ky = view.to_screen(rect, 0.0, y + 100.0 / 3.0 * k as f32).y;
+                    painter.line_segment([Pos2::new(map_rect.left(), ky), Pos2::new(map_rect.right(), ky)], faint);
+                }
             }
         }
         y += 300.0;
