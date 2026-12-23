@@ -1937,7 +1937,7 @@ impl Live {
         self.draw_fobs(&painter, at, ring);
         self.draw_hunts(&painter, at, ring);
         self.draw_route(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);
-        self.draw_plan_overlay(&painter, rect);
+        self.draw_plan_overlay(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);
         self.draw_marks(&painter, rect);
         // mortar calculator: firing point, target and the line between
         if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
@@ -2115,14 +2115,14 @@ impl Live {
                     let t = self.stamp_t();
                     let units = self.encounter_units(w, t);
                     self.add_outcome(kind, t, Some(w), units);
-                } else if self.plan_click(self.to_world(rect, pp)) {
-                    // handled by Plan mode unit placement or route drawing
                 } else if let Some(mut menu) = self.radial.take() {
                     match menu.click(pp) {
                         ROut::Stay => self.radial = Some(menu),
                         ROut::Close => {}
                         ROut::Act(op) => self.apply_rop(op),
                     }
+                } else if self.plan_click(self.to_world(rect, pp)) {
+                    // handled by Plan mode unit placement or route drawing
                 } else {
                     let w = self.to_world(rect, pp);
                     match self.tool {

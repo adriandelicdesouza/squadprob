@@ -67,6 +67,7 @@ impl Live {
         self.draw_fobs(&painter, at, ring);
         self.draw_hunts(&painter, at, ring);
         self.draw_route(&painter, at, |l| Self::draped(&v3, l, false, 1.5));
+        self.draw_plan_overlay(&painter, at, |l| Self::draped(&v3, l, false, 1.5));
         self.draw3d_marks(&v3, &painter);
         self.draw3d_mortar(&v3, &painter);
 
@@ -98,7 +99,8 @@ impl Live {
         }
 
         // double click flies to the point (and drops the ring its first click opened)
-        let double = resp.double_clicked_by(PointerButton::Primary);
+        // while a plan takes clicks, two quick ones are two points
+        let double = resp.double_clicked_by(PointerButton::Primary) && !self.plan_armed();
         if double {
             self.radial = None;
             if let Some(w) = resp.interact_pointer_pos().and_then(|p| v3.pick(p)) {
@@ -131,6 +133,8 @@ impl Live {
                     let t = self.stamp_t();
                     let units = self.encounter_units(w, t);
                     self.add_outcome(kind, t, Some(w), units);
+                } else if self.plan_click(w) {
+                    // a planned unit or way-point, as in 2D (#241)
                 } else if self.tool == Tool::Exposure {
                     let hit = self.exposure_hit(p, |i, x, y| v3.project(v3.on_ground(x, y, self.session.state.exposure_elev(i) + super::exposure::EYE_M)));
                     self.exposure_click(w, hit_elev, hit);
@@ -668,7 +672,7 @@ impl Live {
     }
 
     /// Collect 3D vehicle, infantry, and spawn models for live marks, plans, and recent outcomes (#200).
-    fn units3d(&self) -> Vec<UnitInstance> {
+    pub(super) fn units3d(&self) -> Vec<UnitInstance> {
         let mut out = Vec::new();
         let t = self.view_t;
         let to_tint = |c: Color32, k: f32| -> [f32; 3] {
@@ -719,7 +723,8 @@ impl Live {
 
         // 2. Plan mode units & vehicles (#167, #200)
         let plan_tint = to_tint(Color32::from_rgb(90, 220, 255), 0.95);
-        for plan in &self.session.plans.list {
+        // the plan being viewed, as in 2D; none in Live (#241)
+        if let Some(plan) = self.plan_view.and_then(|id| self.session.plans.get(id)) {
             for item in &plan.items {
                 let (x, y, heading) = plan_item_pose(item, t);
                 match item.kind {

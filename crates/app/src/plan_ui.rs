@@ -83,31 +83,49 @@ impl Live {
         }
     }
 
-    pub(super) fn draw_plan_overlay(&self, painter: &egui::Painter, rect: Rect) {
+    /// Whether the next map click places a plan unit or adds a way-point.
+    pub(super) fn plan_armed(&self) -> bool {
+        self.plan_view.is_some() && (self.plan_placing.is_some() || (self.plan_drawing_route && self.plan_selected_item.is_some()))
+    }
+
+    /// The viewed plan's routes, riskiest point and units, in 2D or 3D: `at` puts a map point on
+    /// screen and `line` a polyline (see `draw_route`).
+    pub(super) fn draw_plan_overlay(&self, painter: &egui::Painter, at: impl Fn(f32, f32) -> Option<Pos2>, line: impl Fn(&[(f32, f32)]) -> Vec<Vec<Pos2>>) {
         let Some(plan_id) = self.plan_view else { return };
         let Some(plan) = self.session.plans.get(plan_id) else { return };
-
-        if let Some(sc) = self.plan_scorecards.get(&plan_id) {
-            for item_est in &sc.items {
-                for seg in &item_est.segments {
-                    let a = self.to_screen(rect, seg.from.0, seg.from.1);
-                    let b = self.to_screen(rect, seg.to.0, seg.to.1);
-                    painter.line_segment([a, b], Stroke::new(6.0, Color32::from_black_alpha(180)));
-                    painter.line_segment([a, b], Stroke::new(3.5, risk_color(seg.risk)));
-                }
+        let stroke = |pts: &[(f32, f32)], w: f32, c: Color32| {
+            for run in line(pts) {
+                painter.add(Shape::line(run, Stroke::new(w, c)));
             }
-            if let Some(rm) = &sc.riskiest {
-                if rm.risk >= 0.02 {
-                    let q = self.to_screen(rect, rm.x, rm.y);
-                    painter.circle(q, 7.0, risk_color(rm.risk), Stroke::new(2.0, Color32::BLACK));
-                    let txt = format!("Riskiest: {:.0}% @ {}", rm.risk * 100.0, fmt_clock(rm.t));
-                    style::label(painter, q + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, &txt, 12.0, style::TEXT);
+        };
+        for item in &plan.items {
+            let pts: Vec<(f32, f32)> = item.route.iter().map(|w| (w.x, w.y)).collect();
+            if pts.len() >= 2 {
+                stroke(&pts, 6.0, Color32::from_black_alpha(180));
+                stroke(&pts, 3.5, Color32::from_gray(225));
+            }
+        }
+        if let Some(sc) = self.plan_scorecards.get(&plan_id) {
+            for seg in sc.items.iter().flat_map(|i| &i.segments) {
+                stroke(&[seg.from, seg.to], 3.5, risk_color(seg.risk));
+            }
+        }
+        for item in &plan.items {
+            for w in item.route.iter().skip(1).filter(|w| !w.via) {
+                if let Some(p) = at(w.x, w.y) {
+                    painter.circle(p, 3.5, Color32::WHITE, Stroke::new(1.5, Color32::BLACK));
                 }
             }
         }
-
+        if let Some(rm) = self.plan_scorecards.get(&plan_id).and_then(|sc| sc.riskiest.as_ref()).filter(|rm| rm.risk >= 0.02) {
+            if let Some(q) = at(rm.x, rm.y) {
+                painter.circle(q, 7.0, risk_color(rm.risk), Stroke::new(2.0, Color32::BLACK));
+                let txt = format!("Riskiest: {:.0}% @ {}", rm.risk * 100.0, fmt_clock(rm.t));
+                style::label(painter, q + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, &txt, 12.0, style::TEXT);
+            }
+        }
         for item in &plan.items {
-            let p = self.to_screen(rect, item.x, item.y);
+            let Some(p) = at(item.x, item.y) else { continue };
             let sel = self.plan_selected_item == Some(item.id);
             let r = if sel { 9.0 } else { 7.0 };
             painter.circle(
@@ -310,5 +328,31 @@ mod tests {
         assert!(l.session.plans.get(plan).unwrap().item(item).unwrap().route.is_empty());
         saved(&mut l, "removing the unit", |l| l.remove_plan_item(plan, item));
         assert!(l.session.plans.get(plan).unwrap().items.is_empty() && !l.plan_drawing_route);
+    }
+
+    #[test]
+    fn clicks_belong_to_the_plan_only_while_it_is_placing_or_drawing() {
+        let (mut l, _) = testlive::live();
+        l.plan_placing = Some(PlanKind::Squad);
+        assert!(!l.plan_armed(), "no plan is open");
+        l.fork_plan_now();
+        assert!(l.plan_armed() && l.plan_click((500.0, 500.0)));
+        assert!(!l.plan_armed() && !l.plan_click((600.0, 500.0)));
+        l.plan_drawing_route = true;
+        assert!(l.plan_armed() && l.plan_click((600.0, 500.0)));
+        assert!(l.session.state.marks.is_empty(), "nothing goes to the live marks");
+    }
+
+    #[test]
+    fn the_3d_view_has_the_units_of_the_viewed_plan_only() {
+        let (mut l, _) = testlive::live();
+        for x in [400.0, 1600.0] {
+            l.fork_plan_now();
+            l.plan_placing = Some(PlanKind::Hab);
+            assert!(l.plan_click((x, 500.0)));
+        }
+        assert_eq!(l.units3d().iter().map(|u| u.x).collect::<Vec<_>>(), [1600.0]);
+        l.plan_view = None;
+        assert!(l.units3d().is_empty());
     }
 }
