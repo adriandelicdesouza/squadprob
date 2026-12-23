@@ -247,7 +247,7 @@ pub struct Live {
     /// The plan being edited (P forks one; L returns to Live). Live marks are never touched by it.
     plan_view: Option<u64>,
     plan_rev: u64,
-    plan_score_key: Option<(u64, u64)>,
+    plan_scoring: plan_ui::Scoring,
     plan_scorecards: HashMap<u64, squadprob_core::plan::PlanScorecard>,
     plan_selected_item: Option<u64>,
     plan_placing: Option<squadprob_core::plan::PlanKind>,
@@ -314,6 +314,9 @@ pub struct Live {
     sight_rev: u64,
     /// Moves whenever the enemy model's input does.
     input_rev: u64,
+    /// Moves when that input changes in anything but the marks and flags: the rules, the enemy's
+    /// numbers, sightlines. Plans have marks of their own, so only this scores them again (#242).
+    base_rev: u64,
     cones3d: cones3d::Cones3d,
     /// Vertical exaggeration of the 3D terrain.
     exag3d: f32,
@@ -371,7 +374,7 @@ impl Live {
             follow: true,
             plan_view: None,
             plan_rev: 0,
-            plan_score_key: None,
+            plan_scoring: Default::default(),
             plan_scorecards: HashMap::new(),
             plan_selected_item: None,
             plan_placing: None,
@@ -421,6 +424,7 @@ impl Live {
             sight: None,
             sight_rev: 0,
             input_rev: 0,
+            base_rev: 0,
             cones3d: Default::default(),
             exag3d: 1.0,
             radial_3d: false,
@@ -472,6 +476,9 @@ impl Live {
 
     fn push_input(&mut self, dirty_from: Option<f32>) {
         self.input_rev += 1;
+        if dirty_from.is_none() {
+            self.base_rev += 1;
+        }
         self.cache.set_input(Arc::new(self.model_input()), dirty_from);
     }
 
@@ -819,6 +826,7 @@ impl Live {
         self.intel.poll_jobs();
         self.update_hunts();
         self.update_fobs(&ctx);
+        self.update_plan_scores(&ctx);
         self.update_topo(&ctx, settings);
 
         egui::Panel::bottom("timeline").exact_size(112.0).show(ui, |ui| {
