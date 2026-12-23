@@ -39,7 +39,7 @@ struct Map {
     graded: (f32, f32),
     /// The redrawn map, for the (look, roads and buildings) it was drawn with, with its contour lines
     /// (drawn on top at screen resolution); no texture when that failed.
-    topo: Option<((usize, u8), Arc<squadprob_core::topo::Contours>, Option<egui::TextureHandle>)>,
+    topo: Option<((usize, u8), Arc<squadprob_core::topo::Contours>, Option<egui::TextureHandle>, Option<Arc<egui::ColorImage>>)>,
     /// The capture zones for the success flags and side they were worked out with.
     zones: Vec<Zone>,
     flags: BTreeMap<String, FlagState>,
@@ -58,6 +58,8 @@ pub struct ScenarioMap {
     error: Option<String>,
     map: Option<Map>,
     drawing: Option<Drawing>,
+    /// Grades the redrawn picture with the contrast and brightness settings (#310).
+    topo_grader: crate::tone::Grader,
     view: MapView,
     rect: Rect,
     armed: Option<Placing>,
@@ -80,6 +82,7 @@ impl Default for ScenarioMap {
             error: None,
             map: None,
             drawing: None,
+            topo_grader: Default::default(),
             view: MapView::new((1.0, 1.0)),
             rect: Rect::NOTHING,
             armed: None,
@@ -250,11 +253,19 @@ impl ScenarioMap {
         }
         if let Some((key, r)) = self.drawing.as_mut().and_then(|(k, j)| j.take().map(|r| (*k, r))) {
             self.drawing = None;
-            let (lines, tex) = match r {
-                Ok((img, lines)) => (lines, Some(ctx.load_texture("scenario-topo", img, texture_options()))),
+            let (lines, tex, src) = match r {
+                Ok((img, lines)) => {
+                    let img = Arc::new(img);
+                    (lines, Some(ctx.load_texture("scenario-topo", img.clone(), texture_options())), Some(img))
+                }
                 Err(_) => Default::default(),
             };
-            m.topo = Some((key, Arc::new(lines), tex));
+            m.topo = Some((key, Arc::new(lines), tex, src));
+        }
+        if let Some((_, _, Some(t), Some(src))) = &mut m.topo {
+            if let Some(img) = self.topo_grader.poll(ctx, src, g) {
+                t.set(img, texture_options());
+            }
         }
         if let Some(look) = topomap::look(settings) {
             let key = (look, topomap::detail(settings));
@@ -435,7 +446,7 @@ impl ScenarioMap {
             Some(t) => drop(painter.image(t.id(), map_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE)),
             None => drop(painter.rect_filled(map_rect, 0.0, Color32::from_rgb(52, 58, 50))),
         }
-        if let (Some(look), true, Some((_, lines, _))) = (topomap::look(settings), settings.show_contours, m.topo.as_ref()) {
+        if let (Some(look), true, Some((_, lines, _, _))) = (topomap::look(settings), settings.show_contours, m.topo.as_ref()) {
             topomap::paint_contours(painter, lines, topomap::line_color(look), view.zoom, rect, |x, y| view.to_screen(rect, x, y));
         }
         if settings.show_grid {

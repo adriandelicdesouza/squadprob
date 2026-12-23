@@ -64,6 +64,45 @@ pub fn grade(img: &egui::ColorImage, c: f32, b: f32) -> egui::ColorImage {
     out
 }
 
+/// Grades a picture with the view settings off the UI thread (#310). While a drag changes the settings
+/// only the newest value is graded next; the texture keeps the last finished picture until then.
+#[derive(Default)]
+pub struct Grader {
+    /// The picture and grade last handed out.
+    applied: Option<(std::sync::Weak<egui::ColorImage>, (f32, f32))>,
+    job: Option<(std::sync::Weak<egui::ColorImage>, crate::assets::Job<egui::ColorImage>, (f32, f32))>,
+}
+
+impl Grader {
+    /// The picture to put on the texture now, if there is a new one: `src` graded with `want`. At 100%
+    /// contrast and brightness 1 that is `src` itself, not a copy.
+    pub fn poll(&mut self, ctx: &egui::Context, src: &std::sync::Arc<egui::ColorImage>, want: (f32, f32)) -> Option<std::sync::Arc<egui::ColorImage>> {
+        use std::sync::Arc;
+        let mut out = None;
+        if let Some(r) = self.job.as_mut().and_then(|(_, j, _)| j.take()) {
+            let (from, _, g) = self.job.take().expect("job");
+            if let (Ok(img), true) = (r, from.ptr_eq(&Arc::downgrade(src))) {
+                self.applied = Some((from, g));
+                out = Some(Arc::new(img));
+            }
+        }
+        if self.job.is_some() {
+            return out;
+        }
+        let here = Arc::downgrade(src);
+        if self.applied.as_ref().is_some_and(|(s, g)| s.ptr_eq(&here) && *g == want) {
+            return out;
+        }
+        if want == (1.0, 1.0) {
+            self.applied = Some((here, want));
+            return Some(src.clone());
+        }
+        let img = src.clone();
+        self.job = Some((here, crate::assets::Job::spawn("grade", ctx, move || Ok(grade(&img, want.0, want.1))), want));
+        out
+    }
+}
+
 /// Brighten an RGBA picture in place if it is dark.
 pub fn brighten(rgba: &mut [u8]) {
     let Some(lut) = curve(rgba) else { return };
@@ -77,6 +116,29 @@ pub fn brighten(rgba: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn grader_follows_the_settings_and_skips_the_copy_at_identity() {
+        let ctx = egui::Context::default();
+        let src = Arc::new(egui::ColorImage::new([4, 4], vec![egui::Color32::from_rgb(200, 100, 50); 16]));
+        let mut g = Grader::default();
+        let mut run = |want| {
+            for _ in 0..500 {
+                if let Some(i) = g.poll(&ctx, &src, want) {
+                    return i;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("never graded")
+        };
+        assert!(Arc::ptr_eq(&run((1.0, 1.0)), &src));
+        let a = run((2.0, 0.8));
+        assert_eq!(a.pixels(), grade(&src, 2.0, 0.8).pixels());
+        assert_ne!(a.pixels(), src.pixels());
+        assert_eq!(run((0.5, 1.0)).pixels(), grade(&src, 0.5, 1.0).pixels());
+        assert!(Arc::ptr_eq(&run((1.0, 1.0)), &src));
+    }
 
     fn picture(mid: u8, spread: u8) -> Vec<u8> {
         (0..7000u32).flat_map(|i| { let v = mid - spread + (i * 13 % (2 * spread as u32 + 1)) as u8; [v, v, v, 255] }).collect()
