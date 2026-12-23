@@ -145,6 +145,14 @@ pub struct Settings {
     pub mortar_charges: Vec<f32>,
     /// The weapon the mortar window solves for (a name from squadprob_core::mortar::WEAPONS).
     pub mortar_weapon: String,
+    /// Mortar window toggles (#273): the mil/azimuth deviation grid, the spread ellipse and the
+    /// 100 and 25 damage outlines around the target.
+    #[serde(default = "yes")]
+    pub mortar_show_grid: bool,
+    #[serde(default = "yes")]
+    pub mortar_show_spread: bool,
+    #[serde(default = "yes")]
+    pub mortar_show_damage: bool,
     /// Seconds of future shown past "now" on the timeline.
     pub future_span: f32,
     /// Linked game server (ip:query port) for live layer and player counts. Empty = none.
@@ -205,6 +213,9 @@ impl Default for Settings {
             // placeholder speeds: replace with values checked against the game
             mortar_charges: vec![110.0],
             mortar_weapon: "Mortar".into(),
+            mortar_show_grid: true,
+            mortar_show_spread: true,
+            mortar_show_damage: true,
             future_span: 600.0,
             game_server: String::new(),
             server_headcount: true,

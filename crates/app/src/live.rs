@@ -292,6 +292,8 @@ pub struct Live {
     mortar_gscale: f32,
     /// Dispersion of the selected mortar weapon, MOA.
     mortar_moa: f32,
+    /// Copy of the mortar overlay toggles: deviation grid, spread, damage outlines (#273).
+    mortar_show: (bool, bool, bool),
     hover_world: Option<(f32, f32)>,
     hover_elev: f32,
     last_frame: std::time::Instant,
@@ -427,6 +429,7 @@ impl Live {
             mortar_speed_cache: vec![110.0],
             mortar_gscale: 1.0,
             mortar_moa: 50.0,
+            mortar_show: (true, true, true),
             hover_world: None,
             hover_elev: 0.0,
             last_frame: std::time::Instant::now(),
@@ -1438,6 +1441,7 @@ impl Live {
         self.mortar_gscale = wpn.gravity_scale;
         self.mortar_moa = wpn.moa;
         self.mortar_weapon_name = settings.mortar_weapon.clone();
+        self.mortar_show = (settings.mortar_show_grid, settings.mortar_show_spread, settings.mortar_show_damage);
         if !self.mortar_open {
             self.mortar_was_open = false;
             return;
@@ -1544,44 +1548,13 @@ impl Live {
                 let dm = wpn.damage;
                 ui.label(RichText::new(format!("{} on the ground: 100 hp to {:.1} m, 25 hp to {:.1} m", wpn.name, dm.distance_for(100.0), dm.distance_for(25.0))).size(11.0));
             }
-            // impact grid: 5×5 cells around the target, sized by the spread for the chosen charge.
-            // Each cell shows its range and bearing from the firing point, and the mils to hit it.
-            if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
-                let v = settings.mortar_charges.get(self.mortar_charge).copied().unwrap_or(0.0);
-                let d0 = (b.0 - a.0).hypot(b.1 - a.1);
-                if let Some(m0) = self.mils(v, d0, self.mortar_dh) {
-                    let rad = m0 / squadprob_core::mortar::MILS_PER_RAD;
-                    let step = squadprob_core::mortar::spread_horizontal_moa(v, rad, self.mortar_moa).max(5.0);
-                    ui.separator();
-                    ui.label(RichText::new(format!("Impact grid, cells {step:.0} m (charge {})", self.mortar_charge + 1)).size(11.0).strong());
-                    egui::Grid::new("mortar-impact").num_columns(5).striped(true).show(ui, |ui| {
-                        for row in -2i32..=2 {
-                            for col in -2i32..=2 {
-                                let cx = b.0 + col as f32 * step;
-                                let cy = b.1 + row as f32 * step;
-                                let dx = cx - a.0;
-                                let dy = cy - a.1;
-                                let d = dx.hypot(dy);
-                                let brg = crate::radial::bearing_of_heading(dy.atan2(dx));
-                                let dh = match (self.data.height_at(cx, cy), self.data.height_at(a.0, a.1)) {
-                                    (Some(hc), Some(ha)) if self.mortar_auto => hc - ha,
-                                    _ => self.mortar_dh,
-                                };
-                                let txt = match self.mils(v, d, dh) {
-                                    Some(m) => format!("{:.0} m\n{:03.0}°\n{:.0} mil", d, brg, m),
-                                    None => format!("{:.0} m\n{:03.0}°\nout", d, brg),
-                                };
-                                let mut rt = RichText::new(txt).size(10.0);
-                                if row == 0 && col == 0 {
-                                    rt = rt.strong().color(style::ACCENT);
-                                }
-                                ui.label(rt);
-                            }
-                            ui.end_row();
-                        }
-                    });
-                }
-            }
+            // what to draw around the target, in 2D and 3D (#273); saved with the settings
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut settings.mortar_show_grid, "Deviation grid").on_hover_text("7×7 lines around the target: azimuth every 2° and elevation every 10 mil (1° for weapons laid in degrees). Numbers show when zoomed in.");
+                ui.checkbox(&mut settings.mortar_show_spread, "Spread");
+                ui.checkbox(&mut settings.mortar_show_damage, "Damage outlines").on_hover_text("100 and 25 damage, as the spread plus the damage radius");
+            });
             // shot sequencing: the current firing point and target, with a chosen charge, added in order
             ui.separator();
             ui.label(RichText::new("Fire missions (in order)").size(11.0).strong());
@@ -1830,7 +1803,32 @@ impl Live {
     }
 
     fn mils(&self, v: f32, d: f32, dh: f32) -> Option<f32> {
-        squadprob_core::mortar::elevation_mils_g(v, d, dh, self.mortar_gscale)
+        let arc = squadprob_core::mortar::weapon(&self.mortar_weapon_name).arc;
+        squadprob_core::mortar::elevation_mils_arc(v, d, dh, self.mortar_gscale, arc)
+    }
+
+    /// Draw the deviation grid around the target on the 2D map (#273). Lines of the other arc are
+    /// fainter; numbers appear once the lines are far enough apart on screen to read.
+    fn draw_mortar_grid(&self, painter: &egui::Painter, rect: Rect, a: (f32, f32), b: (f32, f32)) {
+        let w = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
+        let v = self.settings_mortar_speed();
+        let dh = self.mortar_dh;
+        let g = crate::mortargrid::grid(&w, v, a, b, dh);
+        // pixel spacing of the elevation steps decides whether the numbers are shown
+        let numbers = g.step_m * self.view.zoom > 14.0;
+        for (lines, alpha) in [(&g.other, 70u8), (&g.lines, 190u8)] {
+            for l in lines {
+                let pts: Vec<Pos2> = l.pts.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect();
+                let col = if l.middle { Color32::from_rgba_unmultiplied(255, 200, 40, alpha) } else { Color32::from_rgba_unmultiplied(235, 235, 235, alpha / 2) };
+                painter.add(egui::Shape::line(pts, Stroke::new(if l.middle { 1.5 } else { 1.0 }, col)));
+                if numbers && alpha > 100 {
+                    let p = self.to_screen(rect, l.label_at.0, l.label_at.1);
+                    if rect.contains(p) {
+                        style::label(painter, p, egui::Align2::LEFT_CENTER, &l.label, 10.0, style::TEXT);
+                    }
+                }
+            }
+        }
     }
 
     /// Muzzle speed of the charge chosen in the mortar window (0 if none).
@@ -2026,14 +2024,34 @@ impl Live {
                 if d > 1.0 {
                     let (ux, uy) = ((b.0 - a.0) / d, (b.1 - a.1) / d);
                     let (px, py) = (-uy, ux);
-                    let pts: Vec<Pos2> = (0..48)
-                        .map(|k| {
-                            let t = k as f32 / 48.0 * std::f32::consts::TAU;
-                            let (c, sn) = (t.cos() * deep, t.sin() * wide);
-                            self.to_screen(rect, b.0 + ux * c + px * sn, b.1 + uy * c + py * sn)
-                        })
-                        .collect();
-                    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.5, style::ACCENT)));
+                    // an ellipse of the given half-depth and half-width around the target
+                    let ellipse = |deep: f32, wide: f32| -> Vec<Pos2> {
+                        (0..48)
+                            .map(|k| {
+                                let t = k as f32 / 48.0 * std::f32::consts::TAU;
+                                let (c, sn) = (t.cos() * deep, t.sin() * wide);
+                                self.to_screen(rect, b.0 + ux * c + px * sn, b.1 + uy * c + py * sn)
+                            })
+                            .collect()
+                    };
+                    let (show_grid, show_spread, show_damage) = self.mortar_show;
+                    if show_grid {
+                        self.draw_mortar_grid(&painter, rect, a, b);
+                    }
+                    if show_spread {
+                        let acc = style::ACCENT;
+                        painter.add(egui::Shape::convex_polygon(ellipse(deep, wide), Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 36), Stroke::new(1.5, acc)));
+                    }
+                    if show_damage {
+                        // the shell lands anywhere in the spread, so a damage outline is the spread grown by the radius
+                        let dm = squadprob_core::mortar::weapon(&self.mortar_weapon_name).damage;
+                        for (hp, alpha) in [(100.0, 210u8), (25.0, 120u8)] {
+                            let r = dm.distance_for(hp);
+                            if r > 0.5 {
+                                painter.add(egui::Shape::closed_line(ellipse(deep + r, wide + r), Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 60, 50, alpha))));
+                            }
+                        }
+                    }
                 }
             }
         }
