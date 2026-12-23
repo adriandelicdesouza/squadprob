@@ -228,4 +228,24 @@ mod tests {
         assert!(releases().windows(2).all(|w| w[0].semver >= w[1].semver));
         assert!(releases().iter().all(|r| !r.groups.is_empty()));
     }
+
+    /// Every card needs a real YYYY-MM-DD date on its first line and only canonical top-level headings.
+    #[test]
+    fn embedded_notes_have_dates_and_canonical_headings() {
+        for (name, md) in RELEASE_NOTES {
+            let r = parse_release(name, md);
+            let date = r.date.as_deref().unwrap_or_else(|| panic!("{name}: first line has no YYYY-MM-DD date"));
+            let p: Vec<u32> = date.split('-').map(|x| x.parse().unwrap()).collect();
+            assert!((2000..=2100).contains(&p[0]) && (1..=12).contains(&p[1]) && (1..=31).contains(&p[2]), "{name}: bad date {date}");
+            for line in md.lines().filter(|l| l.starts_with('#')) {
+                if line.starts_with("###") {
+                    continue;
+                }
+                assert!(
+                    ["## New", "## Improved", "## Fixed", "## Known limits"].contains(&line.trim()),
+                    "{name}: non-canonical heading {line:?}"
+                );
+            }
+        }
+    }
 }
