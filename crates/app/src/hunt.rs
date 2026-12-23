@@ -91,6 +91,19 @@ impl Live {
         }
     }
 
+    /// Why there is no search area to show, for the note under its checkbox (#236).
+    pub(super) fn no_hunts_reason(&self) -> Option<&'static str> {
+        if !self.hunts.is_empty() {
+            return None;
+        }
+        let hab = |m: &Mark| m.kind == MarkKind::Hab && m.active_at(self.view_t);
+        Some(if self.session.state.marks.iter().any(hab) {
+            "Nothing to search for: every enemy HAB has its FOB marked"
+        } else {
+            "Appears once you mark an enemy HAB whose FOB is unknown"
+        })
+    }
+
     /// The search covering a HAB, if its radio is still hidden.
     pub(super) fn hunt_of(&self, id: MarkId) -> Option<&Search> {
         self.hunts.iter().find(|s| s.habs.iter().any(|h| h.0 == id))

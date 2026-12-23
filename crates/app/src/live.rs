@@ -890,6 +890,9 @@ impl Live {
         ui.checkbox(&mut self.mortar_open, "Mortar calculator");
         ui.checkbox(&mut self.show_hunts, "Search areas for hidden FOBs")
             .on_hover_text("An enemy HAB with no FOB mark within 150 m means a radio nearby that nobody found: shade where it could be");
+        if let Some(why) = self.no_hunts_reason().filter(|_| self.show_hunts) {
+            ui.label(RichText::new(why).size(11.0).color(style::TEXT_DIM));
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("Map");
             for (i, n) in MAP_STYLES.iter().enumerate() {
@@ -3601,5 +3604,27 @@ mod move_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(800.0));
         let ids: Vec<MarkId> = l.visible_marks_on_screen(rect).iter().map(|m| m.0).collect();
         assert_eq!(ids, vec![2, 3, 4], "not the squad's old position, nor a rally gone long ago");
+    }
+}
+
+#[cfg(test)]
+mod hunt_note_tests {
+    use super::*;
+
+    /// The search areas say why there are none, and stop saying it once there is one (#236).
+    #[test]
+    fn missing_search_areas_are_explained() {
+        let (mut l, _) = testlive::live();
+        l.view_t = 10.0;
+        l.update_hunts();
+        assert!(l.no_hunts_reason().unwrap().starts_with("Appears once"));
+        l.session.state.marks.push(Mark::new(1, MarkKind::Hab, 1200.0, 1000.0, 0.0));
+        l.session.revision += 1;
+        l.update_hunts();
+        assert!(!l.hunts.is_empty() && l.no_hunts_reason().is_none());
+        l.session.state.marks.push(Mark::new(2, MarkKind::Fob, 1210.0, 1000.0, 0.0));
+        l.session.revision += 1;
+        l.update_hunts();
+        assert!(l.no_hunts_reason().unwrap().starts_with("Nothing to search"));
     }
 }
