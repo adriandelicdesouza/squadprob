@@ -34,6 +34,9 @@ struct Map {
     meta: VariantMeta,
     picture: Option<Arc<image::RgbaImage>>,
     tex: Option<egui::TextureHandle>,
+    /// The picture as loaded, and the (contrast, brightness) `tex` is graded with (#276).
+    shown: Option<Arc<egui::ColorImage>>,
+    graded: (f32, f32),
     /// The redrawn map, for the look and contour setting it was drawn with; no texture when that failed.
     topo: Option<((usize, bool, u8), Option<egui::TextureHandle>)>,
     /// The capture zones for the success flags and side they were worked out with.
@@ -222,13 +225,21 @@ impl ScenarioMap {
             self.load = None;
             match r {
                 Ok(l) => {
-                    let tex = l.shown.map(|i| ctx.load_texture("scenario-map", i, texture_options()));
-                    self.map = Some(Map { layer: l.layer, meta: l.meta, picture: l.picture, tex, topo: None, zones: Vec::new(), flags: BTreeMap::new(), zones_for: None });
+                    let g = (settings.map_contrast, settings.ground_brightness);
+                    let tex = l.shown.as_ref().map(|i| ctx.load_texture("scenario-map", crate::tone::grade(i, g.0, g.1), texture_options()));
+                    self.map = Some(Map { layer: l.layer, meta: l.meta, picture: l.picture, tex, shown: l.shown, graded: g, topo: None, zones: Vec::new(), flags: BTreeMap::new(), zones_for: None });
                 }
                 Err(e) => self.error = Some(e),
             }
         }
         let Some(m) = &mut self.map else { return };
+        let g = (settings.map_contrast, settings.ground_brightness);
+        if g != m.graded {
+            m.graded = g;
+            if let (Some(i), Some(t)) = (&m.shown, &mut m.tex) {
+                t.set(crate::tone::grade(i, g.0, g.1), texture_options());
+            }
+        }
         if m.zones_for.as_ref().is_none_or(|(f, t)| *f != sc.success_flags || *t != sc.my_team) {
             // as a run will read them
             let state = EditState { flag_events: sc.flag_events(), ..Default::default() };
@@ -538,7 +549,7 @@ mod tests {
             "edges": [["M1", "A"], ["M1", "B"], ["A", "M2"], ["B", "M2"]]
         }))
         .unwrap();
-        let map = Map { layer, meta, picture: None, tex: None, topo: None, zones: Vec::new(), flags: BTreeMap::new(), zones_for: None };
+        let map = Map { layer, meta, picture: None, tex: None, shown: None, graded: (1.0, 1.0), topo: None, zones: Vec::new(), flags: BTreeMap::new(), zones_for: None };
         let mut m = ScenarioMap { raw: "T".into(), map: Some(map), rect: Rect::from_min_size(Pos2::ZERO, Vec2::splat(2000.0)), ..Default::default() };
         m.view = MapView { center: (1000.0, 1000.0), zoom: 1.0, fitted: true };
         let mut sc = Scenario::new("s".into(), "S", 0);

@@ -27,9 +27,11 @@ impl Live {
         };
         v3.exag = self.exag3d;
         v3.brightness = settings.ground_brightness;
+        v3.contrast = settings.map_contrast;
         v3.collide = settings.cam_collide;
         self.poll_scenery(&ctx, &mut v3);
         self.update_heat(&ctx, settings);
+        self.grade_minimap(&ctx, settings);
         // WASD always fly the camera here, unless a text field or an open radial menu has the keys
         let keys = !ctx.egui_wants_keyboard_input() && self.radial.is_none();
         let allow_pan = !matches!(self.drag, Drag::Exposure { .. });

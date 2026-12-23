@@ -39,6 +39,31 @@ fn curve(rgba: &[u8]) -> Option<[u8; 256]> {
     Some(std::array::from_fn(|v| ((v as f32 * gain / 255.0).min(1.0).powf(gamma) * 255.0).round() as u8))
 }
 
+/// Pivot of the contrast curve: the middle brightness, in display (gamma) space.
+const PIVOT: f32 = TARGET / 255.0;
+
+/// Contrast `c` (1 = unchanged) on a display-space value 0..1, pivoting on the middle brightness.
+pub fn contrast(v: f32, c: f32) -> f32 {
+    ((v - PIVOT) * c + PIVOT).clamp(0.0, 1.0)
+}
+
+/// The view settings' contrast and brightness (#276) as a lookup table.
+fn grade_lut(c: f32, b: f32) -> [u8; 256] {
+    std::array::from_fn(|v| ((contrast(v as f32 / 255.0, c) * b).clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+}
+
+/// A copy of the picture with the contrast and brightness the view settings ask for; the original stays
+/// as it is for the terrain classification.
+pub fn grade(img: &egui::ColorImage, c: f32, b: f32) -> egui::ColorImage {
+    let lut = grade_lut(c, b);
+    let mut out = img.clone();
+    for p in out.pixels_mut() {
+        let [r, g, bl, a] = p.to_array();
+        *p = egui::Color32::from_rgba_premultiplied(lut[r as usize], lut[g as usize], lut[bl as usize], a);
+    }
+    out
+}
+
 /// Brighten an RGBA picture in place if it is dark.
 pub fn brighten(rgba: &mut [u8]) {
     let Some(lut) = curve(rgba) else { return };
@@ -70,6 +95,20 @@ mod tests {
             assert!((mid(&p) as f32 - TARGET).abs() < 6.0, "{m} -> {}", mid(&p));
             assert!(p.chunks_exact(4).all(|p| p[3] == 255));
         }
+    }
+
+    #[test]
+    fn contrast_keeps_the_middle_and_100_percent_is_identity() {
+        for c in [0.5, 1.0, 2.0] {
+            assert!((contrast(PIVOT, c) - PIVOT).abs() < 1e-6);
+        }
+        for i in 0..=255 {
+            let v = i as f32 / 255.0;
+            assert!((contrast(v, 1.0) - v).abs() < 1e-6);
+        }
+        assert!(contrast(0.8, 2.0) > 0.8 && contrast(0.2, 2.0) < 0.2);
+        assert!(contrast(0.8, 0.5) < 0.8 && contrast(0.2, 0.5) > 0.2);
+        assert!(grade_lut(1.0, 1.0).iter().enumerate().all(|(i, v)| *v as usize == i));
     }
 
     #[test]
