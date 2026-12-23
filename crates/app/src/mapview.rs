@@ -180,14 +180,17 @@ pub fn draw_protection(painter: &egui::Painter, view: &MapView, rect: Rect, laye
 
 /// Lane lines between flags (thin). Only candidates still possible are drawn: eliminated lanes and
 /// resolved clusters are hidden, not greyed (#flag-lanes).
-pub fn draw_lanes(painter: &egui::Painter, view: &MapView, rect: Rect, layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) {
-    let sit = squadprob_core::flags::situation(layer, flags, my_team, 1.0, 0.4);
-    let is_candidate = |id: &str| layer.slots.iter().position(|s| s.id == id).map_or(true, |i| sit.candidates[i]);
+/// `sit` is the lane situation for `flags` (`flags::situation`), passed in so it is worked out once a frame, not per call.
+pub fn draw_lanes(painter: &egui::Painter, view: &MapView, rect: Rect, layer: &Layer, flags: &BTreeMap<String, FlagState>, sit: &squadprob_core::flags::Situation) {
+    // slot index by id, so each edge finds its ends in one lookup
+    let index: BTreeMap<&str, usize> = layer.slots.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
+    let is_candidate = |id: &str| index.get(id).map_or(true, |&i| sit.candidates[i]);
     for (a, b) in &layer.edges {
         if !is_candidate(a) || !is_candidate(b) {
             continue;
         }
-        let (Some(sa), Some(sb)) = (layer.slots.iter().find(|s| &s.id == a), layer.slots.iter().find(|s| &s.id == b)) else { continue };
+        let (Some(&ia), Some(&ib)) = (index.get(a.as_str()), index.get(b.as_str())) else { continue };
+        let (sa, sb) = (&layer.slots[ia], &layer.slots[ib]);
         let (va, vb) = (slot_view(sa, flags), slot_view(sb, flags));
         let line = [view.to_screen(rect, va.x, va.y), view.to_screen(rect, vb.x, vb.y)];
         painter.line_segment(line, Stroke::new(3.0, Color32::from_black_alpha(60)));

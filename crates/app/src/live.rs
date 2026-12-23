@@ -36,6 +36,8 @@ mod hunt;
 mod fobspots;
 #[path = "coordtip.rs"]
 mod coordtip;
+#[path = "flagframe.rs"]
+mod flagframe;
 #[path = "layout.rs"]
 mod layout;
 #[path = "topomap.rs"]
@@ -276,6 +278,8 @@ pub struct Live {
     layer_on: [bool; 6],
     /// The redrawn map (#174).
     topo: topomap::TopoMap,
+    /// Flag state and FOB weights the 2D map reads each frame, kept between frames (#341).
+    frame_cache: flagframe::FrameCache,
     heat_tex: Option<egui::TextureHandle>,
     heat_key: (u64, i64, HeatMode, u32, bool),
     heat_peak: f32,
@@ -513,6 +517,7 @@ impl Live {
             radial_3d: false,
             heat_dims: (0, 0),
             heat_rev: 0,
+            frame_cache: Default::default(),
             mortar_weapon_name: String::new(),
             session,
             data,
@@ -2116,7 +2121,7 @@ impl Live {
     /// The capture zone whose icon is nearest the pointer, among the zones the map draws.
     fn flag_hit(&self, rect: Rect, pos: Pos2) -> Option<(usize, usize)> {
         let mut best: Option<(f32, (usize, usize))> = None;
-        for z in self.zones(&self.flags_at(self.view_t)).iter().filter(|z| z.open) {
+        for z in self.flag_frame().zones.iter().filter(|z| z.open) {
             let p = &self.data.layer.slots[z.slot].points[z.point];
             // the icon only: a point's hit area must not swallow the ground around it
             let d = self.to_screen(rect, p.x, p.y).distance(pos);
@@ -2773,7 +2778,8 @@ impl Live {
 
     fn draw_layer(&self, painter: &egui::Painter, rect: Rect) {
         let layer = &self.data.layer;
-        let flags = self.flags_at(self.view_t);
+        let ff = self.flag_frame();
+        let flags = &ff.flags;
         if self.layer_on[2] {
             mapview::draw_border(painter, &self.view, rect, layer, (self.data.grid.w as f32 * self.data.grid.cell, self.data.grid.h as f32 * self.data.grid.cell));
         }
@@ -2791,14 +2797,14 @@ impl Live {
             mapview::draw_protection(painter, &self.view, rect, layer, self.session.my_team);
         }
         if self.layer_on[3] {
-            mapview::draw_lanes(painter, &self.view, rect, layer, &flags, self.session.my_team);
+            mapview::draw_lanes(painter, &self.view, rect, layer, flags, &ff.sit);
         }
-        let set_of = squadprob_core::flags::flag_sets(&layer);
+        let set_of = &ff.set_of;
         if self.layer_on[1] {
             mapview::draw_mains(painter, &self.view, rect, layer, self.session.my_team);
         }
         // each zone once, however many lanes list it; the same list takes the clicks (#155)
-        for z in self.zones(&flags).iter().filter(|z| z.open && self.layer_on[0]) {
+        for z in ff.zones.iter().filter(|z| z.open && self.layer_on[0]) {
             let pt = &layer.slots[z.slot].points[z.point];
             let st = z.state;
             // the flag's number in the capture sequence from our main (#118)
