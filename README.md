@@ -160,3 +160,8 @@ cargo run -p squadprob -- --data <built data dir>        # offline, no server
 cargo run --release -p squadprob-core --example bench -- <data dir> <layer rawName>
 python3 server/server.py --data <data> --store <store>   # local endpoint
 ```
+
+## License
+All rights reserved: no copying, modifying, releasing or redistributing without written permission. See
+[LICENSE](LICENSE). Third-party parts keep their own terms, listed in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
