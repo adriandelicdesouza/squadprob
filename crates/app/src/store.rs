@@ -118,6 +118,21 @@ pub struct Settings {
     /// 3D view: draw buildings and trees (#102).
     pub show_buildings: bool,
     pub show_trees: bool,
+    /// 3D view display toggles (#282). All on by default except the crosshair and FPS counter.
+    #[serde(default = "yes")]
+    pub show3d_zones: bool,
+    #[serde(default = "yes")]
+    pub show3d_minimap: bool,
+    #[serde(default = "yes")]
+    pub show3d_flag_order: bool,
+    #[serde(default = "yes")]
+    pub show3d_arcs: bool,
+    #[serde(default = "yes")]
+    pub show3d_marks: bool,
+    #[serde(default)]
+    pub show3d_crosshair: bool,
+    #[serde(default)]
+    pub show3d_fps: bool,
     /// 3D ground picture brightness, on top of the automatic lift (tone.rs). Saved under a new name, so
     /// a value set to rescue a dark map before the lift existed starts again at 1.
     #[serde(rename = "ground_brightness_extra")]
@@ -180,6 +195,13 @@ impl Default for Settings {
             show_no_deploy: false,
             show_buildings: true,
             show_trees: true,
+            show3d_zones: true,
+            show3d_minimap: true,
+            show3d_flag_order: true,
+            show3d_arcs: true,
+            show3d_marks: true,
+            show3d_crosshair: false,
+            show3d_fps: false,
             ground_brightness: 1.0,
             cam_collide: true,
             show_coord_tip: true,

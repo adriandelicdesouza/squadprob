@@ -928,6 +928,16 @@ impl Live {
                 ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.cam_collide, "Ground collision"))
                     .on_hover_text("Keep the free camera above the terrain. Off lets it fly through hills.");
             });
+            ui.horizontal_wrapped(|ui| {
+                let on = self.show_3d;
+                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_zones, "Capture zones"));
+                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_minimap, "Corner map"));
+                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_flag_order, "Flag order"));
+                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_arcs, "Arcs"));
+                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_marks, "Markers"));
+                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_crosshair, "Crosshair"));
+                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_fps, "FPS"));
+            });
             if let Some(n) = &self.scenery_note {
                 ui.label(RichText::new(n).small().color(style::TEXT_DIM));
             }
