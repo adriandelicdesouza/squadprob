@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod assets;
+mod changelog;
 mod chime;
 mod feeds;
 mod keys;
@@ -290,6 +291,7 @@ impl App {
                 self.settings_dirty = true;
             }
         });
+        changelog::ui(ui);
     }
 
     fn capture_rebind(&mut self, ctx: &egui::Context) {
