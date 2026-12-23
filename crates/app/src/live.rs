@@ -856,6 +856,7 @@ impl Live {
                 ui.selectable_value(&mut settings.map_look, i as u8, *n);
             }
         });
+        ui.add_enabled(topomap::look(settings).is_some(), egui::Checkbox::new(&mut settings.show_contours, "Contour lines"));
         ui.add_enabled_ui(self.gpu.is_some(), |ui| {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.show_3d, "3D view");

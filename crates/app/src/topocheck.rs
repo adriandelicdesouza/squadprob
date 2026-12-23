@@ -121,6 +121,7 @@ fn draw_every_map() {
             buildings: &plan.buildings,
             roads: &roads,
             paved: &[],
+            hide_contours: false,
         };
         if std::env::var("TOPO_TREES").is_ok() {
             let flat: Vec<u8> = plan.trees.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();

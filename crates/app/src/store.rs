@@ -103,6 +103,9 @@ pub struct Settings {
     pub show_vehicles: bool,
     /// Map style (#174): 0 = the game's picture, 1 = topographic, 2 = topographic in dark colours.
     pub map_look: u8,
+    /// Draw elevation contour lines on the topographic map.
+    #[serde(default = "yes")]
+    pub show_contours: bool,
     /// Draw the no-deploy zones (#30). Off by default: they may only apply until a phase starts.
     #[serde(default)]
     pub show_no_deploy: bool,
@@ -136,6 +139,10 @@ pub struct Settings {
     pub dev_token: Option<(String, String)>,
 }
 
+fn yes() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -148,6 +155,7 @@ impl Default for Settings {
             show_grid: true,
             show_vehicles: true,
             map_look: 1,
+            show_contours: true,
             show_no_deploy: false,
             show_buildings: true,
             show_trees: true,

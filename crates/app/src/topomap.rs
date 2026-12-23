@@ -16,6 +16,7 @@ struct Drawn {
     tex: egui::TextureHandle,
     /// Which inputs it was drawn from.
     rev: u32,
+    contours: bool,
 }
 
 #[derive(Default)]
@@ -24,7 +25,7 @@ pub(super) struct TopoMap {
     /// Goes up when better inputs arrive.
     rev: u32,
     drawn: [Option<Drawn>; 2],
-    job: Option<(usize, u32, Job<egui::ColorImage>)>,
+    job: Option<(usize, u32, bool, Job<egui::ColorImage>)>,
 }
 
 impl TopoMap {
@@ -36,7 +37,7 @@ impl TopoMap {
 }
 
 /// Which drawing a map style shows: None for the game's own picture.
-fn look(settings: &Settings) -> Option<usize> {
+pub(super) fn look(settings: &Settings) -> Option<usize> {
     map_style(settings).checked_sub(1)
 }
 
@@ -44,19 +45,20 @@ impl Live {
     /// Start or collect the drawing the chosen style needs.
     pub(super) fn update_topo(&mut self, ctx: &egui::Context, settings: &Settings) {
         let t = &mut self.topo;
-        if let Some((l, rev, r)) = t.job.as_mut().and_then(|(l, rev, j)| j.take().map(|r| (*l, *rev, r))) {
+        if let Some((l, rev, contours, r)) = t.job.as_mut().and_then(|(l, rev, c, j)| j.take().map(|r| (*l, *rev, *c, r))) {
             t.job = None;
             match r {
                 Ok(img) => {
                     let img = Arc::new(img);
                     let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
-                    t.drawn[l] = Some(Drawn { tex: ctx.load_texture(format!("topo{l}"), img.clone(), opts), img, rev });
+                    t.drawn[l] = Some(Drawn { tex: ctx.load_texture(format!("topo{l}"), img.clone(), opts), img, rev, contours });
                 }
                 Err(e) => self.notice = Some(format!("Couldn't draw the map: {e}")),
             }
         }
         let Some(l) = look(settings) else { return };
-        if t.job.is_some() || t.drawn[l].as_ref().is_some_and(|d| d.rev == t.rev) {
+        let contours = settings.show_contours;
+        if t.job.is_some() || t.drawn[l].as_ref().is_some_and(|d| d.rev == t.rev && d.contours == contours) {
             return;
         }
         let d = &self.data;
@@ -81,11 +83,12 @@ impl Live {
                 buildings: &plan.buildings,
                 roads: &topo_roads,
                 paved: &roads.paved,
+                hide_contours: !contours,
             };
             let (px, pw, ph) = topo::render(&scene, SIDE, [&topo::DAY, &topo::NIGHT][l]);
             Ok(egui::ColorImage::from_rgba_unmultiplied([pw, ph], &px))
         });
-        t.job = Some((l, t.rev, job));
+        t.job = Some((l, t.rev, contours, job));
     }
 
     /// The picture under everything else on the 2D map.
