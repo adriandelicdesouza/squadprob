@@ -177,6 +177,22 @@ struct Ctx<'a> {
     corridor: Option<&'a [f32]>,
 }
 
+/// Terrain preference multiplier per cell: roads concentrate presence, cover holds it, and wide
+/// open fields are penalised.
+fn terrain_weight(g: &Grid, c: usize, rules: &Rules, cfg: &Config, mode: Mobility) -> f32 {
+    if mode == Mobility::Air {
+        return 1.0;
+    }
+    if g.is_road(c) {
+        return cfg.road_bias.max(1.0);
+    }
+    match g.cover[c] {
+        crate::terrain::COVER_FOREST | crate::terrain::COVER_URBAN => 1.0 + rules.prefer_cover,
+        crate::terrain::COVER_OPEN => (1.0 - rules.avoid_open).max(0.05),
+        _ => 1.0,
+    }
+}
+
 /// Infantry spread faster right after a contact or spawn, while they still have stamina (#154):
 /// their average pace so far against the pace over `PACE_REF` seconds, which leaves the learned
 /// spread weight meaning the same thing it did.
@@ -379,6 +395,7 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
             if let Some(cr) = corr {
                 v *= cr[c];
             }
+            v *= terrain_weight(g, c, ctx.rules, cfg, o.mode);
             if v < 1e-5 {
                 continue;
             }
@@ -396,7 +413,8 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
     } else {
         0.0
     });
-    let k = mass / sum.max(0.35 * area);
+    let open_floor = if o.mode == Mobility::Air { 1.0 } else { (1.0 - ctx.rules.avoid_open).clamp(0.2, 1.0) };
+    let k = mass / sum.max(0.35 * area * open_floor);
     for (c, v) in tmp {
         acc[c] += v * k;
     }
@@ -740,11 +758,7 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
                 let d2 = (tg.x - x).powi(2) + (tg.y - y).powi(2);
                 v += tg.w * (-d2 / (2.0 * 250.0 * 250.0)).exp();
             }
-            v *= match g.cover[c] {
-                crate::terrain::COVER_FOREST | crate::terrain::COVER_URBAN => 1.0 + rules.prefer_cover,
-                crate::terrain::COVER_OPEN => (1.0 - rules.avoid_open).max(0.05),
-                _ => 1.0,
-            };
+            v *= terrain_weight(g, c, rules, cfg, Mobility::Infantry);
             if let Some(cr) = &corridor {
                 v *= cr[c];
             }
@@ -1068,5 +1082,72 @@ mod tests {
         let ahead = mass_near(&f, 800.0, 500.0, 100.0);
         let behind = mass_near(&f, 200.0, 500.0, 100.0);
         assert!(ahead > 3.0 * behind.max(1e-3), "ahead {ahead} behind {behind}");
+    }
+
+    #[test]
+    fn steep_slope_blocks_probability_leak() {
+        let mut m = Mark::new(1, MarkKind::Seen, 1300.0, 1000.0, 0.0);
+        m.count = 8;
+        let mut inp = test_input(vec![m]);
+        inp.rules.main_spawn = 0.0;
+        inp.cfg.enemy_count = 8.0;
+        let res = 200usize;
+        let mut hs = vec![0f32; res * res];
+        for v in 0..res {
+            for u in 0..res {
+                let x = (u as f32 + 0.5) / res as f32 * 2000.0;
+                if (980.0..1020.0).contains(&x) {
+                    hs[v * res + u] = 40.0;
+                }
+            }
+        }
+        let meta = crate::data::VariantMeta {
+            id: "v".into(),
+            map_id: "m".into(),
+            map_name: "m".into(),
+            width: 2000.0,
+            height: 2000.0,
+            image: None,
+            heightmap: None,
+            fob_exclusion: 400.0,
+            world_corners: None,
+            squadcalc3d: None,
+        };
+        inp.grid = Arc::new(Grid::build(&meta, Some((&hs, res, res)), &crate::terrain::TerrainMap::empty(), &[], &inp.cfg));
+        let f = evaluate(&inp, 300.0);
+        let west_of_cliff = mass_near(&f, 700.0, 1000.0, 250.0);
+        let east_of_cliff = mass_near(&f, 1300.0, 1000.0, 250.0);
+        assert_eq!(west_of_cliff, 0.0, "steep ridge must block probability, got {west_of_cliff}");
+        assert!(east_of_cliff > 1.0, "east side should hold mass, got {east_of_cliff}");
+    }
+
+    #[test]
+    fn probability_concentrates_along_roads_over_open_ground() {
+        let mut m = Mark::new(1, MarkKind::Seen, 500.0, 1000.0, 0.0);
+        m.count = 6;
+        let mut inp = test_input(vec![m]);
+        let meta = crate::data::VariantMeta {
+            id: "v".into(),
+            map_id: "m".into(),
+            map_name: "m".into(),
+            width: 2000.0,
+            height: 2000.0,
+            image: None,
+            heightmap: None,
+            fob_exclusion: 400.0,
+            world_corners: None,
+            squadcalc3d: None,
+        };
+        let mut g = Grid::build(&meta, None, &crate::terrain::TerrainMap::empty(), &[], &inp.cfg);
+        g.apply_roads(
+            &crate::roads::Roads { lines: vec![vec![(100.0, 1000.0), (1900.0, 1000.0)]], ..Default::default() },
+            &inp.cfg,
+        );
+        inp.grid = Arc::new(g);
+        let f = evaluate(&inp, 180.0);
+        // Compare cells at the same distance (200 m) from the sighting: on the road vs off in open ground.
+        let on_road = f.expected[inp.grid.cell_of(700.0, 1000.0)];
+        let open_field = f.expected[inp.grid.cell_of(500.0, 1200.0)];
+        assert!(on_road > open_field * 2.0, "road {on_road} should exceed open field {open_field}");
     }
 }

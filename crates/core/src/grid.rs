@@ -107,7 +107,7 @@ impl Grid {
                     let gy = (cc - d) / (2.0 * cell);
                     let slope = (gx * gx + gy * gy).sqrt();
                     g.slope[c] = slope;
-                    f *= (1.0 - slope / cfg.slope_limit).max(0.05);
+                    f *= if slope >= cfg.slope_limit { 0.0 } else { (1.0 - slope / cfg.slope_limit).max(0.05) };
                     fv *= if slope >= cfg.veh_slope_limit { 0.0 } else { (1.0 - slope / cfg.veh_slope_limit).max(0.05) };
                 }
                 let (wt, cv) = terrain.at(x / meta.width, y / meta.height);
@@ -189,6 +189,7 @@ impl Grid {
                 self.speed_inf[c] /= cfg.forest_factor;
             }
             // roads are graded: the heights beside one overstate how steep it is
+            self.speed_inf[c] = self.speed_inf[c].max(0.6);
             let v = cfg.road_factor * self.speed_veh[c].max(0.6).min(1.0);
             self.speed_veh[c] = v;
             self.speed_amph[c] = self.speed_amph[c].max(v);
@@ -438,5 +439,27 @@ mod tests {
         assert!(on_road(Mobility::Infantry) < 0.1, "infantry {}", on_road(Mobility::Infantry));
         assert_eq!(g.road_near(505.0, 1150.0, 80.0), Some(g.cell_of(505.0, 1100.0)));
         assert_eq!(g.road_near(500.0, 1500.0, 80.0), None);
+    }
+
+    #[test]
+    fn steep_slope_blocks_infantry_completely() {
+        let cfg = Config::default();
+        let wm = 2560.0f32;
+        let res = 256usize;
+        let mut hs = vec![0f32; res * res];
+        for v in 0..res {
+            for u in 0..res {
+                let x = (u as f32 + 0.5) / res as f32 * wm;
+                // a sheer ridge down the middle of the map
+                if (1260.0..1290.0).contains(&x) {
+                    hs[v * res + u] = 40.0;
+                }
+            }
+        }
+        let g = Grid::build(&meta(wm), Some((&hs, res, res)), &TerrainMap::empty(), &[], &cfg);
+        assert_eq!(g.speed_inf[g.cell_of(1255.0, 1280.0)], 0.0);
+        assert!(g.path((900.0, 1280.0), (1600.0, 1280.0), Mobility::Infantry).is_none());
+        assert!(!g.geodesic(900.0, 1280.0, Mobility::Infantry)[g.cell_of(1600.0, 1280.0)].is_finite());
+        assert!(g.path((900.0, 500.0), (900.0, 1800.0), Mobility::Infantry).is_some());
     }
 }
