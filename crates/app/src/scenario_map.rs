@@ -37,16 +37,17 @@ struct Map {
     /// The picture as loaded, and the (contrast, brightness) `tex` is graded with (#276).
     shown: Option<Arc<egui::ColorImage>>,
     graded: (f32, f32),
-    /// The redrawn map, for the look and contour setting it was drawn with; no texture when that failed.
-    topo: Option<((usize, bool, u8), Option<egui::TextureHandle>)>,
+    /// The redrawn map, for the (look, roads and buildings) it was drawn with, with its contour lines
+    /// (drawn on top at screen resolution); no texture when that failed.
+    topo: Option<((usize, u8), Arc<squadprob_core::topo::Contours>, Option<egui::TextureHandle>)>,
     /// The capture zones for the success flags and side they were worked out with.
     zones: Vec<Zone>,
     flags: BTreeMap<String, FlagState>,
     zones_for: Option<(Vec<String>, u8)>,
 }
 
-/// Look, contours, and the picture being drawn with them.
-type Drawing = ((usize, bool, u8),Job<egui::ColorImage>);
+/// The (look, detail), and the picture and contour lines being drawn in it.
+type Drawing = ((usize, u8), Job<(egui::ColorImage, squadprob_core::topo::Contours)>);
 
 pub struct ScenarioMap {
     /// Marker size factor from the settings, kept each frame (#277).
@@ -162,7 +163,7 @@ fn load(remote: &Remote, raw: &str) -> Result<Loaded, String> {
 }
 
 /// The redrawn map, with its buildings, trees and fine ground when they can be had.
-fn draw(remote: &Remote, meta: VariantMeta, picture: Option<Arc<image::RgbaImage>>, look: usize, contours: bool, detail: u8, playable: Option<[f32; 4]>) -> egui::ColorImage {
+fn draw(remote: &Remote, meta: VariantMeta, picture: Option<Arc<image::RgbaImage>>, look: usize, detail: u8, playable: Option<[f32; 4]>) -> (egui::ColorImage, squadprob_core::topo::Contours) {
     let heights = assets::load_heights(remote, &meta);
     let roads = Precomputed::roads_of(remote, &meta.id).unwrap_or_default();
     let plan = meta
@@ -171,7 +172,7 @@ fn draw(remote: &Remote, meta: VariantMeta, picture: Option<Arc<image::RgbaImage
         .map(|b| b.plan)
         .unwrap_or_default();
     let from = topomap::Source { size: (meta.width, meta.height), map: meta.map_id, corners: meta.world_corners, picture, heights, roads: Arc::new(roads), playable };
-    from.draw(&plan, look, contours, detail)
+    from.draw(&plan, look, detail)
 }
 
 impl ScenarioMap {
@@ -249,14 +250,18 @@ impl ScenarioMap {
         }
         if let Some((key, r)) = self.drawing.as_mut().and_then(|(k, j)| j.take().map(|r| (*k, r))) {
             self.drawing = None;
-            m.topo = Some((key, r.ok().map(|i| ctx.load_texture("scenario-topo", i, texture_options()))));
+            let (lines, tex) = match r {
+                Ok((img, lines)) => (lines, Some(ctx.load_texture("scenario-topo", img, texture_options()))),
+                Err(_) => Default::default(),
+            };
+            m.topo = Some((key, Arc::new(lines), tex));
         }
         if let Some(look) = topomap::look(settings) {
-            let key = (look, settings.show_contours, topomap::detail(settings));
+            let key = (look, topomap::detail(settings));
             if self.drawing.is_none() && m.topo.as_ref().is_none_or(|t| t.0 != key) {
                 let (r, meta, pic) = (remote.read().clone(), m.meta.clone(), m.picture.clone());
                 let playable = topomap::border_box(&m.layer.border);
-                self.drawing = Some((key, Job::spawn("scenario-topo", ctx, move || Ok(draw(&r, meta, pic, key.0, key.1, key.2, playable)))));
+                self.drawing = Some((key, Job::spawn("scenario-topo", ctx, move || Ok(draw(&r, meta, pic, key.0, key.1, playable)))));
             }
         }
     }
@@ -425,10 +430,13 @@ impl ScenarioMap {
         let Some(m) = &self.map else { return };
         let (view, rect, size) = (&self.view, self.rect, (m.meta.width, m.meta.height));
         let map_rect = Rect::from_min_max(view.to_screen(rect, 0.0, 0.0), view.to_screen(rect, size.0, size.1));
-        let topo = m.topo.as_ref().filter(|_| topomap::look(settings).is_some()).and_then(|t| t.1.as_ref());
+        let topo = m.topo.as_ref().filter(|_| topomap::look(settings).is_some()).and_then(|t| t.2.as_ref());
         match topo.or(m.tex.as_ref()) {
             Some(t) => drop(painter.image(t.id(), map_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE)),
             None => drop(painter.rect_filled(map_rect, 0.0, Color32::from_rgb(52, 58, 50))),
+        }
+        if let (Some(look), true, Some((_, lines, _))) = (topomap::look(settings), settings.show_contours, m.topo.as_ref()) {
+            topomap::paint_contours(painter, lines, topomap::line_color(look), view.zoom, rect, |x, y| view.to_screen(rect, x, y));
         }
         if settings.show_grid {
             mapview::draw_grid(painter, view, rect, size, rect.min);
