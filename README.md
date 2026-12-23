@@ -8,6 +8,18 @@ and where they are likely to be next. Every input is manual: no screen capture, 
 is preserved in the `v1.0.0` release, and `squad.delicsouza.com` now serves only the native app's
 data endpoint (`/api/v2`).
 
+## Disclaimer
+- squadprob is a personal, non-commercial hobby project. It is not affiliated with, endorsed by or approved by
+  Offworld Industries. *Squad* and its game data and art belong to Offworld Industries.
+- It is a planning and learning aid. It is not intended to be used to gain an unfair advantage over other players.
+- It never injects into, hooks, reads the memory of, or sends input to the game. Its estimates are guesses
+  made from what you enter, community data and past matches, not live enemy positions.
+- Reading the in-game map from a screen capture is only an idea for a private, personal build
+  ([#281](https://github.com/adriandelicdesouza/squadprob/issues/281)). No release contains it, and it
+  is not meant for public release.
+- Nobody has confirmed that any use of squadprob is allowed. Following Squad's EULA and
+  the rules of the server you play on is your own responsibility, and the software comes with no warranty.
+
 ## Start screen
 Boot opens a **Welcome** screen with three modes and Settings: **Live Match** (the picker, then the match),
 **Scenario Builder** (build a setup, save, duplicate and run it in Plan mode) and **Planning Tool** (a match
