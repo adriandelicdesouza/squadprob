@@ -1,0 +1,394 @@
+//! Scenario builder (#169): build and save scenarios outside a live match, duplicate them,
+//! and run them in Plan mode.
+
+use crate::plan::PlanKind;
+use crate::session::{FlagEvent, FlagState, FriendlyKind, Mark, MarkKind, Session};
+use serde::{Deserialize, Serialize};
+
+/// How the scenario handles enemy contact along a planned route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactRule {
+    #[default]
+    Resolve,
+    StopAtContact,
+}
+
+impl ContactRule {
+    pub const ALL: [ContactRule; 2] = [ContactRule::Resolve, ContactRule::StopAtContact];
+    pub fn label(self) -> &'static str {
+        match self {
+            ContactRule::Resolve => "Resolve",
+            ContactRule::StopAtContact => "Stop at contact",
+        }
+    }
+}
+
+/// Kind of spawn placed in a scenario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnKind {
+    Main,
+    #[default]
+    Hab,
+    Rally,
+    Fob,
+}
+
+impl SpawnKind {
+    pub const ALL: [SpawnKind; 4] = [SpawnKind::Main, SpawnKind::Hab, SpawnKind::Rally, SpawnKind::Fob];
+    pub fn label(self) -> &'static str {
+        match self {
+            SpawnKind::Main => "Main",
+            SpawnKind::Hab => "HAB",
+            SpawnKind::Rally => "Rally",
+            SpawnKind::Fob => "FOB",
+        }
+    }
+}
+
+/// A unit's starting position in a scenario.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScenarioUnit {
+    /// Team 1 or 2.
+    pub team: u8,
+    pub kind: PlanKind,
+    pub label: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "default_count")]
+    pub count: u32,
+}
+
+fn default_count() -> u32 {
+    1
+}
+
+/// A spawn point in a scenario.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScenarioSpawn {
+    /// Team 1 or 2.
+    pub team: u8,
+    pub kind: SpawnKind,
+    pub label: String,
+    pub x: f32,
+    pub y: f32,
+    /// Respawn interval in seconds (0 = use scenario default).
+    #[serde(default)]
+    pub respawn_s: f32,
+}
+
+/// Respawn timers for a scenario (seconds, plus vehicle multiplier).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RespawnTimers {
+    pub infantry_s: f32,
+    pub rally_s: f32,
+    pub hab_s: f32,
+    pub vehicle_mult: f32,
+}
+
+impl Default for RespawnTimers {
+    fn default() -> Self {
+        RespawnTimers {
+            infantry_s: 45.0,
+            rally_s: 60.0,
+            hab_s: 30.0,
+            vehicle_mult: 1.0,
+        }
+    }
+}
+
+/// An optional reinforcement wave arriving at match time `t`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReinforcementWave {
+    /// Match time in seconds when this wave arrives.
+    pub t: f32,
+    /// Team 1 or 2.
+    pub team: u8,
+    pub kind: PlanKind,
+    pub label: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "default_count")]
+    pub count: u32,
+}
+
+/// A saved scenario built outside a live match.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scenario {
+    pub id: String,
+    pub name: String,
+    pub map_id: String,
+    pub layer: String,
+    pub variant: String,
+    pub my_team: u8,
+    pub team1_unit: Option<String>,
+    pub team2_unit: Option<String>,
+    pub start_positions: Vec<ScenarioUnit>,
+    pub spawns: Vec<ScenarioSpawn>,
+    /// Capture point keys that count as success flags.
+    pub success_flags: Vec<String>,
+    /// Scenario time limit in seconds.
+    pub time_limit_s: f32,
+    /// Starting tickets for [Team 1, Team 2].
+    pub tickets: [f32; 2],
+    pub respawn_timers: RespawnTimers,
+    pub reinforcements: Vec<ReinforcementWave>,
+    pub contact_rule: ContactRule,
+    pub created: i64,
+    pub updated: i64,
+    pub revision: u64,
+}
+
+impl Default for Scenario {
+    fn default() -> Self {
+        Scenario {
+            id: String::new(),
+            name: "New Scenario".into(),
+            map_id: String::new(),
+            layer: String::new(),
+            variant: String::new(),
+            my_team: 1,
+            team1_unit: None,
+            team2_unit: None,
+            start_positions: Vec::new(),
+            spawns: Vec::new(),
+            success_flags: Vec::new(),
+            time_limit_s: 1800.0,
+            tickets: [250.0, 250.0],
+            respawn_timers: RespawnTimers::default(),
+            reinforcements: Vec::new(),
+            contact_rule: ContactRule::Resolve,
+            created: 0,
+            updated: 0,
+            revision: 0,
+        }
+    }
+}
+
+fn to_friendly_kind(k: PlanKind) -> FriendlyKind {
+    match k {
+        PlanKind::Squad => FriendlyKind::Squad,
+        PlanKind::Vehicle => FriendlyKind::Vehicle,
+        PlanKind::Rally => FriendlyKind::Rally,
+        PlanKind::Fob => FriendlyKind::Fob,
+        PlanKind::Hab => FriendlyKind::Hab,
+    }
+}
+
+fn spawn_to_friendly(k: SpawnKind) -> FriendlyKind {
+    match k {
+        SpawnKind::Main | SpawnKind::Fob => FriendlyKind::Fob,
+        SpawnKind::Hab => FriendlyKind::Hab,
+        SpawnKind::Rally => FriendlyKind::Rally,
+    }
+}
+
+fn spawn_to_enemy_mark(k: SpawnKind) -> MarkKind {
+    match k {
+        SpawnKind::Main | SpawnKind::Fob => MarkKind::Fob,
+        SpawnKind::Hab => MarkKind::Hab,
+        SpawnKind::Rally => MarkKind::Rally,
+    }
+}
+
+impl Scenario {
+    pub fn new(id: String, name: impl Into<String>, wall_ms: i64) -> Self {
+        Scenario {
+            id,
+            name: name.into(),
+            created: wall_ms,
+            updated: wall_ms,
+            ..Default::default()
+        }
+    }
+
+    /// Create an independent copy with a new id and `" copy"` suffix.
+    pub fn duplicate(&self, new_id: String, wall_ms: i64) -> Self {
+        let mut copy = self.clone();
+        copy.id = new_id;
+        copy.name = format!("{} copy", self.name.trim());
+        copy.created = wall_ms;
+        copy.updated = wall_ms;
+        copy.revision = 0;
+        copy
+    }
+
+    /// Convert this scenario into a [`Session`] with a forked [`crate::plan::Plan`] ready to
+    /// open in Plan mode. Returns `(session, plan_id)`.
+    pub fn to_session(&self, session_id: String, wall_ms: i64) -> (Session, u64) {
+        let mut s = Session::new(
+            session_id,
+            &self.layer,
+            &self.variant,
+            self.my_team,
+            [self.team1_unit.clone(), self.team2_unit.clone()],
+            wall_ms,
+        );
+        s.name = if self.name.trim().is_empty() {
+            "Scenario".into()
+        } else {
+            format!("Scenario: {}", self.name.trim())
+        };
+
+        for flag in &self.success_flags {
+            s.state.flag_events.push(FlagEvent {
+                t: 0.0,
+                key: flag.clone(),
+                state: FlagState::Active,
+            });
+        }
+
+        // Add starting positions and spawns as marks so the enemy model and friendly picture
+        // reflect the scenario setup.
+        for u in &self.start_positions {
+            let id = s.alloc_id();
+            let is_mine = u.team == self.my_team;
+            let mut m = if is_mine {
+                let mut mk = Mark::new(id, MarkKind::Friendly, u.x, u.y, 0.0);
+                mk.friendly = Some(to_friendly_kind(u.kind));
+                mk
+            } else {
+                let kind = if u.kind == PlanKind::Vehicle { MarkKind::Vehicle } else { MarkKind::Seen };
+                Mark::new(id, kind, u.x, u.y, 0.0)
+            };
+            m.count = u.count.max(1);
+            m.note = u.label.clone();
+            s.state.marks.push(m);
+        }
+
+        for sp in &self.spawns {
+            let id = s.alloc_id();
+            let is_mine = sp.team == self.my_team;
+            let mut m = if is_mine {
+                let mut mk = Mark::new(id, MarkKind::Friendly, sp.x, sp.y, 0.0);
+                mk.friendly = Some(spawn_to_friendly(sp.kind));
+                mk
+            } else {
+                Mark::new(id, spawn_to_enemy_mark(sp.kind), sp.x, sp.y, 0.0)
+            };
+            m.note = sp.label.clone();
+            s.state.marks.push(m);
+        }
+
+        for w in &self.reinforcements {
+            let id = s.alloc_id();
+            let is_mine = w.team == self.my_team;
+            let mut m = if is_mine {
+                let mut mk = Mark::new(id, MarkKind::Friendly, w.x, w.y, w.t.max(0.0));
+                mk.friendly = Some(to_friendly_kind(w.kind));
+                mk
+            } else {
+                let kind = if w.kind == PlanKind::Vehicle { MarkKind::Vehicle } else { MarkKind::Seen };
+                Mark::new(id, kind, w.x, w.y, w.t.max(0.0))
+            };
+            m.count = w.count.max(1);
+            m.note = format!("{} (wave)", w.label);
+            s.state.marks.push(m);
+        }
+
+        let plan_name = if self.name.trim().is_empty() { "Scenario Plan" } else { self.name.trim() };
+        let plan_id = s.plans.fork(&s.state, 0.0, plan_name);
+        if let Some(plan) = s.plans.get_mut(plan_id) {
+            for u in &self.start_positions {
+                if u.team == self.my_team {
+                    plan.add_item(u.kind, &u.label, u.x, u.y);
+                }
+            }
+            for sp in &self.spawns {
+                if sp.team == self.my_team && sp.kind != SpawnKind::Main {
+                    let kind = match sp.kind {
+                        SpawnKind::Hab => PlanKind::Hab,
+                        SpawnKind::Rally => PlanKind::Rally,
+                        SpawnKind::Fob | SpawnKind::Main => PlanKind::Fob,
+                    };
+                    plan.add_item(kind, &sp.label, sp.x, sp.y);
+                }
+            }
+        }
+
+        (s, plan_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scenario_saves_reloads_duplicates_and_opens_as_plan() {
+        let mut sc = Scenario::new("s1".into(), "Harju Push", 1000);
+        sc.map_id = "Harju".into();
+        sc.layer = "Harju_RAAS_v1".into();
+        sc.variant = "harjumain".into();
+        sc.my_team = 1;
+        sc.team1_unit = Some("USA_LO_CombinedArms".into());
+        sc.team2_unit = Some("RGF_LO_CombinedArms".into());
+        sc.tickets = [300.0, 250.0];
+        sc.time_limit_s = 2400.0;
+        sc.respawn_timers = RespawnTimers { infantry_s: 40.0, rally_s: 55.0, hab_s: 25.0, vehicle_mult: 1.5 };
+        sc.success_flags = vec!["1/Mid".into()];
+        sc.contact_rule = ContactRule::StopAtContact;
+        sc.start_positions.push(ScenarioUnit {
+            team: 1,
+            kind: PlanKind::Squad,
+            label: "SQ1".into(),
+            x: 500.0,
+            y: 500.0,
+            count: 9,
+        });
+        sc.start_positions.push(ScenarioUnit {
+            team: 2,
+            kind: PlanKind::Squad,
+            label: "Enemy SQ".into(),
+            x: 2000.0,
+            y: 2000.0,
+            count: 9,
+        });
+        sc.spawns.push(ScenarioSpawn {
+            team: 2,
+            kind: SpawnKind::Hab,
+            label: "Enemy HAB".into(),
+            x: 2100.0,
+            y: 2100.0,
+            respawn_s: 30.0,
+        });
+        sc.reinforcements.push(ReinforcementWave {
+            t: 300.0,
+            team: 2,
+            kind: PlanKind::Vehicle,
+            label: "BTR Wave".into(),
+            x: 2500.0,
+            y: 2500.0,
+            count: 1,
+        });
+
+        // Save / reload round-trip
+        let json = serde_json::to_string(&sc).unwrap();
+        let reloaded: Scenario = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded, sc);
+
+        // Duplicate
+        let dup = reloaded.duplicate("s2".into(), 2000);
+        assert_eq!(dup.id, "s2");
+        assert_eq!(dup.name, "Harju Push copy");
+        assert_eq!(dup.layer, sc.layer);
+        assert_eq!(dup.contact_rule, ContactRule::StopAtContact);
+        assert_eq!(dup.reinforcements.len(), 1);
+
+        // Open as plan
+        let (session, plan_id) = reloaded.to_session("m_sc1".into(), 3000);
+        assert_eq!(session.layer, "Harju_RAAS_v1");
+        assert_eq!(session.my_team, 1);
+        assert_eq!(session.state.flag_events.len(), 1);
+        assert_eq!(session.state.marks.len(), 4);
+        let plan = session.plans.get(plan_id).expect("plan forked");
+        assert_eq!(plan.name, "Harju Push");
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.items[0].label, "SQ1");
+        // Snapshot at t=0 has initial marks (3), not the t=300 reinforcement wave
+        assert_eq!(plan.snapshot.marks.len(), 3);
+    }
+}

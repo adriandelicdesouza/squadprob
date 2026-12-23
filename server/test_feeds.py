@@ -505,5 +505,44 @@ class WeightUndoTests(RouteTests):
         self.assertEqual(self.put("/api/v2/weights/undo", {"layer": "bad/name"})[0], 400)
 
 
+class ScenarioRouteTests(WeightUndoTests):
+    """Scenarios save, list, reload, respect revisions, and delete (#169)."""
+
+    def delete(self, path):
+        from urllib.request import Request
+        req = Request(self.base + path, method="DELETE")
+        try:
+            with urlopen(req) as r:
+                return r.status, json.loads(r.read())
+        except Exception as e:
+            return e.code, json.loads(e.read())
+
+    def test_scenario_crud_and_revision_guard(self):
+        self.assertEqual(self.get("/api/v2/scenarios")[1], [])
+        self.assertEqual(self.get("/api/v2/scenarios/missing")[0], 404)
+
+        sc = {"id": "sc_1", "name": "Harju Push", "layer": "Harju_RAAS_v1", "updated": 100, "revision": 2}
+        self.assertEqual(self.put("/api/v2/scenarios/sc_1", sc)[0], 200)
+        self.assertEqual(self.get("/api/v2/scenarios/sc_1")[1]["name"], "Harju Push")
+
+        # older revision does not overwrite newer
+        stale = {"id": "sc_1", "name": "Stale", "layer": "Harju_RAAS_v1", "updated": 50, "revision": 1}
+        code, res = self.put("/api/v2/scenarios/sc_1", stale)
+        self.assertEqual(code, 200)
+        self.assertEqual(res.get("kept"), "newer")
+        self.assertEqual(self.get("/api/v2/scenarios/sc_1")[1]["name"], "Harju Push")
+
+        # list sorted newest first
+        sc2 = {"id": "sc_2", "name": "Narva Flank", "layer": "Narva_RAAS_v1", "updated": 200, "revision": 1}
+        self.assertEqual(self.put("/api/v2/scenarios/sc_2", sc2)[0], 200)
+        listed = self.get("/api/v2/scenarios")[1]
+        self.assertEqual([s["id"] for s in listed], ["sc_2", "sc_1"])
+
+        # delete
+        self.assertEqual(self.delete("/api/v2/scenarios/sc_1")[0], 200)
+        self.assertEqual(self.get("/api/v2/scenarios/sc_1")[0], 404)
+        self.assertEqual(self.delete("/api/v2/scenarios/sc_1")[0], 404)
+
+
 if __name__ == "__main__":
     unittest.main()

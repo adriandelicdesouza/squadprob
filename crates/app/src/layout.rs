@@ -10,18 +10,20 @@ pub(super) enum Tab {
     Contacts,
     Flags,
     Losses,
+    Plan,
     Intel,
     View,
     Settings,
 }
 
 impl Tab {
-    const ALL: [Tab; 6] = [Tab::Contacts, Tab::Flags, Tab::Losses, Tab::Intel, Tab::View, Tab::Settings];
+    const ALL: [Tab; 7] = [Tab::Contacts, Tab::Flags, Tab::Losses, Tab::Plan, Tab::Intel, Tab::View, Tab::Settings];
     fn label(self) -> &'static str {
         match self {
             Tab::Contacts => "Contacts",
             Tab::Flags => "Flags",
             Tab::Losses => "Losses",
+            Tab::Plan => "Plan",
             Tab::Intel => "Intel",
             Tab::View => "View",
             Tab::Settings => "Settings",
@@ -236,6 +238,7 @@ impl Live {
                         ui.label(RichText::new("Outcomes").strong());
                         self.outcomes_section(ui);
                     }
+                    Tab::Plan => self.plan_section(ui),
                     Tab::Intel => {
                         if self.intel.ui(ui, settings, &mut self.cfg) {
                             self.push_input(None);

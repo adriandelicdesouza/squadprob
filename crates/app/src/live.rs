@@ -22,6 +22,8 @@ use std::sync::Arc;
 mod live3d;
 #[path = "exposure.rs"]
 mod exposure;
+#[path = "plan_ui.rs"]
+mod plan_ui;
 #[path = "route.rs"]
 mod route;
 #[path = "cones3d.rs"]
@@ -232,6 +234,12 @@ pub struct Live {
     follow: bool,
     /// The plan being edited (P forks one; L returns to Live). Live marks are never touched by it.
     plan_view: Option<u64>,
+    plan_rev: u64,
+    plan_score_key: Option<(u64, u64)>,
+    plan_scorecards: HashMap<u64, squadprob_core::plan::PlanScorecard>,
+    plan_selected_item: Option<u64>,
+    plan_placing: Option<squadprob_core::plan::PlanKind>,
+    plan_drawing_route: bool,
     playing: bool,
     clock_input: String,
     time_edit: Option<(MarkId, String)>,
@@ -349,6 +357,12 @@ impl Live {
             view_t: now,
             follow: true,
             plan_view: None,
+            plan_rev: 0,
+            plan_score_key: None,
+            plan_scorecards: HashMap::new(),
+            plan_selected_item: None,
+            plan_placing: None,
+            plan_drawing_route: false,
             playing: false,
             clock_input: String::new(),
             time_edit: None,
@@ -409,6 +423,14 @@ impl Live {
 
     pub fn now(&self) -> f32 {
         self.session.clock.now(wall_ms())
+    }
+
+    pub(super) fn open_plan(&mut self, plan_id: u64) {
+        self.plan_view = Some(plan_id);
+        self.plan_rev += 1;
+        self.tab = Some(layout::Tab::Plan);
+        self.follow = false;
+        self.tool = Tool::Select;
     }
 
     fn model_input(&self) -> ModelInput {
@@ -636,12 +658,16 @@ impl Live {
                     let name = format!("Plan {}", self.session.plans.list.len() + 1);
                     let id = self.session.plans.fork(&self.session.state, t, &name);
                     self.plan_view = Some(id);
+                    self.plan_rev += 1;
+                    self.tab = Some(layout::Tab::Plan);
                     self.follow = false;
                     self.tool = Tool::Select;
                     ev = LiveEvent::Toast(format!("{name} forked at {}. Live keeps running. L returns to Live.", fmt_clock(t)));
                 }
                 Action::Live => {
                     self.plan_view = None;
+                    self.plan_placing = None;
+                    self.plan_drawing_route = false;
                     self.follow = true;
                     self.tool = Tool::Select;
                 }
@@ -1861,6 +1887,7 @@ impl Live {
         self.draw_fobs(&painter, at, ring);
         self.draw_hunts(&painter, at, ring);
         self.draw_route(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);
+        self.draw_plan_overlay(&painter, rect);
         self.draw_marks(&painter, rect);
         // mortar calculator: firing point, target and the line between
         if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
@@ -2013,6 +2040,8 @@ impl Live {
                     let t = self.stamp_t();
                     let units = self.encounter_units(w, t);
                     self.add_outcome(kind, t, Some(w), units);
+                } else if self.plan_click(self.to_world(rect, pp)) {
+                    // handled by Plan mode unit placement or route drawing
                 } else if let Some(mut menu) = self.radial.take() {
                     match menu.click(pp) {
                         ROut::Stay => self.radial = Some(menu),

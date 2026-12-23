@@ -15,8 +15,8 @@ const SAMPLE_M: f32 = 40.0;
 const MAX_SAMPLES: usize = 120;
 /// Distances at which an enemy on foot, and one in a vehicle, that has a clear line counts about a
 /// third (m). Guesses: a rifle squad can be ignored at 600 m, an autocannon can't.
-const FOOT_THREAT_M: f32 = 300.0;
-const VEHICLE_THREAT_M: f32 = 600.0;
+pub const FOOT_THREAT_M: f32 = 300.0;
+pub const VEHICLE_THREAT_M: f32 = 600.0;
 
 /// The grid settings for finding routes: finer than the enemy model's, so the way fits roads and gaps.
 pub fn grid_config(cfg: &Config) -> Config {
@@ -242,6 +242,46 @@ pub struct Risk {
     pub total: f32,
 }
 
+/// Threat at `(ax, ay)` from `f` within `range` metres, weighted by `vis(x, y, cell)`.
+/// Updates `worst` per cell so each enemy cell counts once at its peak moment along a route.
+pub fn point_threat(
+    f: &Field,
+    ax: f32,
+    ay: f32,
+    range: f32,
+    worst: &mut Vec<f32>,
+    vis: impl Fn(f32, f32, f32) -> f32,
+) -> f32 {
+    if f.w == 0 || f.h == 0 {
+        return 0.0;
+    }
+    worst.resize(f.w * f.h, 0.0);
+    let clamp = |v: f32, n: usize| ((v / f.cell).max(0.0) as usize).min(n - 1);
+    let (i0, i1) = (clamp(ax - range, f.w), clamp(ax + range, f.w));
+    let (j0, j1) = (clamp(ay - range, f.h), clamp(ay + range, f.h));
+    let mut sum = 0f32;
+    for j in j0..=j1 {
+        for i in i0..=i1 {
+            let c = j * f.w + i;
+            let (foot, veh) = (f.expected[c], f.vehicles[c]);
+            if foot + veh < 1e-6 {
+                continue;
+            }
+            let (x, y) = ((i as f32 + 0.5) * f.cell, (j as f32 + 0.5) * f.cell);
+            let d2 = (x - ax).powi(2) + (y - ay).powi(2);
+            let near = |r: f32| (-d2 / (r * r)).exp();
+            let e = foot * near(FOOT_THREAT_M) + veh * near(VEHICLE_THREAT_M);
+            if e < 1e-6 {
+                continue;
+            }
+            let e = e * vis(x, y, f.cell);
+            sum += e;
+            worst[c] = worst[c].max(e);
+        }
+    }
+    1.0 - (-sum).exp()
+}
+
 /// Risk along the route from the enemy field. `field_at` gives the field at the time a sample is
 /// reached (seconds from the start), so the enemy moves while we do.
 pub fn risk(samples: &[Sample], mut field_at: impl FnMut(f32) -> std::sync::Arc<Field>) -> Risk {
@@ -250,32 +290,9 @@ pub fn risk(samples: &[Sample], mut field_at: impl FnMut(f32) -> std::sync::Arc<
     let mut worst: Vec<f32> = Vec::new();
     for s in samples {
         let f = field_at(s.time);
-        worst.resize(f.w * f.h, 0.0);
-        let r = s.view.range;
-        let clamp = |v: f32, n: usize| ((v / f.cell).max(0.0) as usize).min(n - 1);
-        let (i0, i1) = (clamp(s.at.0 - r, f.w), clamp(s.at.0 + r, f.w));
-        let (j0, j1) = (clamp(s.at.1 - r, f.h), clamp(s.at.1 + r, f.h));
-        let mut sum = 0f32;
-        for j in j0..=j1 {
-            for i in i0..=i1 {
-                let c = j * f.w + i;
-                let (foot, veh) = (f.expected[c], f.vehicles[c]);
-                if foot + veh < 1e-6 {
-                    continue;
-                }
-                let (x, y) = ((i as f32 + 0.5) * f.cell, (j as f32 + 0.5) * f.cell);
-                let d2 = (x - s.at.0).powi(2) + (y - s.at.1).powi(2);
-                let near = |r: f32| (-d2 / (r * r)).exp();
-                let e = foot * near(FOOT_THREAT_M) + veh * near(VEHICLE_THREAT_M);
-                if e < 1e-6 {
-                    continue;
-                }
-                let e = e * s.view.seen_share(x, y, f.cell);
-                sum += e;
-                worst[c] = worst[c].max(e);
-            }
-        }
-        out.at.push(1.0 - (-sum).exp());
+        out.at.push(point_threat(&f, s.at.0, s.at.1, s.view.range, &mut worst, |x, y, cell| {
+            s.view.seen_share(x, y, cell)
+        }));
     }
     out.total = 1.0 - (-worst.iter().sum::<f32>()).exp();
     out

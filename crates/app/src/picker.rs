@@ -23,6 +23,7 @@ enum Step {
 pub enum PickerOutcome {
     Start(Recent),
     Resume(String),
+    ScenarioBuilder,
 }
 
 pub struct Picker {
@@ -425,6 +426,11 @@ impl Picker {
                 ),
             };
             ui.label(RichText::new(crumbs).size(15.0).color(style::TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Scenario Builder").on_hover_text("Build, save, duplicate and run scenarios outside a live match").clicked() {
+                    out = Some(PickerOutcome::ScenarioBuilder);
+                }
+            });
         });
         ui.separator();
 

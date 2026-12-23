@@ -10,6 +10,7 @@ mod live;
 mod net;
 mod picker;
 mod radial;
+mod scenario_ui;
 mod scenery;
 mod scshapes;
 mod store;
@@ -48,8 +49,10 @@ struct App {
     catalog: Option<Job<Catalog>>,
     thumbs: Thumbs,
     picker: Picker,
+    scenario_builder: Option<scenario_ui::ScenarioBuilder>,
     live: Option<Live>,
     pending: Option<PendingMatch>,
+    pending_plan: Option<u64>,
     weights: Option<(String, Job<WeightSet>)>,
     health: Option<Job<()>>,
     health_msg: Option<String>,
@@ -84,8 +87,10 @@ impl App {
             sync,
             catalog: None,
             picker: Picker::new(),
+            scenario_builder: None,
             live: None,
             pending: None,
+            pending_plan: None,
             weights: None,
             health: None,
             health_msg: None,
@@ -331,6 +336,9 @@ impl eframe::App for App {
                             .collect();
                         live.learn_fobs(&ctx, self.remote.read().clone(), past);
                         live.intel.start(&ctx, self.remote.read().clone(), &layer, enemy, exposure, &self.settings);
+                        if let Some(plan_id) = self.pending_plan.take() {
+                            live.open_plan(plan_id);
+                        }
                         let _ = store::save_session_local(&self.paths, &live.session);
                         self.sync.push(&live.session);
                         self.live = Some(live);
@@ -449,22 +457,43 @@ impl eframe::App for App {
                             .collect();
                         let recents = self.settings.recents.clone();
                         let mut job = self.catalog.take();
+                        let mut sb_out = None;
                         let out = match job.as_mut().and_then(|j| j.poll()) {
                             Some(Ok(cat)) => {
-                                if self.picker.server_addr.is_empty() && !self.settings.game_server.is_empty() {
-                                    self.picker.server_addr = self.settings.game_server.clone();
+                                if let Some(sb) = &mut self.scenario_builder {
+                                    sb_out = sb.ui(ui, cat, &self.remote, &self.paths);
+                                    None
+                                } else {
+                                    if self.picker.server_addr.is_empty() && !self.settings.game_server.is_empty() {
+                                        self.picker.server_addr = self.settings.game_server.clone();
+                                    }
+                                    let r = self.picker.ui(ui, cat, &mut self.thumbs, &self.remote, &recents, &resumable);
+                                    let a = self.picker.server_addr.trim();
+                                    if crate::feeds::valid_addr(a) && a != self.settings.game_server {
+                                        self.settings.game_server = a.to_string();
+                                        self.settings_dirty = true;
+                                    }
+                                    r
                                 }
-                                let r = self.picker.ui(ui, cat, &mut self.thumbs, &self.remote, &recents, &resumable);
-                                let a = self.picker.server_addr.trim();
-                                if crate::feeds::valid_addr(a) && a != self.settings.game_server {
-                                    self.settings.game_server = a.to_string();
-                                    self.settings_dirty = true;
-                                }
-                                r
                             }
                             _ => None,
                         };
                         self.catalog = job;
+                        match sb_out {
+                            Some(scenario_ui::ScenarioOutcome::Back) => {
+                                self.scenario_builder = None;
+                            }
+                            Some(scenario_ui::ScenarioOutcome::Toast(msg)) => {
+                                self.toast(msg);
+                            }
+                            Some(scenario_ui::ScenarioOutcome::Run(sc)) => {
+                                let (session, plan_id) = sc.to_session(store::new_session_id(), store::wall_ms());
+                                self.scenario_builder = None;
+                                self.pending_plan = Some(plan_id);
+                                self.start_match(&ctx, session);
+                            }
+                            None => {}
+                        }
                         match out {
                             Some(PickerOutcome::Start(r)) => {
                                 self.settings.push_recent(r.clone());
@@ -476,6 +505,9 @@ impl eframe::App for App {
                                 if let Some(s) = store::load_session_local(&self.paths, &id) {
                                     self.start_match(&ctx, s);
                                 }
+                            }
+                            Some(PickerOutcome::ScenarioBuilder) => {
+                                self.scenario_builder = Some(scenario_ui::ScenarioBuilder::new(&self.remote, &self.paths));
                             }
                             None => {}
                         }

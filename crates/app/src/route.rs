@@ -92,7 +92,7 @@ fn mode_name(m: RouteMode) -> &'static str {
 }
 
 /// Green while nobody is likely to see it, through yellow, to red from about even odds.
-fn risk_color(p: f32) -> Color32 {
+pub(super) fn risk_color(p: f32) -> Color32 {
     let t = (p / 0.6).clamp(0.0, 1.0);
     let stops = [(70.0, 205.0, 95.0), (245.0, 205.0, 60.0), (235.0, 55.0, 45.0)];
     let (a, b, f) = if t < 0.5 { (stops[0], stops[1], t * 2.0) } else { (stops[1], stops[2], t * 2.0 - 1.0) };
