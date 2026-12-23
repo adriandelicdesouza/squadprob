@@ -48,7 +48,7 @@ impl Default for Rules {
             spread_speed: 1.6,
             info_floor: 0.35,
             prefer_cover: 0.3,
-            avoid_open: 0.1,
+            avoid_open: 0.4,
             engage_friendly: 1.0,
         }
     }
@@ -172,6 +172,8 @@ pub struct Config {
     pub drive_speed: f32,
     /// How much faster ground vehicles go on a road than on open ground beside it (#95).
     pub road_factor: f32,
+    /// Probability density multiplier for cells on a road (relative to non-road terrain).
+    pub road_bias: f32,
     /// Spawn, walk to a vehicle and fill it before it rolls (s).
     pub mount_delay: f32,
     /// Soft edge of the reachable area (s): cells this far past the earliest arrival fade in.
@@ -196,7 +198,7 @@ impl Default for Config {
             spawn_horizon: 300.0,
             cleared_refill: 90.0,
             enemy_count: 50.0,
-            slope_limit: 1.0,
+            slope_limit: 0.85,
             water_factor: 0.35,
             forest_factor: 0.85,
             chain_time: 180.0,
@@ -211,6 +213,7 @@ impl Default for Config {
             foot_speed: 4.0,
             drive_speed: 12.0,
             road_factor: 1.5,
+            road_bias: 2.2,
             mount_delay: 45.0,
             reach_edge: 20.0,
             max_cells: 256,
