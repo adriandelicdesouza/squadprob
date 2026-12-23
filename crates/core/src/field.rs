@@ -193,6 +193,13 @@ fn terrain_weight(g: &Grid, c: usize, rules: &Rules, cfg: &Config, mode: Mobilit
     }
 }
 
+/// Road lift for the background prior: full `road_bias` only where the road is on the live
+/// corridor (`on_corridor`, 0..=1) or near an objective (`near_obj`, 0..=1); elsewhere 1 (#223).
+fn road_background_gain(cfg: &Config, on_corridor: f32, near_obj: f32) -> f32 {
+    let gate = on_corridor.max(near_obj).clamp(0.0, 1.0);
+    1.0 + (cfg.road_bias.max(1.0) - 1.0) * gate
+}
+
 /// Infantry spread faster right after a contact or spawn, while they still have stamina (#154):
 /// their average pace so far against the pace over `PACE_REF` seconds, which leaves the learned
 /// spread weight meaning the same thing it did.
@@ -699,7 +706,11 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
                     _ => cfg.info_death,
                 };
                 let eng = engagement(m.x, m.y);
-                let fl = rules.info_floor.clamp(0.0, 1.0) * (1.0 - eng);
+                // the diffuse floor is only for contacts near our squads or still fresh: it fades
+                // with age (time constant twice the detail decay), so a marker far from any
+                // objective decays to about zero instead of staying a permanent presence (#223)
+                let fade = (-age / (2.0 * info)).exp();
+                let fl = rules.info_floor.clamp(0.0, 1.0) * (1.0 - eng) * fade;
                 let mut mass = m.alive(t) as f32 * (fl + (1.0 - fl) * (-age / (info * (1.0 - 0.6 * eng))).exp());
                 if ch.superseded.is_some_and(|s| s <= t) {
                     mass *= ch.carry.unwrap_or(0.5);
@@ -754,11 +765,23 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
             }
             let (x, y) = g.center(c);
             let mut v = 0.15f32;
+            let mut near_obj = 0f32;
             for tg in &targets {
                 let d2 = (tg.x - x).powi(2) + (tg.y - y).powi(2);
                 v += tg.w * (-d2 / (2.0 * 250.0 * 250.0)).exp();
+                near_obj = near_obj.max((-d2 / (2.0 * 400.0 * 400.0)).exp());
             }
-            v *= terrain_weight(g, c, rules, cfg, Mobility::Infantry);
+            if g.is_road(c) {
+                // the road bias only counts on roads that are part of the live corridor or near an
+                // objective; quiet off-MSR roads across the map get no lift (#223)
+                let on_corridor = corridor.as_ref().map_or(0.0, |cr| {
+                    let k = rules.lane.clamp(0.0, 1.0);
+                    if k > 0.0 { ((cr[c] - (1.0 - k)) / k).clamp(0.0, 1.0) } else { 0.0 }
+                });
+                v *= road_background_gain(cfg, on_corridor, near_obj);
+            } else {
+                v *= terrain_weight(g, c, rules, cfg, Mobility::Infantry);
+            }
             if let Some(cr) = &corridor {
                 v *= cr[c];
             }
@@ -1056,6 +1079,38 @@ mod tests {
         let with = near(&lake_input(vec![m.clone()], Some(road)), 1000.0, 1500.0);
         let without = near(&lake_input(vec![m], None), 1000.0, 1500.0);
         assert!(with > 1.3 * without, "with {with} without {without}");
+    }
+
+    #[test]
+    fn a_distant_marker_fades_to_about_zero() {
+        // a lone sighting 2 km-scale away from any squad: its mass should be gone within half an hour,
+        // not held up by a permanent floor (#223)
+        let mut no_mark = test_input(vec![]);
+        no_mark.rules.main_spawn = 0.0;
+        let mut inp = test_input(vec![Mark::new(1, MarkKind::Seen, 1000.0, 1000.0, 0.0)]);
+        inp.rules.main_spawn = 0.0;
+        let excess = |t: f32| {
+            let with = mass_near(&evaluate(&inp, t), 1000.0, 1000.0, 150.0);
+            let without = mass_near(&evaluate(&no_mark, t), 1000.0, 1000.0, 150.0);
+            with - without
+        };
+        let fresh = excess(30.0);
+        let old = excess(1800.0);
+        assert!(fresh > 0.05, "fresh sighting should carry mass, got {fresh}");
+        assert!(old < 0.1 * fresh, "old sighting should have faded: fresh {fresh} old {old}");
+    }
+
+    #[test]
+    fn road_background_gain_needs_a_corridor_or_objective() {
+        let cfg = Config::default();
+        // no corridor and no objective nearby: no lift at all
+        assert_eq!(road_background_gain(&cfg, 0.0, 0.0), 1.0);
+        // on the live corridor or next to an objective: the full road bias
+        assert!((road_background_gain(&cfg, 1.0, 0.0) - cfg.road_bias).abs() < 1e-6);
+        assert!((road_background_gain(&cfg, 0.0, 1.0) - cfg.road_bias).abs() < 1e-6);
+        // a partial gate scales the bias between the two
+        let half = road_background_gain(&cfg, 0.5, 0.2);
+        assert!(half > 1.0 && half < cfg.road_bias);
     }
 
     #[test]

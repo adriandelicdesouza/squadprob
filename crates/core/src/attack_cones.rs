@@ -9,12 +9,14 @@ use std::f32::consts::{PI, TAU};
 
 /// One direction bin. `bearing` is the bin centre in map radians (0 = +x, counter-clockwise in the
 /// map's own axes), `half_angle` the half width of the bin, `weight` 0..=1 relative to the strongest
-/// bin of the same position.
+/// bin of the same position, and `share` the bin's fraction of all presence within the radius
+/// (0..=1; an evenly spread presence gives each bin about `1 / bins`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cone {
     pub bearing: f32,
     pub half_angle: f32,
     pub weight: f32,
+    pub share: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,9 +72,15 @@ pub fn attack_cones(at: (f32, f32), density: impl Fn(f32, f32) -> f32, sees: imp
     if max <= 0.0 {
         return Vec::new();
     }
+    let total: f32 = raw.iter().sum();
     raw.iter()
         .enumerate()
-        .map(|(b, &s)| Cone { bearing: (b as f32 + 0.5) / bins as f32 * TAU, half_angle: half, weight: s / max })
+        .map(|(b, &s)| Cone {
+            bearing: (b as f32 + 0.5) / bins as f32 * TAU,
+            half_angle: half,
+            weight: s / max,
+            share: s / total,
+        })
         .collect()
 }
 
@@ -142,6 +150,19 @@ mod tests {
         let far = attack_cones(east, &presence, |_, _| true, &ConeParams { radius: 500.0, ..Default::default() });
         let best = far.iter().max_by(|a, b| a.weight.total_cmp(&b.weight)).unwrap();
         assert!(angle_diff(best.bearing, 3.0 * PI / 4.0) <= best.half_angle + 0.5, "bearing {}", best.bearing);
+    }
+
+    #[test]
+    fn shares_sum_to_one_and_track_the_presence() {
+        let at = (1000.0, 1000.0);
+        let cones = attack_cones(at, blob(1250.0, 1000.0), |_, _| true, &ConeParams::default());
+        let total: f32 = cones.iter().map(|c| c.share).sum();
+        assert!((total - 1.0).abs() < 1e-4, "shares sum to {total}");
+        // a single-direction blob puts most of the presence in one bin
+        assert!(cones.iter().any(|c| c.share > 0.25), "strongest share {:?}", cones.iter().map(|c| c.share).fold(0.0, f32::max));
+        // even presence spreads evenly: every bin near 1/12
+        let even = attack_cones(at, |_, _| 1.0, |_, _| true, &ConeParams::default());
+        assert!(even.iter().all(|c| (c.share - 1.0 / 12.0).abs() < 1e-4));
     }
 
     #[test]
