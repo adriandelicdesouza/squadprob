@@ -97,15 +97,30 @@ fn parse_grid(s: &str) -> Option<(f32, f32)> {
         return None;
     }
     let col = letters.bytes().fold(0usize, |a, b| a * 26 + (b - b'A') as usize + 1) - 1;
-    let (row, key) = match rest.split_once('-') {
-        Some((r, k)) => (r, Some(k.parse::<usize>().ok().filter(|k| (1..=9).contains(k))?)),
-        None => (rest, None),
+    let mut parts = rest.split('-');
+    let row = parts.next()?;
+    let digit = |p: Option<&str>| -> Option<Option<usize>> {
+        match p {
+            None => Some(None),
+            Some(k) => Some(Some(k.parse::<usize>().ok().filter(|k| (1..=9).contains(k))?)),
+        }
     };
+    let key = digit(parts.next())?;
+    let sub = if key.is_some() { digit(parts.next())? } else { None };
+    if parts.next().is_some() {
+        return None;
+    }
     let row = row.parse::<usize>().ok().filter(|r| (1..=99).contains(r))? - 1;
-    let (dx, dy) = match key {
-        Some(k) => (((k - 1) % 3) as f32 * 100.0 + 50.0, (2 - (k - 1) / 3) as f32 * 100.0 + 50.0),
-        None => (150.0, 150.0),
-    };
+    let (mut dx, mut dy) = (150.0, 150.0);
+    if let Some(k) = key {
+        dx = ((k - 1) % 3) as f32 * 100.0 + 50.0;
+        dy = (2 - (k - 1) / 3) as f32 * 100.0 + 50.0;
+        if let Some(u) = sub {
+            let t = 100.0 / 3.0;
+            dx += ((u - 1) % 3) as f32 * t - t;
+            dy += (1 - ((u - 1) / 3) as i32) as f32 * t;
+        }
+    }
     Some((col as f32 * 300.0 + dx, row as f32 * 300.0 + dy))
 }
 
@@ -583,8 +598,14 @@ mod tests {
             let (x, y) = parse_grid(g).unwrap();
             assert_eq!(style::grid_ref(x, y), g);
         }
+        for g in ["A1-7-7", "G9-7-1", "C2-4-5", "AA3-1-9", "J13-3-3"] {
+            let (x, y) = parse_grid(g).unwrap();
+            assert_eq!(style::grid_ref_sub(x, y), g);
+        }
+        let (x, y) = parse_grid("g9-7-1").unwrap();
+        assert!((x - (6.0 * 300.0 + 16.667)).abs() < 0.1 && (y - (8.0 * 300.0 + 83.333)).abs() < 0.1);
         assert_eq!(parse_grid(" c2 "), Some((750.0, 450.0)));
-        for bad in ["", "C", "7", "C0", "C2-0", "C2-", "3D", "flag 2", "ABC1"] {
+        for bad in ["", "C", "7", "C0", "C2-0", "C2-4-0", "C2-4-1-1", "C2--1", "C2-", "3D", "flag 2", "ABC1"] {
             assert_eq!(parse_grid(bad), None, "{bad}");
         }
     }

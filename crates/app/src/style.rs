@@ -424,9 +424,31 @@ pub fn grid_ref(x: f32, y: f32) -> String {
     format!("{}{}-{}", grid_letter(col), row, keypad)
 }
 
+/// Grid reference one level deeper, like "C4-7-1": the 100 m keypad split again into nine 33.3 m
+/// sub-keypads, numbered like the keypad (7 8 9 on top, 1 2 3 at the bottom).
+pub fn grid_ref_sub(x: f32, y: f32) -> String {
+    if x < 0.0 || y < 0.0 {
+        return String::new();
+    }
+    let third = 100.0 / 3.0;
+    let sx = (((x % 100.0) / third) as usize).min(2);
+    let sy = (((y % 100.0) / third) as usize).min(2);
+    format!("{}-{}", grid_ref(x, y), 7 - sy * 3 + sx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sub_keypads() {
+        assert_eq!(grid_ref_sub(1.0, 1.0), "A1-7-7");
+        assert_eq!(grid_ref_sub(1.0, 99.0), "A1-7-1");
+        assert_eq!(grid_ref_sub(99.0, 99.0), "A1-7-3");
+        assert_eq!(grid_ref_sub(50.0, 50.0), "A1-7-5");
+        assert_eq!(grid_ref_sub(99.0, 1.0), "A1-7-9");
+        assert_eq!(grid_ref_sub(-1.0, 5.0), "");
+    }
 
     #[test]
     fn grid_refs() {
