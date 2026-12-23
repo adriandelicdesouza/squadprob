@@ -542,7 +542,7 @@ mod tests {
             "edges": [["M1", "A"], ["M1", "B"], ["A", "M2"], ["B", "M2"]]
         }))
         .unwrap();
-        let map = Map { layer, meta, picture: None, tex: None, topo: None, zones: Vec::new(), flags: BTreeMap::new(), zones_for: None };
+        let map = Map { layer, meta, picture: None, tex: None, shown: None, graded: (1.0, 1.0), topo: None, zones: Vec::new(), flags: BTreeMap::new(), zones_for: None };
         let mut m = ScenarioMap { raw: "T".into(), map: Some(map), rect: Rect::from_min_size(Pos2::ZERO, Vec2::splat(2000.0)), ..Default::default() };
         m.view = MapView { center: (1000.0, 1000.0), zoom: 1.0, fitted: true };
         let mut sc = Scenario::new("s".into(), "S", 0);

@@ -57,7 +57,7 @@ fn grade_lut(c: f32, b: f32) -> [u8; 256] {
 pub fn grade(img: &egui::ColorImage, c: f32, b: f32) -> egui::ColorImage {
     let lut = grade_lut(c, b);
     let mut out = img.clone();
-    for p in &mut out.pixels {
+    for p in out.pixels_mut() {
         let [r, g, bl, a] = p.to_array();
         *p = egui::Color32::from_rgba_premultiplied(lut[r as usize], lut[g as usize], lut[bl as usize], a);
     }
