@@ -143,6 +143,9 @@ pub struct Settings {
     pub cam_collide: bool,
     /// Tooltip at the cursor with the data for the point under it (#106).
     pub show_coord_tip: bool,
+    /// Draw the respawn screen camera position and view wedge on the 2D and 3D maps (#271). Off by default.
+    #[serde(default)]
+    pub show_respawn_cam: bool,
     /// Layer toggles (#283): all on by default; older config files lack them and get the default.
     pub show_flags: bool,
     pub show_mains: bool,
@@ -223,6 +226,7 @@ impl Default for Settings {
             map_contrast: 1.0,
             cam_collide: true,
             show_coord_tip: true,
+            show_respawn_cam: false,
             show_flags: true,
             show_mains: true,
             show_border: true,
