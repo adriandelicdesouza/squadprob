@@ -41,6 +41,7 @@ use net::{Remote, Sync};
 use parking_lot::RwLock;
 use picker::{Picker, PickerOutcome};
 use welcome::WelcomeOutcome;
+use squadprob_core::refine;
 use squadprob_core::rules::{Config, Rules, WeightSet};
 use squadprob_core::session::{Origin, Session};
 use std::path::PathBuf;
@@ -94,6 +95,8 @@ struct App {
     live: Option<Live>,
     pending: Option<PendingMatch>,
     weights: Option<(String, Job<WeightSet>)>,
+    /// A refit at match end, or an undo of the last one (#342). Its message is toasted when it lands.
+    refit: Option<Job<String>>,
     health: Option<Job<()>>,
     health_msg: Option<String>,
     rebinding: Option<Action>,
@@ -143,6 +146,7 @@ impl App {
             live: None,
             pending: None,
             weights: None,
+            refit: None,
             health: None,
             health_msg: None,
             rebinding: None,
@@ -195,6 +199,45 @@ impl App {
                 }
             }),
         ));
+    }
+
+    /// At match end: refit the layer and global weights to this match's outcomes, in the background (#342).
+    /// Nothing is sent when the match has too few outcomes with a place, or wasn't played.
+    fn refit_weights(&mut self, ctx: &egui::Context, s: &Session) {
+        if refine::examples_from_session(s).is_none() {
+            return;
+        }
+        let r = self.remote.read().clone();
+        let session = s.clone();
+        self.refit = Some(Job::spawn("refit", ctx, move || {
+            let layer = session.layer.clone();
+            let body = r.api_get(&format!("weights?layer={layer}"))?;
+            let ws: WeightSet = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+            let layer_start = ws.layer.unwrap_or(ws.global);
+            let Some(f) = refine::refit_session(&session, &layer_start, &ws.global) else { return Ok(String::new()) };
+            let layer_body = serde_json::to_vec(&f.layer.rules).map_err(|e| e.to_string())?;
+            let global_body = serde_json::to_vec(&f.global.rules).map_err(|e| e.to_string())?;
+            r.api_put(&format!("weights/layer/{layer}"), &layer_body)?;
+            r.api_put("weights/global", &global_body)?;
+            Ok(format!("Learned from {} outcomes (layer loss {:.3} to {:.3}). Used from the next match.", f.outcomes, f.layer.loss_before, f.layer.loss_after))
+        }));
+    }
+
+    /// Takes back the last refit, for this layer and globally (#342). Each target keeps its own previous
+    /// weights, so a target with nothing to undo is skipped.
+    fn undo_weights(&mut self, ctx: &egui::Context, layer: &str) {
+        let r = self.remote.read().clone();
+        let l = layer.to_string();
+        self.refit = Some(Job::spawn("undo", ctx, move || {
+            let layer_body = serde_json::json!({ "layer": l }).to_string().into_bytes();
+            let layer_ok = r.api_put("weights/undo", &layer_body).is_ok();
+            let global_ok = r.api_put("weights/undo", b"{}").is_ok();
+            if layer_ok || global_ok {
+                Ok("Undid the last weight update.".to_string())
+            } else {
+                Err("Nothing to undo, or the homeserver is unreachable.".to_string())
+            }
+        }));
     }
 
     fn new_session(&mut self, r: &Recent) -> Session {
@@ -412,6 +455,22 @@ impl eframe::App for App {
                 }
             }
         }
+        if let Some(j) = &mut self.refit {
+            if let Some(r) = j.take() {
+                self.refit = None;
+                match r {
+                    Ok(msg) if !msg.is_empty() => {
+                        self.toast(msg);
+                        // the next match's weights come from the server, so reload them for an open match too
+                        if let Some(layer) = self.live.as_ref().map(|l| l.session.layer.clone()) {
+                            self.fetch_weights(&ctx, &layer);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.toast(format!("Weights: {e}")),
+                }
+            }
+        }
         if let Some((layer, j)) = &mut self.weights {
             if let Some(r) = j.take() {
                 if let (Ok(w), Some(l)) = (r, &mut self.live) {
@@ -444,9 +503,16 @@ impl eframe::App for App {
             }
             match ev {
                 LiveEvent::BackToPicker => {
+                    // leaving the match is its end: learn from its outcomes in the background (#342)
+                    self.refit_weights(&ctx, &live.session);
                     self.live = Some(live);
                     self.save_live(true);
                     self.live = None;
+                }
+                LiveEvent::UndoWeights => {
+                    let layer = live.session.layer.clone();
+                    self.undo_weights(&ctx, &layer);
+                    self.live = Some(live);
                 }
                 LiveEvent::Toast(t) => {
                     self.live = Some(live);

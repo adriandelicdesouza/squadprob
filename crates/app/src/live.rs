@@ -255,6 +255,8 @@ pub enum LiveEvent {
     BackToPicker,
     Toast(String),
     Export,
+    /// Take back the last learned weight update for this layer and globally (#342).
+    UndoWeights,
 }
 
 pub struct Live {
@@ -308,6 +310,8 @@ pub struct Live {
     time_edit: Option<(MarkId, String)>,
     pub dirty_save: Option<std::time::Instant>,
     outcomes_open: bool,
+    /// Set by the Outcomes panel's undo button; `ui` turns it into `LiveEvent::UndoWeights`.
+    undo_weights: bool,
     /// An outcome waiting for the map click that says where it happened.
     pending_outcome: Option<OutcomeKind>,
     mortar_open: bool,
@@ -460,6 +464,7 @@ impl Live {
             time_edit: None,
             dirty_save: None,
             outcomes_open: false,
+            undo_weights: false,
             pending_outcome: None,
             mortar_open: false,
             matchup_open: false,
@@ -971,6 +976,9 @@ impl Live {
         let e = self.map_tools(&ctx, settings, keymap);
         if !matches!(e, LiveEvent::None) {
             ev = e;
+        }
+        if std::mem::take(&mut self.undo_weights) {
+            ev = LiveEvent::UndoWeights;
         }
         self.picker_ui(&ctx, settings);
         self.own_hab_ui(&ctx);
@@ -1495,6 +1503,11 @@ impl Live {
             }
         }
         ui.label(RichText::new(format!("Logged at {} (the {}).", fmt_clock(t), if self.follow { "match clock" } else { "scrub cursor" })).size(10.5).color(style::TEXT_DIM));
+        ui.separator();
+        ui.label(RichText::new(format!("When you leave the match, the outcomes with a place refit the rule weights for this layer and globally, if there are at least {} of them. Outcomes without a place, scenario runs and unstarted plans don't count. The new weights are used from the next match.", squadprob_core::refine::MIN_OUTCOMES)).size(10.5).color(style::TEXT_DIM));
+        if ui.button("Undo last weight update").on_hover_text("Takes back the weights from the last refit, for this layer and globally.").clicked() {
+            self.undo_weights = true;
+        }
         let mut del: Option<u64> = None;
         let mut change: Option<(u64, OutcomeKind)> = None;
         let mut outs = self.session.state.outcomes.clone();
