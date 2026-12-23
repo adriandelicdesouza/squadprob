@@ -534,7 +534,7 @@ impl Live {
             let col = if m.friendly.is_some() { style::FRIEND } else { style::ENEMY };
             painter.line_segment([foot, head], Stroke::new(1.5, col.gamma_multiply(fade)));
             painter.circle_filled(foot, 2.5, col.gamma_multiply(fade));
-            style::draw_mark(painter, head, m.kind, m.friendly, style::msize(11.0, self.marker_size), fade, sel);
+            style::draw_mark_of(painter, head, m, style::msize(11.0, self.marker_size), fade, sel);
         }
     }
 
@@ -721,7 +721,9 @@ impl Live {
                     FriendlyKind::Fob => out.push(UnitInstance { model: UnitModel::Fob, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
                     FriendlyKind::Hab => out.push(UnitInstance { model: UnitModel::Hab, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
                     FriendlyKind::Rally => out.push(UnitInstance { model: UnitModel::Rally, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                    FriendlyKind::Deployable => out.push(UnitInstance { model: UnitModel::Deployable, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
                 },
+                MarkKind::Weapon if m.deployable.is_some() => out.push(UnitInstance { model: UnitModel::Deployable, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
                 MarkKind::Fob => out.push(UnitInstance { model: UnitModel::Fob, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
                 MarkKind::Hab => out.push(UnitInstance { model: UnitModel::Hab, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
                 MarkKind::Rally => out.push(UnitInstance { model: UnitModel::Rally, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),

@@ -783,10 +783,12 @@ pub enum UnitModel {
     Fob = 7,
     Hab = 8,
     Rally = 9,
+    /// A FOB deployable (#275): a sandbagged emplacement with a barrel.
+    Deployable = 10,
 }
 
 impl UnitModel {
-    pub const ALL: [UnitModel; 10] = [
+    pub const ALL: [UnitModel; 11] = [
         UnitModel::Infantry,
         UnitModel::Tank,
         UnitModel::Ifv,
@@ -797,6 +799,7 @@ impl UnitModel {
         UnitModel::Fob,
         UnitModel::Hab,
         UnitModel::Rally,
+        UnitModel::Deployable,
     ];
 }
 
@@ -833,6 +836,7 @@ pub fn unit_mesh(m: UnitModel) -> Geo {
         UnitModel::Fob => structure_fob(),
         UnitModel::Hab => structure_hab(),
         UnitModel::Rally => structure_rally(),
+        UnitModel::Deployable => structure_deployable(),
     }
 }
 
@@ -1002,6 +1006,17 @@ pub fn structure_hab() -> Geo {
 }
 
 /// Rally point prop (pack + small antenna).
+/// FOB deployable prop (#275): a sandbag ring with a barrel, the same for every kind (the 3D label says which).
+pub fn structure_deployable() -> Geo {
+    let bags = hex(0xa89c7c);
+    let gun = hex(0x34383a);
+    Geo::merge(vec![
+        boxg(2.2, 0.8, 2.2).translate(0.0, 0.4, 0.0).color(bags),
+        boxg(1.0, 0.5, 1.0).translate(0.0, 1.05, 0.0).color(gun),
+        boxg(1.8, 0.14, 0.14).translate(0.9, 1.1, 0.0).color(gun),
+    ])
+}
+
 pub fn structure_rally() -> Geo {
     let pack = hex(0x7c8468);
     let mast = hex(0x3a3e3c);
