@@ -69,6 +69,18 @@ def prev_path(path: Path) -> Path:
     return path.with_name(path.stem + ".prev.json")
 
 
+def is_real(m: dict) -> bool:
+    """Whether a saved match was played. Runs from the Scenario Builder are made up, and a Planning Tool
+    match counts once its clock was started (#237). Same rules as Session::is_real in the app."""
+    origin = m.get("origin") or "match"
+    if origin == "planning":
+        clock = m.get("clock") or {}
+        return clock.get("start_wall_ms") is not None or (clock.get("offset") or 0) > 0
+    name = m.get("name") or ""
+    # scenario runs saved before the origin was kept are known by their name
+    return origin != "scenario" and name != "Scenario" and not name.startswith("Scenario: ")
+
+
 class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def put_weights(path: Path, body: dict):
@@ -157,6 +169,10 @@ class Handler(BaseHTTPRequestHandler):
                 continue
         return out
 
+    def played_matches(self):
+        """The saved matches that history and learning may use."""
+        return [m for m in self.v2_matches() if is_real(m)]
+
     def v2_get(self, p):
         q = parse_qs(urlparse(self.path).query)
         layer = (q.get("layer") or [""])[0]
@@ -216,7 +232,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_file(f, "no-store") if f.exists() else self.send_json({"error": "not found"}, 404)
         if p == ["outcomes"]:
             out = []
-            for m in self.v2_matches():
+            for m in self.played_matches():
                 if layer and m.get("layer") != layer:
                     continue
                 for o in m.get("outcomes", []):
@@ -231,7 +247,7 @@ class Handler(BaseHTTPRequestHandler):
                     return None
             glob = load(self.v2_dir("weights", "global.json")) or {}
             lw = load(self.v2_dir("weights", "layers", f"{layer}.json")) if SAFE.match(layer or "") else None
-            n = sum(len(m.get("outcomes", [])) for m in self.v2_matches() if m.get("layer") == layer) if layer else 0
+            n = sum(len(m.get("outcomes", [])) for m in self.played_matches() if m.get("layer") == layer) if layer else 0
             return self.send_json({"global": glob, "layer": lw, "layer_outcomes": n, "k": glob.get("k", 20) if isinstance(glob, dict) else 20})
         return self.send_json({"error": "not found"}, 404)
 
@@ -315,7 +331,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             res = 64
         spawns, contacts, fobs, matches = [], [], [], 0
-        for m in self.v2_matches():
+        for m in self.played_matches():
             if m.get("layer") != rec["raw_name"] or str(3 - int(m.get("my_team") or 0)) != enemy_team:
                 continue
             matches += 1
@@ -346,7 +362,7 @@ class Handler(BaseHTTPRequestHandler):
         """What the app's FOB model learns from (#62): every match with a FOB or HAB marked, on any
         layer, ours and the enemy's, cut down to those marks and what gives them their context."""
         out = []
-        for m in self.v2_matches():
+        for m in self.played_matches():
             marks = [k for k in m.get("marks", []) if k.get("kind") in ("fob", "hab")
                      or (k.get("kind") == "friendly" and k.get("friendly") in ("fob", "hab"))]
             if marks and m.get("layer") and m.get("my_team") in (1, 2):
@@ -376,7 +392,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError, KeyError):
             w = h = 0.0
         records, matches = [], set()
-        for m in self.v2_matches():
+        for m in self.played_matches():
             ml = m.get("layer")
             if ml != rec["raw_name"]:
                 other = self.feeds.layers.match(ml) if same_variant and ml else None

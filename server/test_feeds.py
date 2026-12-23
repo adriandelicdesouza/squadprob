@@ -450,6 +450,32 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(got["f1"]["team1"], {"unit": "u1"})
         self.assertNotIn("outcomes", got["f1"])
 
+    def test_made_up_matches_are_kept_but_teach_nothing(self):
+        root = server.Handler.data
+        (root / "variants" / "narvamain").mkdir(parents=True, exist_ok=True)
+        (root / "variants" / "narvamain" / "meta.json").write_text('{"width": 2000, "height": 2000}')
+        md = server.Handler.store / "v2" / "matches"
+        md.mkdir(parents=True, exist_ok=True)
+        marks = [{"kind": "fob", "x": 500, "y": 500}, {"kind": "impact", "x": 500, "y": 500}]
+        for i, extra in {
+            "real": {"name": "Narva RAAS v1"},
+            "scenario": {"origin": "scenario", "name": "renamed", "clock": {"start_wall_ms": 5, "offset": 9}},
+            "oldscenario": {"name": "Scenario: What if"},
+            "planned": {"origin": "planning", "clock": {"start_wall_ms": None, "offset": 0.0}},
+            "played": {"origin": "planning", "clock": {"start_wall_ms": 5, "offset": 0.0}},
+            "stopped": {"origin": "planning", "clock": {"start_wall_ms": None, "offset": 60.0}},
+        }.items():
+            (md / f"{i}.json").write_text(json.dumps({"id": i, "layer": "Narva_RAAS_v1", "my_team": 1, "marks": marks, "outcomes": [{"t": 1}], **extra}))
+        real = {"real", "played", "stopped"}
+        body = self.get("/api/v2/history?layer=Narva_RAAS_v1&enemy_team=2&res=16")[1]
+        self.assertEqual((body["matches"], {f["match"] for f in body["fobs"]}), (3, real))
+        self.assertEqual({m["id"] for m in self.get("/api/v2/history/fobs")[1]["matches"]}, real)
+        self.assertEqual({r["match"] for r in self.get("/api/v2/history/impacts?layer=Narva_RAAS_v1")[1]["records"]}, real)
+        self.assertEqual({o["match"] for o in self.get("/api/v2/outcomes")[1]}, real)
+        # still there to open again
+        self.assertEqual(len(self.get("/api/v2/matches")[1]), 6)
+        self.assertEqual(self.get("/api/v2/matches/scenario")[1]["name"], "renamed")
+
     def test_impacts(self):
         root = server.Handler.data
         (root / "variants" / "narvamain").mkdir(parents=True, exist_ok=True)

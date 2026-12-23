@@ -187,8 +187,8 @@ struct FobHistory {
 }
 
 /// Learn where FOBs go from every saved match (#62): the ones on this PC joined by the homeserver's.
-/// `skip` is the match being played. Returns the model and, when the homeserver didn't answer, why.
-fn learn_fobs(remote: &Remote, local: Vec<PastMatch>, skip: &str, layer: &Layer, size: (f32, f32), units: &Units) -> (Model, Option<String>) {
+/// `skip` is the match being played and the ones that were made up. Returns the model and, when the homeserver didn't answer, why.
+fn learn_fobs(remote: &Remote, local: Vec<PastMatch>, skip: &HashSet<String>, layer: &Layer, size: (f32, f32), units: &Units) -> (Model, Option<String>) {
     let (theirs, err) = match remote.api_get("history/fobs").and_then(|b| serde_json::from_slice::<FobHistory>(&b).map_err(|e| e.to_string())) {
         Ok(h) => (h.matches, None),
         Err(e) => (Vec::new(), Some(e)),
@@ -196,7 +196,7 @@ fn learn_fobs(remote: &Remote, local: Vec<PastMatch>, skip: &str, layer: &Layer,
     let have: HashSet<String> = local.iter().map(|m| m.id.clone()).collect();
     let mut all: Vec<PastMatch> = theirs.into_iter().filter(|m| !have.contains(&m.id)).collect();
     all.extend(local);
-    all.retain(|m| m.id != skip);
+    all.retain(|m| !skip.contains(&m.id));
     // a match on another layer needs that layer's flags to know what its FOBs were for
     let mut layers: HashMap<String, Option<Layer>> = HashMap::new();
     let mut samples = Vec::new();
@@ -405,7 +405,7 @@ impl Intel {
     }
 
     /// Learn the FOB model in the background (#62) from the matches on this PC and the homeserver.
-    pub fn learn_fobs(&mut self, ctx: &egui::Context, remote: Remote, local: Vec<PastMatch>, skip: String, layer: Arc<Layer>, size: (f32, f32), units: Arc<Units>) {
+    pub fn learn_fobs(&mut self, ctx: &egui::Context, remote: Remote, local: Vec<PastMatch>, skip: HashSet<String>, layer: Arc<Layer>, size: (f32, f32), units: Arc<Units>) {
         self.fobs = Some(Job::spawn("fob-model", ctx, move || Ok(learn_fobs(&remote, local, &skip, &layer, size, &units))));
     }
 
@@ -735,7 +735,7 @@ mod tests {
         };
         let l: Layer = serde_json::from_value(layer("L1", "v")).unwrap();
         let games = vec![m("now", "L1"), m("a", "L1"), m("b", "L2"), m("c", "Far"), m("d", "Gone")];
-        let (model, err) = learn_fobs(&r, games, "now", &l, (1000.0, 1000.0), &Units::new());
+        let (model, err) = learn_fobs(&r, games, &HashSet::from(["now".to_string()]), &l, (1000.0, 1000.0), &Units::new());
         let _ = std::fs::remove_dir_all(&dir);
         assert!(err.is_some());
         // not the match being played, nor one whose layer is unknown; "Far" is another map

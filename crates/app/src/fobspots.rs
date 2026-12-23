@@ -77,10 +77,11 @@ fn reasons(s: &Spot, show: Show) -> String {
 }
 
 impl Live {
-    /// Learn from past matches in the background.
-    pub fn learn_fobs(&mut self, ctx: &egui::Context, remote: crate::net::Remote, past: Vec<fobmodel::PastMatch>) {
+    /// Learn from past matches in the background, apart from this one and the ones in `skip`.
+    pub fn learn_fobs(&mut self, ctx: &egui::Context, remote: crate::net::Remote, past: Vec<fobmodel::PastMatch>, mut skip: std::collections::HashSet<String>) {
+        skip.insert(self.session.id.clone());
         let size = (self.data.meta.width, self.data.meta.height);
-        self.intel.learn_fobs(ctx, remote, past, self.session.id.clone(), self.data.layer.clone(), size, self.units.clone());
+        self.intel.learn_fobs(ctx, remote, past, skip, self.data.layer.clone(), size, self.units.clone());
     }
 
     /// What `team` is doing at time `t`, for matching past FOBs.

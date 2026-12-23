@@ -2,7 +2,7 @@
 //! and run them in Plan mode.
 
 use crate::plan::PlanKind;
-use crate::session::{FlagEvent, FlagState, FriendlyKind, Mark, MarkKind, Session};
+use crate::session::{FlagEvent, FlagState, FriendlyKind, Mark, MarkKind, Origin, Session};
 use serde::{Deserialize, Serialize};
 
 /// How the scenario handles enemy contact along a planned route.
@@ -239,6 +239,7 @@ impl Scenario {
             [self.team1_unit.clone(), self.team2_unit.clone()],
             wall_ms,
         );
+        s.origin = Origin::Scenario;
         s.name = if self.name.trim().is_empty() {
             "Scenario".into()
         } else {
@@ -347,6 +348,35 @@ mod tests {
         // an out-of-range side falls back to team 1
         sc.set_setup("Harju", "harjumain", "Harju_RAAS_v1", 9, [None, None]);
         assert_eq!(sc.my_team, 1);
+    }
+
+    #[test]
+    fn a_scenario_run_is_never_a_real_match() {
+        let sc = Scenario::new("s1".into(), "What if", 1000);
+        let (mut s, _) = sc.to_session("m1".into(), 2000);
+        s.clock.sync(3000, 60.0);
+        s.name = "renamed".into();
+        // also after saving and resuming it
+        let mut back: Session = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(!back.is_real());
+        // one saved before the origin was kept is told by its name
+        back.origin = Origin::Match;
+        assert!(back.is_real());
+        back.name = "Scenario: What if".into();
+        assert!(!back.is_real());
+    }
+
+    #[test]
+    fn a_planning_match_is_real_once_its_clock_ran() {
+        let mut s = Session::new("m1".into(), "L", "v", 1, [None, None], 0);
+        assert!(s.is_real());
+        assert!(!serde_json::to_string(&s).unwrap().contains("origin"));
+        s.origin = Origin::Planning;
+        assert!(!s.is_real());
+        s.clock.sync(1000, 0.0);
+        assert!(s.is_real());
+        s.clock.stop(61_000);
+        assert!(s.is_real());
     }
 
     #[test]
