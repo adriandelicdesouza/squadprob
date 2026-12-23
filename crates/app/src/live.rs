@@ -1863,7 +1863,7 @@ impl Live {
         self.update_heat(&ctx, settings);
         self.update_exposure(&ctx);
         self.update_route(&ctx);
-        self.update_cones3d();
+        self.update_cones3d(&ctx);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, style::BG);
         let map_rect = Rect::from_min_max(self.to_screen(rect, 0.0, 0.0), self.to_screen(rect, mw, mh));
