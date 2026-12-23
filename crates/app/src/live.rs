@@ -346,6 +346,9 @@ pub struct Live {
     mortar_moa: f32,
     /// Copy of the mortar overlay toggles: deviation grid, spread, damage outlines (#273).
     mortar_show: (bool, bool, bool),
+    /// Copies of Settings.mortar_last3 / mortar_real_range.
+    mortar_last3: bool,
+    mortar_real_range: bool,
     hover_world: Option<(f32, f32)>,
     hover_elev: f32,
     last_frame: std::time::Instant,
@@ -484,6 +487,8 @@ impl Live {
             mortar_speed_cache: vec![110.0],
             mortar_moa: 50.0,
             mortar_show: (true, true, true),
+            mortar_last3: false,
+            mortar_real_range: false,
             hover_world: None,
             hover_elev: 0.0,
             last_frame: std::time::Instant::now(),
@@ -1551,6 +1556,8 @@ impl Live {
         self.mortar_moa = wpn.moa;
         self.mortar_weapon_name = settings.mortar_weapon.clone();
         self.mortar_show = (settings.mortar_show_grid, settings.mortar_show_spread, settings.mortar_show_damage);
+        self.mortar_last3 = settings.mortar_last3;
+        self.mortar_real_range = settings.mortar_real_range;
         if !self.mortar_open {
             self.mortar_was_open = false;
             return;
@@ -1625,6 +1632,15 @@ impl Live {
                 if self.layer_on[4] {
                     ui.label(RichText::new(format!("Distance {d:.0} m")).strong());
                 }
+                {
+                    let bearing = coordtip::bearing_text(b.0 - a.0, b.1 - a.1);
+                    let v = self.settings_mortar_speed();
+                    let aimed = self.aim(v, d, self.mortar_dh).ok();
+                    let wpn = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
+                    let tof = aimed.and_then(|m| squadprob_core::mortar::flight_time(&wpn, v, m, d)).map(|t| format!("{t:.1} s")).unwrap_or_else(|| "–".into());
+                    let elev = aimed.map(|m| self.arcs_text(v, d, self.mortar_dh, m)).unwrap_or_else(|| "–".into());
+                    ui.label(format!("TOF {tof}  ·  Distance {d:.0} m  ·  Height {:+.0} m  ·  Bearing {bearing}  ·  Elevation {elev}", self.mortar_dh));
+                }
                 egui::Grid::new("mortar-grid").num_columns(4).striped(true).show(ui, |ui| {
                     ui.label(RichText::new("Charge").strong());
                     ui.label(RichText::new("Max range").strong());
@@ -1637,7 +1653,7 @@ impl Live {
                         ui.label(format!("{:.0} m", squadprob_core::mortar::max_range(&wpn, *v)));
                         match self.aim(*v, d, self.mortar_dh) {
                             Ok(m) => {
-                                ui.label(RichText::new(format!("{:.0} mil", self.readout(m))).color(style::ACCENT));
+                                ui.label(RichText::new(self.arcs_text(*v, d, self.mortar_dh, m)).color(style::ACCENT));
                                 let rad = m / squadprob_core::mortar::MILS_PER_RAD;
                                 let deep = squadprob_core::mortar::spread_vertical_moa(&wpn, *v, rad, self.mortar_moa);
                                 let wide = squadprob_core::mortar::spread_horizontal_moa(&wpn, *v, rad, self.mortar_moa);
@@ -1666,6 +1682,8 @@ impl Live {
                     ui.checkbox(&mut settings.mortar_show_grid, "Deviation grid").on_hover_text("7×7 lines around the target: azimuth every 2° and elevation every 10 mil (1° for weapons laid in degrees). Numbers show when zoomed in.");
                     ui.checkbox(&mut settings.mortar_show_spread, "Spread");
                     ui.checkbox(&mut settings.mortar_show_damage, "Damage outlines").on_hover_text("100 and 25 damage, as the spread plus the damage radius");
+                    ui.checkbox(&mut settings.mortar_last3, "Last 3 digits").on_hover_text("Show 193 for 1193 mil. Weapons laid in degrees always show the full reading.");
+                    ui.checkbox(&mut settings.mortar_real_range, "Real max range").on_hover_text("Max range ring that accounts for the height difference to the target");
                 });
             });
             // shot sequencing: the current firing point and target, with a chosen charge, added in order
@@ -1927,6 +1945,21 @@ impl Live {
         squadprob_core::mortar::aim(&squadprob_core::mortar::weapon(&self.mortar_weapon_name), v, d, dh)
     }
 
+    /// Elevation text for the aimed barrel elevation `m`, honouring "last 3 digits". Shows both arcs
+    /// ("low … / high …") when both have a solution.
+    pub(super) fn arcs_text(&self, v: f32, d: f32, dh: f32, m: f32) -> String {
+        let w = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
+        let txt = |b: f32| {
+            let r = squadprob_core::mortar::readout_mils(&w, b);
+            let s = squadprob_core::mortar::short_elev_text(&w, r, self.mortar_last3);
+            if s.ends_with('°') { s } else { format!("{s} mil") }
+        };
+        match squadprob_core::mortar::both_arcs(&w, v, d, dh) {
+            (Some(lo), Some(hi)) => format!("low {} / high {}", txt(lo), txt(hi)),
+            _ => txt(m),
+        }
+    }
+
     /// The sight readout in mils for a barrel elevation.
     fn readout(&self, barrel_mils: f32) -> f32 {
         squadprob_core::mortar::readout_mils(&squadprob_core::mortar::weapon(&self.mortar_weapon_name), barrel_mils)
@@ -2159,6 +2192,19 @@ impl Live {
             painter.line_segment([pa, pb], Stroke::new(1.5, style::ACCENT));
             painter.circle_filled(pa, 5.0, style::FRIEND);
             painter.circle_filled(pb, 5.0, style::ENEMY);
+            if self.mortar_real_range {
+                let wpn = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
+                let r = squadprob_core::mortar::max_range_at(&wpn, self.settings_mortar_speed(), self.mortar_dh);
+                if r > 1.0 {
+                    let pts: Vec<Pos2> = (0..=64)
+                        .map(|k| {
+                            let t = k as f32 / 64.0 * std::f32::consts::TAU;
+                            self.to_screen(rect, a.0 + r * t.cos(), a.1 + r * t.sin())
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(pts, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 70, 60, 170))));
+                }
+            }
             // impact ellipse at the target for the chosen charge: depth along the line of fire, width across it
             let v = self.settings_mortar_speed();
             let d = (b.0 - a.0).hypot(b.1 - a.1);

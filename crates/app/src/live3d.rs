@@ -572,7 +572,8 @@ impl Live {
         let v = self.settings_mortar_speed();
         if let Some(a) = self.mortar_from {
             // max range around the firing point (flat ground)
-            let r = squadprob_core::mortar::max_range(&wpn, v);
+            let dh_t = self.mortar_to.map(|b| if self.mortar_auto && self.data.heights.is_some() { v3.ground.at(b.0, b.1) - v3.ground.at(a.0, a.1) } else { self.mortar_dh }).unwrap_or(0.0);
+            let r = if self.mortar_real_range { squadprob_core::mortar::max_range_at(&wpn, v, dh_t) } else { squadprob_core::mortar::max_range(&wpn, v) };
             for run in Self::draped(v3, &Self::ground_ring(v3, a, r), false, 2.0) {
                 painter.add(Shape::line(run, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 70, 60, 150))));
             }
@@ -634,7 +635,9 @@ impl Live {
                         }
                     }
                     if let Some(p) = tp {
-                        let txt = format!("{:.0} mil\n{d:.0} m · {tof:.1} s\napex {apex:.0} m", self.readout(mils));
+                        let dh_t = if self.mortar_auto && self.data.heights.is_some() { v3.ground.at(b.0, b.1) - v3.ground.at(a.0, a.1) } else { self.mortar_dh };
+                        let bearing = super::coordtip::bearing_text(b.0 - a.0, b.1 - a.1);
+                        let txt = format!("{}\nTOF {tof:.1} s · {d:.0} m · {dh_t:+.0} m\nbearing {bearing}\napex {apex:.0} m", self.arcs_text(v, d, dh_t, mils));
                         let anchor = p + Vec2::new(0.0, -14.0);
                         let galley = painter.layout(txt, egui::FontId::proportional(13.0), style::TEXT, 200.0);
                         let r = Rect::from_center_size(anchor - Vec2::new(0.0, galley.size().y * 0.5), galley.size() + Vec2::new(12.0, 8.0));

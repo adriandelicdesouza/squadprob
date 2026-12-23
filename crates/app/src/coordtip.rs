@@ -32,7 +32,7 @@ pub(super) fn near_count(v: f32) -> String {
 }
 
 /// "NE 047°" from a world offset (x east, y south).
-fn bearing_text(dx: f32, dy: f32) -> String {
+pub(super) fn bearing_text(dx: f32, dy: f32) -> String {
     let b = radial::bearing_of_heading(dy.atan2(dx));
     format!("{} {:03.0}°", radial::compass_name(b), b.rem_euclid(360.0))
 }
@@ -188,10 +188,10 @@ impl Live {
                 match self.aim(*v, d, dh) {
                     Ok(m) => {
                         any = true;
-                        let r = self.readout(m);
+                        let tof = squadprob_core::mortar::flight_time(&squadprob_core::mortar::weapon(&self.mortar_weapon_name), *v, m, d).map(|t| format!("  ·  {t:.1} s")).unwrap_or_default();
                         let label = if charges.len() > 1 { format!("charge {}: ", i + 1) } else { String::new() };
                         let c = if i == self.mortar_charge { style::ACTIVE } else { style::TEXT };
-                        rows.push(TipRow { label: "", text: format!("{label}{r:.0} mil  ({:.1}°)", squadprob_core::mortar::mils_to_degrees(r)), color: c });
+                        rows.push(TipRow { label: "", text: format!("{label}{}{tof}", self.arcs_text(*v, d, dh, m)), color: c });
                     }
                     Err(e) => err = e,
                 }

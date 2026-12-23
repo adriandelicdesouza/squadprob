@@ -171,6 +171,12 @@ pub struct Settings {
     pub mortar_show_spread: bool,
     #[serde(default = "yes")]
     pub mortar_show_damage: bool,
+    /// Show only the last three digits of a mil elevation (1193 → 193); degree weapons are never cut.
+    #[serde(default)]
+    pub mortar_last3: bool,
+    /// Draw the max range ring for the target's height difference instead of flat ground.
+    #[serde(default)]
+    pub mortar_real_range: bool,
     /// Seconds of future shown past "now" on the timeline.
     pub future_span: f32,
     /// Linked game server (ip:query port) for live layer and player counts. Empty = none.
@@ -242,6 +248,8 @@ impl Default for Settings {
             mortar_show_grid: true,
             mortar_show_spread: true,
             mortar_show_damage: true,
+            mortar_last3: false,
+            mortar_real_range: false,
             future_span: 600.0,
             game_server: String::new(),
             server_headcount: true,
