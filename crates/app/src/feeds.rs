@@ -15,7 +15,7 @@ use serde::Deserialize;
 use squadprob_core::data::{Layer, Units};
 use squadprob_core::fobmodel::{samples_of, Model, PastMatch};
 use squadprob_core::grid::{Grid, Mobility};
-use squadprob_core::precomputed::{decode_terrain, decode_travel, LayerManifest, VariantManifest, FORMAT};
+use squadprob_core::precomputed::{decode_terrain, decode_travel, LayerManifest, VariantManifest, FORMAT, MOVEMENT};
 use squadprob_core::roads::Roads;
 use squadprob_core::rules::Config;
 use squadprob_core::terrain::TerrainMap;
@@ -58,7 +58,9 @@ impl Precomputed {
         }
         let lm: Option<LayerManifest> =
             remote.data(&format!("precomputed/layers/{raw}.json"), false).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        if let Some(lm) = lm.filter(|m| m.format == FORMAT) {
+        // grids built with other walking rules (cliffs that could be climbed, #211) would put enemies where
+        // they can't have got to
+        if let Some(lm) = lm.filter(|m| m.format == FORMAT && m.movement == MOVEMENT) {
             p.travel_roads = lm.roads;
             for t in lm.travel.iter().filter(|t| t.mode == "infantry") {
                 if let Some(d) = remote.data(&format!("precomputed/layers/{}", t.file), false).ok().and_then(|b| decode_travel(&b, lm.w * lm.h)) {
@@ -741,6 +743,25 @@ mod tests {
         assert!(err.is_some());
         // not the match being played, nor one whose layer is unknown; "Far" is another map
         assert_eq!((model.here.len(), model.total), (2, 3));
+    }
+
+    /// Travel grids from before a change to the walking rules are left out.
+    #[test]
+    fn old_travel_grids_are_not_used() {
+        let dir = std::env::temp_dir().join(format!("squadprob-travel-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("precomputed/layers/L")).unwrap();
+        std::fs::write(dir.join("precomputed/layers/L/main_t1_inf.u16"), [0u8; 8]).unwrap();
+        let r = Remote::new("", Default::default(), Some(dir.clone()), &crate::store::Paths { root: dir.clone() });
+        let mut j = serde_json::json!({"format": FORMAT, "layer": "L", "variant": "v", "built": 0, "w": 2, "h": 2, "cell": 10.0, "scale": 2.0,
+            "travel": [{"team": 1, "mode": "infantry", "x": 5.0, "y": 5.0, "file": "L/main_t1_inf.u16"}]});
+        let loaded = |j: &serde_json::Value| {
+            std::fs::write(dir.join("precomputed/layers/L.json"), j.to_string()).unwrap();
+            Precomputed::load(&r, "v", "L").travel.len()
+        };
+        assert_eq!(loaded(&j), 0);
+        j["movement"] = MOVEMENT.into();
+        assert_eq!(loaded(&j), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

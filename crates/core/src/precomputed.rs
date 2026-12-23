@@ -15,6 +15,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub const FORMAT: u32 = 1;
+/// How infantry move over the grid, as the travel grids were built. Raise it whenever `Grid::build` or
+/// `apply_roads` changes a walking speed, or the settings they use change: the homeserver then builds
+/// its travel grids again, and until it has, the app works them out itself.
+/// 2: ground at the slope limit is blocked, and the limit went from 1.0 to 0.85 (#211).
+pub const MOVEMENT: u32 = 2;
 /// Travel distances are stored as metres / TRAVEL_SCALE; u16::MAX means unreachable.
 pub const TRAVEL_SCALE: f32 = 2.0;
 
@@ -73,6 +78,9 @@ pub struct LayerManifest {
     /// The travel grids know the variant's roads (#95).
     #[serde(default)]
     pub roads: bool,
+    /// The [`MOVEMENT`] the travel grids were built with; 0 in files from before it was written down.
+    #[serde(default)]
+    pub movement: u32,
     pub travel: Vec<TravelFile>,
 }
 
@@ -256,6 +264,14 @@ pub fn exposure_at(grid: &[u8], res: usize, width_m: f32, height_m: f32, x: f32,
 mod tests {
     use super::*;
     use crate::terrain::{COVER_FOREST, RES};
+
+    /// These settings are baked into the homeserver's travel grids. When this fails because one of
+    /// them changed on purpose, raise [`MOVEMENT`] and update the values here.
+    #[test]
+    fn walking_settings_match_the_movement_version() {
+        let c = crate::rules::Config::default();
+        assert_eq!((MOVEMENT, c.slope_limit, c.water_factor, c.forest_factor), (2, 0.85, 0.35, 0.85));
+    }
 
     #[test]
     fn travel_roundtrip() {
