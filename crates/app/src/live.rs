@@ -877,6 +877,11 @@ impl Live {
         if self.show_3d {
             acts.retain(|a| !keymap.binds.get(a).is_some_and(|c| !c.ctrl && !c.alt && c.key().is_some_and(|k| crate::view3d::FLY_KEYS.contains(&k))));
         }
+        if !self.show_3d {
+            if let Some(v) = self.view3d.as_mut() {
+                v.set_lock(&ctx, false);
+            }
+        }
         if self.show_3d != self.radial_3d {
             // a ring opened in one view has no place in the other
             self.radial = None;

@@ -203,10 +203,16 @@ pub struct View3d {
     pub brightness: f32,
     /// Contrast of the ground picture (1 = unchanged).
     pub contrast: f32,
+    /// The pointer is locked to the view and mouse motion looks around (C toggles).
+    pub locked: bool,
 }
 
-/// Keys that move the 3D camera (WASD, Q/E down/up). In 3D they are not mark hotkeys.
-pub const FLY_KEYS: [egui::Key; 6] = [egui::Key::W, egui::Key::A, egui::Key::S, egui::Key::D, egui::Key::Q, egui::Key::E];
+/// Keys that drive the 3D camera (WASD move, Q/E yaw, R/F pitch, Z/X zoom, C pointer lock). In 3D they are not mark hotkeys.
+pub const FLY_KEYS: [egui::Key; 11] = [
+    egui::Key::W, egui::Key::A, egui::Key::S, egui::Key::D, egui::Key::Q, egui::Key::E,
+    egui::Key::R, egui::Key::F, egui::Key::Z, egui::Key::X, egui::Key::C,
+];
+const PITCH_LIMIT: f32 = 1.55;
 
 impl View3d {
     pub fn new(width: f32, height: f32, heights: Option<(&[f32], usize, usize)>) -> View3d {
@@ -235,6 +241,7 @@ impl View3d {
             ground_tex: None,
             brightness: 1.0,
             contrast: 1.0,
+            locked: false,
         }
     }
 
@@ -480,9 +487,26 @@ impl View3d {
         }
     }
 
+    /// Lock or release the pointer. Locked, the cursor is hidden and mouse motion turns the view.
+    pub fn set_lock(&mut self, ctx: &egui::Context, on: bool) {
+        if self.locked == on {
+            return;
+        }
+        self.locked = on;
+        let grab = if !on {
+            egui::CursorGrab::None
+        } else if cfg!(any(target_os = "macos", target_os = "linux")) {
+            egui::CursorGrab::Locked
+        } else {
+            egui::CursorGrab::Confined
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(grab));
+        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!on));
+    }
+
     /// Free-cam input over the 3D view (#138). The camera never follows the terrain:
-    /// - WASD fly along the view direction (W goes where you look), A/D strafe, Q/E straight
-    ///   down/up, Shift 4x faster; speed grows with height above the ground.
+    /// - WASD fly along the view direction (W goes where you look), A/D strafe, Q/E yaw, R/F pitch
+    ///   (same limits as mouse look), Z/X zoom along the view, C locks the pointer, Shift 4x faster; speed grows with height above the ground.
     /// - Right or middle drag turns the view in place (mouse look).
     /// - Left drag slides the camera sideways/ahead at its height, like grabbing the map.
     /// - The wheel moves towards (or away from) the point under the pointer.
@@ -498,7 +522,12 @@ impl View3d {
         if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
             let d = resp.drag_delta();
             self.cam.yaw -= d.x * 0.004;
-            self.cam.pitch = (self.cam.pitch + d.y * 0.004).clamp(-1.55, 1.55);
+            self.cam.pitch = (self.cam.pitch + d.y * 0.004).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        }
+        if self.locked {
+            let d: egui::Vec2 = ui.input(|i| i.events.iter().map(|e| if let egui::Event::MouseMoved(v) = e { *v } else { egui::Vec2::ZERO }).fold(egui::Vec2::ZERO, |a, b| a + b));
+            self.cam.yaw -= d.x * 0.003;
+            self.cam.pitch = (self.cam.pitch + d.y * 0.003).clamp(-PITCH_LIMIT, PITCH_LIMIT);
         }
         if let Some(hp) = resp.hover_pos() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -521,7 +550,8 @@ impl View3d {
         if keys {
             let dt = ui.input(|i| i.stable_dt).min(0.1);
             let (fwd, right) = (self.cam.forward(), self.cam.right());
-            let (mut mv, mut fast) = (Vec3::ZERO, false);
+            let (mut mv, mut fast, mut toggle) = (Vec3::ZERO, false, false);
+            let (mut zoom, mut turn, mut tilt) = (0.0f32, 0.0f32, 0.0f32);
             ui.input(|i| {
                 if i.modifiers.command || i.modifiers.alt {
                     return;
@@ -530,10 +560,26 @@ impl View3d {
                 if i.key_down(egui::Key::S) { mv -= fwd; }
                 if i.key_down(egui::Key::D) { mv += right; }
                 if i.key_down(egui::Key::A) { mv -= right; }
-                if i.key_down(egui::Key::E) { mv += Vec3::Y; }
-                if i.key_down(egui::Key::Q) { mv -= Vec3::Y; }
+                if i.key_down(egui::Key::Z) { zoom += 1.0; }
+                if i.key_down(egui::Key::X) { zoom -= 1.0; }
+                if i.key_down(egui::Key::Q) { turn += 1.0; }
+                if i.key_down(egui::Key::E) { turn -= 1.0; }
+                if i.key_down(egui::Key::R) { tilt -= 1.0; }
+                if i.key_down(egui::Key::F) { tilt += 1.0; }
+                toggle = i.key_pressed(egui::Key::C);
                 fast = i.modifiers.shift;
             });
+            if toggle {
+                self.set_lock(ui.ctx(), !self.locked);
+            }
+            if turn != 0.0 || tilt != 0.0 {
+                let k = dt * if fast { 4.0 } else { 1.0 };
+                self.cam.yaw += turn * 1.2 * k;
+                self.cam.pitch = (self.cam.pitch + tilt * 0.9 * k).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+                ui.ctx().request_repaint();
+                fly = true;
+            }
+            mv += fwd * zoom;
             if mv != Vec3::ZERO {
                 let speed = (alt * 0.9).clamp(12.0, 2500.0) * dt * if fast { 4.0 } else { 1.0 };
                 self.cam.pos += mv.normalize_or_zero() * speed;
