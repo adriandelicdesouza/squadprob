@@ -126,6 +126,13 @@ pub struct Settings {
     pub cam_collide: bool,
     /// Tooltip at the cursor with the data for the point under it (#106).
     pub show_coord_tip: bool,
+    /// Layer toggles (#283): all on by default; older config files lack them and get the default.
+    pub show_flags: bool,
+    pub show_mains: bool,
+    pub show_border: bool,
+    pub show_lanes: bool,
+    pub show_distances: bool,
+    pub show_next_chances: bool,
     /// Map marker size factor (#277): 1.0 = as before, 0.5..=2.0.
     #[serde(default = "one")]
     pub marker_size: f32,
@@ -183,6 +190,12 @@ impl Default for Settings {
             ground_brightness: 1.0,
             cam_collide: true,
             show_coord_tip: true,
+            show_flags: true,
+            show_mains: true,
+            show_border: true,
+            show_lanes: true,
+            show_distances: true,
+            show_next_chances: true,
             marker_size: 1.0,
             pin_vehicles: false,
             vehicle_sound: true,
