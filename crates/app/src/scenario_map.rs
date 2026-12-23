@@ -35,7 +35,7 @@ struct Map {
     picture: Option<Arc<image::RgbaImage>>,
     tex: Option<egui::TextureHandle>,
     /// The redrawn map, for the look and contour setting it was drawn with; no texture when that failed.
-    topo: Option<((usize, bool), Option<egui::TextureHandle>)>,
+    topo: Option<((usize, bool, u8), Option<egui::TextureHandle>)>,
     /// The capture zones for the success flags and side they were worked out with.
     zones: Vec<Zone>,
     flags: BTreeMap<String, FlagState>,
@@ -43,7 +43,7 @@ struct Map {
 }
 
 /// Look, contours, and the picture being drawn with them.
-type Drawing = ((usize, bool), Job<egui::ColorImage>);
+type Drawing = ((usize, bool, u8),Job<egui::ColorImage>);
 
 pub struct ScenarioMap {
     /// Raw name of the layer that is shown or loading.
@@ -156,7 +156,7 @@ fn load(remote: &Remote, raw: &str) -> Result<Loaded, String> {
 }
 
 /// The redrawn map, with its buildings, trees and fine ground when they can be had.
-fn draw(remote: &Remote, meta: VariantMeta, picture: Option<Arc<image::RgbaImage>>, look: usize, contours: bool) -> egui::ColorImage {
+fn draw(remote: &Remote, meta: VariantMeta, picture: Option<Arc<image::RgbaImage>>, look: usize, contours: bool, detail: u8, playable: Option<[f32; 4]>) -> egui::ColorImage {
     let heights = assets::load_heights(remote, &meta);
     let roads = Precomputed::roads_of(remote, &meta.id).unwrap_or_default();
     let plan = meta
@@ -164,8 +164,8 @@ fn draw(remote: &Remote, meta: VariantMeta, picture: Option<Arc<image::RgbaImage
         .and_then(|c| scenery::load(remote, &meta.map_id, meta.width, meta.height, c, heights.clone(), meta.squadcalc3d.clone()).ok())
         .map(|b| b.plan)
         .unwrap_or_default();
-    let from = topomap::Source { size: (meta.width, meta.height), map: meta.map_id, corners: meta.world_corners, picture, heights, roads: Arc::new(roads) };
-    from.draw(&plan, look, contours)
+    let from = topomap::Source { size: (meta.width, meta.height), map: meta.map_id, corners: meta.world_corners, picture, heights, roads: Arc::new(roads), playable };
+    from.draw(&plan, look, contours, detail)
 }
 
 impl ScenarioMap {
@@ -238,10 +238,11 @@ impl ScenarioMap {
             m.topo = Some((key, r.ok().map(|i| ctx.load_texture("scenario-topo", i, texture_options()))));
         }
         if let Some(look) = topomap::look(settings) {
-            let key = (look, settings.show_contours);
+            let key = (look, settings.show_contours, topomap::detail(settings));
             if self.drawing.is_none() && m.topo.as_ref().is_none_or(|t| t.0 != key) {
                 let (r, meta, pic) = (remote.read().clone(), m.meta.clone(), m.picture.clone());
-                self.drawing = Some((key, Job::spawn("scenario-topo", ctx, move || Ok(draw(&r, meta, pic, key.0, key.1)))));
+                let playable = topomap::border_box(&m.layer.border);
+                self.drawing = Some((key, Job::spawn("scenario-topo", ctx, move || Ok(draw(&r, meta, pic, key.0, key.1, key.2, playable)))));
             }
         }
     }

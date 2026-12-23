@@ -895,6 +895,14 @@ impl Live {
             }
         });
         ui.add_enabled(topomap::look(settings).is_some(), egui::Checkbox::new(&mut settings.show_contours, "Contour lines"));
+        if map_style(settings) == 3 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Roads and buildings");
+                for (i, n) in ["Off", "Roads", "Roads + buildings"].iter().enumerate() {
+                    ui.selectable_value(&mut settings.map_detail, i as u8, *n);
+                }
+            });
+        }
         ui.add_enabled_ui(self.gpu.is_some(), |ui| {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.show_3d, "3D view");
@@ -3336,7 +3344,7 @@ impl Live {
 const EXPOSURE_RANGE_LABELS: [&str; 5] = ["300 m", "600 m", "1 km", "1.5 km", "2.5 km"];
 
 /// The map styles, in the order the map style list shows them (`Settings.map_look`).
-const MAP_STYLES: [&str; 3] = ["Game picture", "Topographic", "Topographic, dark"];
+const MAP_STYLES: [&str; 4] = ["Game picture", "Topographic", "Topographic, dark", "Topographic, height colours"];
 
 fn map_style(settings: &Settings) -> usize {
     (settings.map_look as usize).min(MAP_STYLES.len() - 1)

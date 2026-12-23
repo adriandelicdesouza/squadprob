@@ -106,6 +106,9 @@ pub struct Settings {
     pub show_vehicles: bool,
     /// Map style (#174): 0 = the game's picture, 1 = topographic, 2 = topographic in dark colours.
     pub map_look: u8,
+    /// Roads and buildings on the height-coloured map (#284): 0 = off, 1 = roads, 2 = roads and buildings.
+    #[serde(default = "two")]
+    pub map_detail: u8,
     /// Draw elevation contour lines on the topographic map.
     #[serde(default = "yes")]
     pub show_contours: bool,
@@ -146,6 +149,10 @@ fn yes() -> bool {
     true
 }
 
+fn two() -> u8 {
+    2
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -158,6 +165,7 @@ impl Default for Settings {
             show_grid: true,
             show_vehicles: true,
             map_look: 1,
+            map_detail: 2,
             show_contours: true,
             show_no_deploy: false,
             show_buildings: true,
