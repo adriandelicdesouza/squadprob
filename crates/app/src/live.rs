@@ -224,6 +224,8 @@ pub struct Live {
     minimap_grade: (f32, f32),
     /// Mirrors Settings.show_no_deploy for the map draw (#30).
     no_deploy_on: bool,
+    /// Mirrors the Settings layer toggles for the map draw (#283): flags, mains, border, lanes.
+    layer_on: [bool; 6],
     /// The redrawn map (#174).
     topo: topomap::TopoMap,
     heat_tex: Option<egui::TextureHandle>,
@@ -370,6 +372,7 @@ impl Live {
             minimap_tex,
             minimap_grade: (1.0, 1.0),
             no_deploy_on: false,
+            layer_on: [true; 6],
             topo: Default::default(),
             heat_tex: None,
             heat_key: (u64::MAX, 0, HeatMode::Relative, 0, false),
@@ -811,6 +814,7 @@ impl Live {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus, settings_ui: &mut dyn FnMut(&mut egui::Ui)) -> LiveEvent {
         self.no_deploy_on = settings.show_no_deploy;
+        self.layer_on = [settings.show_flags, settings.show_mains, settings.show_border, settings.show_lanes, settings.show_distances, settings.show_next_chances];
         self.mortar_panel(ui.ctx(), settings);
         let ctx = ui.ctx().clone();
         let dt = self.last_frame.elapsed().as_secs_f32().min(0.25);
@@ -897,6 +901,12 @@ impl Live {
         ui.add(egui::Slider::new(&mut settings.heat_opacity, 0.1..=1.0).text("Opacity"));
         ui.checkbox(&mut settings.show_vehicles, "Include enemy vehicles in heat");
         ui.checkbox(&mut settings.show_grid, "Grid and keypads");
+        ui.checkbox(&mut settings.show_flags, "Flags");
+        ui.checkbox(&mut settings.show_mains, "Main zones and assets");
+        ui.checkbox(&mut settings.show_border, "Map border");
+        ui.checkbox(&mut settings.show_lanes, "Lane lines");
+        ui.checkbox(&mut settings.show_distances, "Distances (mortar calculator)");
+        ui.checkbox(&mut settings.show_next_chances, "Next-flag chances (lane percentages)");
         ui.checkbox(&mut self.mortar_open, "Mortar calculator");
         ui.checkbox(&mut self.show_hunts, "Search areas for hidden FOBs")
             .on_hover_text("An enemy HAB with no FOB mark within 150 m means a radio nearby that nobody found: shade where it could be");
@@ -1197,7 +1207,7 @@ impl Live {
         ui.label(RichText::new("Click a flag on the map to pick its state.").size(10.5).color(style::TEXT_DIM));
         // lane weights from the confirmed flags (v1's lane inference)
         let sit = squadprob_core::flags::situation(&layer, &flags, self.session.my_team, 1.0, 0.4);
-        if !sit.lanes.is_empty() {
+        if self.layer_on[5] && !sit.lanes.is_empty() {
             ui.label(RichText::new("Lanes this match").size(11.0).strong());
             for (li, w) in &sit.lanes {
                 let name = layer.lanes.get(*li).map(|l| l.name.as_str()).unwrap_or("Line");
@@ -1216,7 +1226,7 @@ impl Live {
             } else {
                 ui.label(RichText::new(format!("{} lanes still possible", sn.lanes)).size(11.5).color(style::TEXT_DIM));
             }
-            if let Some(n) = sn.next {
+            if let Some(n) = sn.next.filter(|_| self.layer_on[5]) {
                 ui.label(RichText::new(format!("Next flag to pick: {}", layer.slots[n].name)).size(11.5));
             }
             // the flags in capture order from our main, numbered as on the map; alternatives for
@@ -1499,7 +1509,9 @@ impl Live {
             }
             if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
                 let d = (b.0 - a.0).hypot(b.1 - a.1);
-                ui.label(RichText::new(format!("Distance {d:.0} m")).strong());
+                if self.layer_on[4] {
+                    ui.label(RichText::new(format!("Distance {d:.0} m")).strong());
+                }
                 egui::Grid::new("mortar-grid").num_columns(4).striped(true).show(ui, |ui| {
                     ui.label(RichText::new("Charge").strong());
                     ui.label(RichText::new("Max range").strong());
@@ -2525,7 +2537,9 @@ impl Live {
     fn draw_layer(&self, painter: &egui::Painter, rect: Rect) {
         let layer = &self.data.layer;
         let flags = self.flags_at(self.view_t);
-        mapview::draw_border(painter, &self.view, rect, layer, (self.data.grid.w as f32 * self.data.grid.cell, self.data.grid.h as f32 * self.data.grid.cell));
+        if self.layer_on[2] {
+            mapview::draw_border(painter, &self.view, rect, layer, (self.data.grid.w as f32 * self.data.grid.cell, self.data.grid.h as f32 * self.data.grid.cell));
+        }
         if self.no_deploy_on {
             for z in &layer.no_deploy_zones {
                 for sh in &z.shapes {
@@ -2536,12 +2550,18 @@ impl Live {
                 }
             }
         }
-        mapview::draw_protection(painter, &self.view, rect, layer, self.session.my_team);
-        mapview::draw_lanes(painter, &self.view, rect, layer, &flags, self.session.my_team);
+        if self.layer_on[1] {
+            mapview::draw_protection(painter, &self.view, rect, layer, self.session.my_team);
+        }
+        if self.layer_on[3] {
+            mapview::draw_lanes(painter, &self.view, rect, layer, &flags, self.session.my_team);
+        }
         let set_of = squadprob_core::flags::flag_sets(&layer);
-        mapview::draw_mains(painter, &self.view, rect, layer, self.session.my_team);
+        if self.layer_on[1] {
+            mapview::draw_mains(painter, &self.view, rect, layer, self.session.my_team);
+        }
         // each zone once, however many lanes list it; the same list takes the clicks (#155)
-        for z in self.zones(&flags).iter().filter(|z| z.open) {
+        for z in self.zones(&flags).iter().filter(|z| z.open && self.layer_on[0]) {
             let pt = &layer.slots[z.slot].points[z.point];
             let st = z.state;
             // the flag's number in the capture sequence from our main (#118)
