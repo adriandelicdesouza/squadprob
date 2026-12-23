@@ -37,7 +37,7 @@ impl Live {
         self.hover_elev = v3.hover_surface.map(|(_, _, e)| e).unwrap_or(0.0);
         self.update_exposure(&ctx);
         self.update_route(&ctx);
-        self.update_cones3d();
+        self.update_cones3d(&ctx);
 
         let topo = self.topo_image(settings);
         let overlay = topo.as_ref().map(|(i, key)| (&**i, *key));

@@ -6,7 +6,8 @@ use super::*;
 use crate::view3d::View3d;
 use squadprob_core::attack_cones::{attack_cones, Cone, ConeParams};
 use squadprob_core::session::{FriendlyKind, MarkKind};
-use squadprob_core::viewshed::{viewshed, ViewParams};
+use squadprob_core::viewshed::{viewshed, ViewParams, Viewshed};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 /// Radius the cones reach out to (m).
@@ -19,11 +20,43 @@ pub struct Cones3d {
     key: Option<u64>,
     /// Each live FOB or HAB position with its cones.
     pub list: Vec<((f32, f32), Vec<Cone>)>,
+    /// Cached per-spot viewsheds for `viewshed_rev`, independent of `heat_rev` / `view_t`.
+    viewshed_rev: u64,
+    viewsheds: HashMap<(u32, u32), Arc<Viewshed>>,
+    /// Missing viewsheds being computed off the UI thread.
+    viewshed_job: Option<(u64, crate::assets::Job<Vec<((u32, u32), Viewshed)>>)>,
+}
+
+impl Cones3d {
+    fn sync_surface(&mut self, rev: u64) {
+        if rev != self.viewshed_rev {
+            self.viewshed_rev = rev;
+            self.viewsheds.clear();
+            self.viewshed_job = None;
+        }
+    }
+
+    fn poll_job(&mut self) {
+        let Some((job_rev, job)) = &mut self.viewshed_job else { return };
+        let Some(res) = job.take() else { return };
+        if *job_rev == self.viewshed_rev {
+            if let Ok(items) = res {
+                for (k, vs) in items {
+                    self.viewsheds.insert(k, Arc::new(vs));
+                }
+                self.key = None;
+            }
+        }
+        self.viewshed_job = None;
+    }
 }
 
 impl Live {
     /// Recompute the cones when the presence (`heat_rev`) or the set of positions changes.
-    pub(super) fn update_cones3d(&mut self) {
+    /// Viewsheds only depend on `(position, surface_rev)`, so they are cached across scrub frames
+    /// and computed off the UI thread.
+    pub(super) fn update_cones3d(&mut self, ctx: &egui::Context) {
+        self.cones3d.poll_job();
         let t = self.view_t;
         let spots: Vec<(f32, f32)> = self
             .session
@@ -34,13 +67,41 @@ impl Live {
             .filter(|m| matches!(m.friendly, Some(FriendlyKind::Fob | FriendlyKind::Hab)))
             .map(|m| (m.x, m.y))
             .collect();
-        let surface = self.sight_surface();
+        let surface = self.sight_surface_rev();
+        if let Some((_, rev)) = &surface {
+            self.cones3d.sync_surface(*rev);
+        }
+        if let Some((s, rev)) = &surface {
+            if self.cones3d.viewshed_job.is_none() {
+                let mut seen = HashSet::new();
+                let missing: Vec<(f32, f32)> = spots
+                    .iter()
+                    .copied()
+                    .filter(|&(x, y)| {
+                        let k = (x.to_bits(), y.to_bits());
+                        seen.insert(k) && !self.cones3d.viewsheds.contains_key(&k)
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    let s = s.clone();
+                    let rev = *rev;
+                    let view = ViewParams { range: RADIUS_M, ..Default::default() };
+                    self.cones3d.viewshed_job = Some((
+                        rev,
+                        crate::assets::Job::spawn("cones-viewshed", ctx, move || {
+                            Ok(missing.into_iter().map(|at| ((at.0.to_bits(), at.1.to_bits()), viewshed(&s, at, &view))).collect())
+                        }),
+                    ));
+                }
+            }
+        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.heat_rev.hash(&mut h);
-        surface.is_some().hash(&mut h);
+        surface.as_ref().map(|(_, rev)| *rev).hash(&mut h);
         for (x, y) in &spots {
-            x.to_bits().hash(&mut h);
-            y.to_bits().hash(&mut h);
+            let k = (x.to_bits(), y.to_bits());
+            k.hash(&mut h);
+            self.cones3d.viewsheds.contains_key(&k).hash(&mut h);
         }
         let key = h.finish();
         if self.cones3d.key == Some(key) {
@@ -59,13 +120,9 @@ impl Live {
             if i < w && j < h_cells { presence[j * w + i] } else { 0.0 }
         };
         let params = ConeParams { radius: RADIUS_M, ..Default::default() };
-        let view = ViewParams { range: RADIUS_M, ..Default::default() };
         for at in spots {
-            let cones = match &surface {
-                Some(s) => {
-                    let vs = viewshed(s, at, &view);
-                    attack_cones(at, density, |x, y| vs.seen_at(x, y), &params)
-                }
+            let cones = match self.cones3d.viewsheds.get(&(at.0.to_bits(), at.1.to_bits())) {
+                Some(vs) => attack_cones(at, density, |x, y| vs.seen_at(x, y), &params),
                 None => attack_cones(at, density, |_, _| true, &params),
             };
             self.cones3d.list.push((at, cones));
@@ -104,5 +161,33 @@ impl Live {
             let screen: Vec<Pos2> = pts.iter().map(|&(x, y)| self.to_screen(rect, x, y)).collect();
             painter.add(Shape::line(screen, Stroke::new(1.5, col)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use squadprob_core::viewshed::Surface;
+
+    #[test]
+    fn viewshed_cache_persists_across_scrub_and_clears_on_surface_rev() {
+        let mut cones = Cones3d::default();
+        let surf = Surface::new(1000.0, 1000.0, None, 10.0);
+        let at = (500.0f32, 500.0f32);
+        let vs = viewshed(&surf, at, &ViewParams { range: RADIUS_M, ..Default::default() });
+        let k = (at.0.to_bits(), at.1.to_bits());
+
+        cones.sync_surface(1);
+        cones.viewsheds.insert(k, Arc::new(vs));
+        cones.key = Some(42);
+
+        // Same surface revision (e.g. during timeline scrub) keeps cached viewsheds.
+        cones.sync_surface(1);
+        assert!(cones.viewsheds.contains_key(&k));
+
+        // New surface revision (e.g. scenery loaded) invalidates cached viewsheds.
+        cones.sync_surface(2);
+        assert!(cones.viewsheds.is_empty());
+        assert_eq!(cones.viewshed_rev, 2);
     }
 }

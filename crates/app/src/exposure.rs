@@ -279,6 +279,12 @@ impl Live {
         self.exposure.surface.clone()
     }
 
+    /// The 3D scene's sight surface and its revision, once it can be had.
+    pub(super) fn sight_surface_rev(&mut self) -> Option<(Arc<Surface>, u64)> {
+        self.sight_surface()?;
+        self.exposure.surface()
+    }
+
     /// The map's exposure grid ("how visible a spot is", the Intel overlay and the emplacement
     /// fit) recomputed over the 3D scene in the background (#159), replacing the homeserver's
     /// precomputed one, which only knew the 2D heightmap and the minimap's colours.
