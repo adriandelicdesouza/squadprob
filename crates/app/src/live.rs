@@ -257,6 +257,8 @@ pub struct Live {
     /// An outcome waiting for the map click that says where it happened.
     pending_outcome: Option<OutcomeKind>,
     mortar_open: bool,
+    /// The calculator was open last frame (to arm the first pick on opening, #272).
+    mortar_was_open: bool,
     /// The open option list, if any, and where each picker's button was drawn last frame.
     picker: Option<Picker>,
     picker_anchor: [Rect; 7],
@@ -394,6 +396,7 @@ impl Live {
             outcomes_open: false,
             pending_outcome: None,
             mortar_open: false,
+            mortar_was_open: false,
             picker: None,
             picker_anchor: [Rect::NOTHING; 7],
             mortar_pick: None,
@@ -1396,11 +1399,29 @@ impl Live {
         self.mortar_moa = wpn.moa;
         self.mortar_weapon_name = settings.mortar_weapon.clone();
         if !self.mortar_open {
+            self.mortar_was_open = false;
             return;
+        }
+        if !self.mortar_was_open {
+            self.mortar_was_open = true;
+            if self.mortar_from.is_none() {
+                self.mortar_pick = Some(true);
+            } else if self.mortar_to.is_none() {
+                self.mortar_pick = Some(false);
+            }
         }
         let mut open = true;
         egui::Window::new("Mortar calculator").open(&mut open).default_width(330.0).show(ctx, |ui| {
             ui.label(RichText::new("Set both points by clicking the map. The solution is the high-angle (mortar) elevation. Ballistics reimplemented from SquadCalc's documented method (Deducing Altitude), credited to sh4rkman/SquadCalc.").size(11.0).color(style::TEXT_DIM));
+            match self.mortar_pick {
+                Some(true) => {
+                    ui.label(RichText::new("Click the map to set the firing point.").size(11.0).color(style::TEXT_DIM));
+                }
+                Some(false) => {
+                    ui.label(RichText::new("Click the map to set the target.").size(11.0).color(style::TEXT_DIM));
+                }
+                None => {}
+            }
             ui.horizontal(|ui| {
                 let f = if self.mortar_pick == Some(true) { "Click the firing point…" } else { "Set firing point" };
                 if ui.button(f).clicked() {
@@ -2116,6 +2137,9 @@ impl Live {
                     let w = self.to_world(rect, pp);
                     if is_from {
                         self.mortar_from = Some(w);
+                        if self.mortar_to.is_none() {
+                            self.mortar_pick = Some(false);
+                        }
                     } else {
                         self.mortar_to = Some(w);
                     }

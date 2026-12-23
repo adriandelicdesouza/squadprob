@@ -128,7 +128,14 @@ impl Live {
                 if self.own_fob_click(w) {
                     // our FOB for a HAB waiting on it (#157)
                 } else if let Some(is_from) = self.mortar_pick.take() {
-                    if is_from { self.mortar_from = Some(w) } else { self.mortar_to = Some(w) }
+                    if is_from {
+                        self.mortar_from = Some(w);
+                        if self.mortar_to.is_none() {
+                            self.mortar_pick = Some(false);
+                        }
+                    } else {
+                        self.mortar_to = Some(w);
+                    }
                 } else if let Some(kind) = self.pending_outcome.take() {
                     let t = self.stamp_t();
                     let units = self.encounter_units(w, t);
