@@ -193,15 +193,20 @@ const MAX_LINES: usize = 60_000;
 /// Draw contour lines over a map, anti-aliased at a constant width on the screen. `to_screen` maps
 /// metres to screen points, `zoom` is points per metre and `clip` the visible area.
 pub fn paint_contours(painter: &egui::Painter, lines: &topo::Contours, colour: egui::Color32, zoom: f32, clip: egui::Rect, to_screen: impl Fn(f32, f32) -> egui::Pos2) {
-    let seen = |l: &&[f32; 4]| clip.intersects(egui::Rect::from_two_pos(to_screen(l[0], l[1]), to_screen(l[2], l[3])));
-    let shape = |l: &[f32; 4], stroke: egui::Stroke| egui::Shape::line_segment([to_screen(l[0], l[1]), to_screen(l[2], l[3])], stroke);
-    let major: Vec<egui::Shape> = lines.major.iter().filter(seen).map(|l| shape(l, egui::Stroke::new(1.4, colour.gamma_multiply(0.9)))).collect();
-    let minor: Vec<egui::Shape> = if zoom >= MINOR_FROM_ZOOM && major.len() < MAX_LINES {
-        lines.minor.iter().filter(seen).take(MAX_LINES).map(|l| shape(l, egui::Stroke::new(0.8, colour.gamma_multiply(0.6)))).collect()
-    } else {
-        Vec::new()
+    // Project each segment once, cull it against the clip with plain comparisons (same result as
+    // `Rect::intersects` on the segment's bounding box), and build the shape only if it is seen.
+    let project = |l: &[f32; 4]| -> Option<[egui::Pos2; 2]> {
+        let (a, b) = (to_screen(l[0], l[1]), to_screen(l[2], l[3]));
+        let out = a.x.max(b.x) < clip.min.x || a.x.min(b.x) > clip.max.x || a.y.max(b.y) < clip.min.y || a.y.min(b.y) > clip.max.y;
+        (!out).then_some([a, b])
     };
-    painter.extend(minor);
+    let major_stroke = egui::Stroke::new(1.4, colour.gamma_multiply(0.9));
+    let minor_stroke = egui::Stroke::new(0.8, colour.gamma_multiply(0.6));
+    let major: Vec<egui::Shape> = lines.major.iter().filter_map(project).map(|p| egui::Shape::line_segment(p, major_stroke)).collect();
+    if zoom >= MINOR_FROM_ZOOM && major.len() < MAX_LINES {
+        let minor: Vec<egui::Shape> = lines.minor.iter().filter_map(project).take(MAX_LINES).map(|p| egui::Shape::line_segment(p, minor_stroke)).collect();
+        painter.extend(minor);
+    }
     painter.extend(major);
 }
 
