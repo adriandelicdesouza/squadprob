@@ -2146,6 +2146,9 @@ impl Live {
                 } else {
                     painter.arrow(a, b - a, Stroke::new(2.5, style::ACCENT));
                     if self.tool != Tool::Select {
+                        if *kind == MarkKind::Friendly && self.friendly_kind == FriendlyKind::Fob {
+                            self.fob_rings(&painter, a);
+                        }
                         style::draw_mark(&painter, a, *kind, Some(self.friendly_kind), 10.0, 1.0, false);
                     }
                     // velocity tooltip: what the drag means, live while held
@@ -2177,6 +2180,9 @@ impl Live {
         // cursor hint for the armed tool
         if let (Tool::Place(k), Some(h)) = (self.tool, resp.hover_pos()) {
             if matches!(self.drag, Drag::None) {
+                if k == MarkKind::Friendly && self.friendly_kind == FriendlyKind::Fob {
+                    self.fob_rings(&painter, h);
+                }
                 style::draw_mark(&painter, h + Vec2::new(16.0, 16.0), k, Some(self.friendly_kind), 7.0, 0.8, false);
             }
         }
@@ -2507,6 +2513,17 @@ impl Live {
         }
     }
 
+    /// A friendly FOB's buildable radius (emplacements and HABs must stand within it of the radio)
+    /// and its radio exclusion radius (the minimum spacing to another FOB), drawn as map rings (#219).
+    fn fob_rings(&self, painter: &egui::Painter, p: Pos2) {
+        let z = self.view.zoom;
+        let excl = self.data.meta.fob_exclusion * z;
+        let build = squadprob_core::emplacement::FOB_RADIUS * z;
+        painter.circle_stroke(p, excl, Stroke::new(1.5, style::FRIEND.gamma_multiply(0.55)));
+        painter.circle_filled(p, build, style::FRIEND.gamma_multiply(0.08));
+        painter.circle_stroke(p, build, Stroke::new(1.5, style::FRIEND.gamma_multiply(0.8)));
+    }
+
     fn draw_marks(&self, painter: &egui::Painter, rect: Rect) {
         let t = self.view_t;
         let z = self.view.zoom;
@@ -2565,6 +2582,9 @@ impl Live {
             if m.kind == MarkKind::Friendly && m.friendly.unwrap_or_default().observes() {
                 let r = sight_range(&self.data.grid, &self.cfg, self.sight.as_deref(), m.x, m.y) * z;
                 painter.circle_stroke(p, r, Stroke::new(1.0, style::FRIEND.gamma_multiply(0.5)));
+            }
+            if m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Fob) {
+                self.fob_rings(painter, p);
             }
             style::draw_mark(painter, p, m.kind, m.friendly, s, fade, sel);
             if ended {
