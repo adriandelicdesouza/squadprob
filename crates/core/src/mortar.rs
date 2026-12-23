@@ -435,7 +435,7 @@ pub struct Weapon {
     pub readout_offset: f32,
 }
 
-pub const WEAPONS: [Weapon; 8] = [
+pub const WEAPONS: [Weapon; 12] = [
     Weapon { name: "Mortar", velocity: 110.0, gravity_scale: 1.0, min_distance: 51.0, moa: 50.0, damage: Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 }, unit: AimUnit::Mils, arc: Arc::High, decel: 0.0, decel_time: 0.0, min_elev: 45.0, max_elev: 88.875, readout_offset: 0.0 },
     Weapon { name: "Tech.Mortar", velocity: 110.0, gravity_scale: 1.0, min_distance: 51.0, moa: 50.0, damage: Damage { max: 350.0, start: 0.0, end: 40.0, falloff: 7.0 }, unit: AimUnit::Mils, arc: Arc::High, decel: 0.0, decel_time: 0.0, min_elev: 45.0, max_elev: 88.8, readout_offset: 5.0 },
     Weapon { name: "M1064 M121 (impact)", velocity: 142.0, gravity_scale: 1.0, min_distance: 340.0, moa: 40.0, damage: Damage { max: 400.0, start: 0.0, end: 40.0, falloff: 7.0 }, unit: AimUnit::Mils, arc: Arc::High, decel: 0.0, decel_time: 0.0, min_elev: 50.0, max_elev: 85.0, readout_offset: 0.0 },
@@ -443,6 +443,10 @@ pub const WEAPONS: [Weapon; 8] = [
     Weapon { name: "BM-21 Grad", velocity: 200.0, gravity_scale: 2.0, min_distance: 0.0, moa: 200.0, damage: Damage { max: 140.0, start: 1.0, end: 35.0, falloff: 1.0 }, unit: AimUnit::Degrees, arc: Arc::Low, decel: 0.0, decel_time: 0.0, min_elev: 14.2, max_elev: 55.0, readout_offset: 0.0 },
     Weapon { name: "UB-32", velocity: 300.0, gravity_scale: 2.0, min_distance: 0.0, moa: 300.0, damage: Damage { max: 115.0, start: 5.0, end: 18.0, falloff: 1.0 }, unit: AimUnit::Degrees, arc: Arc::Low, decel: 50.0, decel_time: 2.0, min_elev: -25.0, max_elev: 35.0, readout_offset: 0.0 },
     Weapon { name: "Mk19", velocity: 230.0, gravity_scale: 1.0, min_distance: 10.0, moa: 50.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 }, unit: AimUnit::Degrees, arc: Arc::Low, decel: 0.0, decel_time: 0.0, min_elev: -45.0, max_elev: 30.0, readout_offset: 0.0 },
+    Weapon { name: "M1064 M121 (airburst)", velocity: 142.0, gravity_scale: 1.0, min_distance: 340.0, moa: 40.0, damage: Damage { max: 400.0, start: 0.0, end: 40.0, falloff: 7.0 }, unit: AimUnit::Mils, arc: Arc::High, decel: 0.0, decel_time: 0.0, min_elev: 50.0, max_elev: 85.0, readout_offset: 0.0 },
+    Weapon { name: "AGS-17", velocity: 185.0, gravity_scale: 1.0, min_distance: 0.0, moa: 15.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 }, unit: AimUnit::Degrees, arc: Arc::Low, decel: 0.0, decel_time: 0.0, min_elev: -3.3, max_elev: 46.7, readout_offset: 0.0 },
+    Weapon { name: "Technical UB-32", velocity: 300.0, gravity_scale: 2.0, min_distance: 0.0, moa: 300.0, damage: Damage { max: 115.0, start: 5.0, end: 18.0, falloff: 1.0 }, unit: AimUnit::Degrees, arc: Arc::Low, decel: 50.0, decel_time: 2.0, min_elev: 0.0, max_elev: 50.0, readout_offset: 0.0 },
+    Weapon { name: "Mk19 (tripod)", velocity: 230.0, gravity_scale: 1.0, min_distance: 10.0, moa: 50.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 }, unit: AimUnit::Degrees, arc: Arc::Low, decel: 0.0, decel_time: 0.0, min_elev: 0.0, max_elev: 20.0, readout_offset: 0.0 },
     Weapon { name: "BTR-4 AGS", velocity: 190.0, gravity_scale: 1.0, min_distance: 0.0, moa: 15.0, damage: Damage { max: 115.0, start: 1.0, end: 15.0, falloff: 1.0 }, unit: AimUnit::Degrees, arc: Arc::Low, decel: 0.0, decel_time: 0.0, min_elev: -3.3, max_elev: 46.7, readout_offset: 0.0 },
 ];
 
@@ -583,6 +587,28 @@ mod tests {
         assert_eq!(weapon("Mk19").arc, Arc::Low);
         assert_eq!(weapon("UB-32").unit, AimUnit::Degrees);
         assert_eq!((weapon("Mortar").arc, weapon("Mortar").unit), (Arc::High, AimUnit::Mils));
+    }
+
+    #[test]
+    fn new_weapons_solve_within_their_limits() {
+        for (n, lo, hi) in [("AGS-17", -3.3, 46.7), ("Technical UB-32", 0.0, 50.0), ("M1064 M121 (airburst)", 50.0, 85.0), ("Mk19 (tripod)", 0.0, 20.0)] {
+            let w = weapon(n);
+            assert_eq!(w.name, n);
+            assert_eq!((w.min_elev, w.max_elev), (lo, hi));
+            let reach = max_range(&w, w.velocity);
+            assert!(reach > 100.0, "{n}: {reach}");
+            for f in [0.5, 0.8] {
+                let d = (reach * f).max(w.min_distance + 1.0);
+                let m = aim(&w, w.velocity, d, 0.0).unwrap_or_else(|e| panic!("{n} {d}: {e}"));
+                let deg = mils_to_degrees(m);
+                assert!(deg >= lo - 0.01 && deg <= hi + 0.01, "{n}: {deg}°");
+            }
+            // far beyond what the shell can physically reach, whatever the limits
+            assert_eq!(aim(&w, w.velocity, 100_000.0, 0.0), Err(AimError::OutOfRange));
+        }
+        // 4000 m is within the shell's physical reach (about 5400 m) but needs ~24°, past the tripod's 20°
+        let t = weapon("Mk19 (tripod)");
+        assert_eq!(aim(&t, t.velocity, 4000.0, 0.0), Err(AimError::TooHigh));
     }
 
     #[test]
