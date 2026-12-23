@@ -80,10 +80,12 @@ pub enum FriendlyKind {
     Rally,
     Hab,
     Fob,
+    /// One of our FOB deployables (see `Mark::deployable`).
+    Deployable,
 }
 
 impl FriendlyKind {
-    pub const ALL: [FriendlyKind; 7] = [
+    pub const ALL: [FriendlyKind; 8] = [
         FriendlyKind::Squad,
         FriendlyKind::Fireteam,
         FriendlyKind::Player,
@@ -91,6 +93,7 @@ impl FriendlyKind {
         FriendlyKind::Rally,
         FriendlyKind::Hab,
         FriendlyKind::Fob,
+        FriendlyKind::Deployable,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -101,11 +104,96 @@ impl FriendlyKind {
             FriendlyKind::Rally => "Rally",
             FriendlyKind::Hab => "HAB",
             FriendlyKind::Fob => "FOB",
+            FriendlyKind::Deployable => "Deployable",
         }
     }
     /// Units with eyes on the ground: they see (and clear) around themselves.
     pub fn observes(self) -> bool {
         matches!(self, FriendlyKind::Squad | FriendlyKind::Fireteam | FriendlyKind::Player | FriendlyKind::Vehicle)
+    }
+}
+
+/// What a FOB can have built on it (#275), ours or the enemy's. The HAB is its own mark kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployableKind {
+    AmmoCrate,
+    RepairStation,
+    Mortar,
+    Hmg,
+    Bunker,
+    Tow,
+    AntiAir,
+    Spg,
+    RocketPod,
+    Sandbags,
+    Hesco,
+    RazorWire,
+    Tower,
+    VehicleShelter,
+    FireShelter,
+}
+
+impl DeployableKind {
+    pub const ALL: [DeployableKind; 15] = [
+        DeployableKind::AmmoCrate,
+        DeployableKind::RepairStation,
+        DeployableKind::Mortar,
+        DeployableKind::Hmg,
+        DeployableKind::Bunker,
+        DeployableKind::Tow,
+        DeployableKind::AntiAir,
+        DeployableKind::Spg,
+        DeployableKind::RocketPod,
+        DeployableKind::Sandbags,
+        DeployableKind::Hesco,
+        DeployableKind::RazorWire,
+        DeployableKind::Tower,
+        DeployableKind::VehicleShelter,
+        DeployableKind::FireShelter,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            DeployableKind::AmmoCrate => "Ammo crate",
+            DeployableKind::RepairStation => "Repair station",
+            DeployableKind::Mortar => "Mortar",
+            DeployableKind::Hmg => "HMG",
+            DeployableKind::Bunker => "Bunker",
+            DeployableKind::Tow => "TOW / ATGM",
+            DeployableKind::AntiAir => "AA / ZU-23",
+            DeployableKind::Spg => "SPG / recoilless",
+            DeployableKind::RocketPod => "UB-32 / rockets",
+            DeployableKind::Sandbags => "Sandbags",
+            DeployableKind::Hesco => "Hesco",
+            DeployableKind::RazorWire => "Razor wire",
+            DeployableKind::Tower => "Observation tower",
+            DeployableKind::VehicleShelter => "Vehicle shelter",
+            DeployableKind::FireShelter => "Indirect fire shelter",
+        }
+    }
+    /// Two or three letters drawn on the map icon.
+    pub fn short(self) -> &'static str {
+        match self {
+            DeployableKind::AmmoCrate => "AM",
+            DeployableKind::RepairStation => "RP",
+            DeployableKind::Mortar => "MO",
+            DeployableKind::Hmg => "MG",
+            DeployableKind::Bunker => "BK",
+            DeployableKind::Tow => "AT",
+            DeployableKind::AntiAir => "AA",
+            DeployableKind::Spg => "SPG",
+            DeployableKind::RocketPod => "RK",
+            DeployableKind::Sandbags => "SB",
+            DeployableKind::Hesco => "HE",
+            DeployableKind::RazorWire => "RW",
+            DeployableKind::Tower => "OP",
+            DeployableKind::VehicleShelter => "VS",
+            DeployableKind::FireShelter => "FS",
+        }
+    }
+    /// Weapons shoot; the rest only support or protect.
+    pub fn is_weapon(self) -> bool {
+        matches!(self, DeployableKind::Mortar | DeployableKind::Hmg | DeployableKind::Tow | DeployableKind::AntiAir | DeployableKind::Spg | DeployableKind::RocketPod)
     }
 }
 
@@ -161,6 +249,9 @@ pub struct Mark {
     pub kills: Vec<Kill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub friendly: Option<FriendlyKind>,
+    /// A FOB deployable (#275): set on an enemy `Weapon` mark or on our `Friendly` / `Deployable` mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployable: Option<DeployableKind>,
     /// Friendly label, e.g. "SQ2".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
@@ -210,6 +301,7 @@ impl Mark {
             speed: None,
             kills: Vec::new(),
             friendly: if kind == MarkKind::Friendly { Some(FriendlyKind::Squad) } else { None },
+            deployable: None,
             label: String::new(),
             fob: None,
             removed: false,
@@ -956,5 +1048,29 @@ mod removed_tests {
         let r = Mark { removed: true, end: Some(9.0), ..m };
         let back: Mark = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert!(back.removed);
+    }
+
+    #[test]
+    fn deployables_round_trip_and_old_sessions_load() {
+        for d in DeployableKind::ALL {
+            let ours = Mark { friendly: Some(FriendlyKind::Deployable), deployable: Some(d), ..Mark::new(1, MarkKind::Friendly, 1.0, 2.0, 3.0) };
+            let theirs = Mark { deployable: Some(d), ..Mark::new(2, MarkKind::Weapon, 4.0, 5.0, 6.0) };
+            for m in [ours, theirs] {
+                let back: Mark = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+                assert_eq!(back, m);
+                assert_eq!(back.deployable, Some(d));
+            }
+        }
+        // a mark saved before deployables existed has none
+        let old = r#"{"id": 7, "kind": "weapon", "x": 1.0, "y": 2.0, "t": 3.0}"#;
+        let m: Mark = serde_json::from_str(old).unwrap();
+        assert_eq!(m.deployable, None);
+        // an unset deployable is not written
+        assert!(!serde_json::to_string(&m).unwrap().contains("deployable"));
+        // labels and short codes are distinct
+        let labels: std::collections::HashSet<_> = DeployableKind::ALL.iter().map(|d| d.label()).collect();
+        let shorts: std::collections::HashSet<_> = DeployableKind::ALL.iter().map(|d| d.short()).collect();
+        assert_eq!(labels.len(), DeployableKind::ALL.len());
+        assert_eq!(shorts.len(), DeployableKind::ALL.len());
     }
 }

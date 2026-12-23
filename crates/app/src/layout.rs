@@ -269,7 +269,7 @@ impl Live {
     /// Width of one tool on the mark bar: words when they fit between the bottom corners, else icons.
     fn bar_cell(&self, rect: Rect) -> f32 {
         let corners = if self.show_3d { 480.0 } else { 320.0 };
-        if rect.width() - corners >= 84.0 * 8.0 { 84.0 } else { 44.0 }
+        if rect.width() - corners >= 84.0 * 10.0 { 84.0 } else { 44.0 }
     }
 
     fn mark_bar(&mut self, ctx: &egui::Context, keymap: &Keymap) {
@@ -336,6 +336,27 @@ impl Live {
                             }
                         }
                     }
+                    // FOB deployables, ours and the enemy's (#275): each opens its list
+                    for (picker, ours) in [(Picker::Deployable, true), (Picker::EnemyDeployable, false)] {
+                        let armed = self.tool == Tool::Place(if ours { MarkKind::Friendly } else { MarkKind::Weapon }) && (!ours || self.friendly_kind == FriendlyKind::Deployable);
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(cell - 2.0, BAR_H - 8.0), Sense::click());
+                        let p = ui.painter();
+                        p.rect_filled(r, 3.0, if armed { style::ACCENT } else if resp.hovered() { Color32::from_rgb(52, 52, 54) } else { Color32::TRANSPARENT });
+                        let icon = Pos2::new(r.center().x, r.top() + if words { 11.0 } else { r.height() * 0.5 });
+                        if armed {
+                            p.circle_filled(icon, 10.0, Color32::from_black_alpha(150));
+                        }
+                        style::draw_deployable(p, icon, if armed { self.deploy_kind } else { DeployableKind::Hmg }, ours, 6.5, 1.0, false);
+                        if words {
+                            let name = if armed { self.deploy_kind.label() } else if ours { "Our kit" } else { "Enemy kit" };
+                            p.text(r.center_bottom() - Vec2::new(0.0, 1.0), Align2::CENTER_BOTTOM, name, egui::FontId::proportional(11.0), if armed { style::TEXT } else { style::TEXT_DIM });
+                        }
+                        self.picker_anchor[picker as usize] = r;
+                        let resp = resp.on_hover_text(if ours { "Our deployables: ammo crate, HMG, mortar, wire, ...\nPick one, then click the map." } else { "Enemy deployables: HMG, mortar, wire, ...\nPick one, then click the map." });
+                        if resp.clicked() {
+                            self.toggle_picker(picker);
+                        }
+                    }
                 });
             });
         });
@@ -347,7 +368,9 @@ impl Live {
         let mut hint = match self.tool {
             Tool::Select if self.show_3d && self.mortar_open => "Click: mortar target  ·  Ctrl+click: firing point  ·  Alt+click: place menu".to_string(),
             Tool::Select => String::new(),
+            Tool::Place(MarkKind::Friendly) if self.friendly_kind == FriendlyKind::Deployable => format!("Click to place: our {}", self.deploy_kind.label()),
             Tool::Place(MarkKind::Friendly) => format!("Click to place: Friendly {}", self.friendly_kind.label()),
+            Tool::Place(MarkKind::Weapon) => format!("Click to place: enemy {}", self.deploy_kind.label()),
             Tool::Place(k) => format!("Click to place: {}", k.label()),
             Tool::Exposure => self.exposure_hud(),
             Tool::Route => self.route_hud(),

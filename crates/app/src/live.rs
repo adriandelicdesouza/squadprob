@@ -76,6 +76,10 @@ enum Picker {
     Exposure = 4,
     Fobs = 5,
     Route = 6,
+    /// Our FOB deployables (#275).
+    Deployable = 7,
+    /// The enemy's FOB deployables (#275).
+    EnemyDeployable = 8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -116,6 +120,8 @@ enum ROp {
     Flag { slot: usize, point: usize, state: FlagState },
     Place { kind: MarkKind, x: f32, y: f32, count: Option<u32>, heading: Option<f32>, radius: Option<f32>, friendly: Option<FriendlyKind>, veh: Option<(String, String)> },
     Mark { id: MarkId, op: MOp },
+    /// Place a FOB deployable of ours or the enemy's (#275).
+    Deploy { kind: DeployableKind, ours: bool, x: f32, y: f32 },
     /// Log a lost vehicle (#33), picked from that team's roster.
     Loss(VehicleLoss),
     /// A vehicle mark was destroyed: end it and log the loss from the enemy roster.
@@ -281,6 +287,8 @@ pub struct Live {
     view: MapView,
     tool: Tool,
     friendly_kind: FriendlyKind,
+    /// The deployable the next click places, ours or the enemy's (#275).
+    deploy_kind: DeployableKind,
     pub selected: Option<MarkId>,
     /// Marks picked by a marquee box (#224). Empty when a single mark (or nothing) is selected.
     selection: Vec<MarkId>,
@@ -312,7 +320,7 @@ pub struct Live {
     mortar_was_open: bool,
     /// The open option list, if any, and where each picker's button was drawn last frame.
     picker: Option<Picker>,
-    picker_anchor: [Rect; 7],
+    picker_anchor: [Rect; 9],
     /// The next map click sets the firing point (true) or the target (false).
     mortar_pick: Option<bool>,
     mortar_from: Option<(f32, f32)>,
@@ -432,6 +440,7 @@ impl Live {
             view: MapView::new((data.meta.width, data.meta.height)),
             tool: Tool::Select,
             friendly_kind: FriendlyKind::Squad,
+            deploy_kind: DeployableKind::Hmg,
             selected: None,
             selection: Vec::new(),
             drag: Drag::None,
@@ -457,7 +466,7 @@ impl Live {
             matchup_sel: None,
             mortar_was_open: false,
             picker: None,
-            picker_anchor: [Rect::NOTHING; 7],
+            picker_anchor: [Rect::NOTHING; 9],
             mortar_pick: None,
             mortar_missions: Vec::new(),
             mortar_from: None,
@@ -662,6 +671,7 @@ impl Live {
             return 0;
         }
         let n_friendly = self.session.state.marks.iter().filter(|m| m.kind == MarkKind::Friendly).count();
+        let deploy = self.deploy_kind;
         let mut new_id = 0;
         self.edit(|st, next| {
             let id = *next;
@@ -675,6 +685,9 @@ impl Live {
             }
             if let Some(r) = radius {
                 m.r = Some(r);
+            }
+            if kind == MarkKind::Weapon || (kind == MarkKind::Friendly && fk == FriendlyKind::Deployable) {
+                m.deployable = Some(deploy);
             }
             if kind == MarkKind::Friendly {
                 m.friendly = Some(fk);
@@ -697,6 +710,32 @@ impl Live {
         });
         self.selected = Some(new_id);
         new_id
+    }
+
+    /// The armed tool's icon: a deployable's own when one is armed, else the mark's.
+    fn draw_armed(&self, painter: &egui::Painter, p: Pos2, kind: MarkKind, s: f32, fade: f32) {
+        if kind == MarkKind::Weapon || (kind == MarkKind::Friendly && self.friendly_kind == FriendlyKind::Deployable) {
+            style::draw_deployable(painter, p, self.deploy_kind, kind == MarkKind::Friendly, s, fade, false);
+        } else {
+            style::draw_mark(painter, p, kind, Some(self.friendly_kind), s, fade, false);
+        }
+    }
+
+    /// Place a FOB deployable of ours or the enemy's (#275).
+    fn place_deployable(&mut self, d: DeployableKind, ours: bool, x: f32, y: f32) -> MarkId {
+        self.deploy_kind = d;
+        let (kind, friendly) = if ours { (MarkKind::Friendly, Some(FriendlyKind::Deployable)) } else { (MarkKind::Weapon, None) };
+        self.place_spec(kind, x, y, None, None, None, None, friendly, None)
+    }
+
+    /// Arm the deployable tool: ours is a Friendly mark, the enemy's a Weapon mark.
+    fn arm_deployable(&mut self, d: DeployableKind, ours: bool) {
+        self.deploy_kind = d;
+        if ours {
+            self.friendly_kind = FriendlyKind::Deployable;
+        }
+        self.tool = Tool::Place(if ours { MarkKind::Friendly } else { MarkKind::Weapon });
+        self.poly.clear();
     }
 
     fn finish_poly(&mut self) {
@@ -726,6 +765,9 @@ impl Live {
             return;
         }
         self.picker = None;
+        if kind == MarkKind::Friendly && self.friendly_kind == FriendlyKind::Deployable {
+            self.friendly_kind = FriendlyKind::Squad;
+        }
         self.tool = Tool::Place(kind);
         self.poly.clear();
     }
@@ -1084,7 +1126,7 @@ impl Live {
         let Some(m) = self.session.mark(id).cloned() else { return };
         let mut e = m.clone();
         ui.horizontal(|ui| {
-            style::draw_mark(ui.painter(), ui.cursor().min + Vec2::new(9.0, 9.0), m.kind, m.friendly, 7.0, 1.0, false);
+            style::draw_mark_of(ui.painter(), ui.cursor().min + Vec2::new(9.0, 9.0), &m, 7.0, 1.0, false);
             ui.add_space(20.0);
             ui.label(RichText::new(m.kind.label()).strong());
             ui.label(RichText::new(style::grid_ref(m.x, m.y)).monospace().color(style::TEXT_DIM));
@@ -1120,6 +1162,9 @@ impl Live {
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("fk").selected_text(e.friendly.unwrap_or_default().label()).show_ui(ui, |ui| {
                         for k in FriendlyKind::ALL {
+                            if k == FriendlyKind::Deployable && e.deployable.is_none() {
+                                continue;
+                            }
                             ui.selectable_value(&mut e.friendly, Some(k), k.label());
                         }
                     });
@@ -2369,7 +2414,7 @@ impl Live {
                 if let Some(m) = self.session.mark(*id) {
                     let p = self.to_screen(rect, to.0, to.1);
                     painter.line_segment([self.to_screen(rect, m.x, m.y), p], Stroke::new(1.0, style::ACCENT));
-                    style::draw_mark(&painter, p, m.kind, m.friendly, style::msize(10.0, self.marker_size), 1.0, true);
+                    style::draw_mark_of(&painter, p, m, style::msize(10.0, self.marker_size), 1.0, true);
                 }
             }
             Drag::PlanItem { id, to, .. } => {
@@ -2385,7 +2430,7 @@ impl Live {
                     let from = self.to_screen(rect, m.x, m.y);
                     let p = self.to_screen(rect, m.x + dx, m.y + dy);
                     painter.line_segment([from, p], Stroke::new(1.0, style::ACCENT));
-                    style::draw_mark(&painter, p, m.kind, m.friendly, style::msize(10.0, self.marker_size), 1.0, true);
+                    style::draw_mark_of(&painter, p, m, style::msize(10.0, self.marker_size), 1.0, true);
                 }
             }
             Drag::Marquee { from, to } => {
@@ -2409,7 +2454,7 @@ impl Live {
                         if *kind == MarkKind::Friendly && self.friendly_kind == FriendlyKind::Fob {
                             self.fob_rings(&painter, a);
                         }
-                        style::draw_mark(&painter, a, *kind, Some(self.friendly_kind), style::msize(10.0, self.marker_size), 1.0, false);
+                        self.draw_armed(&painter, a, *kind, style::msize(10.0, self.marker_size), 1.0);
                     }
                     // velocity tooltip: what the drag means, live while held
                     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
@@ -2443,7 +2488,7 @@ impl Live {
                 if k == MarkKind::Friendly && self.friendly_kind == FriendlyKind::Fob {
                     self.fob_rings(&painter, h);
                 }
-                style::draw_mark(&painter, h + Vec2::new(16.0, 16.0), k, Some(self.friendly_kind), style::msize(7.0, self.marker_size), 0.8, false);
+                self.draw_armed(&painter, h + Vec2::new(16.0, 16.0), k, style::msize(7.0, self.marker_size), 0.8);
             }
         }
         if let Some(mut menu) = self.radial.take() {
@@ -2741,7 +2786,7 @@ impl Live {
             if m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Fob) {
                 self.fob_rings(painter, p);
             }
-            style::draw_mark(painter, p, m.kind, m.friendly, s, fade, sel);
+            style::draw_mark_of(painter, p, m, s, fade, sel);
             if ended {
                 let d = s * 0.9;
                 painter.line_segment([p + Vec2::new(-d, -d), p + Vec2::new(d, d)], Stroke::new(2.0, Color32::BLACK));
@@ -2932,10 +2977,19 @@ impl Live {
                 ),
             )
         }];
-        for k in FriendlyKind::ALL.iter().skip(1) {
+        for k in FriendlyKind::ALL.iter().skip(1).filter(|k| **k != FriendlyKind::Deployable) {
             ours.push(Node::leaf(k.label(), fr, place(MarkKind::Friendly, None, None, None, Some(*k))));
         }
+        // FOB deployables, ours and the enemy's (#275)
+        let deploy = |ours: bool, col: Color32| {
+            Ring::new(
+                if ours { "Our deployable" } else { "Enemy deployable" },
+                DeployableKind::ALL.iter().map(|d| Node::leaf(d.short(), col, ROp::Deploy { kind: *d, ours, x, y }).titled(d.label())).collect(),
+            )
+        };
+        ours.push(Node::sub("Deploy", fr, deploy(true, fr)).titled("A deployable of ours on a FOB"));
         items.push(Node::sub("Friendly", fr, Ring::new("Ours", ours)).titled("Ours: a squad (clears what it can see), or a FOB / emplacement to watch"));
+        items.push(Node::sub("Enemy kit", style::ENEMY, deploy(false, style::ENEMY)).titled("A deployable the enemy built: HMG, mortar, wire, ..."));
         Ring::new("", items)
     }
 
@@ -3037,6 +3091,9 @@ impl Live {
             ROp::Place { kind, x, y, count, heading, radius, friendly, veh } => {
                 let speed = heading.map(|_| default_speed(kind));
                 self.place_spec(kind, x, y, count, heading, speed, radius, friendly, veh);
+            }
+            ROp::Deploy { kind, ours, x, y } => {
+                self.place_deployable(kind, ours, x, y);
             }
             ROp::Mark { id, op } => self.apply_mop(id, op),
             ROp::Loss(loss) => self.edit(|st, _| st.losses.push(loss)),
@@ -3268,6 +3325,7 @@ impl Live {
             None,
             Glyph(&'static str),
             Mark(MarkKind, Option<FriendlyKind>),
+            Deploy(DeployableKind, bool),
         }
         // (label, icon, current, enabled)
         let (title, opts): (&str, Vec<(&str, Icon, bool, bool)>) = match p {
@@ -3343,12 +3401,21 @@ impl Live {
                     ),
                 ],
             ),
+            Picker::Deployable | Picker::EnemyDeployable => {
+                let ours = p == Picker::Deployable;
+                let armed = self.tool == Tool::Place(if ours { MarkKind::Friendly } else { MarkKind::Weapon }) && (!ours || self.friendly_kind == FriendlyKind::Deployable);
+                (
+                    if ours { "Place our deployable" } else { "Place enemy deployable" },
+                    DeployableKind::ALL.iter().map(|d| (d.label(), Icon::Deploy(*d, ours), armed && *d == self.deploy_kind, true)).collect(),
+                )
+            }
             Picker::Friendly => {
                 let armed = self.tool == Tool::Place(MarkKind::Friendly);
                 (
                     "Place friendly",
                     FriendlyKind::ALL
                         .iter()
+                        .filter(|k| **k != FriendlyKind::Deployable)
                         .map(|k| {
                             (
                                 k.label(),
@@ -3419,6 +3486,7 @@ impl Live {
                                 Icon::Mark(k, f) => {
                                     style::draw_mark(pt, ic, *k, *f, 7.0, 1.0, false)
                                 }
+                                Icon::Deploy(d, ours) => style::draw_deployable(pt, ic, *d, *ours, 7.0, 1.0, false),
                             }
                             let tx = if matches!(icon, Icon::None) {
                                 8.0
@@ -3498,6 +3566,9 @@ impl Live {
                         MarkKind::Hab
                     });
                     self.poly.clear();
+                }
+                Picker::Deployable | Picker::EnemyDeployable => {
+                    self.arm_deployable(DeployableKind::ALL[i], p == Picker::Deployable);
                 }
                 Picker::Friendly => {
                     self.friendly_kind = FriendlyKind::ALL[i];

@@ -6,7 +6,7 @@
 //! for cleared. The UI font there is Montserrat and the logo font Oswald (both bundled here, OFL).
 
 use egui::{Align2, Color32, FontId, Pos2, Shape, Stroke, Vec2};
-use squadprob_core::session::{FlagState, FriendlyKind, MarkKind};
+use squadprob_core::session::{DeployableKind, FlagState, FriendlyKind, Mark, MarkKind};
 
 pub const BG: Color32 = Color32::from_rgb(17, 17, 17);
 pub const PANEL: Color32 = Color32::from_rgba_premultiplied(20, 20, 20, 235);
@@ -145,6 +145,58 @@ pub fn mark_palette(kind: MarkKind, friendly: Option<FriendlyKind>) -> (Color32,
     (mark_color(kind), ENEMY_DARK)
 }
 
+/// Draw a placed mark, a FOB deployable (#275) in its own icon and any other mark as `draw_mark`.
+pub fn draw_mark_of(painter: &egui::Painter, p: Pos2, m: &Mark, s: f32, fade: f32, selected: bool) {
+    match m.deployable {
+        Some(d) => draw_deployable(painter, p, d, m.kind == MarkKind::Friendly, s, fade, selected),
+        None => draw_mark(painter, p, m.kind, m.friendly, s, fade, selected),
+    }
+}
+
+/// A FOB deployable's icon: the shape says what it does (weapons are diamonds-with-barrel, walls and
+/// wire are bars, shelters and towers are houses and triangles, supplies are squares), the two or three
+/// letters say which, and the colour says whose.
+pub fn draw_deployable(painter: &egui::Painter, p: Pos2, d: DeployableKind, ours: bool, s: f32, fade: f32, selected: bool) {
+    let (base, dark) = if ours { (FRIEND, FRIEND_DARK) } else { (ENEMY, ENEMY_DARK) };
+    let col = base.gamma_multiply(0.35 + 0.65 * fade);
+    if selected {
+        painter.circle_stroke(p, s * 1.7, Stroke::new(2.0, ACCENT));
+    }
+    let v = |x: f32, y: f32| p + Vec2::new(x * s, y * s);
+    let poly = |pts: Vec<Pos2>| painter.add(Shape::convex_polygon(pts, col, outline()));
+    match d {
+        DeployableKind::Mortar | DeployableKind::Hmg | DeployableKind::Tow | DeployableKind::AntiAir | DeployableKind::Spg | DeployableKind::RocketPod => {
+            poly(vec![v(0.0, -1.0), v(1.0, 0.0), v(0.0, 1.0), v(-1.0, 0.0)]);
+            painter.line_segment([p, v(1.3, -1.3)], Stroke::new(3.0, col));
+            painter.line_segment([p, v(1.3, -1.3)], Stroke::new(1.0, Color32::from_black_alpha(220)));
+        }
+        DeployableKind::Sandbags | DeployableKind::Hesco | DeployableKind::RazorWire => {
+            let r = egui::Rect::from_center_size(p, Vec2::new(s * 2.6, s * 0.9));
+            painter.rect_filled(r, 1.0, col);
+            painter.rect_stroke(r, 1.0, outline(), egui::StrokeKind::Outside);
+            if d == DeployableKind::RazorWire {
+                for i in -2..=2 {
+                    painter.line_segment([v(i as f32 * 0.5, -0.7), v(i as f32 * 0.5 + 0.3, 0.7)], Stroke::new(1.0, dark));
+                }
+            }
+        }
+        DeployableKind::Bunker | DeployableKind::VehicleShelter | DeployableKind::FireShelter => {
+            poly(vec![v(-1.1, 0.8), v(-1.1, -0.2), v(0.0, -1.0), v(1.1, -0.2), v(1.1, 0.8)]);
+        }
+        DeployableKind::Tower => {
+            poly(vec![v(0.0, -1.1), v(0.9, 0.9), v(-0.9, 0.9)]);
+        }
+        DeployableKind::AmmoCrate | DeployableKind::RepairStation => {
+            let r = egui::Rect::from_center_size(p, Vec2::splat(s * 1.8));
+            painter.rect_filled(r, 2.0, col);
+            painter.rect_stroke(r, 2.0, outline(), egui::StrokeKind::Outside);
+        }
+    }
+    let text = d.short();
+    let size = if text.len() > 2 { s * 0.8 } else { s * 1.0 };
+    painter.text(p + Vec2::new(0.0, s * 0.1), Align2::CENTER_CENTER, text, FontId::proportional(size), Color32::WHITE);
+}
+
 pub fn draw_mark(painter: &egui::Painter, p: Pos2, kind: MarkKind, friendly: Option<FriendlyKind>, s: f32, fade: f32, selected: bool) {
     let (base, dark) = mark_palette(kind, friendly);
     let col = base.gamma_multiply(0.35 + 0.65 * fade);
@@ -236,6 +288,8 @@ pub fn draw_mark(painter: &egui::Painter, p: Pos2, kind: MarkKind, friendly: Opt
                 FriendlyKind::Rally => draw_mark(painter, p, MarkKind::Rally, Some(fk), s, fade, false),
                 FriendlyKind::Hab => draw_mark(painter, p, MarkKind::Hab, Some(fk), s, fade, false),
                 FriendlyKind::Fob => draw_mark(painter, p, MarkKind::Fob, Some(fk), s, fade, false),
+                // a deployable with no kind to hand (the picker's own icon): a plain blue crate
+                FriendlyKind::Deployable => draw_deployable(painter, p, DeployableKind::AmmoCrate, true, s, fade, false),
             }
             if matches!(fk, FriendlyKind::Rally | FriendlyKind::Hab | FriendlyKind::Fob) {
                 // the enemy-shaped icon is drawn in the friendly palette (see mark_palette); keep its blue halo
