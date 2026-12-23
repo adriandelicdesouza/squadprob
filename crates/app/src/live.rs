@@ -455,7 +455,7 @@ impl Live {
     pub fn fork_plan_now(&mut self) -> (String, f32) {
         let t = self.now();
         let name = format!("Plan {}", self.session.plans.list.len() + 1);
-        let id = self.session.plans.fork(&self.session.state, t, &name);
+        let id = self.session.fork_plan(t, &name);
         self.open_plan(id);
         self.after_change(None);
         (name, t)

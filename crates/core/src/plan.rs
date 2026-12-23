@@ -357,12 +357,25 @@ pub fn estimate_plan(plan: &Plan, base: &ModelInput, objective: Option<(f32, f32
         }
     }
     let step = ((t_max - t_min) / 6.0).max(20.0);
-    let mut cache: HashMap<i64, Arc<Field>> = HashMap::new();
+    // a wave counts from the moment it arrives, so no bucket spans an arrival (#244)
+    let mut arrivals: Vec<f32> = plan.snapshot.marks.iter().map(|m| m.t).filter(|t| *t > t_min && *t <= t_max).collect();
+    arrivals.sort_by(f32::total_cmp);
+    let mut cache: HashMap<(i64, usize), Arc<Field>> = HashMap::new();
     estimate_plan_with_field(plan, objective, |t| {
         let bucket = ((t - t_min) / step).round() as i64;
+        let here = arrivals.partition_point(|a| *a <= t);
         cache
-            .entry(bucket)
-            .or_insert_with(|| Arc::new(evaluate(&inp, t_min + bucket as f32 * step)))
+            .entry((bucket, here))
+            .or_insert_with(|| {
+                let mut at = t_min + bucket as f32 * step;
+                if let Some(next) = arrivals.get(here).filter(|n| at >= **n) {
+                    at = t.min(next - 0.1);
+                }
+                if here > 0 {
+                    at = at.max(arrivals[here - 1]);
+                }
+                Arc::new(evaluate(&inp, at))
+            })
             .clone()
     })
 }
@@ -642,6 +655,37 @@ mod tests {
         let r = &p.item(u).unwrap().route;
         assert_eq!((r.len(), r.last().unwrap().x), (n + 1, 2504.0));
         assert!((r.last().unwrap().t - t - 1.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_wave_raises_the_risk_from_the_moment_it_arrives() {
+        let base = make_4km_input(&EditState::default());
+        let score = |wave: Option<f32>| {
+            let mut plans = Plans::default();
+            let id = plans.fork(&EditState::default(), 0.0, "");
+            let p = plans.get_mut(id).unwrap();
+            if let Some(t) = wave {
+                let mut m = Mark::new(1, MarkKind::Seen, 2200.0, 2000.0, t);
+                m.count = 50;
+                p.snapshot.marks.push(m);
+            }
+            let u = p.add_item(PlanKind::Squad, "SQ1", 1800.0, 2000.0);
+            assert!(p.extend_route(u, (2600.0, 2000.0), &base.grid, &Roads::default(), &base.cfg));
+            estimate_plan(p, &base, None)
+        };
+        let (none, with) = (score(None), score(Some(90.0)));
+        assert!(with.detection_chance > none.detection_chance && with.expected_losses > none.expected_losses);
+        let mut after = 0;
+        for (a, b) in none.items[0].segments.iter().zip(&with.items[0].segments) {
+            let mid = (b.t_start + b.t_end) * 0.5;
+            if mid < 90.0 {
+                assert!((a.risk - b.risk).abs() < 1e-6, "{mid} s: {} {}", a.risk, b.risk);
+            } else {
+                after += 1;
+                assert!(b.risk > a.risk, "{mid} s: {} {}", a.risk, b.risk);
+            }
+        }
+        assert!(after >= 3);
     }
 
     #[test]

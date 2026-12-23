@@ -176,12 +176,7 @@ impl Live {
     pub(super) fn plan_section(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.button("+ Fork plan (P)").clicked() {
-                let t = self.now();
-                let name = format!("Plan {}", self.session.plans.list.len() + 1);
-                let id = self.session.plans.fork(&self.session.state, t, &name);
-                self.plan_view = Some(id);
-                self.follow = false;
-                self.plan_changed();
+                self.fork_plan_now();
             }
             if self.plan_view.is_some() && ui.button("Return to Live (L)").clicked() {
                 self.plan_view = None;
