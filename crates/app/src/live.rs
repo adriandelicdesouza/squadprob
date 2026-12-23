@@ -39,6 +39,9 @@ mod coordtip;
 mod layout;
 #[path = "topomap.rs"]
 mod topomap;
+#[cfg(test)]
+#[path = "testlive.rs"]
+mod testlive;
 
 /// Generic Squad roles for the optional kit field (faction-specific kit lists aren't in the data yet).
 const KITS: [&str; 16] = [
@@ -512,12 +515,7 @@ impl Live {
         }
         let flags = self.flags_at(t);
         let past_spawns = self.intel.past_spawns_m(self.data.meta.width, self.data.meta.height);
-        let mut fob_spots = self.fobs.spots();
-        if fob_spots.is_empty() {
-            if let Some(m) = &self.intel.fob_model {
-                fob_spots = m.weighted(&self.fob_context(self.session.enemy_team(), t));
-            }
-        }
+        let fob_spots = self.enemy_fob_spots(t);
         let inp = hunt::emplacement_inputs(&self.data, &self.session, &flags, &self.hunts, &fob_spots, &past_spawns, t);
         self.intel.update_emplacements(key, &inp);
     }

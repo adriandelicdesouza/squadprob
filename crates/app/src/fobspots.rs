@@ -25,12 +25,6 @@ pub(super) struct FobSpots {
     job: Option<(Key, crate::assets::Job<Located>)>,
 }
 
-impl FobSpots {
-    pub(super) fn spots(&self) -> Vec<(f32, f32, f32)> {
-        self.field.as_ref().map(|f| f.spots.iter().map(|s| (s.x, s.y, s.share)).collect()).unwrap_or_default()
-    }
-}
-
 /// Session revision, 5 s bucket, intel revision and view.
 type Key = (u64, i64, u64, Show);
 
@@ -90,6 +84,12 @@ impl Live {
         Context::at(&self.data.layer, &self.session.state, self.session.my_team, team, faction, t)
     }
 
+    /// Where past matches say the enemy builds at time `t`, for the emplacement estimate. Taken from the
+    /// model, never from the field on show: what is looked at must not change the forecast (#239).
+    pub(super) fn enemy_fob_spots(&self, t: f32) -> Vec<(f32, f32, f32)> {
+        self.intel.fob_model.as_ref().map(|m| m.weighted(&self.fob_context(self.session.enemy_team(), t))).unwrap_or_default()
+    }
+
     /// Work the field out again, in the background, when the match, the viewed time or the model changed.
     pub(super) fn update_fobs(&mut self, ctx: &egui::Context) {
         if let Some((key, job)) = &mut self.fobs.job {
@@ -97,7 +97,6 @@ impl Live {
             if self.fobs.show == Some(key.3) {
                 self.fobs.key = Some(*key);
                 self.fobs.field = r.ok();
-                self.intel.refit_emplacements();
             }
             self.fobs.job = None;
         }
@@ -277,5 +276,54 @@ impl Live {
         if let Some((x, y)) = mark {
             self.place_spec(MarkKind::Fob, x, y, None, None, None, None, None, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testlive;
+    use super::*;
+
+    #[test]
+    fn looking_at_a_side_does_not_change_the_enemy_estimates() {
+        let (mut l, ctx) = testlive::live();
+        // we built at one end of the flag, the enemy at the other
+        let past: Vec<fobmodel::PastMatch> = (0..3)
+            .map(|i| fobmodel::PastMatch {
+                id: format!("m{i}"),
+                layer: "T".into(),
+                my_team: 1,
+                team1: Default::default(),
+                team2: Default::default(),
+                marks: vec![Mark::new(1, MarkKind::Fob, 1300.0, 1040.0, 60.0), {
+                    let mut m = Mark::new(2, MarkKind::Friendly, 700.0, 1000.0, 60.0);
+                    m.friendly = Some(FriendlyKind::Fob);
+                    m
+                }],
+                flag_events: Vec::new(),
+            })
+            .collect();
+        let samples = past.iter().flat_map(|m| fobmodel::samples_of(m, &l.data.layer, |_| None)).collect();
+        l.intel.fob_model = Some(Arc::new(fobmodel::Model::fit(samples, "t", 2000.0, 2000.0)));
+        // a HAB whose radio is not marked, so there is something to search for
+        l.session.state.marks.push(Mark::new(1, MarkKind::Hab, 1300.0, 950.0, 0.0));
+        l.after_change(Some(0.0));
+        let t = l.view_t;
+        let mut seen = Vec::new();
+        for show in [None, Some(Show::Ours), Some(Show::Enemy)] {
+            l.fobs.show = show;
+            if show.is_some() {
+                testlive::wait("the FOB field", || {
+                    l.update_fobs(&ctx);
+                    l.fobs.job.is_none() && l.fobs.key.map(|k| k.3) == show
+                });
+            }
+            l.hunt_key = None;
+            l.update_hunts();
+            assert_eq!(l.hunts.len(), 1);
+            seen.push((l.enemy_fob_spots(t), l.hunts.clone()));
+        }
+        assert!(seen[0].0.iter().any(|s| s.0 == 1300.0 && s.2 > 0.0), "{:?}", seen[0].0);
+        assert!(seen[1] == seen[0] && seen[2] == seen[0]);
     }
 }
