@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/app", "crates/precompute"]
 
 [workspace.package]
-version = "4.1.1"
+version = "4.2.0"
 edition = "2021"
 license = "UNLICENSED"
 publish = false
