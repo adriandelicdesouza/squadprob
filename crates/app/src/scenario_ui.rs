@@ -4,7 +4,8 @@
 use crate::assets::{Catalog, Thumbs};
 use crate::net::Remote;
 use crate::picker::{Picker, PickerOutcome};
-use crate::store::{self, Paths};
+use crate::scenario_sync::Scenarios;
+use crate::store;
 use crate::style;
 use egui::RichText;
 use parking_lot::RwLock;
@@ -25,14 +26,18 @@ pub struct ScenarioBuilder {
     selected_idx: Option<usize>,
     editing: Scenario,
     new_flag: String,
-    loaded: bool,
+    /// `Status::rev` the list was read at.
+    rev: u64,
     /// The visual map / layer / side / unit picker, open while the setup is being chosen.
     picker: Option<Picker>,
 }
 
 impl ScenarioBuilder {
-    pub fn new(remote: &Arc<RwLock<Remote>>, paths: &Paths) -> Self {
-        let scenarios = remote.read().list_scenarios(paths);
+    /// Opens with the scenarios on this PC; the homeserver's join them when they arrive.
+    pub fn new(store: &Scenarios) -> Self {
+        let rev = store.status().rev;
+        store.refresh();
+        let scenarios = store.list();
         let editing = scenarios
             .first()
             .cloned()
@@ -43,19 +48,19 @@ impl ScenarioBuilder {
             selected_idx,
             editing,
             new_flag: String::new(),
-            loaded: true,
+            rev,
             picker: None,
         }
     }
 
-    fn reload(&mut self, remote: &Arc<RwLock<Remote>>, paths: &Paths) {
-        self.scenarios = remote.read().list_scenarios(paths);
-        if let Some(i) = self.selected_idx {
-            if i >= self.scenarios.len() {
-                self.selected_idx = if self.scenarios.is_empty() { None } else { Some(0) };
-            }
+    /// Read the list again. The open scenario is updated too, unless it has unsaved changes.
+    fn reload(&mut self, store: &Scenarios) {
+        let untouched = self.scenarios.iter().any(|s| *s == self.editing);
+        self.scenarios = store.list();
+        self.selected_idx = self.scenarios.iter().position(|s| s.id == self.editing.id);
+        if let Some(i) = self.selected_idx.filter(|_| untouched) {
+            self.editing = self.scenarios[i].clone();
         }
-        self.loaded = true;
     }
 
     /// Human-readable setup line: "Map · Layer · T1 unit vs T2 unit · you: team 1".
@@ -91,9 +96,14 @@ impl ScenarioBuilder {
         cat: &Catalog,
         thumbs: &mut Thumbs,
         remote: &Arc<RwLock<Remote>>,
-        paths: &Paths,
+        store: &Scenarios,
     ) -> Option<ScenarioOutcome> {
         let mut out = None;
+        let status = store.status();
+        if status.rev != self.rev {
+            self.rev = status.rev;
+            self.reload(store);
+        }
 
         // The setup picker takes over the whole panel until a setup is chosen or cancelled.
         if let Some(picker) = &mut self.picker {
@@ -133,16 +143,13 @@ impl ScenarioBuilder {
                 }
                 if ui.button("Duplicate").clicked() {
                     let dup = self.editing.duplicate(store::new_scenario_id(), store::wall_ms());
-                    let synced = remote.read().save_scenario(paths, &dup);
-                    self.reload(remote, paths);
-                    self.selected_idx = self.scenarios.iter().position(|s| s.id == dup.id);
-                    self.editing = dup;
-                    if let Ok(online) = synced {
-                        out = Some(ScenarioOutcome::Toast(if online {
-                            "Scenario duplicated & saved to homeserver".into()
-                        } else {
-                            "Scenario duplicated (saved to local cache; server offline)".into()
-                        }));
+                    match store.save(&dup) {
+                        Ok(()) => {
+                            self.editing = dup;
+                            self.reload(store);
+                            out = Some(ScenarioOutcome::Toast("Scenario duplicated".into()));
+                        }
+                        Err(e) => out = Some(ScenarioOutcome::Toast(format!("Duplicate failed: {e}"))),
                     }
                 }
                 if ui.button("Save").clicked() {
@@ -155,20 +162,12 @@ impl ScenarioBuilder {
                     }
                     self.editing.updated = now;
                     self.editing.revision += 1;
-                    match remote.read().save_scenario(paths, &self.editing) {
-                        Ok(online) => {
-                            let id = self.editing.id.clone();
-                            self.reload(remote, paths);
-                            self.selected_idx = self.scenarios.iter().position(|s| s.id == id);
-                            out = Some(ScenarioOutcome::Toast(if online {
-                                "Scenario saved to homeserver & local cache".into()
-                            } else {
-                                "Scenario saved to local cache (homeserver offline)".into()
-                            }));
+                    match store.save(&self.editing) {
+                        Ok(()) => {
+                            self.reload(store);
+                            out = Some(ScenarioOutcome::Toast("Scenario saved".into()));
                         }
-                        Err(e) => {
-                            out = Some(ScenarioOutcome::Toast(format!("Save failed: {e}")));
-                        }
+                        Err(e) => out = Some(ScenarioOutcome::Toast(format!("Save failed: {e}"))),
                     }
                 }
                 if ui.button("+ New").clicked() {
@@ -185,7 +184,18 @@ impl ScenarioBuilder {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Saved Scenarios").strong());
                     if ui.small_button("Refresh").clicked() {
-                        self.reload(remote, paths);
+                        store.refresh();
+                        self.reload(store);
+                    }
+                    let note = match (&status.error, status.busy) {
+                        (_, true) => "checking the homeserver…".to_string(),
+                        (Some(_), _) if status.waiting > 0 => format!("homeserver offline, {} change(s) will be sent later", status.waiting),
+                        (Some(_), _) => "homeserver offline, showing the ones on this PC".into(),
+                        _ => String::new(),
+                    };
+                    let r = ui.label(RichText::new(note).size(11.0).color(style::TEXT_DIM));
+                    if let Some(e) = &status.error {
+                        r.on_hover_text(e);
                     }
                 });
                 ui.add_space(4.0);
@@ -216,12 +226,12 @@ impl ScenarioBuilder {
                     self.editing = self.scenarios[i].clone();
                 }
                 if let Some(id) = delete_id {
-                    remote.read().delete_scenario(paths, &id);
+                    store.delete(&id);
                     if self.editing.id == id {
                         self.selected_idx = None;
                         self.editing = Scenario::new(store::new_scenario_id(), "New Scenario", store::wall_ms());
                     }
-                    self.reload(remote, paths);
+                    self.reload(store);
                 }
             });
 
