@@ -1,5 +1,7 @@
 # Working on squadprob
 
+Coding agents: read [AGENTS.md](AGENTS.md) too.
+
 ## Branches
 - `main` is the only long-lived branch. It always builds, and every release and every homeserver deploy
   comes from it. Nobody pushes to it directly.
