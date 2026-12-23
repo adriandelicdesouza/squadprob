@@ -419,15 +419,15 @@ impl ScenarioBuilder {
         match item {
             ScenarioItem::Unit(i) => {
                 let u = &sc.start_positions[i];
-                (u.team, format!("{} · {} ×{} · {}", u.label, u.kind.label(), u.count, style::grid_ref(u.x, u.y)))
+                (u.team, format!("{} · {} ×{} · {}", u.label, u.kind.label(), u.count, style::grid_ref_sub(u.x, u.y)))
             }
             ScenarioItem::Spawn(i) => {
                 let s = &sc.spawns[i];
-                (s.team, format!("{} · {} · {}", s.label, s.kind.label(), style::grid_ref(s.x, s.y)))
+                (s.team, format!("{} · {} · {}", s.label, s.kind.label(), style::grid_ref_sub(s.x, s.y)))
             }
             ScenarioItem::Wave(i) => {
                 let w = &sc.reinforcements[i];
-                (w.team, format!("{} · {} ×{} at {} · {}", w.label, w.kind.label(), w.count, fmt_clock(w.t), style::grid_ref(w.x, w.y)))
+                (w.team, format!("{} · {} ×{} at {} · {}", w.label, w.kind.label(), w.count, fmt_clock(w.t), style::grid_ref_sub(w.x, w.y)))
             }
         }
     }

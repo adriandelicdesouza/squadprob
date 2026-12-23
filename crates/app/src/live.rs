@@ -1127,7 +1127,7 @@ impl Live {
             style::draw_mark_of(ui.painter(), ui.cursor().min + Vec2::new(9.0, 9.0), &m, 7.0, 1.0, false);
             ui.add_space(20.0);
             ui.label(RichText::new(m.kind.label()).strong());
-            ui.label(RichText::new(style::grid_ref(m.x, m.y)).monospace().color(style::TEXT_DIM));
+            ui.label(RichText::new(style::grid_ref_sub(m.x, m.y)).monospace().color(style::TEXT_DIM));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Delete").clicked() {
                     e.id = u64::MAX; // sentinel: delete
@@ -1435,7 +1435,7 @@ impl Live {
                 if ui.selectable_label(sel, name).clicked() {
                     self.selected = Some(m.id);
                 }
-                ui.label(RichText::new(style::grid_ref(m.x, m.y)).monospace().size(11.0).color(style::TEXT_DIM));
+                ui.label(RichText::new(style::grid_ref_sub(m.x, m.y)).monospace().size(11.0).color(style::TEXT_DIM));
                 ui.label(RichText::new(format!("since {}", fmt_clock(m.t))).size(11.0).color(style::TEXT_DIM));
             });
         }
@@ -1495,7 +1495,7 @@ impl Live {
         for o in &outs {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(fmt_clock(o.t)).monospace().size(12.0));
-                let place = o.at.map(|(x, y)| format!("  {}", style::grid_ref(x, y))).unwrap_or_default();
+                let place = o.at.map(|(x, y)| format!("  {}", style::grid_ref_sub(x, y))).unwrap_or_default();
                 let who = if o.units.is_empty() { String::new() } else { format!("  ·  {} in encounter", o.units.len()) };
                 ui.label(RichText::new(format!("{}{place}{who}", o.kind.describe())).size(12.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1583,7 +1583,7 @@ impl Live {
                     self.mortar_pick = Some(false);
                 }
             });
-            let grid = |p: Option<(f32, f32)>| p.map(|(x, y)| style::grid_ref(x, y)).unwrap_or_else(|| "not set".into());
+            let grid = |p: Option<(f32, f32)>| p.map(|(x, y)| style::grid_ref_sub(x, y)).unwrap_or_else(|| "not set".into());
             ui.label(format!("Firing point {}   ·   Target {}", grid(self.mortar_from), grid(self.mortar_to)));
             // clear the markers and the work (#124)
             ui.horizontal(|ui| {
@@ -1696,9 +1696,9 @@ impl Live {
                 let text = match self.aim(v, d, *dh) {
                     Ok(m) => {
                         let r = self.readout(m);
-                        format!("{:>2}. {} → {}  charge {}  {:.0} mil ({:.1}°)  {:.0} m", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1, r, squadprob_core::mortar::mils_to_degrees(r), d)
+                        format!("{:>2}. {} → {}  charge {}  {:.0} mil ({:.1}°)  {:.0} m", k + 1, style::grid_ref_sub(a.0, a.1), style::grid_ref_sub(b.0, b.1), ci + 1, r, squadprob_core::mortar::mils_to_degrees(r), d)
                     }
-                    Err(e) => format!("{:>2}. {} → {}  charge {}  {}", k + 1, style::grid_ref(a.0, a.1), style::grid_ref(b.0, b.1), ci + 1, e.message()),
+                    Err(e) => format!("{:>2}. {} → {}  charge {}  {}", k + 1, style::grid_ref_sub(a.0, a.1), style::grid_ref_sub(b.0, b.1), ci + 1, e.message()),
                 };
                 ui.horizontal(|ui| {
                     if ui.small_button("✖").on_hover_text("Remove this mission").clicked() {
@@ -3642,7 +3642,7 @@ impl Live {
     }
 
     fn hud(&self, painter: &egui::Painter, rect: Rect, settings: &Settings) {
-        let readout = self.hover_world.filter(|_| !settings.show_coord_tip).map(|(x, y)| style::grid_ref(x, y));
+        let readout = self.hover_world.filter(|_| !settings.show_coord_tip).map(|(x, y)| style::grid_ref_sub(x, y));
         self.draw_hint(painter, rect, readout);
         let w = 180.0;
         let lr = Rect::from_min_size(self.legend_at(rect, w), Vec2::new(w, 12.0));
