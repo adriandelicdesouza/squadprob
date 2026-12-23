@@ -11,6 +11,7 @@ mod marquee;
 mod net;
 mod picker;
 mod radial;
+mod scenario_sync;
 mod scenario_ui;
 mod scenery;
 mod scshapes;
@@ -68,6 +69,7 @@ struct App {
     token_edit: Token,
     remote: Arc<RwLock<Remote>>,
     sync: Sync,
+    scenarios: scenario_sync::Scenarios,
     catalog: Option<Job<Catalog>>,
     thumbs: Thumbs,
     picker: Picker,
@@ -100,7 +102,10 @@ impl App {
         let remote = Arc::new(RwLock::new(make_remote(&settings, &paths)));
         let ctx = cc.egui_ctx.clone();
         let sync = Sync::start(remote.clone(), paths.clone(), move || ctx.request_repaint());
+        let ctx = cc.egui_ctx.clone();
+        let scenarios = scenario_sync::Scenarios::start(remote.clone(), paths.clone(), move || ctx.request_repaint());
         let mut app = App {
+            scenarios,
             screen: Screen::Welcome,
             mode: Mode::Live,
             fork_on_load: false,
@@ -459,7 +464,7 @@ impl eframe::App for App {
                                 self.screen = Screen::Picker;
                             }
                             Some(WelcomeOutcome::Scenario) => {
-                                self.scenario_builder = Some(scenario_ui::ScenarioBuilder::new(&self.remote, &self.paths));
+                                self.scenario_builder = Some(scenario_ui::ScenarioBuilder::new(&self.scenarios));
                                 self.screen = Screen::Picker;
                             }
                             Some(WelcomeOutcome::Settings) => self.screen = Screen::Settings,
@@ -505,7 +510,7 @@ impl eframe::App for App {
                         let out = match job.as_mut().and_then(|j| j.poll()) {
                             Some(Ok(cat)) => {
                                 if let Some(sb) = &mut self.scenario_builder {
-                                    sb_out = sb.ui(ui, cat, &mut self.thumbs, &self.remote, &self.paths);
+                                    sb_out = sb.ui(ui, cat, &mut self.thumbs, &self.remote, &self.scenarios);
                                     None
                                 } else {
                                     if self.picker.server_addr.is_empty() && !self.settings.game_server.is_empty() {

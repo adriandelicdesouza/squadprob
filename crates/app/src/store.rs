@@ -48,6 +48,9 @@ impl Paths {
     pub fn scenario(&self, id: &str) -> PathBuf {
         self.scenarios().join(format!("{id}.json"))
     }
+    pub fn scenario_queue(&self) -> PathBuf {
+        self.root.join("scenario-queue.json")
+    }
     pub fn sync_state(&self) -> PathBuf {
         self.root.join("sync.json")
     }
