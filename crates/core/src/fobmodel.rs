@@ -161,7 +161,9 @@ impl Default for Params {
     }
 }
 
-const SIGMAS: [f32; 3] = [30.0, 50.0, 80.0];
+const SIGMAS: [f32; 5] = [15.0, 20.0, 30.0, 50.0, 80.0];
+/// Index of the default sigma (50 m) in `SIGMAS`.
+const SIGMA_DEFAULT: usize = 3;
 const OBJECTIVES: [f32; 3] = [0.1, 0.35, 1.0];
 const FACTIONS: [f32; 3] = [1.0, 0.6, 0.25];
 const HABITS: [f32; 3] = [12.0, 5.0, 2.0];
@@ -634,7 +636,7 @@ impl Model {
                             score += self.here[i].strength * (num / den).max(1e-12).ln();
                         }
                         // a step away from the defaults has to earn it
-                        let steps = [a, b, c, d].iter().map(|k| k.abs_diff(1)).sum::<usize>();
+                        let steps = a.abs_diff(SIGMA_DEFAULT).min(2) + [b, c, d].iter().map(|k| k.abs_diff(1)).sum::<usize>();
                         score -= 1.0 * steps as f32;
                         if score > best.0 {
                             best = (score, p);
@@ -702,7 +704,7 @@ impl Model {
     }
 
     fn field(&self, ctx: &Context, live: &Live, seen: bool) -> Located {
-        let g = Frame::new(self.width, self.height, 25.0);
+        let g = Frame::new(self.width, self.height, 15.0);
         // `buildable` asks whether the enemy of a team can build
         let foe = if ctx.team == 1 { 2 } else { 1 };
         let mut open: Vec<bool> = (0..g.w * g.h)

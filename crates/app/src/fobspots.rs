@@ -28,6 +28,9 @@ pub(super) struct FobSpots {
 /// Session revision, 5 s bucket, intel revision and view.
 type Key = (u64, i64, u64, Show);
 
+/// Radius (m) of the tight marker for one past FOB.
+const PAST_R: f32 = 12.0;
+
 const ENEMY: Color32 = Color32::from_rgb(255, 140, 30);
 
 fn color(s: Show) -> Color32 {
@@ -176,6 +179,18 @@ impl Live {
             }
         }
         painter.add(Shape::mesh(mesh));
+        // past FOBs as tight spots (~12 m), apart from the wider objective-distance habit shaded above
+        if let Some(m) = &self.intel.fob_model {
+            let team = if show == Show::Enemy { self.session.enemy_team() } else { self.session.my_team };
+            let past = m.weighted(&self.fob_context(team, self.view_t));
+            let wmax = past.iter().map(|p| p.2).fold(0.0f32, f32::max).max(1e-9);
+            for &(x, y, w) in &past {
+                let a = (60.0 + 150.0 * (w / wmax)).min(210.0) as u8;
+                for run in ring((x, y), PAST_R) {
+                    painter.add(Shape::line(run, Stroke::new(1.5, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a))));
+                }
+            }
+        }
         for (n, s) in f.spots.iter().enumerate() {
             // the label sits on top of the ring, clear of the marks inside
             let mut top: Option<Pos2> = None;

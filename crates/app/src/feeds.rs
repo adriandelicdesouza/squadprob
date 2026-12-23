@@ -646,7 +646,7 @@ impl Intel {
             let col = Color32::from_rgb(70, 235, 120);
             for (n, s) in self.spots.iter().enumerate() {
                 let c = map_rect.min + egui::vec2(s.x / w * map_rect.width(), s.y / h * map_rect.height());
-                let r = (squadprob_core::emplacement::FOB_RADIUS * px_per_m).max(8.0);
+                let r = (s.radius * px_per_m).max(8.0);
                 painter.circle_stroke(c, r, egui::Stroke::new(2.0, Color32::BLACK));
                 painter.circle_stroke(c, r, egui::Stroke::new(1.2, col));
                 let txt = format!("{} · {:.0}%", n + 1, s.share * 100.0);
@@ -693,7 +693,7 @@ impl Intel {
         self.sharp_key = Some(key);
         self.map_size = (inp.width, inp.height);
         let logged = self.logged_m(inp.width, inp.height);
-        let s = sharpen(&logged, inp, 128);
+        let s = sharpen(&logged, inp, 384);
         let names: Vec<String> = squadprob_core::emplacement::GUNS
             .iter()
             .zip(self.gun_counts)
