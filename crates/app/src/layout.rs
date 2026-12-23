@@ -293,7 +293,7 @@ impl Live {
                 ui.horizontal(|ui| {
                     for (a, k) in TOOLS {
                         let hab = k == MarkKind::Rally && self.tool == Tool::Place(MarkKind::Hab);
-                        let armed = hab || self.tool == Tool::Place(k);
+                        let armed = hab || self.tool == Tool::Place(k) || (k == MarkKind::Fob && self.tool == Tool::Place(MarkKind::Weapon));
                         let name = match k {
                             MarkKind::Rally if armed && !hab => "Rally",
                             MarkKind::Rally if hab => "HAB",
@@ -318,6 +318,7 @@ impl Live {
                         match k {
                             MarkKind::Rally => self.picker_anchor[Picker::RallyHab as usize] = r,
                             MarkKind::Friendly => self.picker_anchor[Picker::Friendly as usize] = r,
+                            MarkKind::Fob => self.picker_anchor[Picker::Fob as usize] = r,
                             _ => {}
                         }
                         let how = match k {
@@ -331,30 +332,10 @@ impl Live {
                                 // several options behind this button: list them (#107)
                                 MarkKind::Rally => self.toggle_picker(Picker::RallyHab),
                                 MarkKind::Friendly => self.toggle_picker(Picker::Friendly),
+                                MarkKind::Fob => self.toggle_picker(Picker::Fob),
                                 _ if armed => self.tool = Tool::Select,
                                 _ => self.arm(k),
                             }
-                        }
-                    }
-                    // FOB deployables, ours and the enemy's (#275): each opens its list
-                    for (picker, ours) in [(Picker::Deployable, true), (Picker::EnemyDeployable, false)] {
-                        let armed = self.tool == Tool::Place(if ours { MarkKind::Friendly } else { MarkKind::Weapon }) && (!ours || self.friendly_kind == FriendlyKind::Deployable);
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(cell - 2.0, BAR_H - 8.0), Sense::click());
-                        let p = ui.painter();
-                        p.rect_filled(r, 3.0, if armed { style::ACCENT } else if resp.hovered() { Color32::from_rgb(52, 52, 54) } else { Color32::TRANSPARENT });
-                        let icon = Pos2::new(r.center().x, r.top() + if words { 11.0 } else { r.height() * 0.5 });
-                        if armed {
-                            p.circle_filled(icon, 10.0, Color32::from_black_alpha(150));
-                        }
-                        style::draw_deployable(p, icon, if armed { self.deploy_kind } else { DeployableKind::Hmg }, ours, 6.5, 1.0, false);
-                        if words {
-                            let name = if armed { self.deploy_kind.label() } else if ours { "Our kit" } else { "Enemy kit" };
-                            p.text(r.center_bottom() - Vec2::new(0.0, 1.0), Align2::CENTER_BOTTOM, name, egui::FontId::proportional(11.0), if armed { style::TEXT } else { style::TEXT_DIM });
-                        }
-                        self.picker_anchor[picker as usize] = r;
-                        let resp = resp.on_hover_text(if ours { "Our deployables: ammo crate, HMG, mortar, wire, ...\nPick one, then click the map." } else { "Enemy deployables: HMG, mortar, wire, ...\nPick one, then click the map." });
-                        if resp.clicked() {
-                            self.toggle_picker(picker);
                         }
                     }
                 });

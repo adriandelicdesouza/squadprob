@@ -76,10 +76,8 @@ enum Picker {
     Exposure = 4,
     Fobs = 5,
     Route = 6,
-    /// Our FOB deployables (#275).
-    Deployable = 7,
-    /// The enemy's FOB deployables (#275).
-    EnemyDeployable = 8,
+    /// The enemy FOB menu (F): the FOB itself plus the enemy's deployables (#275, #320).
+    Fob = 7,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -756,6 +754,7 @@ impl Live {
         let again = match (self.tool, kind) {
             (Tool::Place(MarkKind::Rally | MarkKind::Hab), MarkKind::Rally) => Some(Picker::RallyHab),
             (Tool::Place(MarkKind::Friendly), MarkKind::Friendly) => Some(Picker::Friendly),
+            (Tool::Place(MarkKind::Fob | MarkKind::Weapon), MarkKind::Fob) => Some(Picker::Fob),
             _ => None,
         };
         if let Some(p) = again {
@@ -2954,15 +2953,26 @@ impl Live {
             radial::heading_ring("Vehicle heading", place(MarkKind::Vehicle, None, None, None, None), move |h| place(MarkKind::Vehicle, None, Some(h), None, None), veh_c),
         ));
         items.push(Node::sub("Vehicle", veh_c, Ring::new(if roster.is_empty() { "Vehicle" } else { "Vehicle (enemy list)" }, veh_items)).titled("Enemy vehicle here"));
+        // FOB deployables, ours and the enemy's (#275): nested in the FOB menus (#320)
+        let deploy = |ours: bool, col: Color32| {
+            Ring::new(
+                if ours { "Our deployable" } else { "Enemy deployable" },
+                DeployableKind::ALL.iter().map(|d| Node::leaf(d.short(), col, ROp::Deploy { kind: *d, ours, x, y }).titled(d.label())).collect(),
+            )
+        };
         let fob_c = style::mark_color(MarkKind::Fob);
         items.push(Node::sub(
             "FOB",
             fob_c,
             Ring::new(
                 "Enemy FOB",
-                [MarkKind::Rally, MarkKind::Hab, MarkKind::Fob].iter().map(|&k| Node::leaf(k.label(), style::mark_color(k), place(k, None, None, None, None))).collect(),
+                [MarkKind::Rally, MarkKind::Hab, MarkKind::Fob]
+                    .iter()
+                    .map(|&k| Node::leaf(k.label(), style::mark_color(k), place(k, None, None, None, None)))
+                    .chain(std::iter::once(Node::sub("Deploy", style::ENEMY, deploy(false, style::ENEMY)).titled("A deployable the enemy built: HMG, mortar, wire, ...")))
+                    .collect(),
             ),
-        ).titled("Enemy spawn: rally, HAB or FOB"));
+        ).titled("Enemy spawn: rally, HAB or FOB, and what they deploy"));
         // Vehicle lost (#33): whose, then which one from that team's roster
         let lost_c = style::ENEMY;
         let t = self.stamp_t();
@@ -2998,16 +3008,8 @@ impl Live {
         for k in FriendlyKind::ALL.iter().skip(1).filter(|k| **k != FriendlyKind::Deployable) {
             ours.push(Node::leaf(k.label(), fr, place(MarkKind::Friendly, None, None, None, Some(*k))));
         }
-        // FOB deployables, ours and the enemy's (#275)
-        let deploy = |ours: bool, col: Color32| {
-            Ring::new(
-                if ours { "Our deployable" } else { "Enemy deployable" },
-                DeployableKind::ALL.iter().map(|d| Node::leaf(d.short(), col, ROp::Deploy { kind: *d, ours, x, y }).titled(d.label())).collect(),
-            )
-        };
         ours.push(Node::sub("Deploy", fr, deploy(true, fr)).titled("A deployable of ours on a FOB"));
         items.push(Node::sub("Friendly", fr, Ring::new("Ours", ours)).titled("Ours: a squad (clears what it can see), or a FOB / emplacement to watch"));
-        items.push(Node::sub("Enemy kit", style::ENEMY, deploy(false, style::ENEMY)).titled("A deployable the enemy built: HMG, mortar, wire, ..."));
         Ring::new("", items)
     }
 
@@ -3419,13 +3421,12 @@ impl Live {
                     ),
                 ],
             ),
-            Picker::Deployable | Picker::EnemyDeployable => {
-                let ours = p == Picker::Deployable;
-                let armed = self.tool == Tool::Place(if ours { MarkKind::Friendly } else { MarkKind::Weapon }) && (!ours || self.friendly_kind == FriendlyKind::Deployable);
-                (
-                    if ours { "Place our deployable" } else { "Place enemy deployable" },
-                    DeployableKind::ALL.iter().map(|d| (d.label(), Icon::Deploy(*d, ours), armed && *d == self.deploy_kind, true)).collect(),
-                )
+            Picker::Fob => {
+                let fob = self.tool == Tool::Place(MarkKind::Fob);
+                let armed = self.tool == Tool::Place(MarkKind::Weapon);
+                let mut v = vec![("FOB", Icon::Mark(MarkKind::Fob, None), fob, true)];
+                v.extend(DeployableKind::ALL.iter().map(|d| (d.label(), Icon::Deploy(*d, false), armed && *d == self.deploy_kind, true)));
+                ("Place enemy FOB / deployable", v)
             }
             Picker::Friendly => {
                 let armed = self.tool == Tool::Place(MarkKind::Friendly);
@@ -3442,6 +3443,9 @@ impl Live {
                                 true,
                             )
                         })
+                        .chain(DeployableKind::ALL.iter().map(|d| {
+                            (d.label(), Icon::Deploy(*d, true), armed && self.friendly_kind == FriendlyKind::Deployable && *d == self.deploy_kind, true)
+                        }))
                         .collect(),
                 )
             }
@@ -3585,13 +3589,23 @@ impl Live {
                     });
                     self.poly.clear();
                 }
-                Picker::Deployable | Picker::EnemyDeployable => {
-                    self.arm_deployable(DeployableKind::ALL[i], p == Picker::Deployable);
+                Picker::Fob => {
+                    if i == 0 {
+                        self.tool = Tool::Place(MarkKind::Fob);
+                        self.poly.clear();
+                    } else {
+                        self.arm_deployable(DeployableKind::ALL[i - 1], false);
+                    }
                 }
                 Picker::Friendly => {
-                    self.friendly_kind = FriendlyKind::ALL[i];
-                    self.tool = Tool::Place(MarkKind::Friendly);
-                    self.poly.clear();
+                    let kinds: Vec<FriendlyKind> = FriendlyKind::ALL.iter().copied().filter(|k| *k != FriendlyKind::Deployable).collect();
+                    if i < kinds.len() {
+                        self.friendly_kind = kinds[i];
+                        self.tool = Tool::Place(MarkKind::Friendly);
+                        self.poly.clear();
+                    } else {
+                        self.arm_deployable(DeployableKind::ALL[i - kinds.len()], true);
+                    }
                 }
                 Picker::Route => match i {
                     0 => {
