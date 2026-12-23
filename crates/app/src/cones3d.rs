@@ -1,6 +1,6 @@
-//! Attack-surface cones for live FOB and HAB marks (#168), drawn on the 3D ground. The weighting
-//! lives in `squadprob_core::attack_cones`; this module only feeds it the blended enemy presence
-//! and the 3D sightline, and caches the result until the presence or the positions change.
+//! Attack-surface cones for live FOB and HAB marks (#168), drawn on the 3D ground and 2D map.
+//! The weighting lives in `squadprob_core::attack_cones`; this module only feeds it the blended
+//! enemy presence and the 3D sightline, and caches the result until the presence or positions change.
 
 use super::*;
 use crate::view3d::View3d;
@@ -72,22 +72,37 @@ impl Live {
         }
     }
 
-    /// Draw the cones as fans on the ground, strongest bins most visible.
-    pub(super) fn draw3d_cones(&self, v3: &View3d, painter: &egui::Painter) {
-        for (at, cones) in &self.cones3d.list {
-            for c in cones.iter().filter(|c| c.weight >= MIN_WEIGHT) {
+    fn cone_fans(&self) -> impl Iterator<Item = (Vec<(f32, f32)>, Color32)> + '_ {
+        self.cones3d.list.iter().flat_map(|(at, cones)| {
+            cones.iter().filter(|c| c.weight >= MIN_WEIGHT).map(move |c| {
                 let arc = 4;
-                let mut pts = vec![*at];
+                let mut pts = Vec::with_capacity(arc + 3);
+                pts.push(*at);
                 for k in 0..=arc {
                     let a = c.bearing - c.half_angle + 2.0 * c.half_angle * k as f32 / arc as f32;
                     pts.push((at.0 + RADIUS_M * a.cos(), at.1 + RADIUS_M * a.sin()));
                 }
                 pts.push(*at);
                 let col = style::ENEMY.gamma_multiply(0.3 + 0.6 * c.weight);
-                for run in Self::draped(v3, &pts, false, 1.5) {
-                    painter.add(Shape::line(run, Stroke::new(1.5, col)));
-                }
+                (pts, col)
+            })
+        })
+    }
+
+    /// Draw the cones as fans on the ground, strongest bins most visible.
+    pub(super) fn draw3d_cones(&self, v3: &View3d, painter: &egui::Painter) {
+        for (pts, col) in self.cone_fans() {
+            for run in Self::draped(v3, &pts, false, 1.5) {
+                painter.add(Shape::line(run, Stroke::new(1.5, col)));
             }
+        }
+    }
+
+    /// Draw the same 3D-occluded cones projected onto the 2D map.
+    pub(super) fn draw2d_cones(&self, rect: Rect, painter: &egui::Painter) {
+        for (pts, col) in self.cone_fans() {
+            let screen: Vec<Pos2> = pts.iter().map(|&(x, y)| self.to_screen(rect, x, y)).collect();
+            painter.add(Shape::line(screen, Stroke::new(1.5, col)));
         }
     }
 }

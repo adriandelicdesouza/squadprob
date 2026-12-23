@@ -1821,6 +1821,7 @@ impl Live {
         self.update_heat(&ctx, settings);
         self.update_exposure(&ctx);
         self.update_route(&ctx);
+        self.update_cones3d();
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, style::BG);
         let map_rect = Rect::from_min_max(self.to_screen(rect, 0.0, 0.0), self.to_screen(rect, mw, mh));
@@ -1843,6 +1844,7 @@ impl Live {
         self.draw_route_origins(&ctx, &painter, rect);
         self.draw_exposure(&ctx, &painter, rect);
         self.draw_layer(&painter, rect);
+        self.draw2d_cones(rect, &painter);
         let at = |x: f32, y: f32| Some(self.to_screen(rect, x, y));
         let ring = |c: (f32, f32), r: f32| {
             let p = |k: usize| (k as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
