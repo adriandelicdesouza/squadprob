@@ -7,6 +7,7 @@ mod assets;
 mod feeds;
 mod keys;
 mod live;
+mod marquee;
 mod net;
 mod picker;
 mod radial;
