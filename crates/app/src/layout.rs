@@ -433,12 +433,12 @@ impl Live {
         for z in self.zones(&flags).iter().filter(|z| z.open) {
             let s = &self.data.layer.slots[z.slot];
             if let Some(p) = s.points.get(z.point) {
-                add(format!("Go to flag {}", p.name), style::grid_ref(p.x, p.y), Do::Goto(p.x, p.y));
+                add(format!("Go to flag {}", p.name), style::grid_ref_sub(p.x, p.y), Do::Goto(p.x, p.y));
             }
         }
         for s in &self.data.layer.slots {
             if let Some(t) = s.team {
-                add(format!("Go to {} main", if t == self.session.my_team { "our" } else { "enemy" }), style::grid_ref(s.x, s.y), Do::Goto(s.x, s.y));
+                add(format!("Go to {} main", if t == self.session.my_team { "our" } else { "enemy" }), style::grid_ref_sub(s.x, s.y), Do::Goto(s.x, s.y));
             }
         }
         for t in Tab::ALL {
@@ -491,7 +491,7 @@ impl Live {
                 k => k.label(),
             };
             let label = if m.label.is_empty() { String::new() } else { format!(" {}", m.label) };
-            add(format!("Mark {kind}{label}"), format!("{}  {}", style::grid_ref(m.x, m.y), fmt_clock(m.t)), Do::Mark(m.id));
+            add(format!("Mark {kind}{label}"), format!("{}  {}", style::grid_ref_sub(m.x, m.y), fmt_clock(m.t)), Do::Mark(m.id));
         }
         out
     }

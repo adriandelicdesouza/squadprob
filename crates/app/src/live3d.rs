@@ -579,7 +579,7 @@ impl Live {
             if let Some(p) = v3.project(v3.on_ground(a.0, a.1, 0.0)) {
                 painter.circle(p, 6.0, style::FRIEND, Stroke::new(1.5, Color32::BLACK));
                 let h = v3.ground.at(a.0, a.1) + v3.ground.base;
-                style::label(painter, p + Vec2::new(0.0, 10.0), Align2::CENTER_TOP, &format!("{}  ·  {h:.0} m", style::grid_ref(a.0, a.1)), 12.0, style::TEXT);
+                style::label(painter, p + Vec2::new(0.0, 10.0), Align2::CENTER_TOP, &format!("{}  ·  {h:.0} m", style::grid_ref_sub(a.0, a.1)), 12.0, style::TEXT);
             }
         }
         let Some(b) = self.mortar_to else { return };
@@ -652,7 +652,7 @@ impl Live {
         if let Some(p) = tp {
             painter.circle(p, 6.0, style::ENEMY, Stroke::new(1.5, Color32::BLACK));
             let h = v3.ground.at(b.0, b.1) + v3.ground.base;
-            style::label(painter, p + Vec2::new(0.0, 10.0), Align2::CENTER_TOP, &format!("{}  ·  {h:.0} m", style::grid_ref(b.0, b.1)), 12.0, style::TEXT);
+            style::label(painter, p + Vec2::new(0.0, 10.0), Align2::CENTER_TOP, &format!("{}  ·  {h:.0} m", style::grid_ref_sub(b.0, b.1)), 12.0, style::TEXT);
         }
     }
 
@@ -660,9 +660,9 @@ impl Live {
         let readout = self.hover_world.filter(|_| corner_readout).map(|(x, y)| {
             let h = v3.ground.at(x, y) + v3.ground.base + self.hover_elev;
             if self.hover_elev > 0.5 {
-                format!("{}  ·  {h:.0} m (+{:.0} m)", style::grid_ref(x, y), self.hover_elev)
+                format!("{}  ·  {h:.0} m (+{:.0} m)", style::grid_ref_sub(x, y), self.hover_elev)
             } else {
-                format!("{}  ·  {h:.0} m", style::grid_ref(x, y))
+                format!("{}  ·  {h:.0} m", style::grid_ref_sub(x, y))
             }
         });
         self.draw_hint(painter, rect, readout);
