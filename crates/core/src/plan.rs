@@ -5,8 +5,10 @@
 use crate::field::{evaluate, Field, ModelInput};
 use crate::grid::Grid;
 use crate::navmesh::NavMesh;
-use crate::route::point_threat;
-use crate::session::{EditState, FlagEvent, Snapshot};
+use crate::roads::Roads;
+use crate::route::{self, point_threat};
+use crate::rules::Config;
+use crate::session::{EditState, FlagEvent, Route, RouteMode, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,6 +46,9 @@ pub struct Waypoint {
     pub x: f32,
     pub y: f32,
     pub t: f32,
+    /// A point of the way between two way-points, not one that was clicked (#240).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub via: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -76,7 +81,57 @@ fn one() -> u64 {
     1
 }
 
+impl PlanItem {
+    /// How the unit gets about.
+    pub fn mode(&self) -> RouteMode {
+        if self.kind == PlanKind::Vehicle { RouteMode::Drive } else { RouteMode::Foot }
+    }
+    /// The way-points that were clicked, the start among them.
+    pub fn clicked(&self) -> usize {
+        self.route.iter().filter(|w| !w.via).count()
+    }
+}
+
 impl Plan {
+    /// Extend a unit's route to `to` along the quickest way over the ground, starting at the fork when
+    /// it has none yet. The points of the way are kept, so it is drawn, timed and scored as one (#240).
+    /// Returns false, and changes nothing, when the unit can't get there.
+    pub fn extend_route(&mut self, id: u64, to: (f32, f32), grid: &Grid, roads: &Roads, cfg: &Config) -> bool {
+        let fork_t = self.fork_t;
+        let Some(item) = self.item_mut(id) else { return false };
+        let start = item.route.last().copied().unwrap_or(Waypoint { x: item.x, y: item.y, t: fork_t, via: false });
+        let mode = item.mode();
+        let way = route::plan(grid, roads, &Route { mode, pts: vec![(start.x, start.y), to] }, cfg);
+        if !way.blocked.is_empty() {
+            return false;
+        }
+        let pace = if mode == RouteMode::Drive { cfg.drive_speed } else { cfg.foot_speed }.max(0.1);
+        let mut leg: Vec<Waypoint> = Vec::new();
+        let mut push = |x: f32, y: f32, moving: f32| {
+            let last = leg.last().copied().unwrap_or(start);
+            let d = (x - last.x).hypot(y - last.y);
+            if d >= 0.1 {
+                // a stretch the way didn't time (up to a road, or within one grid cell) goes at plain pace
+                let dt = if moving > 0.0 { moving } else { d / pace };
+                leg.push(Waypoint { x, y, t: last.t + dt, via: true });
+            }
+        };
+        let mut before = 0.0;
+        for (&(x, y), &t) in way.line.iter().zip(&way.time) {
+            push(x, y, t - before);
+            before = t;
+        }
+        // a vehicle stops on the road beside the click; otherwise the way ends at the click itself
+        let end = if mode == RouteMode::Drive { way.line.last().copied().filter(|_| way.line.len() > 1) } else { None }.unwrap_or(to);
+        push(end.0, end.1, 0.0);
+        let Some(last) = leg.last_mut() else { return false };
+        last.via = false;
+        if item.route.is_empty() {
+            item.route.push(start);
+        }
+        item.route.append(&mut leg);
+        true
+    }
     pub fn item(&self, id: u64) -> Option<&PlanItem> {
         self.items.iter().find(|i| i.id == id)
     }
@@ -191,12 +246,12 @@ pub fn time_route(
     if pts.is_empty() || speed <= 0.0 {
         return None;
     }
-    let mut out = vec![Waypoint { x: pts[0].0, y: pts[0].1, t: t0 }];
+    let mut out = vec![Waypoint { x: pts[0].0, y: pts[0].1, t: t0, via: false }];
     let mut t = t0;
     for w in pts.windows(2) {
         let m = leg_m(w[0], w[1])?;
         t += m / speed;
-        out.push(Waypoint { x: w[1].0, y: w[1].1, t });
+        out.push(Waypoint { x: w[1].0, y: w[1].1, t, via: false });
     }
     Some(out)
 }
@@ -498,7 +553,7 @@ mod tests {
         let st = live();
         let id = s.plans.fork(&st, 60.0, "P1");
         let u = s.plans.get_mut(id).unwrap().add_item(PlanKind::Vehicle, "BTR", 1.0, 2.0);
-        s.plans.get_mut(id).unwrap().set_route(u, vec![Waypoint { x: 1.0, y: 2.0, t: 60.0 }]);
+        s.plans.get_mut(id).unwrap().set_route(u, vec![Waypoint { x: 1.0, y: 2.0, t: 60.0, via: false }]);
         let j = serde_json::to_string(&s).unwrap();
         let back: Session = serde_json::from_str(&j).unwrap();
         assert_eq!(back, s);
@@ -542,6 +597,81 @@ mod tests {
             enemy_vehicles: Arc::new(HashMap::new()),
             sight: None,
         }
+    }
+
+    /// The 4 km test map with a wall at x = 2000 m, open only south of y = 3000 m.
+    fn walled() -> ModelInput {
+        let mut inp = make_4km_input(&EditState::default());
+        let g = Arc::get_mut(&mut inp.grid).unwrap();
+        for c in 0..g.w * g.h {
+            let (x, y) = g.center(c);
+            if (x - 2000.0).abs() < 60.0 && y < 3000.0 {
+                (g.speed_inf[c], g.speed_veh[c]) = (0.0, 0.0);
+            }
+        }
+        inp
+    }
+
+    #[test]
+    fn a_route_follows_the_way_that_is_timed() {
+        let inp = walled();
+        let mut plans = Plans::default();
+        let id = plans.fork(&EditState::default(), 100.0, "");
+        let p = plans.get_mut(id).unwrap();
+        let u = p.add_item(PlanKind::Squad, "SQ1", 1500.0, 2000.0);
+        assert!(p.extend_route(u, (2500.0, 2000.0), &inp.grid, &Roads::default(), &inp.cfg));
+        let item = p.item(u).unwrap();
+        let r = &item.route;
+        assert_eq!((item.clicked(), r[0].t), (2, 100.0));
+        assert_eq!((r.last().unwrap().x, r.last().unwrap().y), (2500.0, 2000.0));
+        // round the wall, with times that fit the distance drawn
+        assert!(r.iter().any(|w| w.y > 2950.0), "{r:?}");
+        let len: f32 = r.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum();
+        assert!(len > 2100.0);
+        assert!((r.last().unwrap().t - 100.0 - len / inp.cfg.foot_speed).abs() < 5.0);
+        assert!(r.windows(2).all(|w| w[1].t > w[0].t));
+        // the odds are taken along it too: no piece crosses the wall
+        let sc = estimate_plan(p, &inp, None);
+        assert!(sc.items[0].segments.iter().all(|s| {
+            let (x, y) = ((s.from.0 + s.to.0) * 0.5, (s.from.1 + s.to.1) * 0.5);
+            (x - 2000.0).abs() > 60.0 || y > 2950.0
+        }));
+        // a second click carries on from the first, and one a step away still lands on the click
+        let (n, t) = (p.item(u).unwrap().route.len(), p.item(u).unwrap().route.last().unwrap().t);
+        assert!(p.extend_route(u, (2504.0, 2000.0), &inp.grid, &Roads::default(), &inp.cfg));
+        let r = &p.item(u).unwrap().route;
+        assert_eq!((r.len(), r.last().unwrap().x), (n + 1, 2504.0));
+        assert!((r.last().unwrap().t - t - 1.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_place_out_of_reach_leaves_the_route_alone() {
+        let inp = walled();
+        let mut plans = Plans::default();
+        let id = plans.fork(&EditState::default(), 0.0, "");
+        let p = plans.get_mut(id).unwrap();
+        let u = p.add_item(PlanKind::Vehicle, "BTR", 1500.0, 2000.0);
+        assert!(!p.extend_route(u, (2000.0, 1000.0), &inp.grid, &Roads::default(), &inp.cfg));
+        assert!(p.item(u).unwrap().route.is_empty());
+    }
+
+    #[test]
+    fn a_vehicle_takes_the_road_from_where_it_stands() {
+        let mut inp = make_4km_input(&EditState::default());
+        let roads = Roads { lines: vec![vec![(500.0, 1000.0), (3500.0, 1000.0)]], ..Default::default() };
+        Arc::get_mut(&mut inp.grid).unwrap().apply_roads(&roads, &inp.cfg);
+        let mut plans = Plans::default();
+        let id = plans.fork(&EditState::default(), 0.0, "");
+        let p = plans.get_mut(id).unwrap();
+        let u = p.add_item(PlanKind::Vehicle, "BTR", 600.0, 1040.0);
+        assert!(p.extend_route(u, (3000.0, 1040.0), &inp.grid, &roads, &inp.cfg));
+        let r = &p.item(u).unwrap().route;
+        assert_eq!((r[0].x, r[0].y), (600.0, 1040.0));
+        assert!(r[1..].iter().all(|w| (w.y - 1000.0).abs() < 1.0), "{r:?}");
+        assert!(r.windows(2).all(|w| w[1].t > w[0].t));
+        // plans saved before the way was kept still open
+        let old: Waypoint = serde_json::from_str(r#"{"x":1.0,"y":2.0,"t":3.0}"#).unwrap();
+        assert!(!old.via);
     }
 
     #[test]
