@@ -9,6 +9,7 @@ use crate::view3d::{trajectory, Scene, UnitInstance, View3d};
 impl Live {
     pub(super) fn map3d(&mut self, ui: &mut egui::Ui, settings: &mut Settings, rs: &eframe::egui_wgpu::RenderState) {
         let ctx = ui.ctx().clone();
+        self.marker_size = settings.marker_size;
         let rect = ui.available_rect_before_wrap();
         self.map_rect = rect;
         let resp = ui.interact(rect, ui.scope_id().with("map3d"), Sense::click_and_drag());
@@ -470,7 +471,7 @@ impl Live {
         for m in self.visible_marks3d() {
             if let Some((_, head)) = self.mark3d_pos(v3, m) {
                 let d = head.distance(p);
-                if d < 16.0 && best.is_none_or(|b| d < b.0) {
+                if d < style::hit_px(16.0, self.marker_size) && best.is_none_or(|b| d < b.0) {
                     best = Some((d, m.id));
                 }
             }
@@ -526,7 +527,7 @@ impl Live {
             let col = if m.friendly.is_some() { style::FRIEND } else { style::ENEMY };
             painter.line_segment([foot, head], Stroke::new(1.5, col.gamma_multiply(fade)));
             painter.circle_filled(foot, 2.5, col.gamma_multiply(fade));
-            style::draw_mark(painter, head, m.kind, m.friendly, 11.0, fade, sel);
+            style::draw_mark(painter, head, m.kind, m.friendly, style::msize(11.0, self.marker_size), fade, sel);
         }
     }
 
