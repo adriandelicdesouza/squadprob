@@ -131,9 +131,23 @@ fn outline() -> Stroke {
 }
 
 /// Draw a mark icon centred at `p`. `s` is the icon half-size in points. `fade` 0..1 dims old marks.
+/// The (base, dark) colours a mark is drawn in. A friendly FOB / HAB / rally shares the enemy-shaped
+/// icon but must read as ours (#219), so it takes the friendly palette.
+pub fn mark_palette(kind: MarkKind, friendly: Option<FriendlyKind>) -> (Color32, Color32) {
+    if kind == MarkKind::Friendly {
+        return (mark_color(kind), FRIEND_DARK);
+    }
+    if kind == MarkKind::Fob || kind == MarkKind::Hab || kind == MarkKind::Rally {
+        if friendly.is_some_and(|f| matches!(f, FriendlyKind::Fob | FriendlyKind::Hab | FriendlyKind::Rally)) {
+            return (FRIEND, FRIEND_DARK);
+        }
+    }
+    (mark_color(kind), ENEMY_DARK)
+}
+
 pub fn draw_mark(painter: &egui::Painter, p: Pos2, kind: MarkKind, friendly: Option<FriendlyKind>, s: f32, fade: f32, selected: bool) {
-    let col = mark_color(kind).gamma_multiply(0.35 + 0.65 * fade);
-    let dark = if kind == MarkKind::Friendly { FRIEND_DARK } else { ENEMY_DARK };
+    let (base, dark) = mark_palette(kind, friendly);
+    let col = base.gamma_multiply(0.35 + 0.65 * fade);
     if selected {
         painter.circle_stroke(p, s * 1.7, Stroke::new(2.0, ACCENT));
     }
@@ -219,12 +233,12 @@ pub fn draw_mark(painter: &egui::Painter, p: Pos2, kind: MarkKind, friendly: Opt
                     painter.rect_filled(r, s * 0.5, col);
                     painter.rect_stroke(r, s * 0.5, outline(), egui::StrokeKind::Outside);
                 }
-                FriendlyKind::Rally => draw_mark(painter, p, MarkKind::Rally, None, s, fade, false),
-                FriendlyKind::Hab => draw_mark(painter, p, MarkKind::Hab, None, s, fade, false),
-                FriendlyKind::Fob => draw_mark(painter, p, MarkKind::Fob, None, s, fade, false),
+                FriendlyKind::Rally => draw_mark(painter, p, MarkKind::Rally, Some(fk), s, fade, false),
+                FriendlyKind::Hab => draw_mark(painter, p, MarkKind::Hab, Some(fk), s, fade, false),
+                FriendlyKind::Fob => draw_mark(painter, p, MarkKind::Fob, Some(fk), s, fade, false),
             }
             if matches!(fk, FriendlyKind::Rally | FriendlyKind::Hab | FriendlyKind::Fob) {
-                // recolour the enemy-shaped icon blue
+                // the enemy-shaped icon is drawn in the friendly palette (see mark_palette); keep its blue halo
                 painter.circle_stroke(p, s * 1.25, Stroke::new(2.0, FRIEND));
             }
         }
@@ -420,5 +434,16 @@ mod tests {
     fn heat_ramp_is_transparent_at_zero() {
         assert_eq!(heat(0.0, 1.0)[3], 0);
         assert!(heat(1.0, 1.0)[3] > 200);
+    }
+
+    #[test]
+    fn friendly_fob_is_drawn_in_friendly_colour() {
+        // #219: a friendly FOB used the enemy-shaped icon in red; it must take the friendly palette
+        assert_eq!(mark_palette(MarkKind::Fob, Some(FriendlyKind::Fob)).0, FRIEND);
+        assert_eq!(mark_palette(MarkKind::Friendly, Some(FriendlyKind::Fob)).0, FRIEND);
+        assert_eq!(mark_palette(MarkKind::Fob, Some(FriendlyKind::Hab)).0, FRIEND);
+        // an enemy-side FOB (no friendly kind) keeps the enemy colour
+        assert_eq!(mark_palette(MarkKind::Fob, None).0, ENEMY);
+        assert_eq!(mark_palette(MarkKind::Seen, None).0, ENEMY);
     }
 }
