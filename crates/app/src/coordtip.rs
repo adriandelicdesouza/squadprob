@@ -122,8 +122,8 @@ impl Live {
         // zones: capture zone (with its flag state), main protection, no-deploy, playable border
         let layer = &self.data.layer;
         let mut zones: Vec<(String, Color32)> = Vec::new();
-        let flags = self.flags_at(self.view_t);
-        for z in self.zones(&flags) {
+        let ff = self.flag_frame();
+        for z in ff.zones.iter() {
             let (p, st) = (&layer.slots[z.slot].points[z.point], z.state);
             let inside = if p.shapes.is_empty() { (x - p.x).hypot(y - p.y) <= p.r } else { p.shapes.iter().any(|sh| sh.contains(x, y)) };
             if !inside {

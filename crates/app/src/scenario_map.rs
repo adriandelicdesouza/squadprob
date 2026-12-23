@@ -454,7 +454,8 @@ impl ScenarioMap {
         }
         mapview::draw_border(painter, view, rect, &m.layer, size);
         mapview::draw_protection(painter, view, rect, &m.layer, sc.my_team);
-        mapview::draw_lanes(painter, view, rect, &m.layer, &m.flags, sc.my_team);
+        let sit = squadprob_core::flags::situation(&m.layer, &m.flags, sc.my_team, 1.0, 0.4);
+        mapview::draw_lanes(painter, view, rect, &m.layer, &m.flags, &sit);
         mapview::draw_mains(painter, view, rect, &m.layer, sc.my_team);
         for z in m.zones.iter().filter(|z| z.open) {
             let pt = &m.layer.slots[z.slot].points[z.point];
