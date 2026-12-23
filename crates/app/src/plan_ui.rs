@@ -3,7 +3,24 @@
 
 use super::*;
 use super::route::risk_color;
-use squadprob_core::plan::{estimate_plan, PlanKind, PlanScorecard};
+use squadprob_core::plan::{estimate_plan, Plan, PlanKind, PlanScorecard};
+
+/// Everything a plan's score depends on. The live marks are not in it: a plan has its own copy.
+#[derive(Clone, PartialEq)]
+struct ScoreKey {
+    plan: Plan,
+    base_rev: u64,
+    objective: Option<(f32, f32)>,
+}
+
+#[derive(Default)]
+pub(super) struct Scoring {
+    /// What each score on show was worked out for.
+    done: HashMap<u64, ScoreKey>,
+    job: Option<(ScoreKey, crate::assets::Job<PlanScorecard>)>,
+    /// Plan revision, input revision and 5 s bucket at which every score was up to date.
+    settled: Option<(u64, u64, i64)>,
+}
 
 impl Live {
     fn plan_objective(&self) -> Option<(f32, f32)> {
@@ -12,23 +29,41 @@ impl Live {
         sit.targets.first().map(|t| (t.x, t.y))
     }
 
-    pub(super) fn refresh_plan_scorecards(&mut self) {
-        if self.session.plans.is_empty() {
-            self.plan_scorecards.clear();
+    /// Score the plans that changed, one at a time and in the background (#242). The old numbers stay
+    /// until the new ones are in.
+    pub(super) fn update_plan_scores(&mut self, ctx: &egui::Context) {
+        if let Some((key, job)) = &mut self.plan_scoring.job {
+            let Some(r) = job.take() else { return };
+            if let Ok(sc) = r {
+                self.plan_scorecards.insert(key.plan.id, sc);
+            }
+            // also after a failure, or it would be tried again on every frame
+            let key = key.clone();
+            self.plan_scoring.done.insert(key.plan.id, key);
+            self.plan_scoring.job = None;
+            self.plan_scoring.settled = None;
+        }
+        if self.plan_view.is_none() && self.tab != Some(layout::Tab::Plan) {
             return;
         }
-        let key = (self.plan_rev, self.input_rev);
-        if self.plan_score_key == Some(key) {
+        let now = (self.plan_rev, self.input_rev, (self.view_t / 5.0).floor() as i64);
+        if self.plan_scoring.settled == Some(now) {
             return;
         }
-        self.plan_score_key = Some(key);
+        let objective = self.plan_objective();
+        let plans = &self.session.plans;
+        self.plan_scorecards.retain(|id, _| plans.get(*id).is_some());
+        self.plan_scoring.done.retain(|id, _| plans.get(*id).is_some());
+        let due = |p: &&Plan| self.plan_scoring.done.get(&p.id).is_none_or(|k| k.base_rev != self.base_rev || k.objective != objective || k.plan != **p);
+        // the plan being looked at first
+        let viewed = self.plan_view.and_then(|id| plans.get(id));
+        let Some(plan) = viewed.into_iter().chain(&plans.list).find(due).cloned() else {
+            self.plan_scoring.settled = Some(now);
+            return;
+        };
         let base = self.model_input();
-        let obj = self.plan_objective();
-        self.plan_scorecards.clear();
-        for plan in &self.session.plans.list {
-            let sc = estimate_plan(plan, &base, obj);
-            self.plan_scorecards.insert(plan.id, sc);
-        }
+        let key = ScoreKey { plan: plan.clone(), base_rev: self.base_rev, objective };
+        self.plan_scoring.job = Some((key, crate::assets::Job::spawn("plan-score", ctx, move || Ok(estimate_plan(&plan, &base, objective)))));
     }
 
     /// Handle a map click when Plan mode is placing a unit or drawing a route.
@@ -139,8 +174,6 @@ impl Live {
     }
 
     pub(super) fn plan_section(&mut self, ui: &mut egui::Ui) {
-        self.refresh_plan_scorecards();
-
         ui.horizontal(|ui| {
             if ui.button("+ Fork plan (P)").clicked() {
                 let t = self.now();
@@ -292,7 +325,8 @@ impl Live {
                 }
             });
             if let Some(last) = cards.last() {
-                ui.label(RichText::new(format!("Quick estimate: {:.1} ms", last.elapsed_ms)).size(10.5).color(style::TEXT_DIM));
+                let busy = if self.plan_scoring.job.is_some() { " · updating…" } else { "" };
+                ui.label(RichText::new(format!("Quick estimate: {:.1} ms{busy}", last.elapsed_ms)).size(10.5).color(style::TEXT_DIM));
             }
         }
     }
@@ -354,5 +388,45 @@ mod tests {
         assert_eq!(l.units3d().iter().map(|u| u.x).collect::<Vec<_>>(), [1600.0]);
         l.plan_view = None;
         assert!(l.units3d().is_empty());
+    }
+
+    #[test]
+    fn live_marks_do_not_score_plans_again_but_plan_edits_do() {
+        let (mut l, ctx) = testlive::live();
+        l.session.state.marks.push(Mark::new(1, MarkKind::Seen, 1000.0, 900.0, 0.0));
+        l.after_change(Some(0.0));
+        let mut ids = Vec::new();
+        for x in [600.0, 1400.0] {
+            l.fork_plan_now();
+            l.plan_placing = Some(PlanKind::Squad);
+            l.plan_click((x, 1000.0));
+            l.plan_drawing_route = true;
+            l.plan_click((1000.0, 1000.0));
+            ids.push(l.plan_view.unwrap());
+        }
+        let settle = |l: &mut Live| {
+            testlive::wait("the plan scores", || {
+                l.update_plan_scores(&ctx);
+                l.plan_scoring.job.is_none() && l.plan_scoring.settled.is_some()
+            });
+        };
+        settle(&mut l);
+        assert_eq!(l.plan_scorecards.len(), 2);
+        assert!(l.plan_scorecards.values().all(|s| s.detection_chance > 0.0));
+        // a live mark: nothing to do
+        l.place(MarkKind::Seen, 900.0, 900.0, None, None);
+        l.update_plan_scores(&ctx);
+        assert!(l.plan_scoring.job.is_none());
+        // an edit: that plan is scored again, and its old score stays until then
+        l.clear_plan_route(ids[0], 1);
+        l.update_plan_scores(&ctx);
+        assert_eq!(l.plan_scoring.job.as_ref().map(|j| j.0.plan.id), Some(ids[0]));
+        assert!(!l.plan_scorecards[&ids[0]].items.is_empty());
+        settle(&mut l);
+        assert!(l.plan_scorecards[&ids[0]].items.is_empty() && !l.plan_scorecards[&ids[1]].items.is_empty());
+        // new rules touch every plan
+        l.push_input(None);
+        l.update_plan_scores(&ctx);
+        assert!(l.plan_scoring.job.is_some());
     }
 }
