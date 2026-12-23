@@ -163,6 +163,7 @@ pub fn load(
         }
         Err(e) => return Err(e),
     };
+    apply_fallbacks(map_id, &mut b, &ground, corners);
     b.plan = Arc::new(plan(&b, sc_heights));
     if has_sc {
         // worked out here, off the UI thread
@@ -584,6 +585,115 @@ pub fn build(pj: &Value, pb: &[u8], tj: &Value, tb: &[u8], ground: &Ground, corn
     Built { solid, solid_idx, groups, buildings, trees, ground: None, texture: None, plan: Default::default(), note: None }
 }
 
+/// Manual building-footprint fallback for structures missing from SquadCalc's `props`/`trees` export.
+struct FallbackBuilding {
+    /// World metres (x, z) center of the footprint.
+    pos: [f32; 2],
+    /// Width (x), height (y), depth (z) in metres.
+    size: [f32; 3],
+    /// Clockwise yaw in degrees on the top-down map.
+    yaw_deg: f32,
+    /// `"house"` (gabled roof) or `"box"` (flat-roofed shed/hall).
+    kind: &'static str,
+}
+
+/// Missing Black Coast structures approximated from the basemap (#201):
+/// Monastery complex, Old Train Yard train sheds, and missing Kalinovka buildings.
+const BLACKCOAST_FALLBACKS: &[FallbackBuilding] = &[
+    // ---- Black Coast Monastery (main church/cloister + surrounding village)
+    FallbackBuilding { pos: [726.0, 1144.0], size: [62.0, 16.0, 24.0], yaw_deg: -42.0, kind: "house" },
+    FallbackBuilding { pos: [696.0, 1172.0], size: [18.0, 12.0, 12.0], yaw_deg: -42.0, kind: "house" },
+    FallbackBuilding { pos: [718.0, 1164.0], size: [16.0, 14.0, 40.0], yaw_deg: -42.0, kind: "house" },
+    FallbackBuilding { pos: [748.0, 1164.0], size: [24.0, 10.0, 10.0], yaw_deg: 48.0, kind: "house" },
+    FallbackBuilding { pos: [729.0, 1183.0], size: [24.0, 10.0, 10.0], yaw_deg: 48.0, kind: "house" },
+    FallbackBuilding { pos: [759.0, 1192.0], size: [28.0, 10.0, 12.0], yaw_deg: -42.0, kind: "house" },
+    FallbackBuilding { pos: [650.0, 1050.0], size: [14.0, 7.0, 10.0], yaw_deg: 0.0, kind: "house" },
+    FallbackBuilding { pos: [687.0, 1043.0], size: [18.0, 8.0, 12.0], yaw_deg: 0.0, kind: "house" },
+    FallbackBuilding { pos: [742.0, 1048.0], size: [18.0, 8.0, 12.0], yaw_deg: 0.0, kind: "house" },
+    FallbackBuilding { pos: [652.0, 1077.0], size: [22.0, 8.0, 10.0], yaw_deg: -35.0, kind: "house" },
+    FallbackBuilding { pos: [624.0, 1104.0], size: [16.0, 8.0, 12.0], yaw_deg: 45.0, kind: "house" },
+    FallbackBuilding { pos: [609.0, 1134.0], size: [18.0, 8.0, 12.0], yaw_deg: 15.0, kind: "house" },
+    FallbackBuilding { pos: [604.0, 1170.0], size: [10.0, 5.0, 12.0], yaw_deg: 0.0, kind: "box" },
+    FallbackBuilding { pos: [604.0, 1193.0], size: [12.0, 7.0, 10.0], yaw_deg: 0.0, kind: "house" },
+    FallbackBuilding { pos: [642.0, 1192.0], size: [14.0, 7.0, 12.0], yaw_deg: -15.0, kind: "house" },
+    FallbackBuilding { pos: [665.0, 1236.0], size: [16.0, 8.0, 12.0], yaw_deg: 45.0, kind: "house" },
+    FallbackBuilding { pos: [670.0, 1280.0], size: [14.0, 7.0, 10.0], yaw_deg: 0.0, kind: "house" },
+    FallbackBuilding { pos: [769.0, 1106.0], size: [16.0, 8.0, 12.0], yaw_deg: 35.0, kind: "house" },
+    FallbackBuilding { pos: [796.0, 1086.0], size: [16.0, 8.0, 12.0], yaw_deg: -45.0, kind: "house" },
+    FallbackBuilding { pos: [809.0, 1107.0], size: [16.0, 8.0, 12.0], yaw_deg: 45.0, kind: "house" },
+    // ---- Old Train Yard (train sheds)
+    FallbackBuilding { pos: [-1105.0, -89.0], size: [98.0, 10.0, 28.0], yaw_deg: 0.0, kind: "box" },
+    FallbackBuilding { pos: [-1080.0, -52.0], size: [142.0, 10.0, 28.0], yaw_deg: 0.0, kind: "box" },
+    FallbackBuilding { pos: [-1104.0, -66.0], size: [12.0, 10.0, 84.0], yaw_deg: 0.0, kind: "box" },
+    // ---- Kalinovka (missing houses & apartment)
+    FallbackBuilding { pos: [-427.0, -729.0], size: [18.0, 8.0, 18.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-384.0, -736.0], size: [12.0, 7.0, 12.0], yaw_deg: -15.0, kind: "house" },
+    FallbackBuilding { pos: [-397.0, -698.0], size: [18.0, 8.0, 10.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-361.0, -708.0], size: [22.0, 8.0, 12.0], yaw_deg: -25.0, kind: "house" },
+    FallbackBuilding { pos: [-339.0, -714.0], size: [18.0, 8.0, 14.0], yaw_deg: -25.0, kind: "house" },
+    FallbackBuilding { pos: [-309.0, -722.0], size: [14.0, 7.0, 12.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-350.0, -678.0], size: [14.0, 7.0, 12.0], yaw_deg: 0.0, kind: "house" },
+    FallbackBuilding { pos: [-329.0, -678.0], size: [14.0, 7.0, 12.0], yaw_deg: 0.0, kind: "house" },
+    FallbackBuilding { pos: [-431.0, -636.0], size: [20.0, 8.0, 14.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-386.0, -638.0], size: [18.0, 8.0, 14.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-360.0, -641.0], size: [20.0, 8.0, 14.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-370.0, -596.0], size: [16.0, 8.0, 14.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-346.0, -607.0], size: [12.0, 8.0, 18.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-507.0, -604.0], size: [16.0, 12.0, 44.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-449.0, -595.0], size: [14.0, 8.0, 16.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-417.0, -586.0], size: [18.0, 8.0, 14.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-458.0, -547.0], size: [24.0, 8.0, 14.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-498.0, -541.0], size: [16.0, 8.0, 12.0], yaw_deg: 0.0, kind: "house" },
+    FallbackBuilding { pos: [-395.0, -548.0], size: [30.0, 8.0, 14.0], yaw_deg: -10.0, kind: "house" },
+    FallbackBuilding { pos: [-352.0, -567.0], size: [18.0, 8.0, 16.0], yaw_deg: -10.0, kind: "house" },
+];
+
+/// Add manual fallback building footprints for maps where SquadCalc's scenery export omits them.
+pub fn apply_fallbacks(map_id: &str, b: &mut Built, ground: &Ground, corners: [f32; 4]) {
+    let list: &[FallbackBuilding] = match map_id.to_lowercase().as_str() {
+        "blackcoast" => BLACKCOAST_FALLBACKS,
+        _ => return,
+    };
+    let mut box_inst = Vec::new();
+    let mut wall_inst = Vec::new();
+    let mut roof_inst = Vec::new();
+    let wall_tint = hex(0xd2cfc7);
+    let roof_tint = hex(0x7c8085);
+    let box_tint = hex(0x8a8f94);
+    for fb in list {
+        let px = fb.pos[0] - corners[0];
+        let pz = fb.pos[1] - corners[1];
+        if px < -50.0 || pz < -50.0 || px > ground.w + 50.0 || pz > ground.h + 50.0 {
+            continue;
+        }
+        let y = ground.at(px, pz);
+        let half = -fb.yaw_deg.to_radians() * 0.5;
+        let q = [0.0, half.sin(), 0.0, half.cos()];
+        let rows = local(affine(q, [1.0; 3], [px, y, pz]), [-0.5, 0.0, -0.5], fb.size);
+        match fb.kind {
+            "house" => {
+                wall_inst.push(Inst { rows, anchor: y, tint: wall_tint });
+                roof_inst.push(Inst { rows, anchor: y, tint: roof_tint });
+            }
+            _ => box_inst.push(Inst { rows, anchor: y, tint: box_tint }),
+        }
+        b.buildings += 1;
+    }
+    let mut push = |name: &'static str, geo: fn() -> Geo, inst: Vec<Inst>| {
+        if inst.is_empty() {
+            return;
+        }
+        if let Some(g) = b.groups.iter_mut().find(|g| g.name == name) {
+            g.inst.extend(inst);
+        } else {
+            b.groups.push(Group { name, verts: verts(&geo()), inst, building: true });
+        }
+    };
+    push("box_props_generic", sc::generic_box, box_inst);
+    push("house_props_walls", || sc::generic_house(false).walls, wall_inst);
+    push("house_props_roof", || sc::generic_house(false).roof, roof_inst);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,6 +805,30 @@ mod tests {
         let lo = apply(&m, [0.0; 3]);
         let hi = apply(&m, [1.0; 3]);
         assert!((lo[0] - 499.0).abs() < 1e-3 && (hi[0] - 501.0).abs() < 1e-3 && (hi[1] - lo[1] - 3.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn blackcoast_fallbacks_add_missing_buildings_and_plan_footprints() {
+        let hs = vec![10.0f32; 16];
+        let ground = Ground::new(4600.0, 4600.0, Some((&hs, 4, 4)));
+        let corners = [-2300.0, -2127.0, 2300.0, 2473.0];
+        let mut b = Built { solid: vec![], solid_idx: vec![], groups: vec![], buildings: 0, trees: 0, ground: None, texture: None, plan: Default::default(), note: None };
+        apply_fallbacks("gorodok", &mut b, &ground, corners);
+        assert_eq!(b.buildings, 0);
+
+        apply_fallbacks("blackcoast", &mut b, &ground, corners);
+        assert_eq!(b.buildings, BLACKCOAST_FALLBACKS.len());
+        let pl = plan(&b, None);
+        assert!(!pl.buildings.is_empty());
+        // Verify Monastery (726, 1144), Old Train Yard (-1080, -52), Kalinovka (-507, -604) are covered
+        let has_near = |wx: f32, wz: f32| {
+            let mx = wx - corners[0];
+            let mz = wz - corners[1];
+            pl.buildings.iter().flatten().any(|p| (p[0] - mx).abs() < 5.0 && (p[1] - mz).abs() < 5.0)
+        };
+        assert!(has_near(726.0, 1144.0), "Monastery footprint missing");
+        assert!(has_near(-1080.0, -52.0), "Old Train Yard footprint missing");
+        assert!(has_near(-507.0, -604.0), "Kalinovka footprint missing");
     }
 }
 

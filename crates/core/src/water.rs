@@ -277,4 +277,12 @@ mod tests {
         v[20 * n + 21] = false;
         assert!(close(v, n) == whole);
     }
+
+    #[test]
+    fn blackcoast_has_derevnya_river_line() {
+        let p = &places::MAPS.iter().find(|m| m.0 == "blackcoast").unwrap().1;
+        assert!(!p.lines.is_empty(), "blackcoast must define river polyline");
+        // Derevnya is near (132, -966); river passes just south of it around y = -915
+        assert!(p.lines[0].iter().any(|&(x, y)| (x - 130).abs() <= 50 && (y - -915).abs() <= 50));
+    }
 }
