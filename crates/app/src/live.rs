@@ -3,6 +3,7 @@
 
 use crate::assets::MatchData;
 use crate::keys::{Action, Keymap};
+use crate::marquee;
 use crate::picker::unit_label;
 use crate::radial::{self, Menu, Node, Outcome as ROut, Ring};
 use crate::store::{wall_ms, HeatMode, Settings};
@@ -93,6 +94,10 @@ enum Drag {
     Exposure { idx: usize, to: (f32, f32), elev: f32 },
     /// Placing a mark while dragging out its heading (or a cleared circle's radius).
     Place { kind: MarkKind, from: (f32, f32), to: (f32, f32) },
+    /// Moving every mark of the box selection by the same offset (world units).
+    MoveSet { anchor: (f32, f32), to: (f32, f32) },
+    /// Drawing a marquee box on screen; marks inside it are selected on release (#224).
+    Marquee { from: Pos2, to: Pos2 },
     Pan,
     None,
 }
@@ -227,6 +232,8 @@ pub struct Live {
     tool: Tool,
     friendly_kind: FriendlyKind,
     pub selected: Option<MarkId>,
+    /// Marks picked by a marquee box (#224). Empty when a single mark (or nothing) is selected.
+    selection: Vec<MarkId>,
     drag: Drag,
     poly: Vec<(f32, f32)>,
     radial: Option<Menu<ROp>>,
@@ -351,6 +358,7 @@ impl Live {
             tool: Tool::Select,
             friendly_kind: FriendlyKind::Squad,
             selected: None,
+            selection: Vec::new(),
             drag: Drag::None,
             poly: Vec::new(),
             radial: None,
@@ -658,6 +666,7 @@ impl Live {
                         self.tool = Tool::Select;
                     } else {
                         self.selected = None;
+                        self.selection.clear();
                     }
                 }
                 Action::Plan => {
@@ -694,8 +703,10 @@ impl Live {
                 Action::Undo => self.undo(),
                 Action::Redo => self.redo(),
                 Action::Delete => {
-                    if let Some(id) = self.selected.take() {
-                        self.edit(|st, _| st.marks.retain(|m| m.id != id));
+                    let mut gone = std::mem::take(&mut self.selection);
+                    gone.extend(self.selected.take());
+                    if !gone.is_empty() {
+                        self.edit(|st, _| st.marks.retain(|m| !gone.contains(&m.id)));
                     }
                 }
                 Action::HeatMode => {
@@ -1949,17 +1960,23 @@ impl Live {
                         if let Some((id, idx)) = self.vertex_hit(rect, start) {
                             Drag::Vertex { id, idx, to: w }
                         } else if let Some(id) = self.mark_hit(rect, start) {
-                            self.selected = Some(id);
                             let m = self.session.mark(id).unwrap();
                             if aim && m.kind.takes_heading() {
+                                self.selected = Some(id);
                                 Drag::Place { kind: m.kind, from: (m.x, m.y), to: w } // re-aim heading and speed
+                            } else if self.selection.len() > 1 && self.selection.contains(&id) && !aim {
+                                Drag::MoveSet { anchor: w, to: w } // one of the boxed marks: move the whole group
                             } else {
+                                self.selection.clear();
+                                self.selected = Some(id);
                                 Drag::Move { id, grab: Vec2::new(w.0 - m.x, w.1 - m.y), to: (m.x, m.y) }
                             }
                         } else if let Some(idx) = self.exposure_hit(start, |_, x, y| Some(self.to_screen(rect, x, y))) {
                             Drag::Exposure { idx, to: w, elev: self.session.state.exposure_elev(idx) }
                         } else if let Some(idx) = self.route_hit(start, |x, y| Some(self.to_screen(rect, x, y))) {
                             Drag::Waypoint { idx, to: w }
+                        } else if ui.input(|i| i.modifiers.shift) {
+                            Drag::Marquee { from: start, to: start }
                         } else {
                             Drag::Pan
                         }
@@ -1978,6 +1995,8 @@ impl Live {
                         *elev = 0.0;
                     }
                     Drag::Place { to, .. } => *to = w,
+                    Drag::MoveSet { to, .. } => *to = w,
+                    Drag::Marquee { to, .. } => *to = pp,
                     _ => {}
                 }
             }
@@ -1986,6 +2005,23 @@ impl Live {
             let d = std::mem::replace(&mut self.drag, Drag::None);
             match d {
                 Drag::Move { id, to, .. } => self.commit_move(id, to),
+                Drag::MoveSet { anchor, to } => self.commit_move_set((to.0 - anchor.0, to.1 - anchor.1)),
+                Drag::Marquee { from, to } => {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    if marquee::is_box(from, to) {
+                        let hits = marquee::marks_in_box(marquee::box_from(from, to), self.visible_marks_on_screen(rect));
+                        if !shift {
+                            self.selection.clear();
+                        }
+                        marquee::extend_unique(&mut self.selection, &hits);
+                    } else if !shift {
+                        self.selection.clear();
+                    }
+                    self.selected = None;
+                    if !self.selection.is_empty() {
+                        self.notice = Some(format!("{} marks selected · drag to move · Del removes · Esc clears", self.selection.len()));
+                    }
+                }
                 Drag::Waypoint { idx, to } => self.edit(|st, _| {
                     if let Some(p) = st.route.pts.get_mut(idx) {
                         *p = to;
@@ -2085,8 +2121,12 @@ impl Live {
                             let through = ui.input(|i| i.modifiers.alt);
                             if through {
                                 self.selected = None;
+                                self.selection.clear();
                                 self.radial = Some(Menu::new(pp, self.empty_menu(w)));
                             } else if let Some(id) = self.mark_hit(rect, pp) {
+                                if !self.selection.contains(&id) {
+                                    self.selection.clear();
+                                }
                                 self.selected = Some(id);
                             } else if let Some(i) = self.exposure_hit(pp, |_, x, y| Some(self.to_screen(rect, x, y))) {
                                 self.radial = Some(Menu::new(pp, self.exposure_menu(i)));
@@ -2096,6 +2136,7 @@ impl Live {
                                 self.radial = Some(Menu::new(pp, self.flag_menu(si, pi)));
                             } else {
                                 self.selected = None;
+                                self.selection.clear();
                                 self.radial = Some(Menu::new(pp, self.empty_menu(w)));
                             }
                         }
@@ -2135,6 +2176,20 @@ impl Live {
                     painter.line_segment([self.to_screen(rect, m.x, m.y), p], Stroke::new(1.0, style::ACCENT));
                     style::draw_mark(&painter, p, m.kind, m.friendly, 10.0, 1.0, true);
                 }
+            }
+            Drag::MoveSet { anchor, to } => {
+                let (dx, dy) = (to.0 - anchor.0, to.1 - anchor.1);
+                for m in self.session.state.marks.iter().filter(|m| self.selection.contains(&m.id)) {
+                    let from = self.to_screen(rect, m.x, m.y);
+                    let p = self.to_screen(rect, m.x + dx, m.y + dy);
+                    painter.line_segment([from, p], Stroke::new(1.0, style::ACCENT));
+                    style::draw_mark(&painter, p, m.kind, m.friendly, 10.0, 1.0, true);
+                }
+            }
+            Drag::Marquee { from, to } => {
+                let r = marquee::box_from(*from, *to);
+                painter.rect_filled(r, 0.0, style::ACCENT.gamma_multiply(0.12));
+                painter.rect_stroke(r, 0.0, Stroke::new(1.5, style::ACCENT), StrokeKind::Outside);
             }
             Drag::Vertex { to, .. } => {
                 painter.circle_stroke(self.to_screen(rect, to.0, to.1), 6.0, Stroke::new(2.0, style::ACCENT));
@@ -2289,6 +2344,46 @@ impl Live {
                 }
             });
         }
+    }
+
+    /// Marks visible at the current time, with their screen positions (for the marquee).
+    fn visible_marks_on_screen(&self, rect: Rect) -> Vec<(MarkId, Pos2)> {
+        self.session
+            .state
+            .marks
+            .iter()
+            .filter(|m| m.t <= self.view_t + 0.5)
+            .map(|m| (m.id, self.to_screen(rect, m.x, m.y)))
+            .collect()
+    }
+
+    /// Move every marked mark by the same offset in one undoable edit (#224).
+    fn commit_move_set(&mut self, d: (f32, f32)) {
+        if d.0.hypot(d.1) < 0.5 {
+            return;
+        }
+        let ids = self.selection.clone();
+        let blocked = self
+            .session
+            .state
+            .marks
+            .iter()
+            .filter(|m| ids.contains(&m.id) && m.friendly == Some(FriendlyKind::Hab))
+            .any(|m| !self.own_hab_ok(m.x + d.0, m.y + d.1));
+        if blocked {
+            self.notice = Some("Our HAB has to stay within 150 m of our FOB.".into());
+            return;
+        }
+        self.edit(|st, _| {
+            for x in st.marks.iter_mut().filter(|x| ids.contains(&x.id)) {
+                x.x += d.0;
+                x.y += d.1;
+                for q in &mut x.poly {
+                    q.0 += d.0;
+                    q.1 += d.1;
+                }
+            }
+        });
     }
 
     fn commit_move(&mut self, id: MarkId, to: (f32, f32)) {
@@ -2556,7 +2651,7 @@ impl Live {
                 _ => 1.0,
             } * if ended { 0.4 } else { 1.0 };
             let p = self.to_screen(rect, m.x, m.y);
-            let sel = self.selected == Some(m.id);
+            let sel = self.selected == Some(m.id) || self.selection.contains(&m.id);
             if m.kind == MarkKind::Cleared {
                 let col = style::CLEARED;
                 if m.poly.len() >= 3 {
