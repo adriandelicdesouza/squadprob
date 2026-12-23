@@ -1,19 +1,22 @@
 //! Scenario builder UI (#169): build, save, reload, duplicate, and run scenarios in Plan mode
-//! outside a live match.
+//! outside a live match. The setup is on the left, the map it is laid out on (#246) on the right.
 
 use crate::assets::{Catalog, Thumbs};
 use crate::net::Remote;
 use crate::picker::{Picker, PickerOutcome};
-use crate::scenario_sync::Scenarios;
-use crate::store;
+use crate::scenario_map::{zone_keys, ScenarioMap};
+use crate::scenario_sync::{Scenarios, Status};
+use crate::store::{self, Settings};
 use crate::style;
 use egui::RichText;
 use parking_lot::RwLock;
 use squadprob_core::plan::PlanKind;
-use squadprob_core::scenario::{
-    ContactRule, ReinforcementWave, Scenario, ScenarioSpawn, ScenarioUnit, SpawnKind,
-};
+use squadprob_core::scenario::{ContactRule, Scenario, ScenarioItem, SpawnKind};
+use squadprob_core::session::fmt_clock;
 use std::sync::Arc;
+
+/// Width of the setup column beside the map.
+const SIDE_W: f32 = 430.0;
 
 pub enum ScenarioOutcome {
     Back,
@@ -25,7 +28,7 @@ pub struct ScenarioBuilder {
     scenarios: Vec<Scenario>,
     selected_idx: Option<usize>,
     editing: Scenario,
-    new_flag: String,
+    map: ScenarioMap,
     /// `Status::rev` the list was read at.
     rev: u64,
     /// The visual map / layer / side / unit picker, open while the setup is being chosen.
@@ -47,7 +50,7 @@ impl ScenarioBuilder {
             scenarios,
             selected_idx,
             editing,
-            new_flag: String::new(),
+            map: ScenarioMap::default(),
             rev,
             picker: None,
         }
@@ -59,8 +62,16 @@ impl ScenarioBuilder {
         self.scenarios = store.list();
         self.selected_idx = self.scenarios.iter().position(|s| s.id == self.editing.id);
         if let Some(i) = self.selected_idx.filter(|_| untouched) {
-            self.editing = self.scenarios[i].clone();
+            if self.editing != self.scenarios[i] {
+                self.open(self.scenarios[i].clone());
+            }
         }
+    }
+
+    /// Put a scenario in the editor.
+    fn open(&mut self, sc: Scenario) {
+        self.editing = sc;
+        self.map.reset();
     }
 
     /// Human-readable setup line: "Map · Layer · T1 unit vs T2 unit · you: team 1".
@@ -97,6 +108,7 @@ impl ScenarioBuilder {
         thumbs: &mut Thumbs,
         remote: &Arc<RwLock<Remote>>,
         store: &Scenarios,
+        settings: &Settings,
     ) -> Option<ScenarioOutcome> {
         let mut out = None;
         let status = store.status();
@@ -172,270 +184,324 @@ impl ScenarioBuilder {
                 }
                 if ui.button("+ New").clicked() {
                     self.selected_idx = None;
-                    self.editing = Scenario::new(store::new_scenario_id(), "New Scenario", store::wall_ms());
+                    self.open(Scenario::new(store::new_scenario_id(), "New Scenario", store::wall_ms()));
                 }
             });
         });
         ui.separator();
 
-        ui.columns(2, |cols| {
-            // Left column: saved scenarios list
-            cols[0].vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Saved Scenarios").strong());
-                    if ui.small_button("Refresh").clicked() {
-                        store.refresh();
-                        self.reload(store);
-                    }
-                    let note = match (&status.error, status.busy) {
-                        (_, true) => "checking the homeserver…".to_string(),
-                        (Some(_), _) if status.waiting > 0 => format!("homeserver offline, {} change(s) will be sent later", status.waiting),
-                        (Some(_), _) => "homeserver offline, showing the ones on this PC".into(),
-                        _ => String::new(),
-                    };
-                    let r = ui.label(RichText::new(note).size(11.0).color(style::TEXT_DIM));
-                    if let Some(e) = &status.error {
-                        r.on_hover_text(e);
+        self.map.update(ui.ctx(), settings, remote, &self.editing);
+        egui::Panel::left("scenario-side").exact_size(SIDE_W).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("scenario-editor").auto_shrink(false).show(ui, |ui| {
+                self.saved_list(ui, store, &status);
+                ui.separator();
+                self.setup_section(ui, cat);
+                ui.separator();
+                self.items_section(ui);
+                ui.separator();
+                self.flags_section(ui);
+                self.rules_section(ui);
+            });
+        });
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            if self.editing.layer.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.4);
+                    ui.label(RichText::new("Pick a map first, then click on it to place units, spawns and waves.").color(style::TEXT_DIM));
+                    if ui.button(RichText::new("Choose map, layer and sides…").strong()).clicked() {
+                        self.picker = Some(Picker::for_setup());
                     }
                 });
-                ui.add_space(4.0);
-                let mut delete_id: Option<String> = None;
-                let mut select_idx: Option<usize> = None;
-                egui::ScrollArea::vertical()
-                    .id_salt("scenario-list")
-                    .max_height(ui.available_height() - 10.0)
-                    .show(ui, |ui| {
-                        if self.scenarios.is_empty() {
-                            ui.label(RichText::new("No saved scenarios yet.").color(style::TEXT_DIM));
-                        }
-                        for (i, s) in self.scenarios.iter().enumerate() {
-                            let sel = self.selected_idx == Some(i);
-                            ui.horizontal(|ui| {
-                                let label = if s.name.is_empty() { &s.id } else { &s.name };
-                                if ui.selectable_label(sel, format!("{label}  ({})", s.layer)).clicked() {
-                                    select_idx = Some(i);
-                                }
-                                if ui.small_button("×").clicked() {
-                                    delete_id = Some(s.id.clone());
-                                }
-                            });
-                        }
-                    });
-                if let Some(i) = select_idx {
-                    self.selected_idx = Some(i);
-                    self.editing = self.scenarios[i].clone();
-                }
-                if let Some(id) = delete_id {
-                    store.delete(&id);
-                    if self.editing.id == id {
-                        self.selected_idx = None;
-                        self.editing = Scenario::new(store::new_scenario_id(), "New Scenario", store::wall_ms());
-                    }
-                    self.reload(store);
-                }
-            });
-
-            // Right column: scenario editor
-            cols[1].vertical(|ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("scenario-editor")
-                    .max_height(ui.available_height() - 10.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Name:");
-                            ui.text_edit_singleline(&mut self.editing.name);
-                        });
-
-                        // Setup: map, layer, sides and units come from the visual picker, the same one Live uses
-                        ui.label(RichText::new("Setup").strong());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(self.setup_summary(cat)).color(style::TEXT));
-                            if ui.button("Change setup…").on_hover_text("Map, layer, your side, factions and units").clicked() {
-                                self.picker = Some(Picker::for_setup());
-                            }
-                        });
-
-                        ui.separator();
-                        // Rules: time limit, tickets, respawn timers, contact rule
-                        ui.horizontal(|ui| {
-                            ui.label("Time limit (min):");
-                            let mut mins = self.editing.time_limit_s / 60.0;
-                            if ui.add(egui::DragValue::new(&mut mins).range(1.0..=180.0).speed(1.0)).changed() {
-                                self.editing.time_limit_s = mins * 60.0;
-                            }
-                            ui.label("Tickets T1 / T2:");
-                            ui.add(egui::DragValue::new(&mut self.editing.tickets[0]).range(0.0..=2000.0));
-                            ui.add(egui::DragValue::new(&mut self.editing.tickets[1]).range(0.0..=2000.0));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Respawn (s) Inf:");
-                            ui.add(egui::DragValue::new(&mut self.editing.respawn_timers.infantry_s).range(5.0..=300.0));
-                            ui.label("Rally:");
-                            ui.add(egui::DragValue::new(&mut self.editing.respawn_timers.rally_s).range(5.0..=300.0));
-                            ui.label("HAB:");
-                            ui.add(egui::DragValue::new(&mut self.editing.respawn_timers.hab_s).range(5.0..=300.0));
-                            ui.label("Veh ×:");
-                            ui.add(egui::DragValue::new(&mut self.editing.respawn_timers.vehicle_mult).range(0.1..=5.0).speed(0.1));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("On contact:");
-                            for r in ContactRule::ALL {
-                                ui.radio_value(&mut self.editing.contact_rule, r, r.label());
-                            }
-                        });
-                        ui.label(RichText::new("Saved with the scenario, but the time limit, tickets, respawn timers and contact rule don't change a plan's odds yet.").size(11.0).color(style::TEXT_DIM));
-
-                        ui.separator();
-                        // Success flags
-                        ui.label(RichText::new("Success flags").strong());
-                        ui.horizontal(|ui| {
-                            ui.text_edit_singleline(&mut self.new_flag);
-                            if ui.button("Add flag").clicked() && !self.new_flag.trim().is_empty() {
-                                self.editing.success_flags.push(self.new_flag.trim().to_string());
-                                self.new_flag.clear();
-                            }
-                        });
-                        let mut rm_flag = None;
-                        for (i, f) in self.editing.success_flags.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.label(f);
-                                if ui.small_button("×").clicked() {
-                                    rm_flag = Some(i);
-                                }
-                            });
-                        }
-                        if let Some(i) = rm_flag {
-                            self.editing.success_flags.remove(i);
-                        }
-
-                        ui.separator();
-                        // Starting positions
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Starting positions").strong());
-                            if ui.small_button("+ Add unit").clicked() {
-                                let n = self.editing.start_positions.len() + 1;
-                                self.editing.start_positions.push(ScenarioUnit {
-                                    team: self.editing.my_team,
-                                    kind: PlanKind::Squad,
-                                    label: format!("Unit {n}"),
-                                    x: 1000.0,
-                                    y: 1000.0,
-                                    count: 9,
-                                });
-                            }
-                        });
-                        let mut rm_unit = None;
-                        for (i, u) in self.editing.start_positions.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut u.label).desired_width(80.0));
-                                egui::ComboBox::from_id_salt(("su-t", i)).width(50.0).selected_text(format!("T{}", u.team)).show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut u.team, 1, "T1");
-                                    ui.selectable_value(&mut u.team, 2, "T2");
-                                });
-                                egui::ComboBox::from_id_salt(("su-k", i)).width(70.0).selected_text(u.kind.label()).show_ui(ui, |ui| {
-                                    for k in PlanKind::ALL {
-                                        ui.selectable_value(&mut u.kind, k, k.label());
-                                    }
-                                });
-                                ui.add(egui::DragValue::new(&mut u.x).prefix("x:"));
-                                ui.add(egui::DragValue::new(&mut u.y).prefix("y:"));
-                                ui.add(egui::DragValue::new(&mut u.count).range(1..=50).prefix("n:"));
-                                if ui.small_button("×").clicked() {
-                                    rm_unit = Some(i);
-                                }
-                            });
-                        }
-                        if let Some(i) = rm_unit {
-                            self.editing.start_positions.remove(i);
-                        }
-
-                        ui.separator();
-                        // Spawns
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Spawns").strong());
-                            if ui.small_button("+ Add spawn").clicked() {
-                                let n = self.editing.spawns.len() + 1;
-                                self.editing.spawns.push(ScenarioSpawn {
-                                    team: self.editing.my_team,
-                                    kind: SpawnKind::Hab,
-                                    label: format!("Spawn {n}"),
-                                    x: 1200.0,
-                                    y: 1200.0,
-                                    respawn_s: 30.0,
-                                });
-                            }
-                        });
-                        let mut rm_spawn = None;
-                        for (i, sp) in self.editing.spawns.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut sp.label).desired_width(80.0));
-                                egui::ComboBox::from_id_salt(("sp-t", i)).width(50.0).selected_text(format!("T{}", sp.team)).show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut sp.team, 1, "T1");
-                                    ui.selectable_value(&mut sp.team, 2, "T2");
-                                });
-                                egui::ComboBox::from_id_salt(("sp-k", i)).width(65.0).selected_text(sp.kind.label()).show_ui(ui, |ui| {
-                                    for k in SpawnKind::ALL {
-                                        ui.selectable_value(&mut sp.kind, k, k.label());
-                                    }
-                                });
-                                ui.add(egui::DragValue::new(&mut sp.x).prefix("x:"));
-                                ui.add(egui::DragValue::new(&mut sp.y).prefix("y:"));
-                                ui.add(egui::DragValue::new(&mut sp.respawn_s).range(0.0..=600.0).prefix("s:"));
-                                if ui.small_button("×").clicked() {
-                                    rm_spawn = Some(i);
-                                }
-                            });
-                        }
-                        if let Some(i) = rm_spawn {
-                            self.editing.spawns.remove(i);
-                        }
-
-                        ui.separator();
-                        // Optional reinforcement waves
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Reinforcement waves (optional)").strong());
-                            if ui.small_button("+ Add wave").clicked() {
-                                let n = self.editing.reinforcements.len() + 1;
-                                self.editing.reinforcements.push(ReinforcementWave {
-                                    t: 300.0,
-                                    team: 2,
-                                    kind: PlanKind::Squad,
-                                    label: format!("Wave {n}"),
-                                    x: 2000.0,
-                                    y: 2000.0,
-                                    count: 9,
-                                });
-                            }
-                        });
-                        let mut rm_wave = None;
-                        for (i, w) in self.editing.reinforcements.iter_mut().enumerate() {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut w.label).desired_width(75.0));
-                                ui.add(egui::DragValue::new(&mut w.t).range(0.0..=7200.0).prefix("t:"));
-                                egui::ComboBox::from_id_salt(("rw-t", i)).width(50.0).selected_text(format!("T{}", w.team)).show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut w.team, 1, "T1");
-                                    ui.selectable_value(&mut w.team, 2, "T2");
-                                });
-                                egui::ComboBox::from_id_salt(("rw-k", i)).width(70.0).selected_text(w.kind.label()).show_ui(ui, |ui| {
-                                    for k in PlanKind::ALL {
-                                        ui.selectable_value(&mut w.kind, k, k.label());
-                                    }
-                                });
-                                ui.add(egui::DragValue::new(&mut w.x).prefix("x:"));
-                                ui.add(egui::DragValue::new(&mut w.y).prefix("y:"));
-                                ui.add(egui::DragValue::new(&mut w.count).range(1..=50).prefix("n:"));
-                                if ui.small_button("×").clicked() {
-                                    rm_wave = Some(i);
-                                }
-                            });
-                        }
-                        if let Some(i) = rm_wave {
-                            self.editing.reinforcements.remove(i);
-                        }
-                    });
-            });
+            } else {
+                self.map.ui(ui, settings, &mut self.editing);
+            }
         });
 
         out
+    }
+
+    fn saved_list(&mut self, ui: &mut egui::Ui, store: &Scenarios, status: &Status) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Saved Scenarios").strong());
+            if ui.small_button("Refresh").clicked() {
+                store.refresh();
+                self.reload(store);
+            }
+            let note = match (&status.error, status.busy) {
+                (_, true) => "checking the homeserver…".to_string(),
+                (Some(_), _) if status.waiting > 0 => format!("homeserver offline, {} change(s) will be sent later", status.waiting),
+                (Some(_), _) => "homeserver offline, showing the ones on this PC".into(),
+                _ => String::new(),
+            };
+            let r = ui.label(RichText::new(note).size(11.0).color(style::TEXT_DIM));
+            if let Some(e) = &status.error {
+                r.on_hover_text(e);
+            }
+        });
+        ui.add_space(4.0);
+        let mut delete_id: Option<String> = None;
+        let mut select_idx: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("scenario-list")
+            .max_height(130.0)
+            .show(ui, |ui| {
+                if self.scenarios.is_empty() {
+                    ui.label(RichText::new("No saved scenarios yet.").color(style::TEXT_DIM));
+                }
+                for (i, s) in self.scenarios.iter().enumerate() {
+                    let sel = self.selected_idx == Some(i);
+                    ui.horizontal(|ui| {
+                        let label = if s.name.is_empty() { &s.id } else { &s.name };
+                        if ui.selectable_label(sel, format!("{label}  ({})", s.layer)).clicked() {
+                            select_idx = Some(i);
+                        }
+                        if ui.small_button("×").clicked() {
+                            delete_id = Some(s.id.clone());
+                        }
+                    });
+                }
+            });
+        if let Some(i) = select_idx {
+            self.selected_idx = Some(i);
+            self.open(self.scenarios[i].clone());
+        }
+        if let Some(id) = delete_id {
+            store.delete(&id);
+            if self.editing.id == id {
+                self.selected_idx = None;
+                self.open(Scenario::new(store::new_scenario_id(), "New Scenario", store::wall_ms()));
+            }
+            self.reload(store);
+        }
+    }
+
+    fn setup_section(&mut self, ui: &mut egui::Ui, cat: &Catalog) {
+        ui.horizontal(|ui| {
+            ui.label("Name:");
+            ui.text_edit_singleline(&mut self.editing.name);
+        });
+        // Setup: map, layer, sides and units come from the visual picker, the same one Live uses
+        ui.label(RichText::new("Setup").strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(self.setup_summary(cat)).color(style::TEXT));
+            if ui.button("Change setup…").on_hover_text("Map, layer, your side, factions and units").clicked() {
+                self.picker = Some(Picker::for_setup());
+            }
+        });
+    }
+
+    fn rules_section(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        // Rules: time limit, tickets, respawn timers, contact rule
+        ui.label(RichText::new("Rules").strong());
+        ui.horizontal(|ui| {
+            ui.label("Time limit (min):");
+            let mut mins = self.editing.time_limit_s / 60.0;
+            if ui.add(egui::DragValue::new(&mut mins).range(1.0..=180.0).speed(1.0)).changed() {
+                self.editing.time_limit_s = mins * 60.0;
+            }
+            ui.label("Tickets T1 / T2:");
+            ui.add(egui::DragValue::new(&mut self.editing.tickets[0]).range(0.0..=2000.0));
+            ui.add(egui::DragValue::new(&mut self.editing.tickets[1]).range(0.0..=2000.0));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Respawn (s) Inf:");
+            ui.add(egui::DragValue::new(&mut self.editing.respawn_timers.infantry_s).range(5.0..=300.0));
+            ui.label("Rally:");
+            ui.add(egui::DragValue::new(&mut self.editing.respawn_timers.rally_s).range(5.0..=300.0));
+            ui.label("HAB:");
+            ui.add(egui::DragValue::new(&mut self.editing.respawn_timers.hab_s).range(5.0..=300.0));
+            ui.label("Veh ×:");
+            ui.add(egui::DragValue::new(&mut self.editing.respawn_timers.vehicle_mult).range(0.1..=5.0).speed(0.1));
+        });
+        ui.horizontal(|ui| {
+            ui.label("On contact:");
+            for r in ContactRule::ALL {
+                ui.radio_value(&mut self.editing.contact_rule, r, r.label());
+            }
+        });
+        ui.label(RichText::new("Saved with the scenario, but the time limit, tickets, respawn timers and contact rule don't change a plan's odds yet.").size(11.0).color(style::TEXT_DIM));
+    }
+
+    /// The layer's own capture zones, to tick (#246).
+    fn flags_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Success flags").strong()).on_hover_text("Tick them here or click them on the map");
+        // flags typed before there was a list, or picked on another layer
+        if let Some((layer, zones)) = self.map.zones() {
+            let known: Vec<String> = zones.iter().flat_map(|z| zone_keys(layer, z)).collect();
+            let mut drop_flag = None;
+            for (i, f) in self.editing.success_flags.iter().enumerate().filter(|(_, f)| !known.contains(f)) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{f}: not a flag on this layer")).color(style::ACTIVE));
+                    if ui.small_button("×").on_hover_text("Remove").clicked() {
+                        drop_flag = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = drop_flag {
+                self.editing.success_flags.remove(i);
+            }
+        }
+        let mut toggle: Option<Vec<String>> = None;
+        match self.map.zones() {
+            None if self.editing.layer.is_empty() => drop(ui.label(RichText::new("Pick a map to see its flags.").size(11.5).color(style::TEXT_DIM))),
+            None => drop(ui.label(RichText::new("Waiting for the map…").size(11.5).color(style::TEXT_DIM))),
+            Some((layer, zones)) => {
+                // in capture order from our main
+                let mut zones: Vec<_> = zones.iter().collect();
+                zones.sort_by_key(|z| z.number.unwrap_or(usize::MAX));
+                // two columns, read down: a RAAS layer has dozens
+                let half = zones.len().div_ceil(2);
+                ui.columns(2, |cols| for (i, z) in zones.into_iter().enumerate() {
+                    let ui = &mut cols[usize::from(i >= half)];
+                    let keys = zone_keys(layer, z);
+                    let name = &layer.slots[z.slot].points[z.point].name;
+                    let mut on = self.editing.has_success_flag(&keys);
+                    let label = z.number.map_or_else(|| name.clone(), |n| format!("{n}. {name}"));
+                    let r = ui.add_enabled(on || z.open, egui::Checkbox::new(&mut on, label));
+                    if r.on_disabled_hover_text("The flags you ticked rule this one out: they can't be in the same match.").changed() {
+                        toggle = Some(keys);
+                    }
+                });
+            }
+        }
+        if let Some(keys) = toggle {
+            self.editing.toggle_success_flag(&keys);
+        }
+    }
+
+    /// Everything placed: a line each, and the fields of the selected one.
+    fn items_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("On the map").strong());
+        let items = self.editing.items();
+        if items.is_empty() {
+            ui.label(RichText::new("Nothing yet. Pick Squad, Vehicle, FOB, HAB, Rally or Wave under the map and click where it goes.").size(11.5).color(style::TEXT_DIM));
+        }
+        let reveal = std::mem::take(&mut self.map.reveal);
+        let (mut select, mut remove) = (None, None);
+        for item in items {
+            let Some(pos) = self.editing.item_pos(item) else { continue };
+            let on = self.map.selected == Some(item);
+            let line = ui.horizontal(|ui| {
+                let (team, text) = self.item_line(item);
+                let col = if team == self.editing.my_team { style::FRIEND_TEXT } else { style::ENEMY_TEXT };
+                if ui.selectable_label(on, RichText::new(text).color(if on { style::TEXT } else { col })).clicked() {
+                    select = Some((item, on));
+                }
+                if self.map.outside(pos) {
+                    ui.label(RichText::new("off this map").size(11.0).color(style::ACTIVE));
+                }
+                if ui.small_button("×").on_hover_text("Remove").clicked() {
+                    remove = Some(item);
+                }
+            });
+            if on {
+                if reveal {
+                    line.response.scroll_to_me(None);
+                }
+                ui.indent(("scenario-item", item), |ui| self.item_fields(ui, item));
+            }
+        }
+        if let Some(item) = remove {
+            self.map.remove(&mut self.editing, item);
+        } else if let Some((item, on)) = select {
+            if on {
+                self.map.selected = None;
+            } else {
+                self.map.select(&self.editing, item);
+            }
+        }
+    }
+
+    /// An item's team, and its line in the list.
+    fn item_line(&self, item: ScenarioItem) -> (u8, String) {
+        let sc = &self.editing;
+        match item {
+            ScenarioItem::Unit(i) => {
+                let u = &sc.start_positions[i];
+                (u.team, format!("{} · {} ×{} · {}", u.label, u.kind.label(), u.count, style::grid_ref(u.x, u.y)))
+            }
+            ScenarioItem::Spawn(i) => {
+                let s = &sc.spawns[i];
+                (s.team, format!("{} · {} · {}", s.label, s.kind.label(), style::grid_ref(s.x, s.y)))
+            }
+            ScenarioItem::Wave(i) => {
+                let w = &sc.reinforcements[i];
+                (w.team, format!("{} · {} ×{} at {} · {}", w.label, w.kind.label(), w.count, fmt_clock(w.t), style::grid_ref(w.x, w.y)))
+            }
+        }
+    }
+
+    fn item_fields(&mut self, ui: &mut egui::Ui, item: ScenarioItem) {
+        let my_team = self.editing.my_team;
+        let name = |ui: &mut egui::Ui, label: &mut String| drop(ui.add(egui::TextEdit::singleline(label).desired_width(130.0)));
+        let side = |ui: &mut egui::Ui, team: &mut u8| {
+            let says = |t: u8| if t == my_team { "Ours" } else { "Enemy" };
+            egui::ComboBox::from_id_salt("item-side").width(70.0).selected_text(says(*team)).show_ui(ui, |ui| {
+                for t in [my_team, 3 - my_team] {
+                    ui.selectable_value(team, t, says(t));
+                }
+            });
+        };
+        let unit = |ui: &mut egui::Ui, kind: &mut PlanKind| {
+            egui::ComboBox::from_id_salt("item-kind").width(80.0).selected_text(kind.label()).show_ui(ui, |ui| {
+                for k in PlanKind::ALL {
+                    ui.selectable_value(kind, k, k.label());
+                }
+            });
+        };
+        let place = |ui: &mut egui::Ui, x: &mut f32, y: &mut f32| {
+            ui.add(egui::DragValue::new(x).prefix("x ").suffix(" m"));
+            ui.add(egui::DragValue::new(y).prefix("y ").suffix(" m"));
+        };
+        let people = |ui: &mut egui::Ui, n: &mut u32| drop(ui.add(egui::DragValue::new(n).range(1..=50).prefix("× ")).on_hover_text("How many"));
+        match item {
+            ScenarioItem::Unit(i) => {
+                let u = &mut self.editing.start_positions[i];
+                ui.horizontal(|ui| {
+                    name(ui, &mut u.label);
+                    side(ui, &mut u.team);
+                    unit(ui, &mut u.kind);
+                });
+                ui.horizontal(|ui| {
+                    people(ui, &mut u.count);
+                    place(ui, &mut u.x, &mut u.y);
+                });
+            }
+            ScenarioItem::Spawn(i) => {
+                let s = &mut self.editing.spawns[i];
+                ui.horizontal(|ui| {
+                    name(ui, &mut s.label);
+                    side(ui, &mut s.team);
+                    egui::ComboBox::from_id_salt("item-kind").width(80.0).selected_text(s.kind.label()).show_ui(ui, |ui| {
+                        for k in SpawnKind::ALL {
+                            ui.selectable_value(&mut s.kind, k, k.label());
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    place(ui, &mut s.x, &mut s.y);
+                    let every = egui::DragValue::new(&mut s.respawn_s).range(0.0..=600.0).custom_formatter(|v, _| if v <= 0.0 { "respawn: as in the rules".into() } else { format!("respawn: {v:.0} s") });
+                    ui.add(every).on_hover_text("Seconds between respawns here; 0 takes the timer from the rules below");
+                });
+            }
+            ScenarioItem::Wave(i) => {
+                let w = &mut self.editing.reinforcements[i];
+                ui.horizontal(|ui| {
+                    name(ui, &mut w.label);
+                    side(ui, &mut w.team);
+                    unit(ui, &mut w.kind);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Arrives at");
+                    let mut min = w.t / 60.0;
+                    if ui.add(egui::DragValue::new(&mut min).range(0.0..=120.0).speed(0.1).max_decimals(1).suffix(" min")).changed() {
+                        w.t = (min * 60.0).round();
+                    }
+                    people(ui, &mut w.count);
+                    place(ui, &mut w.x, &mut w.y);
+                });
+            }
+        }
     }
 }

@@ -379,6 +379,15 @@ pub fn draw_tool_icon(p: &egui::Painter, r: egui::Rect, icon: ToolIcon, col: Col
     }
 }
 
+/// The dark frame of everything that floats over the map.
+pub fn card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_premultiplied(17, 17, 17, 240))
+        .stroke(Stroke::new(1.0, Color32::from_white_alpha(28)))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(10, 0))
+}
+
 /// Small label with a dark halo, readable at any zoom.
 pub fn label(painter: &egui::Painter, p: Pos2, anchor: Align2, text: &str, size: f32, color: Color32) {
     let font = FontId::proportional(size);

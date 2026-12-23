@@ -200,24 +200,40 @@ impl MatchData {
     }
 }
 
-pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<MatchData, String> {
-    let t0 = std::time::Instant::now();
-    let layer = load_layer(remote, layer_raw, false)?;
-    let vid = layer.variant.clone();
+/// A map variant's size and picture. A missing picture is no error.
+pub fn load_map(remote: &Remote, vid: &str) -> Result<(VariantMeta, Option<image::DynamicImage>), String> {
     let meta: VariantMeta = serde_json::from_slice(&remote.data(&format!("variants/{vid}/meta.json"), false)?)
         .map_err(|e| format!("meta {vid}: {e}"))?;
     let img = match &meta.image {
         Some(f) => remote.data(&format!("variants/{vid}/{}", f.file), true).ok().and_then(|b| decode_image(&b).ok()),
         None => None,
     };
-    let heights = match &meta.heightmap {
-        Some(h) => remote
-            .data(&format!("variants/{vid}/{}", h.file), true)
-            .ok()
-            .and_then(|b| decode_heights(&b, h.w, h.h))
-            .map(|v| (v, h.w, h.h)),
-        None => None,
-    };
+    Ok((meta, img))
+}
+
+/// The heightmap in metres, row-major, with its pixel size.
+pub fn load_heights(remote: &Remote, meta: &VariantMeta) -> Option<(Vec<f32>, usize, usize)> {
+    let h = meta.heightmap.as_ref()?;
+    let b = remote.data(&format!("variants/{}/{}", meta.id, h.file), true).ok()?;
+    decode_heights(&b, h.w, h.h).map(|v| (v, h.w, h.h))
+}
+
+/// The map picture as it came, and brightened for the screen.
+pub fn pictures(img: image::DynamicImage) -> (Arc<image::RgbaImage>, Arc<egui::ColorImage>) {
+    let i = if img.width() > 4096 { img.resize(4096, 4096, image::imageops::FilterType::Triangle) } else { img };
+    let picture = Arc::new(i.to_rgba8());
+    let mut rgba = image::RgbaImage::clone(&picture);
+    crate::tone::brighten(&mut rgba);
+    let shown = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+    (picture, Arc::new(shown))
+}
+
+pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<MatchData, String> {
+    let t0 = std::time::Instant::now();
+    let layer = load_layer(remote, layer_raw, false)?;
+    let vid = layer.variant.clone();
+    let (meta, img) = load_map(remote, &vid)?;
+    let heights = load_heights(remote, &meta);
     let hs = heights.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h));
     // the homeserver's precomputed grids, when it has them (same classification code, done once there)
     let mut pre = crate::feeds::Precomputed::load(remote, &vid, layer_raw);
@@ -236,15 +252,7 @@ pub fn load_match(remote: &Remote, layer_raw: &str, cfg: &Config) -> Result<Matc
         grid.apply_roads(r, cfg);
     }
     let seeded = pre.seed(&grid);
-    let picture = img.map(|i| {
-        let i = if i.width() > 4096 { i.resize(4096, 4096, image::imageops::FilterType::Triangle) } else { i };
-        Arc::new(i.to_rgba8())
-    });
-    let minimap = picture.as_ref().map(|p| {
-        let mut rgba = image::RgbaImage::clone(p);
-        crate::tone::brighten(&mut rgba);
-        Arc::new(egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
-    });
+    let (picture, minimap) = img.map(pictures).unzip();
     Ok(MatchData {
         meta,
         layer: Arc::new(layer),

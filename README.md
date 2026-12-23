@@ -4,7 +4,7 @@ An intelligence layer for *Squad*, kept open on a second monitor. You enter what
 match goes (contacts, flags, spawns, your own units) and it shows where the enemy probably is now
 and where they are likely to be next. Every input is manual: no screen capture, no game API.
 
-`squadprob` (currently **v3.4.0**) is a native Windows app written in Rust. `v1`, the retired web version,
+`squadprob` (currently **v4.1.1**) is a native Windows app written in Rust. `v1`, the retired web version,
 is preserved in the `v1.0.0` release, and `squad.delicsouza.com` now serves only the native app's
 data endpoint (`/api/v2`).
 
@@ -12,9 +12,12 @@ data endpoint (`/api/v2`).
 Boot opens a **Welcome** screen with three modes and Settings: **Live Match** (the picker, then the match),
 **Scenario Builder** (build a setup, save, duplicate and run it in Plan mode) and **Planning Tool** (a match
 that opens with a plan already forked). The Scenario Builder chooses its map, layer, sides and units with the
-same visual picker as Live.
+same visual picker as Live. Squads, vehicles, FOBs, HABs, rallies and waves are placed by clicking on that map
+and moved by dragging them; success flags are ticked from the layer's own flags, in the list or on the map.
+Saved scenarios open without the homeserver, and saves and deletes made offline
+are sent when it is back.
 
-## Live mode & map features (v3.4.0)
+## Live mode & map features
 - **Map-first layout**: the map fills the window; Contacts, Flags, Losses, Intel, View and Settings
   open as floating panels, mark tools sit at the bottom, and selecting a mark opens an editable card.
   `Ctrl+K` searches flags, marks, commands and grid squares (such as `C4-5`).
@@ -42,7 +45,10 @@ same visual picker as Live.
 - **FOB spots**: learns where FOBs go from every saved match (yours and the enemy's, by side,
   objective and faction) and, with this match's contacts, emplacements and HABs, shades and ranks
   where the enemy FOB is now. The ▲ button on the map or "FOB spots" under the **Intel** tab; it reports how
-  often its top spots were right for past matches.
+  often its top spots were right for past matches. The enemy estimates use what it learned whether or not the
+  layer is shown. Scenario runs, and Planning Tool matches whose clock was never started, teach it nothing.
+- **Search areas for hidden FOBs** (View panel): once an enemy HAB is marked whose FOB is unknown, shades where
+  its radio can be.
 - **Routes** (U, or the route button on the map): click waypoints and the route follows the roads. The
   areas it can be seen from are shaded, using the 3D scene, and the line is coloured by the chance
   that an enemy sees it there, with the worst spot marked. On foot, it goes cross-country instead.
@@ -55,7 +61,11 @@ same visual picker as Live.
 - **Outcome log & weight refinement**: squads, vehicles and FOBs lost (ours or theirs) and the match
   result, each saved with the full map state at that moment so enemy rule weights can be refined from
   logged outcomes (with bounded fit and undo).
-- **Plan mode (first step)**: `P` forks the live match at that moment into a plan, and `L` returns to live.
+- **Plan mode**: `P` forks the live match at that moment into a plan, and `L` returns to live. Place units and
+  draw their routes on the map, in 2D or 3D. Routes follow the way people really go (roads, round water, over
+  bridges), are coloured by risk and mark the riskiest moment. A scorecard compares plans by time to the
+  objective, chance of being seen and expected losses. In a scenario, the enemy waves you set up count from
+  when they arrive. Drag a unit to move it (2D map); its route is found again from there.
 - **Saving**: every change is written to a local cache first and synced to the homeserver in the
   background, so a dropped connection loses nothing. Export a match with the save button on the map; import by
   dropping a `.json` onto the window.

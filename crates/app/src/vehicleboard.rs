@@ -107,7 +107,7 @@ impl Live {
         let rect = self.map_rect;
         let at = Pos2::new(self.chrome_left(rect).max(rect.left() + layout::GAP), self.chrome_top(rect));
         egui::Area::new(egui::Id::unique("vehicle-board")).order(egui::Order::Middle).default_pos(at).constrain_to(rect).movable(true).show(ctx, |ui| {
-            layout::card().inner_margin(8.0).show(ui, |ui| {
+            style::card().inner_margin(8.0).show(ui, |ui| {
                 ui.set_width(CARD_W - 16.0);
                 // before anything is drawn: an area offers its content last frame's size
                 let max_h = (rect.height() * 0.45).max(120.0);
