@@ -38,6 +38,14 @@ pub struct Precomputed {
 }
 
 impl Precomputed {
+    /// Only the map's roads, for screens that draw the map without a match on it (#246).
+    pub fn roads_of(remote: &Remote, vid: &str) -> Option<Roads> {
+        let base = format!("precomputed/variants/{vid}");
+        let vm: VariantManifest = serde_json::from_slice(&remote.data(&format!("{base}/manifest.json"), false).ok()?).ok()?;
+        let f = vm.roads.filter(|_| vm.format == FORMAT)?;
+        Roads::decode(&remote.data(&format!("{base}/{f}"), false).ok()?)
+    }
+
     /// Precomputed files for a variant and layer, when the homeserver has them. Anything missing or
     /// in an unknown format is left out and the app computes it as before.
     pub fn load(remote: &Remote, vid: &str, raw: &str) -> Precomputed {

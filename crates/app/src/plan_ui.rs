@@ -118,6 +118,25 @@ impl Live {
         }
     }
 
+    /// The unit of the viewed plan nearest the pointer, and where it stands.
+    pub(super) fn plan_item_hit(&self, pos: Pos2, to_screen: impl Fn(f32, f32) -> Option<Pos2>) -> Option<(u64, (f32, f32))> {
+        let plan = self.session.plans.get(self.plan_view?)?;
+        let near = plan.items.iter().filter_map(|i| to_screen(i.x, i.y).map(|p| (p.distance(pos), i)));
+        near.filter(|(d, _)| *d <= 12.0).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, i)| (i.id, (i.x, i.y)))
+    }
+
+    /// Put a unit of the viewed plan somewhere else, its route starting from there.
+    pub(super) fn move_plan_item(&mut self, id: u64, to: (f32, f32)) {
+        let to = (to.0.clamp(0.0, self.data.meta.width), to.1.clamp(0.0, self.data.meta.height));
+        let (grid, roads, cfg) = (self.data.grid.clone(), self.data.roads.clone(), self.cfg);
+        let Some(p) = self.plan_view.and_then(|v| self.session.plans.get_mut(v)) else { return };
+        if p.move_routed(id, to, &grid, &roads, &cfg) {
+            self.plan_changed();
+        } else {
+            self.notice = Some("Its route can't start there: water, a cliff or the map border is in the way. The unit stays where it was.".into());
+        }
+    }
+
     /// Whether the next map click places a plan unit or adds a way-point.
     pub(super) fn plan_armed(&self) -> bool {
         self.plan_view.is_some() && (self.plan_placing.is_some() || (self.plan_drawing_route && self.plan_selected_item.is_some()))
@@ -357,6 +376,28 @@ mod tests {
         assert!(l.session.plans.get(plan).unwrap().item(item).unwrap().route.is_empty());
         saved(&mut l, "removing the unit", |l| l.remove_plan_item(plan, item));
         assert!(l.session.plans.get(plan).unwrap().items.is_empty() && !l.plan_drawing_route);
+    }
+
+    #[test]
+    fn a_plan_unit_is_found_and_dragged_with_its_route() {
+        let (mut l, _) = testlive::live();
+        l.fork_plan_now();
+        let plan = l.plan_view.unwrap();
+        l.plan_placing = Some(PlanKind::Squad);
+        l.plan_click((500.0, 500.0));
+        let id = l.plan_selected_item.unwrap();
+        l.plan_drawing_route = true;
+        l.plan_click((800.0, 500.0));
+        let at = |x: f32, y: f32| Some(Pos2::new(x, y));
+        assert_eq!(l.plan_item_hit(Pos2::new(505.0, 500.0), at), Some((id, (500.0, 500.0))));
+        assert_eq!(l.plan_item_hit(Pos2::new(540.0, 500.0), at), None);
+        saved(&mut l, "moving a unit", |l| l.move_plan_item(id, (500.0, 900.0)));
+        let i = l.session.plans.get(plan).unwrap().item(id).unwrap();
+        assert_eq!((i.x, i.y, i.route[0].y), (500.0, 900.0, 900.0));
+        assert_eq!(i.route.last().map(|w| (w.x, w.y)), Some((800.0, 500.0)));
+        // back in Live its units are out of reach
+        l.plan_view = None;
+        assert_eq!(l.plan_item_hit(Pos2::new(500.0, 900.0), at), None);
     }
 
     #[test]

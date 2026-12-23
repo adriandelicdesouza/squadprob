@@ -3,6 +3,7 @@
 //! Right: the details of the selected mark, beside the tool column. Ctrl+K: find anything.
 
 use super::*;
+use crate::style::card;
 
 /// What the panel under the top bar shows.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,14 +41,6 @@ const DETAILS_W: f32 = 290.0;
 const HELP_H: f32 = 104.0;
 /// Below this width the heat legend moves under the top bar and the bars drop their words.
 const NARROW: f32 = 1100.0;
-
-fn card() -> egui::Frame {
-    egui::Frame::new()
-        .fill(Color32::from_rgba_premultiplied(17, 17, 17, 240))
-        .stroke(Stroke::new(1.0, Color32::from_white_alpha(28)))
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(10, 0))
-}
 
 /// The open find box.
 #[derive(Debug, Default)]

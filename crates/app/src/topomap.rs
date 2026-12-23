@@ -37,8 +37,45 @@ impl TopoMap {
 }
 
 /// Which drawing a map style shows: None for the game's own picture.
-pub(super) fn look(settings: &Settings) -> Option<usize> {
+pub fn look(settings: &Settings) -> Option<usize> {
     map_style(settings).checked_sub(1)
+}
+
+/// What a map is drawn from, apart from its scenery.
+pub struct Source {
+    pub size: (f32, f32),
+    pub map: String,
+    pub corners: Option<[f32; 4]>,
+    /// The game's picture as it came, before `tone` lifts it.
+    pub picture: Option<Arc<image::RgbaImage>>,
+    /// The heightmap, used when the scenery has no finer ground.
+    pub heights: Option<(Vec<f32>, usize, usize)>,
+    pub roads: Arc<squadprob_core::roads::Roads>,
+}
+
+impl Source {
+    /// Draw the map in a `look` (see `look`). Takes seconds: call it off the UI thread.
+    pub fn draw(&self, plan: &Plan, look: usize, contours: bool) -> egui::ColorImage {
+        let (w, h) = self.size;
+        let picture = self.picture.as_ref().map(|p| (p.as_raw().as_slice(), p.width() as usize, p.height() as usize));
+        let heights = plan.ground.as_ref().or(self.heights.as_ref()).map(|(v, a, b)| (v.as_slice(), *a, *b));
+        let wet = picture.zip(self.corners).and_then(|(p, c)| water::find(&self.map, p, heights, c));
+        let topo_roads = topo::roads_from(&self.roads, picture, w, h);
+        let scene = topo::Scene {
+            width: w,
+            height: h,
+            picture,
+            heights,
+            water: wet.as_deref().map(|m| (m, water::RES)),
+            trees: &plan.trees,
+            buildings: &plan.buildings,
+            roads: &topo_roads,
+            paved: &self.roads.paved,
+            hide_contours: !contours,
+        };
+        let (px, pw, ph) = topo::render(&scene, SIDE, [&topo::DAY, &topo::NIGHT][look]);
+        egui::ColorImage::from_rgba_unmultiplied([pw, ph], &px)
+    }
 }
 
 impl Live {
@@ -62,32 +99,17 @@ impl Live {
             return;
         }
         let d = &self.data;
-        let (w, h, pic, plan) = (d.meta.width, d.meta.height, d.picture.clone(), t.plan.clone());
-        let (map, corners, roads) = (d.meta.map_id.clone(), d.meta.world_corners, d.roads.clone());
-        // the plan's ground is finer than the heightmap that came with the match
-        let coarse = if plan.as_ref().is_some_and(|p| p.ground.is_some()) { None } else { d.heights.clone() };
-        let job = Job::spawn("topo", ctx, move || {
-            let none = Plan::default();
-            let plan = plan.as_deref().unwrap_or(&none);
-            let picture = pic.as_ref().map(|p| (p.as_raw().as_slice(), p.width() as usize, p.height() as usize));
-            let heights = plan.ground.as_ref().or(coarse.as_ref()).map(|(v, a, b)| (v.as_slice(), *a, *b));
-            let wet = picture.zip(corners).and_then(|(p, c)| water::find(&map, p, heights, c));
-            let topo_roads = topo::roads_from(&roads, picture, w, h);
-            let scene = topo::Scene {
-                width: w,
-                height: h,
-                picture,
-                heights,
-                water: wet.as_deref().map(|m| (m, water::RES)),
-                trees: &plan.trees,
-                buildings: &plan.buildings,
-                roads: &topo_roads,
-                paved: &roads.paved,
-                hide_contours: !contours,
-            };
-            let (px, pw, ph) = topo::render(&scene, SIDE, [&topo::DAY, &topo::NIGHT][l]);
-            Ok(egui::ColorImage::from_rgba_unmultiplied([pw, ph], &px))
-        });
+        let plan = t.plan.clone();
+        let from = Source {
+            size: (d.meta.width, d.meta.height),
+            map: d.meta.map_id.clone(),
+            corners: d.meta.world_corners,
+            picture: d.picture.clone(),
+            // the plan's ground is finer than the heightmap that came with the match
+            heights: if plan.as_ref().is_some_and(|p| p.ground.is_some()) { None } else { d.heights.clone() },
+            roads: d.roads.clone(),
+        };
+        let job = Job::spawn("topo", ctx, move || Ok(from.draw(plan.as_deref().unwrap_or(&Plan::default()), l, contours)));
         t.job = Some((l, t.rev, contours, job));
     }
 

@@ -155,6 +155,27 @@ impl Plan {
             None => false,
         }
     }
+    /// Move a unit and find its route again from there, through the same clicked way-points (#246).
+    /// Returns false, and changes nothing, when the unit can't get to them from its new place.
+    pub fn move_routed(&mut self, id: u64, to: (f32, f32), grid: &Grid, roads: &Roads, cfg: &Config) -> bool {
+        let Some(before) = self.item(id).cloned() else { return false };
+        self.set_route(id, Vec::new());
+        self.move_item(id, to.0, to.1);
+        for w in before.route.iter().skip(1).filter(|w| !w.via) {
+            let from = self.item(id).map(|i| i.route.last().map_or((i.x, i.y), |l| (l.x, l.y))).unwrap_or(to);
+            // dropped onto its next way-point: nothing to walk
+            if (w.x - from.0).hypot(w.y - from.1) < 1.0 {
+                continue;
+            }
+            if !self.extend_route(id, (w.x, w.y), grid, roads, cfg) {
+                if let Some(i) = self.item_mut(id) {
+                    *i = before;
+                }
+                return false;
+            }
+        }
+        true
+    }
     pub fn remove_item(&mut self, id: u64) -> bool {
         let before = self.items.len();
         self.items.retain(|i| i.id != id);
@@ -705,6 +726,29 @@ mod tests {
         let u = p.add_item(PlanKind::Vehicle, "BTR", 1500.0, 2000.0);
         assert!(!p.extend_route(u, (2000.0, 1000.0), &inp.grid, &Roads::default(), &inp.cfg));
         assert!(p.item(u).unwrap().route.is_empty());
+    }
+
+    #[test]
+    fn a_moved_unit_finds_its_route_again_or_stays() {
+        let inp = walled();
+        let mut plans = Plans::default();
+        let id = plans.fork(&EditState::default(), 0.0, "");
+        let p = plans.get_mut(id).unwrap();
+        let u = p.add_item(PlanKind::Vehicle, "BTR", 1500.0, 1000.0);
+        for to in [(1700.0, 1000.0), (1700.0, 1600.0)] {
+            assert!(p.extend_route(u, to, &inp.grid, &Roads::default(), &inp.cfg));
+        }
+        assert!(p.move_routed(u, (1200.0, 1000.0), &inp.grid, &Roads::default(), &inp.cfg));
+        let i = p.item(u).unwrap().clone();
+        assert_eq!((i.x, i.route[0].x, i.clicked()), (1200.0, 1200.0, 3));
+        assert_eq!(i.route.last().map(|w| (w.x, w.y)), Some((1700.0, 1600.0)));
+        // onto its first way-point: that one is reached
+        assert!(p.move_routed(u, (1700.0, 1000.0), &inp.grid, &Roads::default(), &inp.cfg));
+        assert_eq!(p.item(u).unwrap().clicked(), 2);
+        // into the water, where it can't start from
+        let before = p.item(u).cloned();
+        assert!(!p.move_routed(u, (2000.0, 1000.0), &inp.grid, &Roads::default(), &inp.cfg));
+        assert_eq!(p.item(u).cloned(), before);
     }
 
     #[test]

@@ -3,12 +3,13 @@
 
 use crate::assets::MatchData;
 use crate::keys::{Action, Keymap};
+use crate::mapview::{self, MapView};
 use crate::marquee;
 use crate::picker::unit_label;
 use crate::radial::{self, Menu, Node, Outcome as ROut, Ring};
 use crate::store::{wall_ms, HeatMode, Settings};
 use crate::style;
-use egui::{Align2, Color32, CornerRadius, Key, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
+use egui::{Align2, Color32, Key, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
 use squadprob_core::data::{Units, Vehicle};
 use squadprob_core::field::{sight_range, ModelInput};
 use squadprob_core::flags::slot_view;
@@ -38,7 +39,7 @@ mod coordtip;
 #[path = "layout.rs"]
 mod layout;
 #[path = "topomap.rs"]
-mod topomap;
+pub(crate) mod topomap;
 #[cfg(test)]
 #[path = "testlive.rs"]
 mod testlive;
@@ -91,6 +92,8 @@ enum Drag {
     Move { id: MarkId, grab: Vec2, to: (f32, f32) },
     /// Moving one vertex of a cleared polygon.
     Vertex { id: MarkId, idx: usize, to: (f32, f32) },
+    /// Moving a unit of the plan on show (#246).
+    PlanItem { id: u64, grab: Vec2, to: (f32, f32) },
     /// Moving a waypoint of the route.
     Waypoint { idx: usize, to: (f32, f32) },
     /// Moving a placed exposure point (#199).
@@ -197,14 +200,6 @@ fn speed_for_drag(kind: MarkKind, px: f32) -> f32 {
     lo + (hi - lo) * (1.0 - (-px.max(0.0) / scale).exp())
 }
 
-struct View {
-    /// World point at the centre of the map rect (m).
-    center: (f32, f32),
-    /// Screen points per metre.
-    zoom: f32,
-    fitted: bool,
-}
-
 pub enum LiveEvent {
     None,
     BackToPicker,
@@ -233,7 +228,7 @@ pub struct Live {
     exp_buf: Vec<f32>,
     veh_buf: Vec<f32>,
     rgba: Vec<u8>,
-    view: View,
+    view: MapView,
     tool: Tool,
     friendly_kind: FriendlyKind,
     pub selected: Option<MarkId>,
@@ -371,7 +366,7 @@ impl Live {
             exp_buf: Vec::new(),
             veh_buf: Vec::new(),
             rgba: Vec::new(),
-            view: View { center: (data.meta.width * 0.5, data.meta.height * 0.5), zoom: 0.2, fitted: false },
+            view: MapView::new((data.meta.width, data.meta.height)),
             tool: Tool::Select,
             friendly_kind: FriendlyKind::Squad,
             selected: None,
@@ -1775,12 +1770,11 @@ impl Live {
     }
 
     fn to_screen(&self, rect: Rect, x: f32, y: f32) -> Pos2 {
-        rect.center() + Vec2::new((x - self.view.center.0) * self.view.zoom, (y - self.view.center.1) * self.view.zoom)
+        self.view.to_screen(rect, x, y)
     }
 
     fn to_world(&self, rect: Rect, p: Pos2) -> (f32, f32) {
-        let d = (p - rect.center()) / self.view.zoom;
-        (self.view.center.0 + d.x, self.view.center.1 + d.y)
+        self.view.to_world(rect, p)
     }
 
     fn update_heat(&mut self, ctx: &egui::Context, settings: &Settings) {
@@ -1890,23 +1884,11 @@ impl Live {
         let (mw, mh) = (self.data.meta.width, self.data.meta.height);
         if !self.view.fitted && rect.width() > 10.0 {
             // the whole map between the top bar and the mark bar, so neither covers a main base
-            let clear = 2.0 * (self.chrome_top(rect) - rect.top());
-            self.view.zoom = (rect.width() * 0.95 / mw).min((rect.height() - clear).max(100.0) / mh);
-            self.view.center = (mw * 0.5, mh * 0.5);
-            self.view.fitted = true;
+            self.view.fit(rect, (mw, mh), 2.0 * (self.chrome_top(rect) - rect.top()));
         }
         // zoom around the cursor
         if let Some(hp) = resp.hover_pos() {
-            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-            let f = (scroll * 0.0018).exp() * pinch;
-            if (f - 1.0).abs() > 1e-4 {
-                let before = self.to_world(rect, hp);
-                let fit = (rect.width() / mw).min(rect.height() / mh);
-                self.view.zoom = (self.view.zoom * f).clamp(fit * 0.5, 4.0);
-                let after = self.to_world(rect, hp);
-                self.view.center.0 += before.0 - after.0;
-                self.view.center.1 += before.1 - after.1;
-            }
+            self.view.wheel(ui, rect, (mw, mh), hp);
             self.hover_world = Some(self.to_world(rect, hp));
             self.hover_elev = 0.0;
         } else {
@@ -1917,9 +1899,7 @@ impl Live {
         // a left drag only pans in Select mode: with a placing tool it sets the speed and heading vector (#61)
         let left_pan = matches!(self.tool, Tool::Select | Tool::Exposure | Tool::Route) && matches!(self.drag, Drag::Pan) && resp.dragged_by(PointerButton::Primary);
         if resp.dragged_by(PointerButton::Secondary) || resp.dragged_by(PointerButton::Middle) || left_pan {
-            let d = resp.drag_delta() / self.view.zoom;
-            self.view.center.0 -= d.x;
-            self.view.center.1 -= d.y;
+            self.view.pan(resp.drag_delta());
         }
 
         self.update_heat(&ctx, settings);
@@ -1943,7 +1923,7 @@ impl Live {
         self.update_emplacements();
         self.intel.draw(ui.ctx(), &painter, map_rect);
         if settings.show_grid {
-            self.draw_grid(&painter, rect, map_rect);
+            mapview::draw_grid(&painter, &self.view, rect, (mw, mh), Pos2::new(self.chrome_left(rect), self.chrome_top(rect)));
         }
         self.draw_route_origins(&ctx, &painter, rect);
         self.draw_exposure(&ctx, &painter, rect);
@@ -2007,7 +1987,10 @@ impl Live {
                         None => Drag::Pan,
                     },
                     Tool::Select => {
-                        if let Some((id, idx)) = self.vertex_hit(rect, start) {
+                        if let Some((id, at)) = self.plan_item_hit(start, |x, y| Some(self.to_screen(rect, x, y))) {
+                            self.plan_selected_item = Some(id);
+                            Drag::PlanItem { id, grab: Vec2::new(w.0 - at.0, w.1 - at.1), to: at }
+                        } else if let Some((id, idx)) = self.vertex_hit(rect, start) {
                             Drag::Vertex { id, idx, to: w }
                         } else if let Some(id) = self.mark_hit(rect, start) {
                             let m = self.session.mark(id).unwrap();
@@ -2038,7 +2021,7 @@ impl Live {
             if let Some(pp) = pointer {
                 let w = self.to_world(rect, pp);
                 match &mut self.drag {
-                    Drag::Move { grab, to, .. } => *to = (w.0 - grab.x, w.1 - grab.y),
+                    Drag::Move { grab, to, .. } | Drag::PlanItem { grab, to, .. } => *to = (w.0 - grab.x, w.1 - grab.y),
                     Drag::Vertex { to, .. } | Drag::Waypoint { to, .. } => *to = w,
                     Drag::Exposure { to, elev, .. } => {
                         *to = w;
@@ -2055,6 +2038,7 @@ impl Live {
             let d = std::mem::replace(&mut self.drag, Drag::None);
             match d {
                 Drag::Move { id, to, .. } => self.commit_move(id, to),
+                Drag::PlanItem { id, to, .. } => self.move_plan_item(id, to),
                 Drag::MoveSet { anchor, to } => self.commit_move_set((to.0 - anchor.0, to.1 - anchor.1)),
                 Drag::Marquee { from, to } => {
                     let shift = ui.input(|i| i.modifiers.shift);
@@ -2173,6 +2157,10 @@ impl Live {
                                 self.selected = None;
                                 self.selection.clear();
                                 self.radial = Some(Menu::new(pp, self.empty_menu(w)));
+                            } else if let Some((id, _)) = self.plan_item_hit(pp, |x, y| Some(self.to_screen(rect, x, y))) {
+                                self.plan_selected_item = Some(id);
+                                self.selected = None;
+                                self.selection.clear();
                             } else if let Some(id) = self.mark_hit(rect, pp) {
                                 if !self.selection.contains(&id) {
                                     self.selection.clear();
@@ -2225,6 +2213,13 @@ impl Live {
                     let p = self.to_screen(rect, to.0, to.1);
                     painter.line_segment([self.to_screen(rect, m.x, m.y), p], Stroke::new(1.0, style::ACCENT));
                     style::draw_mark(&painter, p, m.kind, m.friendly, 10.0, 1.0, true);
+                }
+            }
+            Drag::PlanItem { id, to, .. } => {
+                if let Some(i) = self.plan_view.and_then(|p| self.session.plans.get(p)).and_then(|p| p.item(*id)) {
+                    let p = self.to_screen(rect, to.0, to.1);
+                    painter.line_segment([self.to_screen(rect, i.x, i.y), p], Stroke::new(1.0, style::ACCENT));
+                    painter.circle(p, 9.0, style::FRIEND, Stroke::new(2.5, style::ACCENT));
                 }
             }
             Drag::MoveSet { anchor, to } => {
@@ -2465,84 +2460,10 @@ impl Live {
         Some(out)
     }
 
-    fn draw_grid(&self, painter: &egui::Painter, rect: Rect, map_rect: Rect) {
-        let (mw, mh) = (self.data.meta.width, self.data.meta.height);
-        let z = self.view.zoom;
-        let major = Stroke::new(1.0, Color32::from_black_alpha(140));
-        let minor = Stroke::new(0.5, Color32::from_black_alpha(70));
-        let show_keypads = 100.0 * z > 22.0;
-        let mut x = 0.0;
-        let mut i = 0usize;
-        while x <= mw + 0.1 {
-            let sx = self.to_screen(rect, x, 0.0).x;
-            painter.line_segment([Pos2::new(sx, map_rect.top()), Pos2::new(sx, map_rect.bottom())], major);
-            if x + 300.0 <= mw + 150.0 {
-                let lx = self.to_screen(rect, x + 150.0, 0.0).x;
-                style::label(painter, Pos2::new(lx, map_rect.top().max(self.chrome_top(rect)) + 2.0), Align2::CENTER_TOP, &style::grid_letter(i), 12.0, style::TEXT);
-            }
-            if show_keypads {
-                for k in 1..3 {
-                    let kx = self.to_screen(rect, x + 100.0 * k as f32, 0.0).x;
-                    painter.line_segment([Pos2::new(kx, map_rect.top()), Pos2::new(kx, map_rect.bottom())], minor);
-                }
-            }
-            x += 300.0;
-            i += 1;
-        }
-        let mut y = 0.0;
-        let mut j = 1usize;
-        while y <= mh + 0.1 {
-            let sy = self.to_screen(rect, 0.0, y).y;
-            painter.line_segment([Pos2::new(map_rect.left(), sy), Pos2::new(map_rect.right(), sy)], major);
-            if y + 300.0 <= mh + 150.0 {
-                let ly = self.to_screen(rect, 0.0, y + 150.0).y;
-                style::label(painter, Pos2::new(map_rect.left().max(self.chrome_left(rect)) + 3.0, ly), Align2::LEFT_CENTER, &j.to_string(), 12.0, style::TEXT);
-            }
-            if show_keypads {
-                for k in 1..3 {
-                    let ky = self.to_screen(rect, 0.0, y + 100.0 * k as f32).y;
-                    painter.line_segment([Pos2::new(map_rect.left(), ky), Pos2::new(map_rect.right(), ky)], minor);
-                }
-            }
-            y += 300.0;
-            j += 1;
-        }
-    }
-
     fn draw_layer(&self, painter: &egui::Painter, rect: Rect) {
         let layer = &self.data.layer;
         let flags = self.flags_at(self.view_t);
-        // playable border
-        if layer.border.len() >= 3 {
-            let mut pts: Vec<Pos2> = layer.border.iter().map(|(x, y)| self.to_screen(rect, *x, *y)).collect();
-            pts.push(pts[0]);
-            painter.add(Shape::line(pts, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 80, 60, 140))));
-            // shade the ground outside a rectangular playable area (#31). Only when every edge is
-            // axis-aligned: for any other outline a bounding box would shade the wrong ground.
-            let n = layer.border.len();
-            let aligned = (0..n).all(|i| {
-                let (a, b) = (layer.border[i], layer.border[(i + 1) % n]);
-                (a.0 - b.0).abs() < 0.5 || (a.1 - b.1).abs() < 0.5
-            });
-            if aligned {
-                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-                for (x, y) in &layer.border {
-                    x0 = x0.min(*x);
-                    y0 = y0.min(*y);
-                    x1 = x1.max(*x);
-                    y1 = y1.max(*y);
-                }
-                let (mw, mh) = (self.data.grid.w as f32 * self.data.grid.cell, self.data.grid.h as f32 * self.data.grid.cell);
-                let shade = Color32::from_black_alpha(150);
-                let strips = [(0.0, 0.0, mw, y0), (0.0, y1, mw, mh), (0.0, y0, x0, y1), (x1, y0, mw, y1)];
-                for (a, b, c, d) in strips {
-                    if c > a && d > b {
-                        let r = Rect::from_min_max(self.to_screen(rect, a, b), self.to_screen(rect, c, d));
-                        painter.rect_filled(r.intersect(rect), 0.0, shade);
-                    }
-                }
-            }
-        }
+        mapview::draw_border(painter, &self.view, rect, layer, (self.data.grid.w as f32 * self.data.grid.cell, self.data.grid.h as f32 * self.data.grid.cell));
         if self.no_deploy_on {
             for z in &layer.no_deploy_zones {
                 for sh in &z.shapes {
@@ -2553,47 +2474,10 @@ impl Live {
                 }
             }
         }
-        for z in &layer.protection_zones {
-            let c = if z.team == self.session.my_team { style::FRIEND } else { style::ENEMY };
-            if z.shapes.is_empty() {
-                painter.circle_stroke(self.to_screen(rect, z.x, z.y), z.r * self.view.zoom, Stroke::new(1.5, c.gamma_multiply(0.7)));
-            } else {
-                for sh in &z.shapes {
-                    for ring in sh.outlines() {
-                        let pts: Vec<Pos2> = ring.iter().map(|&(x, y)| self.to_screen(rect, x, y)).collect();
-                        painter.add(egui::epaint::PathShape::closed_line(pts, Stroke::new(1.5, c.gamma_multiply(0.7))));
-                    }
-                }
-            }
-            // enemy deployables can't be placed inside the lock distance (#30); a thin ring shows it
-            if z.lock_distance > 0.0 && z.shapes.len() <= 1 {
-                painter.circle_stroke(self.to_screen(rect, z.x, z.y), (z.r + z.lock_distance) * self.view.zoom, Stroke::new(0.8, c.gamma_multiply(0.35)));
-            }
-        }
-        // lane lines between flags (thin), then flags. Only candidates still possible are drawn:
-        // eliminated lanes and resolved clusters are hidden, not greyed (#flag-lanes).
-        let sit = squadprob_core::flags::situation(&layer, &flags, self.session.my_team, 1.0, 0.4);
-        let is_candidate = |id: &str| layer.slots.iter().position(|s| s.id == id).map_or(true, |i| sit.candidates[i]);
-        for (a, b) in &layer.edges {
-            if !is_candidate(a) || !is_candidate(b) {
-                continue;
-            }
-            let (Some(sa), Some(sb)) = (layer.slots.iter().find(|s| &s.id == a), layer.slots.iter().find(|s| &s.id == b)) else { continue };
-            let (va, vb) = (slot_view(sa, &flags), slot_view(sb, &flags));
-            let line = [self.to_screen(rect, va.x, va.y), self.to_screen(rect, vb.x, vb.y)];
-            painter.line_segment(line, Stroke::new(3.0, Color32::from_black_alpha(60)));
-            painter.line_segment(line, Stroke::new(1.0, Color32::from_white_alpha(120)));
-        }
+        mapview::draw_protection(painter, &self.view, rect, layer, self.session.my_team);
+        mapview::draw_lanes(painter, &self.view, rect, layer, &flags, self.session.my_team);
         let set_of = squadprob_core::flags::flag_sets(&layer);
-        for slot in &layer.slots {
-            if let Some(t) = slot.team {
-                let p = self.to_screen(rect, slot.x, slot.y);
-                let c = if t == self.session.my_team { style::FRIEND } else { style::ENEMY };
-                painter.rect_filled(Rect::from_center_size(p, Vec2::splat(16.0)), 3.0, c);
-                painter.rect_stroke(Rect::from_center_size(p, Vec2::splat(16.0)), 3.0, Stroke::new(1.5, Color32::BLACK), StrokeKind::Outside);
-                style::label(painter, p + Vec2::new(0.0, 12.0), Align2::CENTER_TOP, "MAIN", 11.0, c);
-            }
-        }
+        mapview::draw_mains(painter, &self.view, rect, layer, self.session.my_team);
         // each zone once, however many lanes list it; the same list takes the clicks (#155)
         for z in self.zones(&flags).iter().filter(|z| z.open) {
             let pt = &layer.slots[z.slot].points[z.point];
@@ -2601,36 +2485,14 @@ impl Live {
             // the flag's number in the capture sequence from our main (#118)
             let tag = z.number.map(|n| n.to_string()).unwrap_or_default();
             let p = self.to_screen(rect, pt.x, pt.y);
-            let r = (pt.r * self.view.zoom).clamp(9.0, 60.0);
             // a flag the picks decide (one they hold beyond a flag of theirs, say) shows that state
             let col = style::flag_color(z.implied.unwrap_or(st));
             let alpha = if z.implied.is_some() { 0.7 } else { 1.0 };
-            let fill = if st == FlagState::Active { 0.35 } else { 0.18 };
-            // a dark edge under the outline, so white zones stay visible on the light topographic map
-            let edge = Stroke::new(if st == FlagState::Active { 6.5 } else { 4.5 }, Color32::from_black_alpha(140));
-            if pt.shapes.is_empty() {
-                painter.circle_filled(p, r, col.gamma_multiply(fill * alpha));
-                painter.circle_stroke(p, r, edge);
-                painter.circle_stroke(p, r, Stroke::new(if st == FlagState::Active { 4.0 } else { 2.0 }, col.gamma_multiply(alpha)));
-            } else {
-                // real capture-zone outline from SquadCalc's layer data (#29)
-                let stroke = Stroke::new(if st == FlagState::Active { 4.0 } else { 2.0 }, col.gamma_multiply(alpha));
-                for sh in &pt.shapes {
-                    for ring in sh.outlines() {
-                        let pts: Vec<egui::Pos2> = ring.iter().map(|&(x, y)| self.to_screen(rect, x, y)).collect();
-                        painter.add(egui::Shape::closed_line(pts.clone(), edge));
-                        painter.add(egui::epaint::PathShape::convex_polygon(pts, col.gamma_multiply(fill * alpha), stroke));
-                    }
-                }
-            }
+            let r = mapview::draw_zone(painter, &self.view, rect, pt, col, alpha, st == FlagState::Active);
             if st == FlagState::ConfirmedNeutral {
                 painter.circle_stroke(p, r + 3.0, Stroke::new(1.0, col));
             }
-            if !tag.is_empty() {
-                let badge = Rect::from_center_size(p, Vec2::splat(18.0));
-                painter.rect_filled(badge, CornerRadius::same(3), Color32::from_black_alpha((200.0 * alpha) as u8));
-                painter.text(p, Align2::CENTER_CENTER, &tag, egui::FontId::proportional(12.0), col.gamma_multiply(alpha));
-            }
+            mapview::draw_badge(painter, p, &tag, col.gamma_multiply(alpha), alpha);
             if self.view.zoom > 0.2 {
                 let mut sets: Vec<usize> = z.copies.iter().filter(|c| c.1 == 0).filter_map(|c| set_of[c.0]).collect();
                 sets.sort_unstable();
@@ -2651,11 +2513,7 @@ impl Live {
     /// and its radio exclusion radius (the minimum spacing to another FOB), drawn as map rings (#219).
     fn fob_rings(&self, painter: &egui::Painter, p: Pos2) {
         let z = self.view.zoom;
-        let excl = self.data.meta.fob_exclusion * z;
-        let build = squadprob_core::emplacement::FOB_RADIUS * z;
-        painter.circle_stroke(p, excl, Stroke::new(1.5, style::FRIEND.gamma_multiply(0.55)));
-        painter.circle_filled(p, build, style::FRIEND.gamma_multiply(0.08));
-        painter.circle_stroke(p, build, Stroke::new(1.5, style::FRIEND.gamma_multiply(0.8)));
+        mapview::fob_rings(painter, p, z, self.data.meta.fob_exclusion, style::FRIEND);
     }
 
     fn draw_marks(&self, painter: &egui::Painter, rect: Rect) {
