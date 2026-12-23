@@ -28,6 +28,8 @@ pub struct Scene<'a> {
     pub roads: &'a [Road],
     /// Large paved areas (e.g. parking lots), as polygons in metres.
     pub paved: &'a [Vec<(f32, f32)>],
+    /// Skip drawing elevation contour lines (relief shading still applies).
+    pub hide_contours: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -641,19 +643,21 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                     let f = (1.0 + (lit - 1.0) * theme.relief * (1.0 - wall)).clamp(0.5, 1.13);
                     px[i] = px[i].map(|c| c * (f + (1.0 - f) * wet[i]));
                 }
-                // contours run on slightly smoother ground, so a kerb or a crater rim doesn't fray them
-                box_blur(&mut h, n, n, 2, &mut tmp);
-                box_blur(&mut h, n, n, 2, &mut tmp);
-                for i in 0..n * n {
-                    let (gx, gy) = slope(&h, i);
-                    let g = gx.hypot(gy).max(1e-6);
-                    for (s, width, ink) in [(step, 0.5, 0.6), (step * 5.0, 0.95, 0.85)] {
-                        let q = h[i] / s;
-                        let off = (q - q.round()).abs() * s / g;
-                        // on level ground a line would spread into a blot
-                        // and the wall where the ground data ends is no slope at all
-                        let ink = ink * smoothstep(0.001, 0.004, g) * (1.0 - smoothstep(4.0, 7.0, g * k)) * (1.0 - wet[i]);
-                        mix(&mut px[i], theme.contour, (width + 0.5 - off).clamp(0.0, 1.0) * ink);
+                if !scene.hide_contours {
+                    // contours run on slightly smoother ground, so a kerb or a crater rim doesn't fray them
+                    box_blur(&mut h, n, n, 2, &mut tmp);
+                    box_blur(&mut h, n, n, 2, &mut tmp);
+                    for i in 0..n * n {
+                        let (gx, gy) = slope(&h, i);
+                        let g = gx.hypot(gy).max(1e-6);
+                        for (s, width, ink) in [(step, 0.5, 0.6), (step * 5.0, 0.95, 0.85)] {
+                            let q = h[i] / s;
+                            let off = (q - q.round()).abs() * s / g;
+                            // on level ground a line would spread into a blot
+                            // and the wall where the ground data ends is no slope at all
+                            let ink = ink * smoothstep(0.001, 0.004, g) * (1.0 - smoothstep(4.0, 7.0, g * k)) * (1.0 - wet[i]);
+                            mix(&mut px[i], theme.contour, (width + 0.5 - off).clamp(0.0, 1.0) * ink);
+                        }
                     }
                 }
             }
@@ -821,6 +825,16 @@ mod tests {
             assert!(row[x] < row[x + 20] && row[x] < row[x - 20], "no line at {x}");
         }
         assert_eq!(row[170], row[180]);
+    }
+
+    #[test]
+    fn hide_contours_omits_contour_lines() {
+        let h: Vec<f32> = (0..101 * 101).map(|i| (i % 101) as f32).collect();
+        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&h, 101, 101)), hide_contours: true, ..Default::default() };
+        let img = render(&s, 1000, &DAY);
+        let row: Vec<u8> = (0..1000).map(|x| px(&img, x, 400)[2]).collect();
+        assert_eq!(row[150], row[170]);
+        assert_eq!(row[500], row[520]);
     }
 
     #[test]
