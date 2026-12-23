@@ -1,8 +1,9 @@
 //! Scenario builder UI (#169): build, save, reload, duplicate, and run scenarios in Plan mode
 //! outside a live match.
 
-use crate::assets::Catalog;
+use crate::assets::{Catalog, Thumbs};
 use crate::net::Remote;
+use crate::picker::{Picker, PickerOutcome};
 use crate::store::{self, Paths};
 use crate::style;
 use egui::RichText;
@@ -25,6 +26,8 @@ pub struct ScenarioBuilder {
     editing: Scenario,
     new_flag: String,
     loaded: bool,
+    /// The visual map / layer / side / unit picker, open while the setup is being chosen.
+    picker: Option<Picker>,
 }
 
 impl ScenarioBuilder {
@@ -41,6 +44,7 @@ impl ScenarioBuilder {
             editing,
             new_flag: String::new(),
             loaded: true,
+            picker: None,
         }
     }
 
@@ -54,17 +58,66 @@ impl ScenarioBuilder {
         self.loaded = true;
     }
 
+    /// Human-readable setup line: "Map · Layer · T1 unit vs T2 unit · you: team 1".
+    fn setup_summary(&self, cat: &Catalog) -> String {
+        let map = cat.maps.iter().find(|m| m.map_id == self.editing.map_id).map(|m| m.map_name.clone());
+        let layer = cat
+            .maps
+            .iter()
+            .flat_map(|m| m.variants.iter())
+            .flat_map(|v| v.layers.iter())
+            .find(|l| l.raw_name == self.editing.layer)
+            .map(|l| l.name.clone());
+        let unit = |id: &Option<String>| match id {
+            None => "none".to_string(),
+            Some(id) => cat.units.get(id).and_then(|u| u.name.clone()).unwrap_or_else(|| id.clone()),
+        };
+        if self.editing.layer.is_empty() {
+            return "No setup yet: pick a map, layer, sides and units.".into();
+        }
+        format!(
+            "{} · {}  ·  T1: {}  vs  T2: {}  ·  you are team {}",
+            map.unwrap_or_else(|| self.editing.map_id.clone()),
+            layer.unwrap_or_else(|| self.editing.layer.clone()),
+            unit(&self.editing.team1_unit),
+            unit(&self.editing.team2_unit),
+            self.editing.my_team
+        )
+    }
+
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
         cat: &Catalog,
+        thumbs: &mut Thumbs,
         remote: &Arc<RwLock<Remote>>,
         paths: &Paths,
     ) -> Option<ScenarioOutcome> {
         let mut out = None;
 
+        // The setup picker takes over the whole panel until a setup is chosen or cancelled.
+        if let Some(picker) = &mut self.picker {
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                if ui.button("‹ Cancel").clicked() {
+                    cancel = true;
+                }
+                ui.heading("Scenario setup");
+                ui.label(RichText::new("Pick the map and layer, your side, and each team's faction and unit").color(style::TEXT_DIM));
+            });
+            ui.separator();
+            let picked = picker.ui(ui, cat, thumbs, remote, &[], &[]);
+            if let Some(PickerOutcome::Select { setup, map_id }) = picked {
+                self.editing.set_setup(&map_id, &setup.variant, &setup.layer, setup.my_team, setup.units);
+                self.picker = None;
+            } else if cancel {
+                self.picker = None;
+            }
+            return None;
+        }
+
         ui.horizontal(|ui| {
-            if ui.button("← Back to Match Picker").clicked() {
+            if ui.button("‹ Welcome").clicked() {
                 out = Some(ScenarioOutcome::Back);
             }
             ui.separator();
@@ -183,76 +236,13 @@ impl ScenarioBuilder {
                             ui.text_edit_singleline(&mut self.editing.name);
                         });
 
-                        // Map & Layer picker
-                        ui.horizontal(|ui| {
-                            ui.label("Map:");
-                            let cur_map = if self.editing.map_id.is_empty() { "Pick map..." } else { &self.editing.map_id };
-                            egui::ComboBox::from_id_salt("sc-map").selected_text(cur_map).show_ui(ui, |ui| {
-                                for m in &cat.maps {
-                                    if ui.selectable_label(self.editing.map_id == m.map_id, &m.map_name).clicked() {
-                                        self.editing.map_id = m.map_id.clone();
-                                        if let Some(v) = m.variants.first() {
-                                            self.editing.variant = v.id.clone();
-                                            if let Some(l) = v.layers.first() {
-                                                self.editing.layer = l.raw_name.clone();
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-
-                            ui.label("Layer:");
-                            let cur_layer = if self.editing.layer.is_empty() { "Pick layer..." } else { &self.editing.layer };
-                            egui::ComboBox::from_id_salt("sc-layer").selected_text(cur_layer).show_ui(ui, |ui| {
-                                if let Some(m) = cat.maps.iter().find(|m| m.map_id == self.editing.map_id) {
-                                    for v in &m.variants {
-                                        for l in &v.layers {
-                                            if ui.selectable_label(self.editing.layer == l.raw_name, &l.name).clicked() {
-                                                self.editing.layer = l.raw_name.clone();
-                                                self.editing.variant = v.id.clone();
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-                        });
-
-                        // Teams & Units
-                        ui.horizontal(|ui| {
-                            ui.label("My team:");
-                            ui.radio_value(&mut self.editing.my_team, 1, "Team 1");
-                            ui.radio_value(&mut self.editing.my_team, 2, "Team 2");
-                        });
-
-                        let mut unit_ids: Vec<&String> = cat.units.keys().collect();
-                        unit_ids.sort();
-                        ui.horizontal(|ui| {
-                            ui.label("Team 1 unit:");
-                            let t1 = self.editing.team1_unit.as_deref().unwrap_or("None");
-                            egui::ComboBox::from_id_salt("sc-t1").selected_text(t1).show_ui(ui, |ui| {
-                                if ui.selectable_label(self.editing.team1_unit.is_none(), "None").clicked() {
-                                    self.editing.team1_unit = None;
-                                }
-                                for id in &unit_ids {
-                                    if ui.selectable_label(self.editing.team1_unit.as_deref() == Some(id.as_str()), *id).clicked() {
-                                        self.editing.team1_unit = Some((*id).clone());
-                                    }
-                                }
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Team 2 unit:");
-                            let t2 = self.editing.team2_unit.as_deref().unwrap_or("None");
-                            egui::ComboBox::from_id_salt("sc-t2").selected_text(t2).show_ui(ui, |ui| {
-                                if ui.selectable_label(self.editing.team2_unit.is_none(), "None").clicked() {
-                                    self.editing.team2_unit = None;
-                                }
-                                for id in &unit_ids {
-                                    if ui.selectable_label(self.editing.team2_unit.as_deref() == Some(id.as_str()), *id).clicked() {
-                                        self.editing.team2_unit = Some((*id).clone());
-                                    }
-                                }
-                            });
+                        // Setup: map, layer, sides and units come from the visual picker, the same one Live uses
+                        ui.label(RichText::new("Setup").strong());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(self.setup_summary(cat)).color(style::TEXT));
+                            if ui.button("Change setup…").on_hover_text("Map, layer, your side, factions and units").clicked() {
+                                self.picker = Some(Picker::for_setup());
+                            }
                         });
 
                         ui.separator();

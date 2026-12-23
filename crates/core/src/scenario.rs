@@ -205,6 +205,18 @@ impl Scenario {
         }
     }
 
+    /// Replace the setup (map, layer, variant, side and both units) with one picked in the visual
+    /// picker. Positions, spawns and rules are left alone.
+    pub fn set_setup(&mut self, map_id: &str, variant: &str, layer: &str, my_team: u8, units: [Option<String>; 2]) {
+        let [team1_unit, team2_unit] = units;
+        self.map_id = map_id.to_string();
+        self.variant = variant.to_string();
+        self.layer = layer.to_string();
+        self.my_team = if my_team == 2 { 2 } else { 1 };
+        self.team1_unit = team1_unit;
+        self.team2_unit = team2_unit;
+    }
+
     /// Create an independent copy with a new id and `" copy"` suffix.
     pub fn duplicate(&self, new_id: String, wall_ms: i64) -> Self {
         let mut copy = self.clone();
@@ -316,6 +328,26 @@ impl Scenario {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_setup_replaces_map_layer_side_and_units_only() {
+        let mut sc = Scenario::new("s1".into(), "Setup", 1000);
+        sc.start_positions.push(ScenarioUnit { team: 1, kind: PlanKind::Squad, label: "SQ1".into(), x: 1.0, y: 2.0, count: 9 });
+        sc.tickets = [300.0, 200.0];
+        sc.set_setup("Harju", "harjumain", "Harju_RAAS_v1", 2, [Some("USA_A".into()), None]);
+        assert_eq!(sc.map_id, "Harju");
+        assert_eq!(sc.variant, "harjumain");
+        assert_eq!(sc.layer, "Harju_RAAS_v1");
+        assert_eq!(sc.my_team, 2);
+        assert_eq!(sc.team1_unit.as_deref(), Some("USA_A"));
+        assert_eq!(sc.team2_unit, None);
+        // untouched by a setup change
+        assert_eq!(sc.start_positions.len(), 1);
+        assert_eq!(sc.tickets, [300.0, 200.0]);
+        // an out-of-range side falls back to team 1
+        sc.set_setup("Harju", "harjumain", "Harju_RAAS_v1", 9, [None, None]);
+        assert_eq!(sc.my_team, 1);
+    }
 
     #[test]
     fn scenario_saves_reloads_duplicates_and_opens_as_plan() {
