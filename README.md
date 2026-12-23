@@ -160,3 +160,9 @@ cargo run -p squadprob -- --data <built data dir>        # offline, no server
 cargo run --release -p squadprob-core --example bench -- <data dir> <layer rawName>
 python3 server/server.py --data <data> --store <store>   # local endpoint
 ```
+
+## License
+Study only. You may clone this repository to learn how the modelling works, but you may not use the app, or
+use its code or algorithms in other projects. There is no warranty, and nobody but you is responsible if you
+are banned for using it. See [LICENSE](LICENSE). Third-party parts keep their own terms, listed in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

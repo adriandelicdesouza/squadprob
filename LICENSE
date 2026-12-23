@@ -1,0 +1,47 @@
+squadprob Study-Only License
+
+Copyright (c) 2026 adriandelicdesouza. All rights reserved.
+
+This repository is public so that people can learn from it. It is not open
+source. "This software" means the source code, algorithms, models,
+documentation and builds in this repository and its releases.
+
+1. What you may do. You may view this software, and clone the repository for
+   your own private study, to learn how the modelling works.
+
+2. What you may not do. Without prior written permission from the copyright
+   holder, you may not:
+   a. run or use this software, including in or alongside the game Squad;
+   b. use its code, algorithms or models, in whole or in part, in any other
+      project, whether copied, translated, ported or reimplemented from this
+      software;
+   c. modify, publish, release, distribute, sublicense, sell or host this
+      software or anything derived from it.
+
+3. Proprietary algorithms. The algorithms and models here are proprietary to
+   the copyright holder. Being able to read them gives you no right to use
+   them. By cloning or downloading this software you agree to these terms.
+
+4. GitHub. Nothing here limits the rights GitHub's Terms of Service give other
+   GitHub users to view and fork a public repository on GitHub. Those rights do
+   not extend to using or distributing this software anywhere else.
+
+5. Third-party material. Parts that come from other projects, including code
+   ported from SquadCalc and the bundled fonts, stay under their own licenses,
+   and this license does not restrict rights those licenses give you. See
+   THIRD-PARTY-NOTICES.md. Squad and its game assets belong to Offworld
+   Industries; no rights to them are granted here.
+
+6. No warranty, including against bans. THIS SOFTWARE IS PROVIDED "AS IS",
+   WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. THERE IS NO PROMISE
+   THAT IT IS ALLOWED BY ANY GAME, SERVER, PLATFORM OR ANTI-CHEAT SERVICE.
+
+7. No liability. ANYONE WHO USES THIS SOFTWARE, WITH OR WITHOUT PERMISSION,
+   DOES SO AT THEIR OWN RISK. TO THE EXTENT THE LAW ALLOWS, THE COPYRIGHT HOLDER
+   IS NOT LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM THIS
+   SOFTWARE OR ITS USE, INCLUDING GAME, SERVER, PLATFORM OR ANTI-CHEAT BANS,
+   SUSPENSIONS, AND LOST ACCOUNTS, ITEMS OR PROGRESS.
+
+To ask for permission, open an issue at
+https://github.com/adriandelicdesouza/squadprob/issues.
