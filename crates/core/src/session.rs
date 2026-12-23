@@ -215,6 +215,15 @@ impl Mark {
             removed: false,
         }
     }
+    /// Move the mark, and its outline if it has one.
+    pub fn shift(&mut self, d: (f32, f32)) {
+        self.x += d.0;
+        self.y += d.1;
+        for q in &mut self.poly {
+            q.0 += d.0;
+            q.1 += d.1;
+        }
+    }
     /// A friendly FOB or HAB the enemy took down at `end` (#225): enemy presence at its spot.
     pub fn friendly_destroyed_at(&self) -> Option<f32> {
         match (self.kind, self.friendly) {

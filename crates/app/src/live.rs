@@ -334,6 +334,15 @@ pub struct Live {
     find: Option<layout::Find>,
 }
 
+/// Whether a mark is still on the map at `t` as far as its end goes: an old position of ours goes at
+/// once (its track is drawn by the newer one), an ended enemy mark stays, faded, for three minutes.
+fn drawn_after_end(m: &Mark, t: f32) -> bool {
+    match m.end {
+        Some(e) if e <= t => m.kind != MarkKind::Friendly && t - e <= 180.0,
+        _ => true,
+    }
+}
+
 impl Live {
     pub fn new(session: Session, data: MatchData, units: Arc<Units>, rules: Rules, ctx: &egui::Context) -> Live {
         let enemy_unit = session.unit_of(session.enemy_team()).and_then(|u| units.get(u));
@@ -2384,87 +2393,73 @@ impl Live {
         }
     }
 
-    /// Marks visible at the current time, with their screen positions (for the marquee).
+    /// Marks drawn at the viewed time, with their screen positions (for the marquee). Old positions of
+    /// our units, and enemy marks that ended long ago, are not on the map, so a box can't pick them.
     fn visible_marks_on_screen(&self, rect: Rect) -> Vec<(MarkId, Pos2)> {
+        let t = self.view_t;
         self.session
             .state
             .marks
             .iter()
-            .filter(|m| m.t <= self.view_t + 0.5)
+            .filter(|m| m.t <= t + 0.5 && drawn_after_end(m, t))
             .map(|m| (m.id, self.to_screen(rect, m.x, m.y)))
             .collect()
     }
 
-    /// Move every marked mark by the same offset in one undoable edit (#224).
+    /// Move every selected mark by the same offset in one undoable edit (#224).
     fn commit_move_set(&mut self, d: (f32, f32)) {
-        if d.0.hypot(d.1) < 0.5 {
-            return;
-        }
         let ids = self.selection.clone();
-        let blocked = self
-            .session
-            .state
-            .marks
-            .iter()
-            .filter(|m| ids.contains(&m.id) && m.friendly == Some(FriendlyKind::Hab))
-            .any(|m| !self.own_hab_ok(m.x + d.0, m.y + d.1));
-        if blocked {
-            self.notice = Some("Our HAB has to stay within 150 m of our FOB.".into());
-            return;
+        if let Some(ids) = self.move_marks(&ids, d) {
+            self.selection = ids;
         }
-        self.edit(|st, _| {
-            for x in st.marks.iter_mut().filter(|x| ids.contains(&x.id)) {
-                x.x += d.0;
-                x.y += d.1;
-                for q in &mut x.poly {
-                    q.0 += d.0;
-                    q.1 += d.1;
-                }
-            }
-        });
     }
 
     fn commit_move(&mut self, id: MarkId, to: (f32, f32)) {
-        let now = self.now();
-        let Some(m) = self.session.mark(id).cloned() else { return };
-        if (m.x - to.0).hypot(m.y - to.1) < 0.5 {
-            return;
+        let Some((x, y)) = self.session.mark(id).map(|m| (m.x, m.y)) else { return };
+        if let Some(ids) = self.move_marks(&[id], (to.0 - x, to.1 - y)) {
+            self.selected = ids.first().copied();
         }
-        if m.friendly == Some(FriendlyKind::Hab) && !self.own_hab_ok(to.0, to.1) {
+    }
+
+    /// Move marks by an offset. One of our units moved during the match starts a new position and keeps
+    /// its history; anything else is corrected in place. Returns the ids now standing for `ids`, or
+    /// None when nothing moved.
+    fn move_marks(&mut self, ids: &[MarkId], d: (f32, f32)) -> Option<Vec<MarkId>> {
+        if d.0.hypot(d.1) < 0.5 {
+            return None;
+        }
+        // a HAB may move together with its FOB, so the rule is checked on where everything ends up
+        let mut after = self.session.state.marks.clone();
+        after.iter_mut().filter(|m| ids.contains(&m.id)).for_each(|m| m.shift(d));
+        let t = self.stamp_t();
+        let astray = |m: &Mark| ids.contains(&m.id) && m.friendly == Some(FriendlyKind::Hab) && !squadprob_core::fobhunt::our_fob_in_range(&after, m.x, m.y, t);
+        if after.iter().any(astray) {
             self.notice = Some("Our HAB has to stay within 150 m of our FOB.".into());
-            return;
+            return None;
         }
-        // moving one of our units during the match starts a new position, keeping its history
-        if m.kind == MarkKind::Friendly && self.follow && now - m.t > 5.0 && m.end.is_none() {
-            let mut new_id = 0;
-            self.edit(|st, next| {
-                new_id = *next;
-                *next += 1;
-                if let Some(old) = st.marks.iter_mut().find(|x| x.id == id) {
-                    old.end = Some(now);
+        let (now, follow) = (self.now(), self.follow);
+        let mut out = Vec::new();
+        self.edit(|st, next| {
+            for id in ids {
+                let Some(m) = st.marks.iter_mut().find(|m| m.id == *id) else { continue };
+                if m.kind == MarkKind::Friendly && follow && now - m.t > 5.0 && m.end.is_none() {
+                    let mut n = m.clone();
+                    m.end = Some(now);
+                    // we moved it: the enemy did not destroy it (#225)
+                    m.removed = matches!(m.friendly, Some(FriendlyKind::Fob | FriendlyKind::Hab));
+                    n.id = *next;
+                    *next += 1;
+                    n.t = now;
+                    n.shift(d);
+                    out.push(n.id);
+                    st.marks.push(n);
+                } else {
+                    m.shift(d);
+                    out.push(m.id);
                 }
-                let mut n = m.clone();
-                n.id = new_id;
-                n.t = now;
-                n.x = to.0;
-                n.y = to.1;
-                n.end = None;
-                st.marks.push(n);
-            });
-            self.selected = Some(new_id);
-        } else {
-            self.edit(|st, _| {
-                if let Some(x) = st.marks.iter_mut().find(|x| x.id == id) {
-                    let (dx, dy) = (to.0 - x.x, to.1 - x.y);
-                    x.x = to.0;
-                    x.y = to.1;
-                    for q in &mut x.poly {
-                        q.0 += dx;
-                        q.1 += dy;
-                    }
-                }
-            });
-        }
+            }
+        });
+        Some(out)
     }
 
     fn draw_grid(&self, painter: &egui::Painter, rect: Rect, map_rect: Rect) {
@@ -2675,11 +2670,8 @@ impl Live {
         for m in marks {
             let age = t - m.t;
             let ended = m.end.is_some_and(|e| e <= t);
-            if ended && t - m.end.unwrap() > 180.0 && m.kind != MarkKind::Friendly {
+            if !drawn_after_end(m, t) {
                 continue;
-            }
-            if m.kind == MarkKind::Friendly && ended {
-                continue; // an old position: its track is drawn by the newer one
             }
             let fade = match m.kind {
                 MarkKind::Seen => (-age / 240.0).exp().max(0.25),
@@ -3549,5 +3541,65 @@ mod tests {
         let labels: Vec<&str> = ring.items.iter().map(|n| n.label.as_str()).collect();
         assert_eq!(labels, ["BMP-2", "T-90A", "TRAN"]);
         assert_eq!(ring.items[2].kids.as_ref().map(|k| k.items.len()), Some(8));
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::*;
+
+    /// Our squad, FOB and its HAB, all placed at 0:00, in a match ten minutes in.
+    fn live() -> Live {
+        let (mut l, _) = testlive::live();
+        l.session.clock.start_wall_ms = Some(wall_ms() - 600_000);
+        l.view_t = l.now();
+        l.follow = true;
+        for (id, kind, x) in [(1, FriendlyKind::Squad, 300.0), (2, FriendlyKind::Fob, 400.0), (3, FriendlyKind::Hab, 450.0)] {
+            let mut m = Mark::new(id, MarkKind::Friendly, x, 1000.0, 0.0);
+            m.friendly = Some(kind);
+            l.session.state.marks.push(m);
+        }
+        l.session.next_id = 4;
+        l
+    }
+
+    #[test]
+    fn a_group_keeps_its_history_and_a_hab_may_move_with_its_fob() {
+        let mut l = live();
+        l.selection = vec![1, 2, 3];
+        l.commit_move_set((500.0, 0.0));
+        let marks = &l.session.state.marks;
+        assert_eq!(marks.len(), 6, "three old positions and three new ones");
+        assert!(marks[..3].iter().all(|m| m.end.is_some()) && marks[3..].iter().all(|m| m.end.is_none()));
+        assert_eq!((marks[0].x, marks[3].x, marks[5].x), (300.0, 800.0, 950.0));
+        assert_eq!(l.selection, vec![4, 5, 6], "the group stays selected at its new place");
+        // moved, not destroyed: no enemy presence where the FOB and HAB stood
+        assert!(marks.iter().all(|m| m.friendly_destroyed_at().is_none() || m.friendly == Some(FriendlyKind::Squad)));
+
+        l.selection = vec![6];
+        l.commit_move_set((400.0, 0.0));
+        assert_eq!(l.session.state.marks.len(), 6, "a HAB alone can't leave its FOB");
+        assert!(l.notice.is_some());
+    }
+
+    #[test]
+    fn a_fob_moved_by_itself_was_not_destroyed() {
+        let mut l = live();
+        l.commit_move(2, (420.0, 1000.0));
+        let old = l.session.mark(2).unwrap();
+        assert!(old.end.is_some() && old.removed);
+        assert!(!l.session.mark(4).unwrap().removed);
+        assert_eq!(l.selected, Some(4));
+    }
+
+    #[test]
+    fn a_box_picks_only_marks_that_are_drawn() {
+        let mut l = live();
+        l.commit_move(1, (320.0, 1000.0));
+        l.session.state.marks.push(Mark { end: Some(10.0), ..Mark::new(9, MarkKind::Rally, 310.0, 1000.0, 0.0) });
+        l.view_t = l.now();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(800.0));
+        let ids: Vec<MarkId> = l.visible_marks_on_screen(rect).iter().map(|m| m.0).collect();
+        assert_eq!(ids, vec![2, 3, 4], "not the squad's old position, nor a rally gone long ago");
     }
 }
