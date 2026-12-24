@@ -247,8 +247,8 @@ fn default_speed(kind: MarkKind) -> f32 {
 
 /// Speed from how far the drag went, in screen points. Feel-based, not map scale:
 /// a short drag is a slow walk, a long one a run, levelling off at the top speed.
-fn speed_for_drag(kind: MarkKind, px: f32) -> f32 {
-    let (lo, hi, scale) = if kind == MarkKind::Vehicle { (2.0, 25.0, 160.0) } else { (0.5, 6.0, 110.0) };
+fn speed_for_drag(vehicle: bool, px: f32) -> f32 {
+    let (lo, hi, scale) = if vehicle { (2.0, 25.0, 160.0) } else { (0.5, 6.0, 110.0) };
     lo + (hi - lo) * (1.0 - (-px.max(0.0) / scale).exp())
 }
 
@@ -691,8 +691,8 @@ impl Live {
             *next += 1;
             new_id = id;
             let mut m = Mark::new(id, kind, x, y, t);
-            // only moving contacts and vehicles take a heading; a FOB or HAB never does (#227)
-            if let Some(hd) = heading.filter(|_| kind.takes_heading()) {
+            // only moving contacts and our moving units take a heading; a FOB or HAB never does (#227)
+            if let Some(hd) = heading.filter(|_| heading_kind(kind, Some(fk))) {
                 m.heading = Some(hd);
                 m.speed = speed;
             }
@@ -1221,7 +1221,7 @@ impl Live {
             MarkKind::Hab => self.hunt_ui(ui, &m),
             _ => {}
         }
-        if m.kind.is_contact() {
+        if m.takes_heading() {
             ui.horizontal(|ui| {
                 match e.heading {
                     Some(h) => {
@@ -2147,7 +2147,8 @@ impl Live {
     fn mark_hit(&self, rect: Rect, pos: Pos2) -> Option<MarkId> {
         let mut best: Option<(f32, MarkId)> = None;
         for m in &self.session.state.marks {
-            if m.t > self.view_t + 0.5 {
+            // what is hidden must not take clicks: old spots of our units, long-gone enemy marks
+            if m.t > self.view_t + 0.5 || !drawn_after_end(m, self.view_t) {
                 continue;
             }
             let p = self.to_screen(rect, m.x, m.y);
@@ -2361,7 +2362,7 @@ impl Live {
                             Drag::Vertex { id, idx, to: w }
                         } else if let Some(id) = self.mark_hit(rect, start) {
                             let m = self.session.mark(id).unwrap();
-                            if aim && m.kind.takes_heading() {
+                            if aim && m.takes_heading() {
                                 self.selected = Some(id);
                                 Drag::Place { kind: m.kind, from: (m.x, m.y), to: w } // re-aim heading and speed
                             } else if self.selection.len() > 1 && self.selection.contains(&id) && !aim {
@@ -2449,7 +2450,7 @@ impl Live {
                             self.edit(|st, _| {
                                 if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
                                     m.heading = Some(dy.atan2(dx));
-                                    m.speed = Some(speed_for_drag(m.kind, px));
+                                    m.speed = Some(speed_for_drag(m.is_vehicle(), px));
                                 }
                             });
                         }
@@ -2459,8 +2460,9 @@ impl Live {
                         } else {
                             self.poly.push(from);
                         }
-                    } else if moved && kind.takes_heading() {
-                        self.place(kind, from.0, from.1, Some((dy.atan2(dx), speed_for_drag(kind, len * self.view.zoom))), None);
+                    } else if moved && heading_kind(kind, Some(self.friendly_kind)) {
+                        let speed = speed_for_drag(vehicle_kind(kind, Some(self.friendly_kind)), len * self.view.zoom);
+                        self.place(kind, from.0, from.1, Some((dy.atan2(dx), speed)), None);
                     } else {
                         self.place(kind, from.0, from.1, None, None);
                     }
@@ -2615,7 +2617,7 @@ impl Live {
                 if *kind == MarkKind::Cleared && self.tool != Tool::Select {
                     painter.circle(a, a.distance(b), style::CLEARED.gamma_multiply(0.15), Stroke::new(2.0, style::CLEARED));
                 } else {
-                    if kind.takes_heading() {
+                    if heading_kind(*kind, Some(self.friendly_kind)) {
                         painter.arrow(a, b - a, Stroke::new(2.5, style::ACCENT));
                     }
                     if self.tool != Tool::Select {
@@ -2627,10 +2629,11 @@ impl Live {
                     // velocity tooltip: what the drag means, live while held
                     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
                     let px = dx.hypot(dy) * self.view.zoom;
-                    if kind.takes_heading() && px > 8.0 {
+                    if heading_kind(*kind, Some(self.friendly_kind)) && px > 8.0 {
                         let h = dy.atan2(dx);
                         let bearing = radial::bearing_of_heading(h);
-                        let text = format!("{} {:03.0}° · {:.1} m/s", radial::compass_name(bearing), bearing, speed_for_drag(*kind, px));
+                        let speed = speed_for_drag(vehicle_kind(*kind, Some(self.friendly_kind)), px);
+                        let text = format!("{} {:03.0}° · {:.1} m/s", radial::compass_name(bearing), bearing, speed);
                         let p = b + Vec2::new(18.0, -22.0);
                         let w = text.chars().count() as f32 * 7.2 + 14.0;
                         painter.rect_filled(Rect::from_min_size(p - Vec2::new(6.0, 11.0), Vec2::new(w, 22.0)), 6.0, Color32::from_rgba_unmultiplied(20, 23, 28, 240));
@@ -2796,12 +2799,9 @@ impl Live {
         if d.0.hypot(d.1) < 0.5 {
             return None;
         }
-        // a HAB may move together with its FOB, so the rule is checked on where everything ends up
-        let mut after = self.session.state.marks.clone();
-        after.iter_mut().filter(|m| ids.contains(&m.id)).for_each(|m| m.shift(d));
+        // a HAB may move together with its FOB, and a FOB may not leave its HABs behind
         let t = self.stamp_t();
-        let astray = |m: &Mark| ids.contains(&m.id) && m.friendly == Some(FriendlyKind::Hab) && !squadprob_core::fobhunt::our_fob_in_range(&after, m.x, m.y, t);
-        if after.iter().any(astray) {
+        if squadprob_core::fobhunt::move_strands_hab(&self.session.state.marks, ids, d, t) {
             self.notice = Some("Our HAB has to stay within 150 m of our FOB.".into());
             return None;
         }
@@ -2941,10 +2941,11 @@ impl Live {
                 }
             }
             // known heading
-            if let (Some(h), true) = (m.heading, m.kind.is_contact()) {
+            if let (Some(h), true) = (m.heading, m.takes_heading()) {
                 let len = if m.speed == Some(0.0) { 0.0 } else { style::msize(26.0, k) };
                 if len > 0.0 {
-                    painter.arrow(p, Vec2::new(h.cos(), h.sin()) * len, Stroke::new(2.0, style::ENEMY.gamma_multiply(fade)));
+                    let col = if m.kind == MarkKind::Friendly { style::FRIEND } else { style::ENEMY };
+                    painter.arrow(p, Vec2::new(h.cos(), h.sin()) * len, Stroke::new(2.0, col.gamma_multiply(fade)));
                 }
             }
             // friendly sight / clearing radius
