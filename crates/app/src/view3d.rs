@@ -138,6 +138,7 @@ pub type ExposureImage<'a> = (&'a [u8], usize, usize, u64, [f32; 4]);
 #[derive(Clone, Copy, Debug)]
 pub struct UnitInstance {
     pub model: crate::scshapes::UnitModel,
+    pub deployable: Option<squadprob_core::session::DeployableKind>,
     pub x: f32,
     pub y: f32,
     pub elev: f32,
@@ -678,13 +679,21 @@ impl View3d {
         let unit_batches: Vec<(usize, wgpu::Buffer, u32)> = if scene.units.is_empty() {
             Vec::new()
         } else {
-            let mut by_model: [Vec<Inst>; crate::scshapes::UnitModel::ALL.len()] = Default::default();
+            let base = crate::scshapes::UnitModel::ALL.len();
+            let mut by_model: Vec<Vec<Inst>> = (0..gpu.unit_meshes.len()).map(|_| Vec::new()).collect();
             for u in scene.units {
                 let g = self.ground.at(u.x, u.y);
                 let (sn, c) = u.heading.sin_cos();
                 let s = u.scale;
                 let y0 = g + u.elev;
-                by_model[u.model as usize].push(Inst {
+                let idx = match u.deployable {
+                    Some(d) => squadprob_core::session::DeployableKind::ALL
+                        .iter()
+                        .position(|&k| k == d)
+                        .map_or(u.model as usize, |p| base + p),
+                    None => u.model as usize,
+                };
+                by_model[idx].push(Inst {
                     rows: [
                         [s * c, 0.0, -s * sn, u.x],
                         [0.0, s, 0.0, y0],
@@ -1006,8 +1015,9 @@ impl Gpu {
         let bind = make_bind(rs, &layout, &sampler, &ubuf, &base, &overlay, &heat, &expo, &heights, &normals);
         let unit_meshes = crate::scshapes::UnitModel::ALL
             .iter()
-            .map(|&m| {
-                let geo = crate::scshapes::unit_mesh(m);
+            .map(|&m| crate::scshapes::unit_mesh(m))
+            .chain(squadprob_core::session::DeployableKind::ALL.iter().map(|&k| crate::scshapes::deployable_mesh(k)))
+            .map(|geo| {
                 let verts: Vec<IVertex> = geo.pos.into_iter().zip(geo.col).map(|(pos, color)| IVertex { pos, color }).collect();
                 let n = verts.len() as u32;
                 let vbuf = buf("unit mesh", bytemuck::cast_slice(&verts), wgpu::BufferUsages::VERTEX);

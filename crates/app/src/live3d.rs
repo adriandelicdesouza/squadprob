@@ -790,7 +790,7 @@ impl Live {
                 MarkKind::Vehicle => {
                     let model = classify_vehicle(m.vclass.as_deref(), m.vehicle.as_deref());
                     let elev = if model == UnitModel::Heli { 8.0 } else { 0.0 };
-                    out.push(UnitInstance { model, x: m.x, y: m.y, elev, heading, scale: 1.8, tint });
+                    out.push(UnitInstance { model, deployable: None, x: m.x, y: m.y, elev, heading, scale: 1.8, tint });
                 }
                 MarkKind::Seen | MarkKind::Sound | MarkKind::Death => {
                     push_infantry_cluster(&mut out, m.x, m.y, m.count, heading, tint, 2.5);
@@ -799,20 +799,20 @@ impl Live {
                     FriendlyKind::Vehicle => {
                         let model = classify_vehicle(m.vclass.as_deref(), m.vehicle.as_deref());
                         let elev = if model == UnitModel::Heli { 8.0 } else { 0.0 };
-                        out.push(UnitInstance { model, x: m.x, y: m.y, elev, heading, scale: 1.8, tint });
+                        out.push(UnitInstance { model, deployable: None, x: m.x, y: m.y, elev, heading, scale: 1.8, tint });
                     }
                     FriendlyKind::Squad | FriendlyKind::Fireteam | FriendlyKind::Player => {
                         push_infantry_cluster(&mut out, m.x, m.y, m.count, heading, tint, 2.5);
                     }
-                    FriendlyKind::Fob => out.push(UnitInstance { model: UnitModel::Fob, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
-                    FriendlyKind::Hab => out.push(UnitInstance { model: UnitModel::Hab, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
-                    FriendlyKind::Rally => out.push(UnitInstance { model: UnitModel::Rally, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
-                    FriendlyKind::Deployable => out.push(UnitInstance { model: UnitModel::Deployable, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                    FriendlyKind::Fob => out.push(UnitInstance { model: UnitModel::Fob, deployable: None, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                    FriendlyKind::Hab => out.push(UnitInstance { model: UnitModel::Hab, deployable: None, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                    FriendlyKind::Rally => out.push(UnitInstance { model: UnitModel::Rally, deployable: None, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                    FriendlyKind::Deployable => out.push(UnitInstance { model: UnitModel::Deployable, deployable: m.deployable, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
                 },
-                MarkKind::Weapon if m.deployable.is_some() => out.push(UnitInstance { model: UnitModel::Deployable, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
-                MarkKind::Fob => out.push(UnitInstance { model: UnitModel::Fob, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
-                MarkKind::Hab => out.push(UnitInstance { model: UnitModel::Hab, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
-                MarkKind::Rally => out.push(UnitInstance { model: UnitModel::Rally, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                MarkKind::Weapon if m.deployable.is_some() => out.push(UnitInstance { model: UnitModel::Deployable, deployable: m.deployable, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                MarkKind::Fob => out.push(UnitInstance { model: UnitModel::Fob, deployable: None, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                MarkKind::Hab => out.push(UnitInstance { model: UnitModel::Hab, deployable: None, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
+                MarkKind::Rally => out.push(UnitInstance { model: UnitModel::Rally, deployable: None, x: m.x, y: m.y, elev: 0.0, heading, scale: 1.6, tint }),
                 _ => {}
             }
         }
@@ -827,11 +827,11 @@ impl Live {
                     squadprob_core::plan::PlanKind::Squad => push_infantry_cluster(&mut out, x, y, 3, heading, plan_tint, 2.5),
                     squadprob_core::plan::PlanKind::Vehicle => {
                         let model = classify_vehicle(None, Some(&item.label));
-                        out.push(UnitInstance { model, x, y, elev: 0.0, heading, scale: 1.8, tint: plan_tint });
+                        out.push(UnitInstance { model, deployable: None, x, y, elev: 0.0, heading, scale: 1.8, tint: plan_tint });
                     }
-                    squadprob_core::plan::PlanKind::Fob => out.push(UnitInstance { model: UnitModel::Fob, x, y, elev: 0.0, heading, scale: 1.6, tint: plan_tint }),
-                    squadprob_core::plan::PlanKind::Hab => out.push(UnitInstance { model: UnitModel::Hab, x, y, elev: 0.0, heading, scale: 1.6, tint: plan_tint }),
-                    squadprob_core::plan::PlanKind::Rally => out.push(UnitInstance { model: UnitModel::Rally, x, y, elev: 0.0, heading, scale: 1.6, tint: plan_tint }),
+                    squadprob_core::plan::PlanKind::Fob => out.push(UnitInstance { model: UnitModel::Fob, deployable: None, x, y, elev: 0.0, heading, scale: 1.6, tint: plan_tint }),
+                    squadprob_core::plan::PlanKind::Hab => out.push(UnitInstance { model: UnitModel::Hab, deployable: None, x, y, elev: 0.0, heading, scale: 1.6, tint: plan_tint }),
+                    squadprob_core::plan::PlanKind::Rally => out.push(UnitInstance { model: UnitModel::Rally, deployable: None, x, y, elev: 0.0, heading, scale: 1.6, tint: plan_tint }),
                 }
             }
         }
@@ -846,13 +846,13 @@ impl Live {
             match &o.kind {
                 OutcomeKind::VehicleLost { vehicle, vclass, .. } => {
                     let model = classify_vehicle(vclass.as_deref(), vehicle.as_deref());
-                    out.push(UnitInstance { model, x, y, elev: 0.0, heading: 0.4, scale: 1.8, tint: wreck_tint });
+                    out.push(UnitInstance { model, deployable: None, x, y, elev: 0.0, heading: 0.4, scale: 1.8, tint: wreck_tint });
                 }
                 OutcomeKind::SquadLost { .. } => {
                     push_infantry_cluster(&mut out, x, y, 2, 0.0, wreck_tint, 2.2);
                 }
                 OutcomeKind::FobLost { .. } => {
-                    out.push(UnitInstance { model: UnitModel::Fob, x, y, elev: 0.0, heading: 0.0, scale: 1.6, tint: wreck_tint });
+                    out.push(UnitInstance { model: UnitModel::Fob, deployable: None, x, y, elev: 0.0, heading: 0.0, scale: 1.6, tint: wreck_tint });
                 }
                 OutcomeKind::MatchResult { .. } => {}
             }
@@ -868,6 +868,7 @@ fn push_infantry_cluster(out: &mut Vec<UnitInstance>, x: f32, y: f32, count: u32
     for &(ox, oz) in offsets.iter().take(n) {
         out.push(UnitInstance {
             model: UnitModel::Infantry,
+            deployable: None,
             x: x + ox * c - oz * sn,
             y: y + ox * sn + oz * c,
             elev: 0.0,
