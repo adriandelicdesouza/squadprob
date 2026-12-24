@@ -145,6 +145,8 @@ enum Drag {
     Waypoint { idx: usize, to: (f32, f32) },
     /// Moving a placed exposure point (#199).
     Exposure { idx: usize, to: (f32, f32), elev: f32 },
+    /// Dragging the mortar calculator's firing point (`is_from = true`) or target (#396).
+    Mortar { is_from: bool },
     /// Placing a mark while dragging out its heading (or a cleared circle's radius). With the select tool,
     /// re-aiming the selected mark.
     Place { kind: MarkKind, from: (f32, f32), to: (f32, f32) },
@@ -1868,6 +1870,42 @@ impl Live {
         self.mortar_weapon_name = name.to_string();
     }
 
+    /// Move the mortar firing point (`is_from = true`) or target and refresh auto height difference (#396).
+    pub(super) fn set_mortar_point(&mut self, is_from: bool, w: (f32, f32)) {
+        if is_from {
+            self.mortar_from = Some(w);
+        } else {
+            self.mortar_to = Some(w);
+        }
+        if self.mortar_auto && self.data.heights.is_some() {
+            if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
+                if let (Some(ha), Some(hb)) = (self.data.height_at(a.0, a.1), self.data.height_at(b.0, b.1)) {
+                    self.mortar_dh = hb - ha;
+                }
+            }
+        }
+    }
+
+    /// Hit-test the visible mortar firing point (`Some(true)`) or target (`Some(false)`) (#396).
+    pub(super) fn mortar_hit(&self, pos: Pos2, show: bool, to_screen: impl Fn(f32, f32) -> Option<Pos2>) -> Option<bool> {
+        if !show {
+            return None;
+        }
+        let hit_r = style::hit_px(14.0, self.marker_size);
+        let mut best: Option<(f32, bool)> = None;
+        for (is_from, pt) in [(true, self.mortar_from), (false, self.mortar_to)] {
+            if let Some((x, y)) = pt {
+                if let Some(sp) = to_screen(x, y) {
+                    let d = sp.distance(pos);
+                    if d <= hit_r && best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, is_from));
+                    }
+                }
+            }
+        }
+        best.map(|(_, is_from)| is_from)
+    }
+
     /// Adds an outcome with the full map state at time t.
     fn add_outcome(&mut self, kind: OutcomeKind, t: f32, at: Option<(f32, f32)>, units: Vec<MarkId>) {
         let snap = self.session.state.snapshot_at(t);
@@ -2433,7 +2471,9 @@ impl Live {
                         None => Drag::Pan,
                     },
                     Tool::Select => {
-                        if let Some((id, at)) = self.plan_item_hit(start, |x, y| Some(self.to_screen(rect, x, y))) {
+                        if let Some(is_from) = self.mortar_hit(start, true, |x, y| Some(self.to_screen(rect, x, y))) {
+                            Drag::Mortar { is_from }
+                        } else if let Some((id, at)) = self.plan_item_hit(start, |x, y| Some(self.to_screen(rect, x, y))) {
                             self.plan_selected_item = Some(id);
                             Drag::PlanItem { id, grab: Vec2::new(w.0 - at.0, w.1 - at.1), to: at }
                         } else if let Some((id, idx)) = self.vertex_hit(rect, start) {
@@ -2472,6 +2512,10 @@ impl Live {
                     Drag::Exposure { to, elev, .. } => {
                         *to = w;
                         *elev = 0.0;
+                    }
+                    Drag::Mortar { is_from } => {
+                        let is_from = *is_from;
+                        self.set_mortar_point(is_from, w);
                     }
                     Drag::Place { to, .. } => *to = w,
                     Drag::MoveSet { to, .. } => *to = w,
@@ -4447,5 +4491,42 @@ mod obstruction_tests {
         // Mortar lobs over the 60 m ridge; UB-32's flatter arc hits it.
         assert_eq!(blocked_mortar, None);
         assert!(blocked_ub.is_some());
+    }
+}
+
+#[cfg(test)]
+mod mortar_drag_tests {
+    use super::*;
+
+    #[test]
+    fn mortar_hit_picks_closer_visible_handle_and_ignores_hidden() {
+        let (mut l, _) = testlive::live();
+        l.mortar_from = Some((100.0, 100.0));
+        l.mortar_to = Some((108.0, 100.0));
+        let id = |x: f32, y: f32| Some(Pos2::new(x, y));
+
+        assert_eq!(l.mortar_hit(Pos2::new(98.0, 100.0), true, id), Some(true));
+        assert_eq!(l.mortar_hit(Pos2::new(110.0, 100.0), true, id), Some(false));
+        assert_eq!(l.mortar_hit(Pos2::new(200.0, 200.0), true, id), None);
+        // Hidden markers must not take clicks.
+        assert_eq!(l.mortar_hit(Pos2::new(100.0, 100.0), false, id), None);
+
+        l.mortar_from = None;
+        assert_eq!(l.mortar_hit(Pos2::new(100.0, 100.0), true, id), Some(false));
+    }
+
+    #[test]
+    fn set_mortar_point_updates_auto_height_difference() {
+        let (mut l, _) = testlive::live();
+        let at = |k: usize| (k as f32 + 0.5) * 20.0;
+        l.data.heights = Some(((0..100 * 100).map(|k| 0.1 * at(k % 100)).collect(), 100, 100));
+        l.mortar_auto = true;
+
+        l.set_mortar_point(true, (200.0, 200.0));
+        l.set_mortar_point(false, (700.0, 200.0));
+        assert!((l.mortar_dh - 50.0).abs() < 0.2, "dh={}", l.mortar_dh);
+
+        l.set_mortar_point(false, (400.0, 200.0));
+        assert!((l.mortar_dh - 20.0).abs() < 0.2, "dh={}", l.mortar_dh);
     }
 }

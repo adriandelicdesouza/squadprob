@@ -34,7 +34,7 @@ impl Live {
         self.grade_minimap(&ctx, settings);
         // WASD always fly the camera here, unless a text field or an open radial menu has the keys
         let keys = !ctx.egui_wants_keyboard_input() && self.radial.is_none();
-        let allow_pan = !matches!(self.drag, Drag::Exposure { .. });
+        let allow_pan = !matches!(self.drag, Drag::Exposure { .. } | Drag::Mortar { .. });
         // the locked pointer is given back on Esc, lost window focus, or when a ring, text field or panel needs it
         let release = ctx.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused) || !keys || !resp.hovered();
         if release {
@@ -88,23 +88,38 @@ impl Live {
             self.draw3d_mortar(&v3, &painter);
         }
 
-        // dragging an existing exposure point in 3D (onto ground or building surfaces, #199)
+        // dragging an existing exposure point or mortar handle in 3D (onto ground or building surfaces, #199, #396)
         if resp.drag_started_by(PointerButton::Primary) && matches!(self.tool, Tool::Exposure | Tool::Select) {
             if let Some(start) = ui.input(|i| i.pointer.press_origin()) {
-                if let Some(idx) = self.exposure_hit(start, |i, x, y| v3.project(v3.on_ground(x, y, self.session.state.exposure_elev(i) + super::exposure::EYE_M))) {
-                    self.radial = None;
-                    let pt = self.session.state.exposure_points[idx];
-                    let elev = self.session.state.exposure_elev(idx);
-                    self.drag = Drag::Exposure { idx, to: pt, elev };
+                if self.tool == Tool::Select {
+                    if let Some(is_from) = self.mortar_hit(start, settings.show3d_arcs, |x, y| v3.project(v3.on_ground(x, y, 0.0))) {
+                        self.radial = None;
+                        self.drag = Drag::Mortar { is_from };
+                    }
+                }
+                if !matches!(self.drag, Drag::Mortar { .. }) {
+                    if let Some(idx) = self.exposure_hit(start, |i, x, y| v3.project(v3.on_ground(x, y, self.session.state.exposure_elev(i) + super::exposure::EYE_M))) {
+                        self.radial = None;
+                        let pt = self.session.state.exposure_points[idx];
+                        let elev = self.session.state.exposure_elev(idx);
+                        self.drag = Drag::Exposure { idx, to: pt, elev };
+                    }
                 }
             }
         }
         if resp.dragged_by(PointerButton::Primary) {
-            if let Drag::Exposure { to, elev, .. } = &mut self.drag {
-                if let Some(pp) = resp.interact_pointer_pos() {
-                    if let Some((x, y, e)) = v3.pick_surface(pp, settings.show_buildings) {
-                        *to = (x, y);
-                        *elev = e;
+            if let Some(pp) = resp.interact_pointer_pos() {
+                if let Some((x, y, e)) = v3.pick_surface(pp, settings.show_buildings) {
+                    match &mut self.drag {
+                        Drag::Exposure { to, elev, .. } => {
+                            *to = (x, y);
+                            *elev = e;
+                        }
+                        Drag::Mortar { is_from } => {
+                            let is_from = *is_from;
+                            self.set_mortar_point(is_from, (x, y));
+                        }
+                        _ => {}
                     }
                 }
             }
