@@ -190,6 +190,18 @@ fn roster_list(vehicles: impl IntoIterator<Item = Vehicle>) -> Vec<Vehicle> {
     out
 }
 
+/// The FOB deployables in two groups of at most 9, so the number keys reach every one (#363):
+/// the weapons, then the rest (support and fortifications). Each group is `(name, description,
+/// deployables)`. Used by the FOB and Friendly lists and by the Deploy rings.
+fn deploy_groups() -> [(&'static str, &'static str, Vec<DeployableKind>); 2] {
+    let weapons = DeployableKind::ALL.iter().copied().filter(|d| d.is_weapon()).collect();
+    let other = DeployableKind::ALL.iter().copied().filter(|d| !d.is_weapon()).collect();
+    [
+        ("Weapons", "Mortar, HMG, TOW, AA, SPG and rocket pods", weapons),
+        ("Other deployables", "Ammo and repair, bunkers, sandbags, wire, towers and shelters", other),
+    ]
+}
+
 /// Radial ring of a team's roster; picking a vehicle logs it lost at `t`. Long rosters drill
 /// in by class (MBT, IFV, ...) first.
 fn loss_ring(title: &str, team: u8, roster: &[Vehicle], t: f32, color: Color32) -> Ring<ROp> {
@@ -326,6 +338,8 @@ pub struct Live {
     mortar_was_open: bool,
     /// The open option list, if any, and where each picker's button was drawn last frame.
     picker: Option<Picker>,
+    /// The group the FOB or Friendly list opened (an index into `deploy_groups`), if one was picked (#363).
+    picker_group: Option<usize>,
     picker_anchor: [Rect; 9],
     /// The next map click sets the firing point (true) or the target (false).
     mortar_pick: Option<bool>,
@@ -476,6 +490,7 @@ impl Live {
             matchup_sel: None,
             mortar_was_open: false,
             picker: None,
+            picker_group: None,
             picker_anchor: [Rect::NOTHING; 9],
             mortar_pick: None,
             mortar_missions: Vec::new(),
@@ -1700,7 +1715,7 @@ impl Live {
                     }
                 });
                 if let Some((od, clear)) = self.shot_obstruction(a, b, self.settings_mortar_speed(), self.mortar_dh) {
-                    ui.label(RichText::new(format!("⚠ Shot blocked by terrain {od:.0} m from the firing point ({:.0} m short of the target); the shell is {:.0} m below the ground there.", (d - od).max(0.0), -clear)).color(Color32::from_rgb(255, 90, 70)).strong());
+                    ui.label(RichText::new(format!("Shot blocked by terrain {od:.0} m from the firing point ({:.0} m short of the target); the shell is {:.0} m below the ground there.", (d - od).max(0.0), -clear)).color(Color32::from_rgb(255, 90, 70)).strong());
                 }
             }
             // damage radii of the standard mortar (SquadCalc's values, editable later with the other weapons)
@@ -1751,12 +1766,12 @@ impl Live {
                 let text = match self.aim(v, d, *dh) {
                     Ok(m) => {
                         let r = self.readout(m);
-                        format!("{:>2}. {} → {}  charge {}  {:.0} mil ({:.1}°)  {:.0} m", k + 1, style::grid_ref_sub(a.0, a.1), style::grid_ref_sub(b.0, b.1), ci + 1, r, squadprob_core::mortar::mils_to_degrees(r), d)
+                        format!("{:>2}. {} to {}  charge {}  {:.0} mil ({:.1}°)  {:.0} m", k + 1, style::grid_ref_sub(a.0, a.1), style::grid_ref_sub(b.0, b.1), ci + 1, r, squadprob_core::mortar::mils_to_degrees(r), d)
                     }
-                    Err(e) => format!("{:>2}. {} → {}  charge {}  {}", k + 1, style::grid_ref_sub(a.0, a.1), style::grid_ref_sub(b.0, b.1), ci + 1, e.message()),
+                    Err(e) => format!("{:>2}. {} to {}  charge {}  {}", k + 1, style::grid_ref_sub(a.0, a.1), style::grid_ref_sub(b.0, b.1), ci + 1, e.message()),
                 };
                 ui.horizontal(|ui| {
-                    if ui.small_button("✖").on_hover_text("Remove this mission").clicked() {
+                    if ui.small_button("X").on_hover_text("Remove this mission").clicked() {
                         remove = Some(k);
                     }
                     ui.label(RichText::new(text).size(11.0));
@@ -3115,10 +3130,17 @@ impl Live {
         ));
         items.push(Node::sub("Vehicle", veh_c, Ring::new(if roster.is_empty() { "Vehicle" } else { "Vehicle (enemy list)" }, veh_items)).titled("Enemy vehicle here"));
         // FOB deployables, ours and the enemy's (#275): nested in the FOB menus (#320)
+        // the deployables in two groups of at most 9 (#363), each a ring of its own
         let deploy = |ours: bool, col: Color32| {
             Ring::new(
                 if ours { "Our deployable" } else { "Enemy deployable" },
-                DeployableKind::ALL.iter().map(|d| Node::leaf(d.short(), col, ROp::Deploy { kind: *d, ours, x, y }).titled(d.label())).collect(),
+                deploy_groups()
+                    .into_iter()
+                    .map(|(name, tip, ds)| {
+                        let leaves = ds.into_iter().map(|d| Node::leaf(d.short(), col, ROp::Deploy { kind: d, ours, x, y }).titled(d.label())).collect();
+                        Node::sub(name, col, Ring::new(name, leaves)).titled(tip)
+                    })
+                    .collect(),
             )
         };
         let fob_c = style::mark_color(MarkKind::Fob);
@@ -3491,6 +3513,7 @@ impl Live {
         } else {
             Some(p)
         };
+        self.picker_group = None;
     }
 
     /// The open option list (#107): beside its button, every option listed with the current one
@@ -3582,33 +3605,37 @@ impl Live {
                     ),
                 ],
             ),
+            // the FOB list: the FOB, then the deployable groups, each opening a second list (#363)
             Picker::Fob => {
                 let fob = self.tool == Tool::Place(MarkKind::Fob);
                 let armed = self.tool == Tool::Place(MarkKind::Weapon);
-                let mut v = vec![("FOB", Icon::Mark(MarkKind::Fob, None), fob, true)];
-                v.extend(DeployableKind::ALL.iter().map(|d| (d.label(), Icon::Deploy(*d, false), armed && *d == self.deploy_kind, true)));
-                ("Place enemy FOB / deployable", v)
+                let groups = deploy_groups();
+                match self.picker_group {
+                    None => {
+                        let mut v = vec![("FOB", Icon::Mark(MarkKind::Fob, None), fob, true)];
+                        v.extend(groups.iter().map(|(name, _, ds)| (*name, Icon::Glyph(">"), armed && ds.contains(&self.deploy_kind), true)));
+                        ("Place enemy FOB / deployable", v)
+                    }
+                    Some(g) => (groups[g].0, groups[g].2.iter().map(|d| (d.label(), Icon::Deploy(*d, false), armed && *d == self.deploy_kind, true)).collect()),
+                }
             }
+            // our list: the units and FOB marks, then the deployable groups (#363)
             Picker::Friendly => {
                 let armed = self.tool == Tool::Place(MarkKind::Friendly);
-                (
-                    "Place friendly",
-                    FriendlyKind::ALL
-                        .iter()
-                        .filter(|k| **k != FriendlyKind::Deployable)
-                        .map(|k| {
-                            (
-                                k.label(),
-                                Icon::Mark(MarkKind::Friendly, Some(*k)),
-                                armed && *k == self.friendly_kind,
-                                true,
-                            )
-                        })
-                        .chain(DeployableKind::ALL.iter().map(|d| {
-                            (d.label(), Icon::Deploy(*d, true), armed && self.friendly_kind == FriendlyKind::Deployable && *d == self.deploy_kind, true)
-                        }))
-                        .collect(),
-                )
+                let groups = deploy_groups();
+                let deploying = armed && self.friendly_kind == FriendlyKind::Deployable;
+                match self.picker_group {
+                    None => {
+                        let mut v: Vec<(&str, Icon, bool, bool)> = FriendlyKind::ALL
+                            .iter()
+                            .filter(|k| **k != FriendlyKind::Deployable)
+                            .map(|k| (k.label(), Icon::Mark(MarkKind::Friendly, Some(*k)), armed && *k == self.friendly_kind, true))
+                            .collect();
+                        v.extend(groups.iter().map(|(name, _, ds)| (*name, Icon::Glyph(">"), deploying && ds.contains(&self.deploy_kind), true)));
+                        ("Place friendly", v)
+                    }
+                    Some(g) => (groups[g].0, groups[g].2.iter().map(|d| (d.label(), Icon::Deploy(*d, true), deploying && *d == self.deploy_kind, true)).collect()),
+                }
             }
         };
         // map buttons sit on the right edge, so their list opens to the left; the mark bar's open upward
@@ -3730,6 +3757,8 @@ impl Live {
                     .is_some_and(|q| !area.rect.contains(q) && !anchor.contains(q))
         });
         if let Some(i) = pick {
+            // a group entry opens its second list and leaves the picker up (#363)
+            let mut keep_open = false;
             match p {
                 Picker::MapStyle => {
                     settings.map_look = i as u8;
@@ -3750,24 +3779,31 @@ impl Live {
                     });
                     self.poly.clear();
                 }
-                Picker::Fob => {
-                    if i == 0 {
+                Picker::Fob => match self.picker_group {
+                    None if i == 0 => {
                         self.tool = Tool::Place(MarkKind::Fob);
                         self.poly.clear();
-                    } else {
-                        self.arm_deployable(DeployableKind::ALL[i - 1], false);
                     }
-                }
-                Picker::Friendly => {
-                    let kinds: Vec<FriendlyKind> = FriendlyKind::ALL.iter().copied().filter(|k| *k != FriendlyKind::Deployable).collect();
-                    if i < kinds.len() {
-                        self.friendly_kind = kinds[i];
-                        self.tool = Tool::Place(MarkKind::Friendly);
-                        self.poly.clear();
-                    } else {
-                        self.arm_deployable(DeployableKind::ALL[i - kinds.len()], true);
+                    None => {
+                        self.picker_group = Some(i - 1);
+                        keep_open = true;
                     }
-                }
+                    Some(g) => self.arm_deployable(deploy_groups()[g].2[i], false),
+                },
+                Picker::Friendly => match self.picker_group {
+                    None => {
+                        let kinds: Vec<FriendlyKind> = FriendlyKind::ALL.iter().copied().filter(|k| *k != FriendlyKind::Deployable).collect();
+                        if i < kinds.len() {
+                            self.friendly_kind = kinds[i];
+                            self.tool = Tool::Place(MarkKind::Friendly);
+                            self.poly.clear();
+                        } else {
+                            self.picker_group = Some(i - kinds.len());
+                            keep_open = true;
+                        }
+                    }
+                    Some(g) => self.arm_deployable(deploy_groups()[g].2[i], true),
+                },
                 Picker::Route => match i {
                     0 => {
                         if self.tool == Tool::Route {
@@ -3796,7 +3832,9 @@ impl Live {
                     }
                 }
             }
-            self.picker = None;
+            if !keep_open {
+                self.picker = None;
+            }
         } else if outside {
             self.picker = None;
         }
@@ -3916,6 +3954,39 @@ mod tests {
         let labels: Vec<&str> = ring.items.iter().map(|n| n.label.as_str()).collect();
         assert_eq!(labels, ["BMP-2", "T-90A", "TRAN"]);
         assert_eq!(ring.items[2].kids.as_ref().map(|k| k.items.len()), Some(8));
+    }
+
+    /// Every list and ring that keys 1-9 drive has at most 9 entries, and every deployable can be
+    /// reached with them (AGENTS.md, #363). Checks the enemy menu's FOB and Deploy rings, the
+    /// Friendly list, and the picker lists built from the same groups.
+    #[test]
+    fn deploy_lists_fit_number_keys() {
+        fn fits<A: Clone>(ring: &Ring<A>) -> bool {
+            ring.items.len() <= 9 && ring.items.iter().all(|n| n.kids.as_ref().is_none_or(fits))
+        }
+        let (l, _) = testlive::live();
+        let root = l.empty_menu((1000.0, 1000.0));
+        assert!(fits(&root), "a ring has more than 9 entries");
+
+        let kids = |ring: &Ring<ROp>, label: &str| ring.items.iter().find(|n| n.label == label).and_then(|n| n.kids.clone()).expect(label);
+        let fob = kids(&root, "FOB");
+        let deploy = kids(&fob, "Deploy");
+        let leaves: usize = deploy.items.iter().map(|n| n.kids.as_ref().map_or(0, |k| k.items.len())).sum();
+        assert_eq!(leaves, DeployableKind::ALL.len(), "every deployable is in a Deploy group");
+        let ours = kids(&root, "Friendly");
+        let our_deploy = kids(&ours, "Deploy");
+        assert_eq!(our_deploy.items.len(), deploy_groups().len());
+
+        // each deployable in exactly one group, and each group fits
+        let groups = deploy_groups();
+        for d in DeployableKind::ALL {
+            assert_eq!(groups.iter().flat_map(|(_, _, ds)| ds).filter(|k| **k == d).count(), 1, "{d:?}");
+        }
+        assert!(groups.iter().all(|(_, _, ds)| ds.len() <= 9));
+        // the picker lists: the enemy FOB list is the FOB and the groups, ours is the units and the groups
+        assert!(1 + groups.len() <= 9);
+        let our_kinds = FriendlyKind::ALL.iter().filter(|k| **k != FriendlyKind::Deployable).count();
+        assert!(our_kinds + groups.len() <= 9);
     }
 }
 
