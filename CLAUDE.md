@@ -10,3 +10,8 @@ behaves, code that is easy to get wrong, and testing.
 - Never run `cargo fmt`, and never commit game assets.
 - Never fill a disk: check `df -h .` before building, and before you finish run `cargo clean` in your work copy
   and delete whatever else the work created. See "Disk space" in CONTRIBUTING.md.
+
+## Multi-agent orchestration workflow
+- The orchestrator coordinates parallel Gemini subagents in isolated git worktrees (`.claude/worktrees/<name>`), each owning a focused set of GitHub issues.
+- Subagents may invoke lightweight Claude Code (`claude -p --model haiku`) helpers to gather info, cross-check, and iterate on fixes.
+- Each subagent posts start/progress comments and PR links directly on its assigned GitHub issues, runs `cargo test`, and cleans up `target/` and its worktree when finished.
