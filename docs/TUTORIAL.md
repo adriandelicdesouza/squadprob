@@ -54,6 +54,7 @@ Mark tools sit along the bottom bar. Select a tool and click on the map:
   - Friendly marks moved during a live match start a new position at the current time and preserve their earlier history; enemy marks shift in place.
 - **Re-aim heading & speed:** Hold `Ctrl` (or `Shift`) and drag from a mark that takes a heading.
 - **Edit details:** Click a mark to open its card (headcount, vehicle/kit type, notes, or `Separate group (never auto-link)`). Right-click a mark for the radial menu.
+- **An enemy moved:** Right-click its mark, pick **Moved**, then click where it is now or the later mark it became. The forecast follows it from there.
 - **Remove vs. Destroy:** Use **Remove** when a friendly FOB/HAB/deployable was dug down or moved by your team (so it is not counted as destroyed).
 
 ---

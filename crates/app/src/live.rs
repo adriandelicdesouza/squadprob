@@ -232,6 +232,8 @@ enum MOp {
     Heading(Option<f32>),
     Hold,
     Solo,
+    /// It went somewhere else: the next click says where (#370).
+    Moved,
 }
 
 /// Marks this close to a logged outcome's place belong to its encounter (m).
@@ -319,6 +321,8 @@ pub struct Live {
     undo_weights: bool,
     /// An outcome waiting for the map click that says where it happened.
     pending_outcome: Option<OutcomeKind>,
+    /// The enemy contact waiting for a click that says where it went (#370).
+    pending_move: Option<MarkId>,
     mortar_open: bool,
     /// The matchup drawer is open, and the vehicle row picked in it (team, name).
     matchup_open: bool,
@@ -474,6 +478,7 @@ impl Live {
             outcomes_open: false,
             undo_weights: false,
             pending_outcome: None,
+            pending_move: None,
             mortar_open: false,
             matchup_open: false,
             matchup_sel: None,
@@ -815,6 +820,8 @@ impl Live {
                         self.own_hab = None;
                     } else if self.pending_outcome.is_some() {
                         self.pending_outcome = None;
+                    } else if self.pending_move.is_some() {
+                        self.pending_move = None;
                     } else if self.radial.is_some() {
                         self.radial = None;
                     } else if !self.poly.is_empty() {
@@ -2501,6 +2508,8 @@ impl Live {
                     let t = self.stamp_t();
                     let units = self.encounter_units(w, t);
                     self.add_outcome(kind, t, Some(w), units);
+                } else if let Some(id) = self.pending_move.take() {
+                    self.moved_to(id, self.to_world(rect, pp), self.mark_hit(rect, pp));
                 } else if let Some(mut menu) = self.radial.take() {
                     match menu.click(pp) {
                         ROut::Stay => self.radial = Some(menu),
@@ -2802,6 +2811,37 @@ impl Live {
         }
     }
 
+    /// An enemy contact turned up elsewhere (#370): `hit` is a mark that was clicked, which it became, else it
+    /// is placed again at `w` at the current time. Either way the two are linked as one group on the move.
+    fn moved_to(&mut self, id: MarkId, w: (f32, f32), hit: Option<MarkId>) {
+        let t = self.stamp_t();
+        let Some(m) = self.session.mark(id).cloned() else { return };
+        // a click on something it can't have become means the ground there
+        let hit = hit.and_then(|h| self.session.mark(h)).filter(|h| h.id != id && h.kind.is_contact() && h.is_vehicle() == m.is_vehicle());
+        if hit.map_or(t, |h| h.t) <= m.t {
+            self.notice = Some("It can only move to a later sighting.".into());
+            return;
+        }
+        let hit = hit.map(|h| h.id);
+        let mut to = 0;
+        self.edit(|st, next| {
+            to = hit.unwrap_or_else(|| {
+                let mut n = Mark::new(*next, m.kind, w.0, w.1, t);
+                *next += 1;
+                n.count = m.alive(t).max(1);
+                n.label = m.label.clone();
+                n.kit = m.kit.clone();
+                n.vehicle = m.vehicle.clone();
+                n.vclass = m.vclass.clone();
+                let id = n.id;
+                st.marks.push(n);
+                id
+            });
+            st.link_moved(id, to);
+        });
+        self.selected = Some(to);
+    }
+
     /// The speed a drag of `px` screen points gives: to the selected mark when it is being re-aimed, else to
     /// the mark of `kind` about to be placed. None when it takes no heading.
     fn drag_speed(&self, kind: MarkKind, px: f32) -> Option<f32> {
@@ -2948,7 +2988,7 @@ impl Live {
             // a continuation (#354): a faint dashed line back to where it flowed from
             if let Some(from) = m.prev.and_then(|pid| self.session.state.marks.iter().find(|q| q.id == pid)).filter(|q| q.t <= t) {
                 let a = self.to_screen(rect, from.x, from.y);
-                painter.extend(Shape::dashed_line(&[a, p], Stroke::new(1.0, Color32::from_rgba_unmultiplied(200, 200, 200, 110)), 6.0, 5.0));
+                draw_link(painter, &[a, p]);
             }
             let sel = self.selected == Some(m.id) || self.selection.contains(&m.id);
             if m.kind == MarkKind::Cleared {
@@ -3231,6 +3271,7 @@ impl Live {
                 }
                 items.push(Node::leaf(if m.solo { "Link again" } else { "Separate" }, grey, mk(MOp::Solo)).titled("Never auto-link with nearby marks"));
                 if open {
+                    items.push(Node::leaf("Moved", grey, mk(MOp::Moved)).titled("Seen again elsewhere: click where it is now, or the mark it became"));
                     if m.kind == MarkKind::Vehicle {
                         items.push(Node::leaf("Destroyed", red, mk(MOp::SetEnd(true))).titled("The vehicle is gone"));
                         if self.mark_roster_vehicle(m).is_some() {
@@ -3328,10 +3369,15 @@ impl Live {
             self.edit(|st, _| st.marks.retain(|m| m.id != id));
             return;
         }
+        if matches!(op, MOp::Moved) {
+            self.pending_move = Some(id);
+            self.notice = Some("Click where it is now, or the mark it became. Esc cancels.".into());
+            return;
+        }
         self.edit(|st, _| {
             let Some(m) = st.marks.iter_mut().find(|m| m.id == id) else { return };
             match op {
-                MOp::Delete => {}
+                MOp::Delete | MOp::Moved => {}
                 MOp::SetEnd(true) => m.end = Some(t.max(m.t)),
                 MOp::SetEnd(false) => {
                     m.end = None;
@@ -3866,6 +3912,12 @@ fn respawn_cam_up(z: f32, ground: f32, datum: Option<f32>) -> f32 {
     datum.map_or(60.0, |d| z + d - ground).max(2.0)
 }
 
+/// The dashed line from a mark back to where it moved from (#354): light over dark, so it shows on every map style.
+fn draw_link(painter: &egui::Painter, pts: &[Pos2]) {
+    painter.extend(Shape::dashed_line(pts, Stroke::new(3.0, Color32::from_black_alpha(130)), 6.0, 5.0));
+    painter.extend(Shape::dashed_line(pts, Stroke::new(1.5, Color32::from_white_alpha(220)), 6.0, 5.0));
+}
+
 /// Translucent view wedge from `apex` out to `left` and `right`, and the camera's dot at `eye` (#271).
 fn draw_respawn_cam(painter: &egui::Painter, apex: Pos2, left: Pos2, right: Pos2, eye: Pos2) {
     let col = style::ACCENT;
@@ -4123,5 +4175,38 @@ mod drag_speed_tests {
         l.friendly_kind = FriendlyKind::Fob;
         assert_eq!(l.drag_speed(MarkKind::Friendly, 200.0), None);
         assert_eq!(l.drag_speed(MarkKind::Vehicle, 200.0), driving);
+    }
+}
+
+#[cfg(test)]
+mod moved_tests {
+    use super::*;
+
+    /// "Moved" on a contact's ring, then a click: on the ground it is placed there now, on a later mark it
+    /// becomes that one (#370).
+    #[test]
+    fn a_contact_is_linked_to_where_it_went() {
+        let (mut l, _) = testlive::live();
+        l.session.clock.offset = 600.0;
+        l.follow = false;
+        l.view_t = 500.0;
+        let mut tank = Mark::new(1, MarkKind::Vehicle, 300.0, 300.0, 100.0);
+        tank.vclass = Some("MBT".into());
+        l.session.state.marks = vec![tank, Mark::new(2, MarkKind::Seen, 700.0, 300.0, 200.0), Mark::new(3, MarkKind::Seen, 900.0, 300.0, 300.0)];
+        l.session.next_id = 10;
+        assert!(l.mark_menu(1).unwrap().items.len() <= 9);
+        l.apply_mop(1, MOp::Moved);
+        assert_eq!(l.pending_move.take(), Some(1));
+        // a click on infantry isn't what a tank became
+        l.moved_to(1, (800.0, 300.0), Some(2));
+        let n = l.session.mark(10).unwrap();
+        assert_eq!((n.kind, n.x, n.t, n.prev, n.vclass.as_deref()), (MarkKind::Vehicle, 800.0, 500.0, Some(1), Some("MBT")));
+        assert!(l.session.mark(1).unwrap().end.is_none(), "it moved, it wasn't destroyed");
+        assert_eq!(l.selected, Some(10));
+        l.moved_to(2, (900.0, 300.0), Some(3));
+        assert_eq!((l.session.mark(3).unwrap().prev, l.session.state.marks.len()), (Some(2), 4));
+        // not back in time
+        l.moved_to(3, (700.0, 300.0), Some(2));
+        assert_eq!(l.session.mark(2).unwrap().prev, None);
     }
 }
