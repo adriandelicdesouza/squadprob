@@ -531,7 +531,10 @@ impl eframe::App for App {
                     match r {
                         Ok(()) => {
                             self.toast(format!("Exported to {}", p.display()));
-                            let _ = open_folder(&self.paths.exports());
+                            let dir = self.paths.exports();
+                            std::thread::spawn(move || {
+                                let _ = open_folder(&dir);
+                            });
                         }
                         Err(e) => self.toast(format!("Export failed: {e}")),
                     }
