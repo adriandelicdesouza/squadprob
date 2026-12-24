@@ -23,7 +23,7 @@ pub fn ui(ui: &mut egui::Ui) -> Option<WelcomeOutcome> {
     let mut out = None;
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("⚙ Settings").on_hover_text("Homeserver, token, local data and hotkeys").clicked() {
+            if ui.button("Settings").on_hover_text("Homeserver, token, local data and hotkeys").clicked() {
                 out = Some(WelcomeOutcome::Settings);
             }
         });
