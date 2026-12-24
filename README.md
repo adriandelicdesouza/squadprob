@@ -70,9 +70,12 @@ are sent when it is back.
   are not counted, and spots stay 300 m outside the mains' protection zones.
 - **Search areas for hidden FOBs** (View panel): once an enemy HAB is marked whose FOB is unknown, shades where
   its radio can be.
-- **Routes** (U, or the route button on the map): click waypoints and the route follows the roads. The
-  areas it can be seen from are shaded, using the 3D scene, and the line is coloured by the chance
-  that an enemy sees it there, with the worst spot marked. On foot, it goes cross-country instead.
+- **Routes** (U, the route button on the map, or the **Pathing** section under the **Plan** tab): click
+  waypoints and the route follows the roads (or cross-country on foot). Choose **Fastest**, **Balanced** or
+  **Stealth** (or tune the **Avoid visibility** slider) to detour behind terrain and buildings using the 3D
+  scene's exposure field. The areas it can be seen from are shaded, the line is coloured by the chance that an
+  enemy sees it there, and the summary reports distance, estimated travel time, road share, average/peak
+  exposure and detection chance.
 - **Movement**: enemies spread at travel speed over the terrain: vehicles are faster along roads, and
   everyone goes round water and over bridges. Your squads only clear ground they can see.
 - **Enemy vehicle board** (Losses panel, can be pinned to the map): which of the enemy unit's vehicles can be
