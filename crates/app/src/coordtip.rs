@@ -181,23 +181,16 @@ impl Live {
                 self.mortar_dh
             };
             rows.push(row("Mortar", format!("{d:.0} m  ·  {}  ·  {dh:+.0} m", bearing_text(dx, dy))));
-            let charges = &self.mortar_speed_cache;
-            let mut any = false;
-            let mut err = squadprob_core::mortar::AimError::OutOfRange;
-            for (i, v) in charges.iter().enumerate() {
-                match self.aim(*v, d, dh) {
-                    Ok(m) => {
-                        any = true;
-                        let tof = squadprob_core::mortar::flight_time(&squadprob_core::mortar::weapon(&self.mortar_weapon_name), *v, m, d).map(|t| format!("  ·  {t:.1} s")).unwrap_or_default();
-                        let label = if charges.len() > 1 { format!("charge {}: ", i + 1) } else { String::new() };
-                        let c = if i == self.mortar_charge { style::ACTIVE } else { style::TEXT };
-                        rows.push(TipRow { label: "", text: format!("{label}{}{tof}", self.arcs_text(*v, d, dh, m)), color: c });
-                    }
-                    Err(e) => err = e,
+            let wpn = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
+            let v = wpn.velocity;
+            match self.aim(v, d, dh) {
+                Ok(m) => {
+                    let tof = squadprob_core::mortar::flight_time(&wpn, v, m, d).map(|t| format!("  ·  {t:.1} s")).unwrap_or_default();
+                    rows.push(TipRow { label: "", text: format!("{}{tof}", self.arcs_text(v, d, dh, m)), color: style::ACTIVE });
                 }
-            }
-            if !any {
-                rows.push(TipRow { label: "", text: err.message().into(), color: style::TEXT_DIM });
+                Err(e) => {
+                    rows.push(TipRow { label: "", text: e.message().into(), color: style::TEXT_DIM });
+                }
             }
         }
 

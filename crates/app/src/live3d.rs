@@ -608,11 +608,10 @@ impl Live {
             Some((mils, tof, apex))
         };
         // queued fire missions, dimmer
-        for (a, b, ci, dh) in &self.mortar_missions {
-            let v = self.mortar_speed_cache.get(*ci).copied().unwrap_or(0.0);
+        let v = self.settings_mortar_speed();
+        for (a, b, dh) in &self.mortar_missions {
             arc(*a, *b, v, *dh, Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 190, 40, 120)));
         }
-        let v = self.settings_mortar_speed();
         if let Some(a) = self.mortar_from {
             // max range around the firing point (flat ground)
             let dh_t = self.mortar_to.map(|b| if self.mortar_auto && self.data.heights.is_some() { v3.ground.at(b.0, b.1) - v3.ground.at(a.0, a.1) } else { self.mortar_dh }).unwrap_or(0.0);
@@ -635,8 +634,8 @@ impl Live {
                 Some((mils, tof, apex)) => {
                     // impact ellipse (depth along the line of fire, width across) and damage rings
                     let rad = mils / squadprob_core::mortar::MILS_PER_RAD;
-                    let deep = squadprob_core::mortar::spread_vertical_moa(&wpn, v, rad, self.mortar_moa) / 2.0;
-                    let wide = squadprob_core::mortar::spread_horizontal_moa(&wpn, v, rad, self.mortar_moa) / 2.0;
+                    let deep = squadprob_core::mortar::spread_vertical_moa(&wpn, v, rad, wpn.moa) / 2.0;
+                    let wide = squadprob_core::mortar::spread_horizontal_moa(&wpn, v, rad, wpn.moa) / 2.0;
                     if d > 1.0 {
                         let (ux, uy) = ((b.0 - a.0) / d, (b.1 - a.1) / d);
                         let ellipse = |deep: f32, wide: f32| -> Vec<(f32, f32)> {
