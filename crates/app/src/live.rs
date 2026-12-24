@@ -2017,11 +2017,15 @@ impl Live {
                 continue;
             }
             let Some(d) = m.deployable else { continue };
-            if !show_all && Some(m.id) != sel {
+            // kinds without range data would take the places of those that have it (#362)
+            if (!show_all && Some(m.id) != sel) || squadprob_core::reach::reach_spec(d).is_none() {
                 continue;
             }
             want.push((crate::reach::ReachKey::new(m.id, m.x, m.y, d, rev), m.x, m.y));
         }
+        // only so many are kept: the selected one always, then the newest
+        want.reverse();
+        want.sort_by_key(|w| Some(w.0.id) != sel);
         let cell = (surf.cell * 2.0).max(12.0);
         self.reach.sync(ctx, &surf, &want, cell);
     }
@@ -4035,5 +4039,45 @@ mod respawn_cam_tests {
         assert_eq!(respawn_cam_up(10.0, 100.0, Some(130.0)), 40.0);
         assert_eq!(respawn_cam_up(-90.0, 100.0, Some(130.0)), 2.0, "never in the ground");
         assert_eq!(respawn_cam_up(10.0, 100.0, None), 60.0);
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::*;
+
+    fn weapon(id: MarkId, kind: DeployableKind) -> Mark {
+        let mut m = Mark::new(id, MarkKind::Weapon, 200.0 + 100.0 * id as f32, 900.0, 0.0);
+        m.deployable = Some(kind);
+        m
+    }
+
+    fn shaded(l: &mut Live, ctx: &egui::Context, n: usize) -> Vec<MarkId> {
+        testlive::wait("the reach overlays", || {
+            l.sync_reach(ctx, true);
+            l.reach.overlays().count() >= n
+        });
+        let mut ids: Vec<MarkId> = l.reach.overlays().map(|o| o.key.id).collect();
+        ids.sort();
+        ids
+    }
+
+    /// Kinds without range data don't push the others out, and the selected one is always shaded (#362).
+    #[test]
+    fn every_emplacement_with_a_range_gets_its_turn() {
+        let (mut l, ctx) = testlive::live();
+        l.view_t = 10.0;
+        l.exposure.surface = Some(Arc::new(squadprob_core::viewshed::Surface::new(2000.0, 2000.0, None, 40.0)));
+        l.session.state.marks = (1..=8).map(|i| weapon(i, DeployableKind::Sandbags)).collect();
+        l.session.state.marks.push(weapon(9, DeployableKind::Mortar));
+        assert_eq!(shaded(&mut l, &ctx, 1), vec![9]);
+        // more than are kept: the one marked first is out until it is selected
+        l.session.state.marks = (1..=10).map(|i| weapon(i, DeployableKind::Mortar)).collect();
+        assert!(!shaded(&mut l, &ctx, 8).contains(&1));
+        l.selected = Some(1);
+        testlive::wait("the selected one", || {
+            l.sync_reach(&ctx, true);
+            l.reach.overlays().any(|o| o.key.id == 1)
+        });
     }
 }

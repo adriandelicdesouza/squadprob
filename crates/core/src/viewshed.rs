@@ -56,6 +56,11 @@ impl Surface {
         Surface { width, height, n, m, cell, ground, top, base }
     }
 
+    /// Lowest ground on the map (m above `base`).
+    pub fn lowest(&self) -> f32 {
+        self.ground.iter().copied().fold(f32::INFINITY, f32::min)
+    }
+
     /// Ground from a height function (m above `base`) sampled at each cell centre, so the
     /// surface can follow exactly the terrain another view draws (the 3D mesh).
     pub fn from_fn(width: f32, height: f32, cell: f32, base: f32, f: impl Fn(f32, f32) -> f32 + Sync) -> Surface {
