@@ -4,7 +4,7 @@ An intelligence layer for *Squad*, kept open on a second monitor. You enter what
 match goes (contacts, flags, spawns, your own units) and it shows where the enemy probably is now
 and where they are likely to be next. Every input is manual: no screen capture, no game API.
 
-`squadprob` (currently **v4.1.1**) is a native Windows app written in Rust. `v1`, the retired web version,
+`squadprob` (currently **v5.0.1**) is a native Windows app written in Rust. `v1`, the retired web version,
 is preserved in the `v1.0.0` release, and `squad.delicsouza.com` now serves only the native app's
 data endpoint (`/api/v2`).
 
