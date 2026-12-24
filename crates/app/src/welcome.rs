@@ -1,5 +1,5 @@
 //! The Welcome screen: the first thing on boot, before any map or layer is chosen. It picks the
-//! mode (Live Match, Scenario Builder, Planning Tool) and gives direct access to Settings.
+//! mode (Live Match, Scenario Builder, Planning Tool) and gives direct access to Settings and the Tutorial.
 
 use crate::style;
 use egui::{Color32, RichText, Sense, Vec2};
@@ -9,6 +9,7 @@ pub enum WelcomeOutcome {
     Live,
     Scenario,
     Planning,
+    Tutorial,
     Settings,
 }
 
@@ -25,6 +26,9 @@ pub fn ui(ui: &mut egui::Ui) -> Option<WelcomeOutcome> {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("Settings").on_hover_text("Homeserver, token, local data and hotkeys").clicked() {
                 out = Some(WelcomeOutcome::Settings);
+            }
+            if ui.button("Tutorial").on_hover_text("Quick-start guide for running a match in squadprob").clicked() {
+                out = Some(WelcomeOutcome::Tutorial);
             }
         });
     });

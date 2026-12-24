@@ -27,6 +27,7 @@ mod scshapes;
 mod store;
 mod style;
 mod terrain3d;
+mod tutorial;
 mod tone;
 #[cfg(test)]
 mod topocheck;
@@ -69,6 +70,7 @@ enum Open {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Screen {
     Welcome,
+    Tutorial,
     Settings,
     Picker,
 }
@@ -342,6 +344,7 @@ impl App {
             }
         });
         changelog::ui(ui);
+        tutorial::ui(ui);
     }
 
     fn capture_rebind(&mut self, ctx: &egui::Context) {
@@ -561,9 +564,18 @@ impl eframe::App for App {
                                 self.scenario_builder = Some(scenario_ui::ScenarioBuilder::new(&self.scenarios));
                                 self.screen = Screen::Picker;
                             }
+                            Some(WelcomeOutcome::Tutorial) => self.screen = Screen::Tutorial,
                             Some(WelcomeOutcome::Settings) => self.screen = Screen::Settings,
                             None => {}
                         }
+                        return;
+                    }
+                    Screen::Tutorial => {
+                        if ui.button("‹ Welcome").clicked() {
+                            self.screen = Screen::Welcome;
+                        }
+                        ui.separator();
+                        egui::ScrollArea::vertical().id_salt("tutorial-screen").auto_shrink(false).show(ui, tutorial::screen);
                         return;
                     }
                     Screen::Settings => {
