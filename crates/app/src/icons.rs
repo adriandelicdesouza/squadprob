@@ -27,6 +27,7 @@ pub fn mark_key(kind: MarkKind) -> &'static str {
         MarkKind::Friendly => "mark/friendly",
         MarkKind::Impact => "mark/impact",
         MarkKind::Weapon => "mark/weapon",
+        MarkKind::Bearing => "mark/bearing",
     }
 }
 

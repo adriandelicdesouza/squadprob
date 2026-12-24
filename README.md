@@ -47,6 +47,9 @@ are sent when it is back.
 - **Marks**: seen, sound, teammate death, rally/HAB, FOB, vehicle, cleared (circle or polygon),
   friendly. Each gets a headcount, optional kit or vehicle type and a note; drag to move (preview
   only until release), drag while placing to give a heading, right-click for a radial menu.
+- **Bearings**: for a call such as "contact, 245 from me", click the caller and type 245, or drag towards the
+  enemy. Only ground on that line that the caller can see is shaded, more where enemies were already likely.
+  Two calls within 90 s whose lines cross in view of both callers count as one enemy; the card splits them.
 - **Heatmap and forecast**: the enemy presence field (terrain-aware spreading from marks and
   spawns, drift toward objectives along the inferred lane, cleared areas and your squads' eyes
   draining it) in relative likelihood or expected headcount. The timeline runs past "now", so
@@ -94,7 +97,7 @@ are sent when it is back.
   dropping a `.json` onto the window.
 
 ## Keys (all rebindable in Settings)
-S seen · H sound · D death · R rally (again to pick rally or HAB) · F FOB · V vehicle · C cleared · G friendly
+S seen · H sound · B bearing · D death · R rally (again to pick rally or HAB) · F FOB · V vehicle · C cleared · G friendly
 (again to pick the kind) · Esc select / cancel · 1–9 count of the selected mark · Del delete ·
 Space play/pause · N now · ←/→ scrub 10 s · M likelihood/headcount · K grid · O outcomes · U route ·
 Ctrl+K quick find · Ctrl+Z / Ctrl+Y undo/redo · P plan · L back to live.

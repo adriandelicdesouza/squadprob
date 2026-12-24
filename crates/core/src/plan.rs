@@ -630,6 +630,7 @@ mod tests {
             cfg,
             enemy_vehicles: Arc::new(HashMap::new()),
             sight: None,
+            shapes: Default::default(),
         }
     }
 

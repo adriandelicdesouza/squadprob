@@ -28,6 +28,8 @@ mod exposure;
 mod plan_ui;
 #[path = "route.rs"]
 mod route;
+#[path = "bearings.rs"]
+mod bearings;
 #[path = "cones3d.rs"]
 mod cones3d;
 #[path = "hunt.rs"]
@@ -173,6 +175,8 @@ enum ROp {
     /// Remove a waypoint of the route (#121), or the whole route (None).
     Route(Option<usize>),
     RouteMode(RouteMode),
+    /// A bearing called from here (#365): the direction comes next.
+    BearingFrom(f32, f32),
 }
 
 /// Rosters this long are split by vehicle class so the ring stays readable.
@@ -362,6 +366,7 @@ pub struct Live {
     pending_outcome: Option<OutcomeKind>,
     /// The enemy contact waiting for a click that says where it went (#370).
     pending_move: Option<MarkId>,
+    bearings: bearings::Bearings,
     mortar_open: bool,
     /// The matchup drawer is open, and the vehicle row picked in it (team, name).
     matchup_open: bool,
@@ -431,6 +436,8 @@ pub struct Live {
     /// Sightlines over the 3D scene for the enemy model (#95), and the surface they are from.
     sight: Option<Arc<Sight>>,
     sight_rev: u64,
+    /// The ground bearing marks point at, kept from one model input to the next (#365).
+    shapes: squadprob_core::bearing::ShapeCache,
     /// Moves whenever the enemy model's input does.
     input_rev: u64,
     /// Moves when that input changes in anything but the marks and flags: the rules, the enemy's
@@ -521,6 +528,7 @@ impl Live {
             outcomes_open: false,
             undo_weights: false,
             pending_outcome: None,
+            bearings: Default::default(),
             pending_move: None,
             mortar_open: false,
             matchup_open: false,
@@ -569,6 +577,7 @@ impl Live {
             reach_blend: Default::default(),
             route: route::RouteTool::default(),
             sight: None,
+            shapes: Default::default(),
             sight_rev: 0,
             input_rev: 0,
             base_rev: 0,
@@ -626,6 +635,7 @@ impl Live {
             cfg: self.cfg,
             enemy_vehicles: self.enemy_vehicles.clone(),
             sight: self.sight.clone(),
+            shapes: self.shapes.clone(),
         }
     }
 
@@ -844,6 +854,7 @@ impl Live {
         }
         self.tool = Tool::Place(kind);
         self.poly.clear();
+        self.cancel_bearing();
     }
 
     pub fn handle_actions(&mut self, actions: &[Action], settings: &mut Settings) -> LiveEvent {
@@ -852,6 +863,7 @@ impl Live {
             match a {
                 Action::Seen => self.arm(MarkKind::Seen),
                 Action::Sound => self.arm(MarkKind::Sound),
+                Action::Bearing => self.arm(MarkKind::Bearing),
                 Action::Death => self.arm(MarkKind::Death),
                 Action::RallyHab => self.arm(MarkKind::Rally),
                 Action::Fob => self.arm(MarkKind::Fob),
@@ -867,6 +879,8 @@ impl Live {
                         self.pending_outcome = None;
                     } else if self.pending_move.is_some() {
                         self.pending_move = None;
+                    } else if self.cancel_bearing() {
+                        // the tool stays armed, for the next call
                     } else if self.radial.is_some() {
                         self.radial = None;
                     } else if !self.poly.is_empty() {
@@ -1023,6 +1037,7 @@ impl Live {
         self.cache.set_focus(self.view_t, now, end);
         self.intel.poll_jobs();
         self.update_hunts();
+        self.update_bearings();
         self.update_fobs(&ctx);
         self.update_supply(&ctx, settings.supply_roads);
         self.update_plan_scores(&ctx);
@@ -1052,6 +1067,7 @@ impl Live {
         }
         self.picker_ui(&ctx, settings);
         self.own_hab_ui(&ctx);
+        self.bearing_box(&ctx);
         if let Some(n) = self.notice.take() {
             if matches!(ev, LiveEvent::None) {
                 ev = LiveEvent::Toast(n);
@@ -1288,6 +1304,7 @@ impl Live {
                 }
             }
             MarkKind::Hab => self.hunt_ui(ui, &m),
+            MarkKind::Bearing => self.bearing_card(ui, &mut e),
             _ => {}
         }
         if m.takes_heading() {
@@ -1321,7 +1338,7 @@ impl Live {
                 MarkKind::Friendly => "Left position",
                 MarkKind::Rally => "Burned",
                 MarkKind::Vehicle | MarkKind::Hab | MarkKind::Fob => "Destroyed",
-                MarkKind::Seen | MarkKind::Sound => "Gone",
+                MarkKind::Seen | MarkKind::Sound | MarkKind::Bearing => "Gone",
                 _ => "",
             };
             if matches!(m.kind, MarkKind::Friendly) && matches!(m.friendly, Some(FriendlyKind::Fob | FriendlyKind::Hab | FriendlyKind::Deployable)) {
@@ -2211,6 +2228,11 @@ impl Live {
         }
     }
 
+    /// Where a mark's icon is drawn on the 2D map.
+    fn mark_at(&self, rect: Rect, m: &Mark) -> Pos2 {
+        self.to_screen(rect, m.x, m.y) + bearings::icon_offset(m)
+    }
+
     fn mark_hit(&self, rect: Rect, pos: Pos2) -> Option<MarkId> {
         let mut best: Option<(f32, MarkId)> = None;
         for m in &self.session.state.marks {
@@ -2218,7 +2240,7 @@ impl Live {
             if m.t > self.view_t + 0.5 || !drawn_after_end(m, self.view_t) {
                 continue;
             }
-            let p = self.to_screen(rect, m.x, m.y);
+            let p = self.mark_at(rect, m);
             let d = p.distance(pos);
             if d <= style::hit_px(14.0, self.marker_size) && best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, m.id));
@@ -2322,6 +2344,7 @@ impl Live {
         self.draw_hunts(&painter, at, ring);
         self.draw_route(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);
         self.draw_plan_overlay(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);
+        self.draw_bearings_2d(&painter, rect);
         self.draw_marks(&painter, rect);
         if let Some(cam) = self.data.layer.camera.filter(|_| settings.show_respawn_cam) {
             let (x, y, h) = (cam.x, cam.y, cam.heading());
@@ -2412,6 +2435,10 @@ impl Live {
                 let w = self.to_world(rect, start);
                 self.radial = None;
                 self.drag = match self.tool {
+                    Tool::Place(MarkKind::Bearing) => {
+                        self.cancel_bearing();
+                        Drag::Place { kind: MarkKind::Bearing, from: self.caller_at(w, self.mark_hit(rect, start)), to: w }
+                    }
                     Tool::Place(kind) if kind != MarkKind::Cleared || self.poly.is_empty() => Drag::Place { kind, from: w, to: w },
                     Tool::Place(_) => Drag::None,
                     Tool::Exposure => match self.exposure_hit(start, |_, x, y| Some(self.to_screen(rect, x, y))) {
@@ -2430,7 +2457,7 @@ impl Live {
                             Drag::Vertex { id, idx, to: w }
                         } else if let Some(id) = self.mark_hit(rect, start) {
                             let m = self.session.mark(id).unwrap();
-                            if aim && m.takes_heading() {
+                            if aim && (m.takes_heading() || m.kind == MarkKind::Bearing) {
                                 self.selected = Some(id);
                                 Drag::Place { kind: m.kind, from: (m.x, m.y), to: w } // re-aim heading and speed
                             } else if self.selection.len() > 1 && self.selection.contains(&id) && !aim {
@@ -2511,7 +2538,13 @@ impl Live {
                     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
                     let len = dx.hypot(dy);
                     let moved = len * self.view.zoom > 8.0;
-                    if self.tool == Tool::Select {
+                    if kind == MarkKind::Bearing {
+                        if moved {
+                            self.bearing_drag(from, to);
+                        } else if self.tool != Tool::Select {
+                            self.start_bearing(from);
+                        }
+                    } else if self.tool == Tool::Select {
                         // Ctrl+drag re-aims the selected contact or vehicle
                         if let (Some(id), true) = (self.selected, moved) {
                             let speed = self.drag_speed(kind, len * self.view.zoom);
@@ -2566,6 +2599,8 @@ impl Live {
                         ROut::Close => {}
                         ROut::Act(op) => self.apply_rop(op),
                     }
+                } else if self.bearing_click(self.to_world(rect, pp), self.mark_hit(rect, pp)) {
+                    // the caller, or the direction they called (#365)
                 } else if self.plan_click(self.to_world(rect, pp)) {
                     // handled by Plan mode unit placement or route drawing
                 } else {
@@ -2651,8 +2686,8 @@ impl Live {
         match &self.drag {
             Drag::Move { id, to, .. } => {
                 if let Some(m) = self.session.mark(*id) {
-                    let p = self.to_screen(rect, to.0, to.1);
-                    painter.line_segment([self.to_screen(rect, m.x, m.y), p], Stroke::new(1.0, style::ACCENT));
+                    let p = self.to_screen(rect, to.0, to.1) + bearings::icon_offset(m);
+                    painter.line_segment([self.mark_at(rect, m), p], Stroke::new(1.0, style::ACCENT));
                     style::draw_mark_of(&painter, p, m, style::msize(10.0, self.marker_size), 1.0, true);
                 }
             }
@@ -2680,6 +2715,8 @@ impl Live {
             Drag::Vertex { to, .. } => {
                 painter.circle_stroke(self.to_screen(rect, to.0, to.1), 6.0, Stroke::new(2.0, style::ACCENT));
             }
+            // drawn with the other bearings
+            Drag::Place { kind: MarkKind::Bearing, .. } => {}
             Drag::Place { kind, from, to } => {
                 let a = self.to_screen(rect, from.0, from.1);
                 let b = self.to_screen(rect, to.0, to.1);
@@ -2749,6 +2786,12 @@ impl Live {
                 Self::draw_coord_tip(&painter, h, rect, &rows);
             }
         }
+    }
+
+    fn draw_bearings_2d(&mut self, painter: &egui::Painter, rect: Rect) {
+        let (center, zoom) = (self.view.center, self.view.zoom);
+        let at = move |x: f32, y: f32| rect.center() + Vec2::new((x - center.0) * zoom, (y - center.1) * zoom);
+        self.draw_bearings(painter, true, |x, y| Some(at(x, y)), |l| vec![l.iter().map(|p| at(p.0, p.1)).collect()]);
     }
 
     /// Log a lost vehicle (#33): tickets come off that team's count and the vehicle respawns after
@@ -2842,7 +2885,7 @@ impl Live {
             .marks
             .iter()
             .filter(|m| m.t <= t + 0.5 && drawn_after_end(m, t))
-            .map(|m| (m.id, self.to_screen(rect, m.x, m.y)))
+            .map(|m| (m.id, self.mark_at(rect, m)))
             .collect()
     }
 
@@ -3028,13 +3071,13 @@ impl Live {
                 continue;
             }
             let fade = match m.kind {
-                MarkKind::Seen => (-age / 240.0).exp().max(0.25),
+                MarkKind::Seen | MarkKind::Bearing => (-age / 240.0).exp().max(0.25),
                 MarkKind::Sound | MarkKind::Death => (-age / 180.0).exp().max(0.25),
                 MarkKind::Vehicle => (-age / 240.0).exp().max(0.3),
                 MarkKind::Cleared => (-age / 90.0).exp().max(0.15),
                 _ => 1.0,
             } * if ended { 0.4 } else { 1.0 };
-            let p = self.to_screen(rect, m.x, m.y);
+            let p = self.mark_at(rect, m);
             // a continuation (#354): a faint dashed line back to where it flowed from
             if let Some(from) = m.prev.and_then(|pid| self.session.state.marks.iter().find(|q| q.id == pid)).filter(|q| q.t <= t) {
                 let a = self.to_screen(rect, from.x, from.y);
@@ -3074,7 +3117,10 @@ impl Live {
             if m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Fob) {
                 self.fob_rings(painter, p);
             }
-            style::draw_mark_of(painter, p, m, s, fade, sel);
+            match m.bearing {
+                Some(_) => style::draw_bearing(painter, p, bearings::icon_offset(m).normalized(), s, fade, sel),
+                None => style::draw_mark_of(painter, p, m, s, fade, sel),
+            }
             if ended {
                 let d = s * 0.9;
                 painter.line_segment([p + Vec2::new(-d, -d), p + Vec2::new(d, d)], Stroke::new(2.0, Color32::BLACK));
@@ -3099,13 +3145,18 @@ impl Live {
                 lbl.push(' ');
                 lbl.push_str(&m.label);
             }
-            if m.kind.is_contact() && age > 5.0 {
+            if let Some(b) = m.bearing {
+                lbl.push_str(&format!(" {:03.0}°", b.deg));
+            }
+            if (m.kind.is_contact() || m.kind == MarkKind::Bearing) && age > 5.0 {
                 lbl.push_str(&format!(" {}", fmt_clock(age)));
             }
             let lbl = lbl.trim();
             if !lbl.is_empty() {
                 let c = if m.kind == MarkKind::Friendly { style::FRIEND } else { style::TEXT };
-                style::label(painter, p + Vec2::new(s + 3.0, -s * 0.2), Align2::LEFT_CENTER, lbl, style::label_pt(11.0, k), c.gamma_multiply(0.5 + 0.5 * fade));
+                // a bearing's line may run off to the side, so its label goes below
+                let (at, align) = if m.bearing.is_some() { (Vec2::new(0.0, s + 4.0), Align2::CENTER_TOP) } else { (Vec2::new(s + 3.0, -s * 0.2), Align2::LEFT_CENTER) };
+                style::label(painter, p + at, align, lbl, style::label_pt(11.0, k), c.gamma_multiply(0.5 + 0.5 * fade));
             }
         }
     }
@@ -3186,7 +3237,11 @@ impl Live {
             Node::sub(kind.label(), c, Ring::new(if kind == MarkKind::Seen { "How many seen" } else { "How many heard" }, items))
                 .titled(if kind == MarkKind::Seen { "Enemy infantry seen here" } else { "Enemy heard here" })
         };
-        let mut items = vec![counted(MarkKind::Seen), counted(MarkKind::Sound)];
+        let mut items = vec![
+            counted(MarkKind::Seen),
+            counted(MarkKind::Sound),
+            Node::leaf("Bearing", style::mark_color(MarkKind::Bearing), ROp::BearingFrom(x, y)).titled("Someone here called a direction to the enemy"),
+        ];
         // Vehicle: the enemy team's vehicles for this layer (v1's list), each then a heading
         let veh_c = style::mark_color(MarkKind::Vehicle);
         let mut roster: Vec<&Vehicle> = self.enemy_vehicles.values().collect();
@@ -3354,7 +3409,23 @@ impl Live {
                     items.push(Node::leaf("Restore", grey, mk(MOp::SetEnd(false))).titled("It's back"));
                 }
             }
+            MarkKind::Bearing => {
+                items.push(counts("How many"));
+                if m.solo {
+                    items.push(Node::leaf("Combine", grey, mk(MOp::Solo)).titled("Goes with another call again when their lines cross"));
+                } else if !self.called_with(id).is_empty() {
+                    items.push(Node::leaf("Split", grey, mk(MOp::Solo)).titled("Not the same enemy as the other call"));
+                }
+                if open {
+                    items.push(Node::leaf("Gone", grey, mk(MOp::SetEnd(true))).titled("They left: end this mark now"));
+                } else {
+                    items.push(Node::leaf("Restore", grey, mk(MOp::SetEnd(false))).titled("Bring the mark back"));
+                }
+            }
             MarkKind::Friendly => {
+                if m.end.is_none() && m.friendly.unwrap_or_default().observes() {
+                    items.push(Node::leaf("Contact", red, ROp::BearingFrom(m.x, m.y)).titled("Contact from here: they called a direction to the enemy"));
+                }
                 if m.friendly == Some(FriendlyKind::Squad) {
                     let c = [1u32, 2, 3, 4, 5, 6, 8, 9].iter().map(|&n| Node::leaf(n.to_string(), style::FRIEND, mk(MOp::Count(n)))).collect();
                     items.push(Node::sub("Count", style::FRIEND, Ring::new("How many of us", c)).titled(format!("Set how many ({} now)", m.count)));
@@ -3405,6 +3476,7 @@ impl Live {
             }),
             ROp::Route(None) => self.edit(|st, _| st.route.pts.clear()),
             ROp::RouteMode(m) => self.set_route_mode(m),
+            ROp::BearingFrom(x, y) => self.start_bearing((x, y)),
             ROp::LoseMark(id) => {
                 let t = self.stamp_t();
                 let Some((team, v)) = self.session.mark(id).and_then(|m| self.mark_roster_vehicle(m)) else { return };

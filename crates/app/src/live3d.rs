@@ -80,6 +80,7 @@ impl Live {
         self.draw_hunts(&painter, at, ring);
         self.draw_route(&painter, at, |l| Self::draped(&v3, l, false, 1.5));
         self.draw_plan_overlay(&painter, at, |l| Self::draped(&v3, l, false, 1.5));
+        self.draw_bearings(&painter, settings.show3d_marks, at, |l| Self::draped(&v3, l, false, 1.5));
         if settings.show3d_marks {
             self.draw3d_marks(&v3, &painter);
         }
@@ -115,8 +116,8 @@ impl Live {
         }
 
         // double click flies to the point (and drops the ring its first click opened)
-        // while a plan takes clicks, two quick ones are two points
-        let double = resp.double_clicked_by(PointerButton::Primary) && !self.plan_armed();
+        // while a plan or a bearing takes clicks, two quick ones are two points
+        let double = resp.double_clicked_by(PointerButton::Primary) && !self.plan_armed() && !self.bearing_armed();
         if double {
             self.radial = None;
             if let Some(w) = resp.interact_pointer_pos().and_then(|p| v3.pick(p)) {
@@ -159,6 +160,8 @@ impl Live {
                 } else if let Some(id) = self.pending_move.take() {
                     let hit = self.mark_hit3d(&v3, p);
                     self.moved_to(id, w, hit);
+                } else if self.bearing_click(w, self.mark_hit3d(&v3, p)) {
+                    // the caller, or the direction they called (#365)
                 } else if self.plan_click(w) {
                     // a planned unit or way-point, as in 2D (#241)
                 } else if self.tool == Tool::Exposure {
@@ -475,7 +478,8 @@ impl Live {
     }
 
     fn mark3d_pos(&self, v3: &View3d, m: &Mark) -> Option<(Pos2, Pos2)> {
-        let foot = v3.on_ground(m.x, m.y, 0.0);
+        let (x, y) = bearings::icon_spot(m);
+        let foot = v3.on_ground(x, y, 0.0);
         let head = foot + glam::Vec3::new(0.0, 14.0, 0.0);
         Some((v3.project(foot)?, v3.project(head)?))
     }
@@ -532,7 +536,7 @@ impl Live {
             let age = t - m.t;
             let ended = m.end.is_some_and(|e| e <= t);
             let fade = match m.kind {
-                MarkKind::Seen | MarkKind::Vehicle => (-age / 240.0).exp().max(0.3),
+                MarkKind::Seen | MarkKind::Vehicle | MarkKind::Bearing => (-age / 240.0).exp().max(0.3),
                 MarkKind::Sound | MarkKind::Death => (-age / 180.0).exp().max(0.25),
                 MarkKind::Cleared => (-age / 90.0).exp().max(0.15),
                 _ => 1.0,
@@ -558,7 +562,18 @@ impl Live {
             let col = if m.friendly.is_some() { style::FRIEND } else { style::ENEMY };
             painter.line_segment([foot, head], Stroke::new(1.5, col.gamma_multiply(fade)));
             painter.circle_filled(foot, 2.5, col.gamma_multiply(fade));
-            style::draw_mark_of(painter, head, m, style::msize(11.0, self.marker_size), fade, sel);
+            let s = style::msize(11.0, self.marker_size);
+            // a bearing's arrowhead points along its line as the camera sees it
+            let ahead = m.bearing.and_then(|_| {
+                let (x, y) = bearings::icon_spot(m);
+                // level, so that a slope right there doesn't turn it
+                let p = v3.project(v3.on_ground(x, y, 0.0) + glam::Vec3::new(x - m.x, 0.0, y - m.y))?;
+                Some((p - foot).normalized())
+            });
+            match ahead {
+                Some(dir) => style::draw_bearing(painter, head, dir, s, fade, sel),
+                None => style::draw_mark_of(painter, head, m, s, fade, sel),
+            }
         }
     }
 
