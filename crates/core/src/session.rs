@@ -230,6 +230,9 @@ pub struct Mark {
     /// Never auto-chain this mark.
     #[serde(default, skip_serializing_if = "is_false")]
     pub solo: bool,
+    /// Continuation link (#354): this mark flowed on from `prev` (which ends where this one starts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev: Option<MarkId>,
     /// Cleared circle radius (m).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r: Option<f32>,
@@ -294,6 +297,7 @@ impl Mark {
             note: String::new(),
             group: None,
             solo: false,
+            prev: None,
             r: if kind == MarkKind::Cleared { Some(75.0) } else { None },
             poly: Vec::new(),
             end: None,
@@ -591,6 +595,32 @@ impl EditState {
     pub fn clear_exposure(&mut self) {
         self.exposure_points.clear();
         self.exposure_elevs.clear();
+    }
+
+    /// Continue `prev_id` at `next_id` (#354): `next` records `prev` as its predecessor, `prev` ends at
+    /// `next`'s time unless it already ended, and both join one group so the track code reads them as
+    /// one track. Neither mark is removed. Self-links and unknown ids do nothing; returns whether linked.
+    pub fn link_mark_chain(&mut self, prev_id: MarkId, next_id: MarkId) -> bool {
+        if prev_id == next_id {
+            return false;
+        }
+        let find = |id: MarkId| self.marks.iter().position(|m| m.id == id);
+        let (Some(pi), Some(ni)) = (find(prev_id), find(next_id)) else { return false };
+        let next_t = self.marks[ni].t;
+        let group = self.marks[pi].group.or(self.marks[ni].group).unwrap_or_else(|| self.free_group());
+        self.marks[ni].prev = Some(prev_id);
+        self.marks[ni].group.get_or_insert(group);
+        let prev = &mut self.marks[pi];
+        if prev.end.is_none() {
+            prev.end = Some(next_t);
+        }
+        prev.group.get_or_insert(group);
+        true
+    }
+
+    /// A group id no mark uses yet.
+    pub fn free_group(&self) -> u32 {
+        self.marks.iter().filter_map(|m| m.group).max().map_or(1, |g| g + 1)
     }
 }
 
@@ -1072,5 +1102,66 @@ mod removed_tests {
         let shorts: std::collections::HashSet<_> = DeployableKind::ALL.iter().map(|d| d.short()).collect();
         assert_eq!(labels.len(), DeployableKind::ALL.len());
         assert_eq!(shorts.len(), DeployableKind::ALL.len());
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    fn at(id: MarkId, t: f32) -> Mark {
+        Mark::new(id, MarkKind::Friendly, id as f32, 0.0, t)
+    }
+
+    #[test]
+    fn prev_defaults_none_round_trips_and_old_json_loads() {
+        let m = at(1, 10.0);
+        assert_eq!(m.prev, None);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(!json.contains("prev"), "unset link is not written: {json}");
+        let back: Mark = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.prev, None);
+        let linked = Mark { prev: Some(7), ..m };
+        let back: Mark = serde_json::from_str(&serde_json::to_string(&linked).unwrap()).unwrap();
+        assert_eq!(back.prev, Some(7));
+        // JSON saved before the field existed still loads
+        let old = r#"{"id": 3, "kind": "friendly", "x": 1.0, "y": 2.0, "t": 3.0}"#;
+        let m: Mark = serde_json::from_str(old).unwrap();
+        assert_eq!(m.prev, None);
+    }
+
+    #[test]
+    fn linking_sets_prev_ends_older_shares_group() {
+        let mut st = EditState { marks: vec![at(1, 10.0), at(2, 50.0)], ..Default::default() };
+        assert!(st.link_mark_chain(1, 2));
+        let (a, b) = (&st.marks[0], &st.marks[1]);
+        assert_eq!(b.prev, Some(1));
+        assert_eq!(a.prev, None);
+        assert_eq!(a.end, Some(50.0));
+        assert!(a.group.is_some());
+        assert_eq!(a.group, b.group);
+        assert!(!a.removed);
+    }
+
+    #[test]
+    fn linking_keeps_an_existing_end_and_group() {
+        let mut older = at(1, 10.0);
+        older.end = Some(30.0);
+        older.group = Some(4);
+        let mut st = EditState { marks: vec![older, at(2, 50.0)], ..Default::default() };
+        assert!(st.link_mark_chain(1, 2));
+        assert_eq!(st.marks[0].end, Some(30.0));
+        assert_eq!(st.marks[0].group, Some(4));
+        assert_eq!(st.marks[1].group, Some(4));
+    }
+
+    #[test]
+    fn self_and_unknown_links_are_ignored() {
+        let mut st = EditState { marks: vec![at(1, 10.0), at(2, 50.0)], ..Default::default() };
+        let before = st.clone();
+        assert!(!st.link_mark_chain(1, 1));
+        assert!(!st.link_mark_chain(1, 99));
+        assert!(!st.link_mark_chain(99, 2));
+        assert_eq!(st, before);
     }
 }

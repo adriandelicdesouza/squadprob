@@ -2820,7 +2820,10 @@ impl Live {
                     n.t = now;
                     n.shift(d);
                     out.push(n.id);
+                    let to = n.id;
                     st.marks.push(n);
+                    // the new position continues the old one (#354): one track, no removal
+                    st.link_mark_chain(*id, to);
                 } else {
                     m.shift(d);
                     out.push(m.id);
@@ -2922,6 +2925,11 @@ impl Live {
                 _ => 1.0,
             } * if ended { 0.4 } else { 1.0 };
             let p = self.to_screen(rect, m.x, m.y);
+            // a continuation (#354): a faint dashed line back to where it flowed from
+            if let Some(from) = m.prev.and_then(|pid| self.session.state.marks.iter().find(|q| q.id == pid)).filter(|q| q.t <= t) {
+                let a = self.to_screen(rect, from.x, from.y);
+                painter.extend(Shape::dashed_line(&[a, p], Stroke::new(1.0, Color32::from_rgba_unmultiplied(200, 200, 200, 110)), 6.0, 5.0));
+            }
             let sel = self.selected == Some(m.id) || self.selection.contains(&m.id);
             if m.kind == MarkKind::Cleared {
                 let col = style::CLEARED;
