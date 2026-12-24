@@ -234,6 +234,20 @@ fn roster_list(vehicles: impl IntoIterator<Item = Vehicle>) -> Vec<Vehicle> {
     out
 }
 
+/// All vehicle entries of a unit for the matchup drawer, keeping separate delayed spawns.
+fn matchup_roster(vehicles: &[Vehicle]) -> Vec<Vehicle> {
+    let mut out = vehicles.to_vec();
+    out.sort_by(|a, b| a.veh_type.cmp(&b.veh_type).then_with(|| a.name.cmp(&b.name)).then_with(|| a.delay.total_cmp(&b.delay)));
+    out
+}
+
+/// One vehicle summary line in the matchup drawer (`respawn` is minutes, 0 = no respawn).
+fn matchup_vehicle_line(v: &Vehicle) -> String {
+    let tix = v.tickets.map(|t| format!(" · {t:.0} tix")).unwrap_or_default();
+    let respawn = if v.respawn > 0.0 { format!("{:.0} min", v.respawn) } else { "no respawn".into() };
+    format!("{} {} x{}{} · {respawn}", v.veh_type, v.name, v.count, tix)
+}
+
 /// Radial ring of a team's roster; picking a vehicle logs it lost at `t`. Long rosters drill
 /// in by class (MBT, IFV, ...) first.
 fn loss_ring(title: &str, team: u8, roster: &[Vehicle], t: f32, color: Color32) -> Ring<ROp> {
@@ -368,9 +382,9 @@ pub struct Live {
     pending_move: Option<MarkId>,
     bearings: bearings::Bearings,
     mortar_open: bool,
-    /// The matchup drawer is open, and the vehicle row picked in it (team, name).
+    /// The matchup drawer is open, and the vehicle row picked in it (team, row index).
     matchup_open: bool,
-    matchup_sel: Option<(u8, String)>,
+    matchup_sel: Option<(u8, usize)>,
     /// The calculator was open last frame (to arm the first pick on opening, #272).
     mortar_was_open: bool,
     /// The open option list, if any, and where each picker's button was drawn last frame.
@@ -3619,7 +3633,7 @@ impl Live {
             return;
         }
         let rect = self.map_rect;
-        let mut sel = self.matchup_sel.clone();
+        let mut sel = self.matchup_sel;
         egui::Area::new(egui::Id::new("matchup-drawer"))
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new(rect.left() + 12.0, rect.top() + 12.0))
@@ -3641,20 +3655,19 @@ impl Live {
                                         ui.label(RichText::new(format!("• {}", a.name)).size(11.0)).on_hover_text(a.tooltip());
                                     }
                                     ui.separator();
-                                    let roster = self.team_roster(team);
+                                    let roster = unit.map(|u| matchup_roster(&u.vehicles)).unwrap_or_default();
                                     if roster.is_empty() {
                                         ui.label(RichText::new("No vehicles in the data.").size(11.0).color(style::TEXT_DIM));
                                     }
-                                    for v in &roster {
-                                        let on = sel.as_ref() == Some(&(team, v.name.clone()));
-                                        let tix = v.tickets.map(|t| format!(" · {t:.0} tix")).unwrap_or_default();
-                                        let text = format!("{} {} x{}{} · {:.0}s", v.veh_type, v.name, v.count, tix, v.respawn);
+                                    for (i, v) in roster.iter().enumerate() {
+                                        let on = sel == Some((team, i));
+                                        let text = matchup_vehicle_line(v);
                                         let r = ui.selectable_label(on, RichText::new(text).size(11.0));
                                         if v.delay > 0.0 {
-                                            ui.label(RichText::new(format!("   initial delay {:.0}s", v.delay)).size(10.0).color(Color32::from_rgb(230, 70, 70)));
+                                            ui.label(RichText::new(format!("   initial delay {:.0} min", v.delay)).size(10.0).color(Color32::from_rgb(230, 70, 70)));
                                         }
                                         if r.clicked() {
-                                            sel = if on { None } else { Some((team, v.name.clone())) };
+                                            sel = if on { None } else { Some((team, i)) };
                                         }
                                         if on {
                                             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -4135,6 +4148,19 @@ mod tests {
         let labels: Vec<&str> = ring.items.iter().map(|n| n.label.as_str()).collect();
         assert_eq!(labels, ["BMP-2", "T-90A", "TRAN"]);
         assert_eq!(ring.items[2].kids.as_ref().map(|k| k.items.len()), Some(8));
+    }
+
+    #[test]
+    fn matchup_roster_keeps_delayed_entries_and_formats_minutes() {
+        let mut delayed = veh("M1A2", "MBT", 15.0, 20.0);
+        delayed.delay = 10.0;
+        let drone = veh("Drone", "UH", 0.0, 0.0);
+        let r = matchup_roster(&[delayed.clone(), drone.clone(), veh("M1A2", "MBT", 15.0, 20.0)]);
+        assert_eq!(r.len(), 3);
+        assert_eq!((r[0].name.as_str(), r[0].delay), ("M1A2", 0.0));
+        assert_eq!((r[1].name.as_str(), r[1].delay), ("M1A2", 10.0));
+        assert_eq!(matchup_vehicle_line(&r[0]), "MBT M1A2 x1 · 15 tix · 20 min");
+        assert_eq!(matchup_vehicle_line(&drone), "UH Drone x1 · 0 tix · no respawn");
     }
 }
 
