@@ -6,13 +6,19 @@ use crate::grid::{Grid, Mobility};
 use crate::roads::Roads;
 use crate::rules::Config;
 use crate::session::{Route, RouteMode};
-use crate::viewshed::{viewshed, Surface, ViewParams, Viewshed};
+use crate::viewshed::{exposure_grid, viewshed, GridParams, Surface, ViewParams, Viewshed};
 
 /// A waypoint this close to a road lands on it when driving (m).
 const SNAP_M: f32 = 60.0;
 /// Metres between the spots a route is looked at from, and the most of them.
 const SAMPLE_M: f32 = 40.0;
 const MAX_SAMPLES: usize = 120;
+/// Maximum multiplicative cost added to fully exposed ground at 100% stealth (#397).
+/// Guess: at 12.0, exposed ground costs up to 13× covered ground, so the planner takes covered
+/// detours around open fields without breaking connectivity.
+pub const STEALTH_MAX_PENALTY: f32 = 12.0;
+/// Resolution cap for the coarse exposure grid used when optimizing stealth routes (#397).
+const STEALTH_GRID_RES: usize = 48;
 /// Distances at which an enemy on foot, and one in a vehicle, that has a clear line counts about a
 /// third (m). Guesses: a rifle squad can be ignored at 600 m, an autocannon can't.
 pub const FOOT_THREAT_M: f32 = 300.0;
@@ -33,6 +39,9 @@ pub struct Plan {
     pub time: Vec<f32>,
     /// Metres of it on a road.
     pub on_road: f32,
+    /// Distance-weighted mean and peak exposure (0..1) when an exposure grid was provided (#397).
+    pub avg_exposure: f32,
+    pub peak_exposure: f32,
     /// Legs with no way through, by the index of the waypoint they start at.
     pub blocked: Vec<usize>,
 }
@@ -56,13 +65,47 @@ impl Plan {
     }
 }
 
+/// Compute a normalized (0..1) per-cell exposure field aligned with `g` for stealth pathing (#397).
+pub fn exposure_field(s: &Surface, g: &Grid, mode: RouteMode, range: f32) -> Vec<f32> {
+    let target_h = if mode == RouteMode::Drive { 2.5 } else { 1.8 };
+    let res = STEALTH_GRID_RES;
+    let params = GridParams {
+        res,
+        observer_spacing_m: (s.width.max(s.height) / 16.0).max(120.0),
+        range_m: range.max(100.0),
+        eye_m: 1.8,
+        target_m: target_h,
+    };
+    let raw = exposure_grid(s, &params, |_, _| false);
+    let mut out = vec![0.0f32; g.w * g.h];
+    for j in 0..g.h {
+        let wy = (j as f32 + 0.5) * g.cell;
+        let ej = ((wy / s.height) * res as f32).clamp(0.0, (res - 1) as f32) as usize;
+        for i in 0..g.w {
+            let wx = (i as f32 + 0.5) * g.cell;
+            let ei = ((wx / s.width) * res as f32).clamp(0.0, (res - 1) as f32) as usize;
+            out[j * g.w + i] = raw[ej * res + ei] as f32 / 255.0;
+        }
+    }
+    out
+}
+
 /// Work a drawn route out over `g`: the quickest way from waypoint to waypoint.
 pub fn plan(g: &Grid, roads: &Roads, route: &Route, cfg: &Config) -> Plan {
+    plan_with_exposure(g, roads, route, cfg, None)
+}
+
+/// Work a drawn route out over `g`, optionally avoiding exposed cells weighted by `route.stealth` (#397).
+pub fn plan_with_exposure(g: &Grid, roads: &Roads, route: &Route, cfg: &Config, exposure: Option<&[f32]>) -> Plan {
     let (mode, pace) = match route.mode {
         RouteMode::Drive => (Mobility::Vehicle, cfg.drive_speed),
         RouteMode::Foot => (Mobility::Infantry, cfg.foot_speed),
     };
+    let exp = exposure.filter(|e| e.len() == g.w * g.h);
+    let stealth = route.stealth.clamp(0.0, 1.0);
+    let penalty_weight = stealth * STEALTH_MAX_PENALTY;
     let mut out = Plan::default();
+    let mut exp_sum = 0.0f32;
     let stops: Vec<(f32, f32)> = route
         .pts
         .iter()
@@ -70,8 +113,12 @@ pub fn plan(g: &Grid, roads: &Roads, route: &Route, cfg: &Config) -> Plan {
         .collect();
     let speed = g.speed(mode);
     for (k, leg) in stops.windows(2).enumerate() {
-        let way = match g.path(leg[0], leg[1], mode) {
-            Some((cells, _)) => smooth(g, roads, speed, leg[0], leg[1], &cells),
+        let found = match exp.filter(|_| penalty_weight > 0.0) {
+            Some(e) => g.path_with_penalty(leg[0], leg[1], mode, e, penalty_weight),
+            None => g.path(leg[0], leg[1], mode),
+        };
+        let way = match found {
+            Some((cells, _)) => smooth_with_exposure(g, roads, speed, exp.filter(|_| penalty_weight > 0.0), leg[0], leg[1], &cells),
             None => {
                 out.blocked.push(k);
                 vec![(leg[0], false), (leg[1], false)]
@@ -90,13 +137,22 @@ pub fn plan(g: &Grid, roads: &Roads, route: &Route, cfg: &Config) -> Plan {
             }
             // terrain along the piece, and never slower than a crawl
             let n = (d / g.cell).ceil().max(1.0) as usize;
-            let slow: f32 = (0..n)
-                .map(|j| {
-                    let f = (j as f32 + 0.5) / n as f32;
-                    1.0 / speed[g.cell_of(last.0 + (p.0 - last.0) * f, last.1 + (p.1 - last.1) * f)].max(0.1)
-                })
-                .sum::<f32>()
-                / n as f32;
+            let mut slow = 0.0f32;
+            let mut seg_exp = 0.0f32;
+            for j in 0..n {
+                let f = (j as f32 + 0.5) / n as f32;
+                let c = g.cell_of(last.0 + (p.0 - last.0) * f, last.1 + (p.1 - last.1) * f);
+                slow += 1.0 / speed[c].max(0.1);
+                if let Some(e) = exp {
+                    let ev = e[c].clamp(0.0, 1.0);
+                    seg_exp += ev;
+                    out.peak_exposure = out.peak_exposure.max(ev);
+                }
+            }
+            slow /= n as f32;
+            if exp.is_some() {
+                exp_sum += d * (seg_exp / n as f32);
+            }
             out.line.push(p);
             out.dist.push(out.length() + d);
             out.time.push(out.duration() + d * slow / pace.max(0.1));
@@ -105,12 +161,15 @@ pub fn plan(g: &Grid, roads: &Roads, route: &Route, cfg: &Config) -> Plan {
             }
         }
     }
+    if exp.is_some() && out.length() > 0.0 {
+        out.avg_exposure = exp_sum / out.length();
+    }
     out
 }
 
 /// Turn a staircase of cells into a line: on the road's centre line where there is one, and straight
-/// across open ground. Each point says whether it is on a road.
-fn smooth(g: &Grid, roads: &Roads, speed: &[f32], from: (f32, f32), to: (f32, f32), cells: &[usize]) -> Vec<((f32, f32), bool)> {
+/// across open ground (without cutting across more-exposed ground when optimizing for stealth).
+fn smooth_with_exposure(g: &Grid, roads: &Roads, speed: &[f32], exposure: Option<&[f32]>, from: (f32, f32), to: (f32, f32), cells: &[usize]) -> Vec<((f32, f32), bool)> {
     let last = cells.len() - 1;
     let pts: Vec<((f32, f32), bool)> = cells
         .iter()
@@ -130,14 +189,19 @@ fn smooth(g: &Grid, roads: &Roads, speed: &[f32], from: (f32, f32), to: (f32, f3
             }
         })
         .collect();
-    // a straight cut is fine when it crosses no ground slower than the way it replaces
+    // a straight cut is fine when it crosses no ground slower (or more exposed) than the way it replaces
     let clear = |a: usize, b: usize| {
         let (p, q) = (pts[a].0, pts[b].0);
         let worst = cells[a..=b].iter().map(|&c| speed[c]).fold(f32::INFINITY, f32::min);
+        let worst_exp = exposure.map(|e| cells[a..=b].iter().map(|&c| e[c]).fold(0.0f32, f32::max));
         let n = ((q.0 - p.0).hypot(q.1 - p.1) / (g.cell * 0.5)).ceil().max(1.0) as usize;
         (0..=n).all(|j| {
             let f = j as f32 / n as f32;
-            speed[g.cell_of(p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f)] >= worst * 0.95
+            let c = g.cell_of(p.0 + (q.0 - p.0) * f, p.1 + (q.1 - p.1) * f);
+            speed[c] >= worst * 0.95 && match (exposure, worst_exp) {
+                (Some(e), Some(we)) => e[c] <= we + 0.05,
+                _ => true,
+            }
         })
     };
     let mut out = vec![pts[0]];
@@ -328,7 +392,7 @@ mod tests {
     fn a_drive_follows_the_road_and_a_walk_goes_straight() {
         let roads = Roads { lines: vec![vec![(200.0, 1000.0), (600.0, 850.0), (1400.0, 850.0), (1800.0, 1000.0)]], ..Default::default() };
         let (g, cfg) = grid(&roads);
-        let r = Route { mode: RouteMode::Drive, pts: vec![(210.0, 1020.0), (1790.0, 1020.0)] };
+        let r = Route { mode: RouteMode::Drive, pts: vec![(210.0, 1020.0), (1790.0, 1020.0)], stealth: 0.0 };
         let p = plan(&g, &roads, &r, &cfg);
         assert!(p.on_road > 0.95 * p.length(), "{} of {} on the road", p.on_road, p.length());
         assert!(p.line.iter().all(|q| roads.nearest(q.0, q.1, 2.0).is_some()), "stays on the centre line");
@@ -362,7 +426,7 @@ mod tests {
         };
         let cfg = Config::default();
         let g = Grid::build(&meta, None, &t, &[], &grid_config(&cfg));
-        let r = Route { mode: RouteMode::Foot, pts: vec![(200.0, 200.0), (500.0, 500.0), (1700.0, 500.0)] };
+        let r = Route { mode: RouteMode::Foot, pts: vec![(200.0, 200.0), (500.0, 500.0), (1700.0, 500.0)], stealth: 0.0 };
         assert_eq!(plan(&g, &Roads::default(), &r, &cfg).blocked, vec![1]);
     }
 
@@ -370,7 +434,7 @@ mod tests {
     fn risk_peaks_beside_the_enemy_unless_a_wall_hides_the_road() {
         let roads = Roads { lines: vec![vec![(200.0, 1000.0), (1800.0, 1000.0)]], ..Default::default() };
         let (g, cfg) = grid(&roads);
-        let p = plan(&g, &roads, &Route { mode: RouteMode::Drive, pts: vec![(200.0, 1000.0), (1800.0, 1000.0)] }, &cfg);
+        let p = plan(&g, &roads, &Route { mode: RouteMode::Drive, pts: vec![(200.0, 1000.0), (1800.0, 1000.0)], stealth: 0.0 }, &cfg);
         // four enemies 150 m north of the road at x = 1300
         let (w, cell) = (200usize, 10.0f32);
         let mut expected = vec![0f32; w * w];
@@ -391,5 +455,39 @@ mod tests {
         }
         let r = risk(&look(&walled, &p, RouteMode::Drive, 1000.0), |_| f.clone());
         assert!(r.total < 0.01, "hidden, but {}", r.total);
+    }
+
+    #[test]
+    fn stealth_route_takes_covered_detour_over_open_shortcut() {
+        let (g, cfg) = grid(&Roads::default());
+        // Direct horizontal strip at y=1000 is completely exposed; north/south detours are hidden.
+        let mut exp = vec![0.0f32; g.w * g.h];
+        for j in 0..g.h {
+            let y = (j as f32 + 0.5) * g.cell;
+            if (y - 1000.0).abs() < 260.0 {
+                for i in 0..g.w {
+                    let x = (i as f32 + 0.5) * g.cell;
+                    if x > 400.0 && x < 1600.0 {
+                        exp[j * g.w + i] = 1.0;
+                    }
+                }
+            }
+        }
+        let pts = vec![(200.0, 1000.0), (1800.0, 1000.0)];
+        let fast = plan_with_exposure(&g, &Roads::default(), &Route { mode: RouteMode::Foot, pts: pts.clone(), stealth: 0.0 }, &cfg, Some(&exp));
+        let stealth = plan_with_exposure(&g, &Roads::default(), &Route { mode: RouteMode::Foot, pts, stealth: 1.0 }, &cfg, Some(&exp));
+
+        assert!(fast.length() < 1650.0, "fastest should go straight: {}", fast.length());
+        assert!(fast.avg_exposure > 0.6, "fastest crosses open ground: {}", fast.avg_exposure);
+        assert!(stealth.length() > fast.length() + 200.0, "stealth should detour around exposure: {} vs {}", stealth.length(), fast.length());
+        assert!(stealth.avg_exposure < fast.avg_exposure * 0.25, "stealth must be far less exposed: {} vs {}", stealth.avg_exposure, fast.avg_exposure);
+    }
+
+    #[test]
+    fn old_route_json_without_stealth_loads_as_fastest() {
+        let r: Route = serde_json::from_str(r#"{"mode":"Foot","pts":[[100.0,200.0],[300.0,400.0]]}"#).unwrap();
+        assert_eq!(r.mode, RouteMode::Foot);
+        assert_eq!(r.stealth, 0.0);
+        assert_eq!(r.pts.len(), 2);
     }
 }

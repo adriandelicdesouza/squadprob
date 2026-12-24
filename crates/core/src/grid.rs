@@ -243,6 +243,28 @@ impl Grid {
         Some((out, d[goal]))
     }
 
+    /// Way between two points balancing travel cost and a per-cell `penalty` (0..1, e.g. exposure)
+    /// scaled by `weight` (#397). Falls back to [`Grid::path`] when `weight <= 0` or sizes differ.
+    pub fn path_with_penalty(&self, from: (f32, f32), to: (f32, f32), mode: Mobility, penalty: &[f32], weight: f32) -> Option<(Vec<usize>, f32)> {
+        if weight <= 0.0 || penalty.len() != self.w * self.h {
+            return self.path(from, to, mode);
+        }
+        let (s, goal) = (self.cell_of(from.0, from.1), self.cell_of(to.0, to.1));
+        let mut prev = vec![u32::MAX; self.w * self.h];
+        let d = self.search_weighted(s, self.speed(mode), Some((penalty, weight)), Some(goal), Some(&mut prev));
+        if !d[goal].is_finite() {
+            return None;
+        }
+        let mut out = vec![goal];
+        let mut c = goal;
+        while c != s {
+            c = prev[c] as usize;
+            out.push(c);
+        }
+        out.reverse();
+        Some((out, d[goal]))
+    }
+
     pub fn speed(&self, m: Mobility) -> &[f32] {
         match m {
             Mobility::Infantry => &self.speed_inf,
@@ -312,7 +334,18 @@ impl Grid {
 
     /// Dijkstra over the cells from `s`: to every cell, or until `goal` is settled. `prev` gets the
     /// cell each one is reached from.
-    fn search(&self, s: usize, speed: &[f32], goal: Option<usize>, mut prev: Option<&mut Vec<u32>>) -> Vec<f32> {
+    fn search(&self, s: usize, speed: &[f32], goal: Option<usize>, prev: Option<&mut Vec<u32>>) -> Vec<f32> {
+        self.search_weighted(s, speed, None, goal, prev)
+    }
+
+    fn search_weighted(
+        &self,
+        s: usize,
+        speed: &[f32],
+        penalty: Option<(&[f32], f32)>,
+        goal: Option<usize>,
+        mut prev: Option<&mut Vec<u32>>,
+    ) -> Vec<f32> {
         #[derive(PartialEq)]
         struct Item(f32, usize);
         impl Eq for Item {}
@@ -356,7 +389,11 @@ impl Grid {
                 if fnb <= 0.0 || done[nc] {
                     continue;
                 }
-                let nd = k + dl * cell * (1.0 / fc + 1.0 / fnb) * 0.5;
+                let mul = match penalty {
+                    Some((pen, wt)) => 1.0 + wt * 0.5 * (pen[c].max(0.0) + pen[nc].max(0.0)),
+                    None => 1.0,
+                };
+                let nd = k + dl * cell * (1.0 / fc + 1.0 / fnb) * 0.5 * mul;
                 if nd < d[nc] {
                     d[nc] = nd;
                     if let Some(p) = prev.as_deref_mut() {

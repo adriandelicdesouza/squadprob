@@ -101,7 +101,7 @@ impl Plan {
         let Some(item) = self.item_mut(id) else { return false };
         let start = item.route.last().copied().unwrap_or(Waypoint { x: item.x, y: item.y, t: fork_t, via: false });
         let mode = item.mode();
-        let way = route::plan(grid, roads, &Route { mode, pts: vec![(start.x, start.y), to] }, cfg);
+        let way = route::plan(grid, roads, &Route { mode, pts: vec![(start.x, start.y), to], stealth: 0.0 }, cfg);
         if !way.blocked.is_empty() {
             return false;
         }

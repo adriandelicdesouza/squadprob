@@ -22,8 +22,11 @@ struct Way {
     img: Option<(Vec<u8>, usize, usize, [f32; 4])>,
 }
 
-/// Route, view range and surface a way was worked out for.
-type WayKey = (Route, u32, Option<u64>);
+/// Route, view range, stealth weight and surface a way was worked out for.
+type WayKey = (Route, u32, u32, Option<u64>);
+
+/// Surface revision, view range and mode a stealth exposure field was computed for.
+type ExpKey = (Option<u64>, u32, RouteMode);
 
 pub struct RouteTool {
     /// How the next route is travelled; the drawn one keeps its own.
@@ -31,6 +34,9 @@ pub struct RouteTool {
     pub show_origins: bool,
     grid: Option<Arc<Grid>>,
     grid_job: Option<Job<Arc<Grid>>>,
+    /// Cached per-cell exposure (0..1) for least-visibility pathing (#397).
+    exp: Option<(ExpKey, Arc<Vec<f32>>)>,
+    exp_job: Option<(ExpKey, Job<Arc<Vec<f32>>>)>,
     way: Option<(Arc<Way>, WayKey)>,
     way_job: Option<(Job<Arc<Way>>, WayKey)>,
     /// Moves when `way` changes.
@@ -50,6 +56,8 @@ impl Default for RouteTool {
             show_origins: true,
             grid: None,
             grid_job: None,
+            exp: None,
+            exp_job: None,
             way: None,
             way_job: None,
             way_rev: 0,
@@ -63,6 +71,18 @@ impl Default for RouteTool {
 }
 
 impl RouteTool {
+    pub(super) fn way_plan(&self) -> Option<&Plan> {
+        self.way.as_ref().map(|w| &w.0.plan)
+    }
+
+    pub(super) fn total_risk(&self) -> Option<f32> {
+        self.risk.as_ref().map(|r| r.total)
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.grid_job.is_some() || self.exp_job.is_some() || self.way_job.is_some()
+    }
+
     fn way(&self) -> Option<&Arc<Way>> {
         self.way.as_ref().map(|w| &w.0)
     }
@@ -156,16 +176,52 @@ impl Live {
                 }
             }
         }
+        if let Some((_, job)) = self.route.exp_job.as_mut() {
+            if let Some(r) = job.take() {
+                let (ek, _) = self.route.exp_job.take().unwrap();
+                if let Ok(field) = r {
+                    self.route.exp = Some((ek, field));
+                }
+            }
+        }
         if !drawn {
             return;
         }
         let surface = self.exposure.surface();
-        let key: WayKey = (self.session.state.route.clone(), self.exposure.range.to_bits(), surface.as_ref().map(|s| s.1));
+        let surf_rev = surface.as_ref().map(|s| s.1);
+        let route_mode = self.session.state.route.mode;
+        let stealth = self.session.state.route.stealth.clamp(0.0, 1.0);
+        // Compute the coarse exposure grid once in the background when stealth routing is active (#397).
+        let exp_key: ExpKey = (surf_rev, self.exposure.range.to_bits(), route_mode);
+        let exp_field = if stealth > 0.0 {
+            match &self.route.exp {
+                Some((k, f)) if *k == exp_key => Some(f.clone()),
+                _ => {
+                    if self.route.exp_job.is_none() {
+                        if let (Some(g), Some((s, _))) = (self.route.grid.clone(), surface.clone()) {
+                            let range = self.exposure.range;
+                            let job = Job::spawn("route-exposure", ctx, move || {
+                                Ok(Arc::new(route::exposure_field(&s, &g, route_mode, range)))
+                            });
+                            self.route.exp_job = Some((exp_key, job));
+                        }
+                    }
+                    None
+                }
+            }
+        } else {
+            self.route.exp.as_ref().filter(|(k, _)| *k == exp_key).map(|(_, f)| f.clone())
+        };
+        let key: WayKey = (self.session.state.route.clone(), self.exposure.range.to_bits(), stealth.to_bits(), surf_rev);
         if self.route.way_job.is_none() && self.route.way.as_ref().is_none_or(|w| w.1 != key) {
+            // Wait for the exposure field when stealth > 0 and surface is available so we don't compute twice.
+            if stealth > 0.0 && surface.is_some() && exp_field.is_none() {
+                return;
+            }
             let (Some(g), roads, cfg, range) = (self.route.grid.clone(), self.data.roads.clone(), self.cfg, self.exposure.range) else { return };
             let r = key.0.clone();
             let job = Job::spawn("route", ctx, move || {
-                let plan = route::plan(&g, &roads, &r, &cfg);
+                let plan = route::plan_with_exposure(&g, &roads, &r, &cfg, exp_field.as_deref().map(|v| v.as_slice()));
                 let samples = surface.map(|(s, _)| route::look(&s, &plan, r.mode, range)).unwrap_or_default();
                 let img = origins_image(&samples);
                 Ok(Arc::new(Way { plan, samples, img }))
@@ -351,6 +407,7 @@ impl Live {
     pub(super) fn route_hud(&self) -> String {
         let r = &self.session.state.route;
         let mode = mode_name(self.route_mode());
+        let stealth = if r.stealth > 0.01 { format!(" · {:.0}% stealth", r.stealth * 100.0) } else { String::new() };
         let Some(way) = self.route.way() else {
             let hint = match r.pts.len() {
                 0 => "click where it starts",
@@ -358,7 +415,7 @@ impl Live {
                 _ => "finding the way…",
             };
             let roads = if self.data.roads.lines.is_empty() { " · no road data for this map, it follows the ground" } else { "" };
-            return format!("Route {mode} · {hint}{roads}");
+            return format!("Route {mode}{stealth} · {hint}{roads}");
         };
         let p = &way.plan;
         let km = if p.length() < 1000.0 { format!("{:.0} m", p.length()) } else { format!("{:.1} km", p.length() / 1000.0) };
@@ -368,7 +425,7 @@ impl Live {
             None if way.samples.is_empty() => "loading the 3D buildings and trees…".into(),
             None => "working out the risk…".into(),
         };
-        format!("Route {mode} · {km}, about {} · {road:.0}% on roads · {risk}", fmt_clock(p.duration()))
+        format!("Route {mode}{stealth} · {km}, about {} · {road:.0}% on roads · {risk}", fmt_clock(p.duration()))
     }
 }
 

@@ -192,7 +192,93 @@ impl Live {
         }
     }
 
+    /// Planning pathing controls nested under the Plan tab (#397): mode, visibility optimization,
+    /// exposure range, seen-from overlay, and live route summary.
+    fn pathing_section(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Pathing").strong());
+        let armed = self.tool == Tool::Route;
+        let has_pts = !self.session.state.route.pts.is_empty();
+        ui.horizontal(|ui| {
+            let draw_lbl = if armed { "Drawing route…" } else { "Draw route" };
+            if ui.selectable_label(armed, draw_lbl).on_hover_text("Click waypoints on the 2D or 3D map").clicked() {
+                self.tool = if armed { Tool::Select } else { Tool::Route };
+            }
+            if ui.add_enabled(has_pts, egui::Button::new("Clear")).on_hover_text("Remove all route waypoints").clicked() {
+                self.edit(|st, _| st.route.pts.clear());
+                if self.tool == Tool::Route {
+                    self.tool = Tool::Select;
+                }
+            }
+        });
+
+        // Travel mode
+        let cur_mode = self.route_mode();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Mode").size(11.5).color(style::TEXT_DIM));
+            for (m, name) in [(RouteMode::Drive, "Drive"), (RouteMode::Foot, "Foot")] {
+                if ui.selectable_label(cur_mode == m, name).clicked() && cur_mode != m {
+                    self.route.mode = m;
+                    if has_pts {
+                        self.edit(|st, _| st.route.mode = m);
+                    }
+                }
+            }
+        });
+
+        // Optimization goal presets
+        let cur_stealth = self.session.state.route.stealth.clamp(0.0, 1.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Goal").size(11.5).color(style::TEXT_DIM));
+            for g in squadprob_core::session::RouteGoal::ALL {
+                let active = (cur_stealth - g.stealth_weight()).abs() < 0.05;
+                if ui.selectable_label(active, g.label()).clicked() {
+                    let w = g.stealth_weight();
+                    self.edit(|st, _| st.route.stealth = w);
+                }
+            }
+        });
+
+        // Fine visibility penalty slider
+        let mut pct = (cur_stealth * 100.0).round();
+        if ui
+            .add(egui::Slider::new(&mut pct, 0.0..=100.0).text("Avoid visibility").suffix("%"))
+            .on_hover_text("0% takes the fastest route; higher values detour behind terrain and buildings to stay hidden")
+            .changed()
+        {
+            let w = (pct / 100.0).clamp(0.0, 1.0);
+            self.edit(|st, _| st.route.stealth = w);
+        }
+
+        // Sightline look range for exposure and seen-from shading
+        ui.add(egui::Slider::new(&mut self.exposure.range, 200.0..=2000.0).text("Look range").suffix(" m"));
+        ui.checkbox(&mut self.route.show_origins, "Show seen-from shading");
+
+        // Route stats summary
+        if let Some(p) = self.route.way_plan() {
+            let km = if p.length() < 1000.0 { format!("{:.0} m", p.length()) } else { format!("{:.1} km", p.length() / 1000.0) };
+            let road = if p.length() > 0.0 { p.on_road / p.length() * 100.0 } else { 0.0 };
+            let busy = if self.route.busy() { " · updating…" } else { "" };
+            ui.label(RichText::new(format!("{km} · ~{} · {road:.0}% roads{busy}", fmt_clock(p.duration()))).size(11.5));
+            if cur_stealth > 0.0 || p.avg_exposure > 0.0 {
+                ui.label(
+                    RichText::new(format!("Exposure: avg {:.0}% · peak {:.0}%", p.avg_exposure * 100.0, p.peak_exposure * 100.0))
+                        .size(11.0)
+                        .color(style::TEXT_DIM),
+                );
+            }
+            if let Some(risk) = self.route.total_risk() {
+                ui.label(RichText::new(format!("Estimated detection: {:.0}%", risk * 100.0)).size(11.5).color(risk_color(risk)));
+            }
+        } else if self.session.state.route.pts.len() >= 2 {
+            ui.label(RichText::new("Finding route…").size(11.0).color(style::TEXT_DIM));
+        } else {
+            ui.label(RichText::new("Click Draw route, then click waypoints on the map.").size(11.0).color(style::TEXT_DIM));
+        }
+        ui.separator();
+    }
+
     pub(super) fn plan_section(&mut self, ui: &mut egui::Ui) {
+        self.pathing_section(ui);
         ui.horizontal(|ui| {
             if ui.button("+ Fork plan (P)").clicked() {
                 self.fork_plan_now();
