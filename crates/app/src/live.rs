@@ -2052,7 +2052,7 @@ impl Live {
         let theta = mils / squadprob_core::mortar::MILS_PER_RAD;
         squadprob_core::mortar::path_obstruction(&w, v, theta, d, 5.0, |s| {
             let f = if d > 0.0 { s / d } else { 0.0 };
-            self.data.height_at(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f).map_or(f32::NEG_INFINITY, |h| h - ha)
+            self.data.height_at(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f).map_or(f32::NEG_INFINITY, |h| h - ha - MUZZLE_UP)
         })
     }
 
@@ -3912,6 +3912,10 @@ fn respawn_cam_up(z: f32, ground: f32, datum: Option<f32>) -> f32 {
     datum.map_or(60.0, |d| z + d - ground).max(2.0)
 }
 
+/// How far a weapon's barrel is above the ground it stands on (m). A guess, on the low side: it keeps a flat
+/// shot off the bumps right in front of it.
+const MUZZLE_UP: f32 = 1.0;
+
 /// The dashed line from a mark back to where it moved from (#354): light over dark, so it shows on every map style.
 fn draw_link(painter: &egui::Painter, pts: &[Pos2]) {
     painter.extend(Shape::dashed_line(pts, Stroke::new(3.0, Color32::from_black_alpha(130)), 6.0, 5.0));
@@ -4208,5 +4212,45 @@ mod moved_tests {
         // not back in time
         l.moved_to(3, (700.0, 300.0), Some(2));
         assert_eq!(l.session.mark(2).unwrap().prev, None);
+    }
+}
+
+#[cfg(test)]
+mod obstruction_tests {
+    use super::*;
+
+    /// The 2 km test map with ground heights from a function, one value per 20 m.
+    fn on(ground: impl Fn(f32, f32) -> f32) -> Live {
+        let (mut l, _) = testlive::live();
+        let at = |k: usize| (k as f32 + 0.5) * 20.0;
+        l.data.heights = Some(((0..100 * 100).map(|k| ground(at(k % 100), at(k / 100))).collect(), 100, 100));
+        l
+    }
+
+    #[test]
+    fn heights_are_read_between_the_values() {
+        let l = on(|x, y| 0.1 * x + 0.02 * y);
+        for (x, y) in [(500.0, 500.0), (503.0, 511.0), (517.5, 498.2), (1234.5, 77.7)] {
+            let h = l.data.height_at(x, y).unwrap();
+            assert!((h - (0.1 * x + 0.02 * y)).abs() < 1e-2, "({x}, {y}): {h}");
+        }
+        // past the last value the edge goes on
+        assert!((l.data.height_at(2000.0, 10.0).unwrap() - 199.2).abs() < 1e-2);
+    }
+
+    /// A flat shot up an even slope is clear, and a ridge in between blocks it (#372).
+    #[test]
+    fn a_slope_does_not_block_a_flat_shot_but_a_ridge_does() {
+        let shot = |mut l: Live| {
+            l.mortar_weapon_name = "UB-32".into();
+            let v = squadprob_core::mortar::weapon("UB-32").velocity;
+            let (a, b) = ((503.0, 1000.0), (1103.0, 1000.0));
+            let dh = l.data.height_at(b.0, b.1).unwrap() - l.data.height_at(a.0, a.1).unwrap();
+            assert!(l.mils(v, 600.0, dh).is_some());
+            l.shot_obstruction(a, b, v, dh)
+        };
+        assert_eq!(shot(on(|x, _| 0.05 * x)), None);
+        let (d, _) = shot(on(|x, _| if (x - 800.0).abs() < 30.0 { 60.0 } else { 0.0 })).expect("the ridge is in the way");
+        assert!((240.0..300.0).contains(&d), "blocked {d} m out");
     }
 }

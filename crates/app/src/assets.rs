@@ -191,12 +191,22 @@ pub struct MatchData {
 }
 
 impl MatchData {
-    /// Ground height (m) at a map point, sampled from the heightmap. None without one.
+    /// Ground height (m) at a map point, read between the heightmap's values, which stand for the middle of
+    /// their pixels. Taking the nearest one instead makes steps of about 8 m that block flat shots (#372).
+    /// None without a heightmap.
     pub fn height_at(&self, x: f32, y: f32) -> Option<f32> {
         let (v, w, h) = self.heights.as_ref()?;
-        let px = ((x / self.meta.width) * *w as f32).clamp(0.0, (*w - 1) as f32) as usize;
-        let py = ((y / self.meta.height) * *h as f32).clamp(0.0, (*h - 1) as f32) as usize;
-        v.get(py * w + px).copied()
+        if *w == 0 || *h == 0 || v.len() < w * h {
+            return None;
+        }
+        // the two pixels around a place along one side, and how far it is towards the second
+        let around = |p: f32, side: f32, n: usize| {
+            let f = (p / side * n as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+            (f as usize, (f as usize + 1).min(n - 1), f.fract())
+        };
+        let ((x0, x1, tx), (y0, y1, ty)) = (around(x, self.meta.width, *w), around(y, self.meta.height, *h));
+        let row = |j: usize| v[j * w + x0] * (1.0 - tx) + v[j * w + x1] * tx;
+        Some(row(y0) * (1.0 - ty) + row(y1) * ty)
     }
 }
 
