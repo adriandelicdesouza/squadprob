@@ -46,6 +46,21 @@ class Shapes(unittest.TestCase):
         self.assertEqual(p["shapes"][0]["kind"], "box")
 
 
+class Camera(unittest.TestCase):
+    # the two real samples in issue #271, with a map corner at (-1000, -2000) m
+    def test_position_and_angles(self):
+        a = {"name": "MapCameraLocation", "location_x": 21388.2, "location_y": -15047.2, "location_z": 6349.3,
+             "rotation_x": 0.44, "rotation_y": -0.77, "rotation_z": 68.8}
+        b = {"name": "MapCameraLocation", "location_x": 43072.5, "location_y": 65766.6, "location_z": 773.7,
+             "rotation_x": 0.0, "rotation_y": 23.09, "rotation_z": -73.45}
+        self.assertEqual(build_data.map_camera({"mapCameraActor": a}, -1000.0, -2000.0), {"x": 1213.9, "y": 1849.5, "z": 63.5, "yaw": 68.8, "pitch": -0.77})
+        self.assertEqual(build_data.map_camera({"mapCameraActor": b}, -1000.0, -2000.0), {"x": 1430.7, "y": 2657.7, "z": 7.7, "yaw": -73.45, "pitch": 23.09})
+
+    def test_none_without_numbers(self):
+        for L in ({}, {"mapCameraActor": None}, {"mapCameraActor": {"name": "MapCameraLocation"}}, {"mapCameraActor": {"location_x": "nan"}}):
+            self.assertIsNone(build_data.map_camera(L, 0.0, 0.0))
+
+
 class Zones(unittest.TestCase):
     def test_protection_box(self):
         L = {"mapAssets": {"protectionZones": [{"displayName": "Team1 Protection Zone", "deployableLockDistance": 15000, "teamid": "1",

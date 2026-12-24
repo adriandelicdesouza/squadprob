@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import re
 import shutil
 import struct
@@ -287,6 +288,20 @@ def no_deploy_zones(L, x0, y0):
         if shapes:
             out.append({"name": z.get("name") or z.get("type") or "", "shapes": shapes})
     return out
+
+
+def map_camera(L, x0, y0):
+    """Where the respawn screen's camera sits (SquadCalc's mapCameraActor, #271): local metres, z in absolute
+    game metres, yaw in degrees clockwise from east, pitch in degrees up. None when the source has none; the
+    wiki data never does. Unreal's order (x roll, y pitch, z yaw) is an assumption, not compared with the game."""
+    c = L.get("mapCameraActor")
+    try:
+        x, y, z, yaw, pitch = (float(c[k]) for k in ("location_x", "location_y", "location_z", "rotation_z", "rotation_y"))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(map(math.isfinite, (x, y, z, yaw, pitch))):
+        return None
+    return {"x": round(x / 100 - x0, 1), "y": round(y / 100 - y0, 1), "z": round(z / 100, 1), "yaw": round(yaw, 2), "pitch": round(pitch, 2)}
 
 
 def point_of(p, x0, y0):
@@ -607,6 +622,9 @@ def main():
                    "slots": slots, "edges": edges, "lanes": lanes, "protectionZones": pzs, "noDeployZones": no_deploy_zones(L, x0, y0), **round_timer(L),
                    "border": [[round(b["location_x"] / 100 - x0, 1), round(b["location_y"] / 100 - y0, 1)]
                               for b in (L.get("border") or []) if "location_x" in b]}
+            camera = map_camera(L, x0, y0)
+            if camera:
+                lay["camera"] = camera
             (out / "layers" / f"{L['rawName']}.json").write_text(json.dumps(lay))
             lay_index.append({"rawName": L["rawName"], "name": L["Name"], "gamemode": L["gamemode"]})
         lay_index.sort(key=lambda l: l["name"])
