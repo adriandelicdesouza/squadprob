@@ -71,9 +71,10 @@ Mark tools sit along the bottom bar. Select a tool and click on the map:
 ## 6. Mortar Calculator
 
 1. Open the **Mortar calculator** panel (its display toggles are grouped right inside the expandable section).
-2. Click once to place the **mortar origin**, and a second time to place the **target** (two-click auto-arm).
-3. Read the firing solution: azimuth, elevation (both high/low arcs where available), flight time, deviation grid, and spread/damage outlines.
-4. If terrain or a ridge blocks the shot, squadprob warns you and draws the blocked portion of the arc in **red** in both 2D and 3D.
+2. Click once to place the **mortar origin**, and a second time to place the **target** (two-click auto-arm). Drag either marker directly on the 2D or 3D map to reposition it while keeping the firing solution and height difference live.
+3. Pick a weapon from the **Weapon** list; ballistics use that weapon's fixed velocity and spread from the weapon table and recalculate immediately when switched.
+4. Read the firing solution: azimuth, elevation (both high/low arcs where available), flight time, deviation grid, and spread/damage outlines.
+5. If terrain or a ridge blocks the shot, squadprob warns you and draws the blocked portion of the arc in **red** in both 2D and 3D.
 
 ---
 
