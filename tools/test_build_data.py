@@ -61,6 +61,19 @@ class Camera(unittest.TestCase):
             self.assertIsNone(build_data.map_camera(L, 0.0, 0.0))
 
 
+class SquadmcHeightScale(unittest.TestCase):
+    # Belaya (#393): z factor 1 with levels 0..726 -> 0.0726 m per unit, not 1 m
+    def test_belaya_uses_level_range(self):
+        self.assertAlmostEqual(build_data.squadmc_zscale({"scale": [1, 1, 1], "levels": [0, 726]}), 0.0726)
+
+    def test_z_factor_still_applies(self):
+        self.assertAlmostEqual(build_data.squadmc_zscale({"scale": [1, 1, 0.1], "levels": [0, 1000]}), 0.01)
+
+    def test_fallback_without_levels(self):
+        self.assertEqual(build_data.squadmc_zscale({"scale": [1, 1, 0.1]}), 0.1)
+        self.assertEqual(build_data.squadmc_zscale({}), 0.1)
+
+
 class Zones(unittest.TestCase):
     def test_protection_box(self):
         L = {"mapAssets": {"protectionZones": [{"displayName": "Team1 Protection Zone", "deployableLockDistance": 15000, "teamid": "1",
