@@ -484,15 +484,19 @@ class RouteTests(unittest.TestCase):
         md.mkdir(parents=True, exist_ok=True)
         marks = [{"kind": "impact", "x": 500, "y": 600, "t": 90, "weapon": "Mortar"},
                  {"kind": "weapon", "x": 900, "y": 900, "t": 60, "weapon": "Mortar", "count": 2},
+                 {"kind": "weapon", "x": 850, "y": 850, "t": 75, "deployable": "mortar"},
                  {"kind": "impact", "x": 700, "y": 700, "t": 95, "weapon": "Hell Cannon"},
                  {"kind": "seen", "x": 1, "y": 1}]
         (md / "c.json").write_text(json.dumps({"id": "c", "layer": "Narva_RAAS_v1", "my_team": 1, "marks": marks}))
         (md / "d.json").write_text(json.dumps({"id": "d", "layer": "Other_Layer", "my_team": 1, "marks": marks}))
         code, body = self.get("/api/v2/history/impacts?layer=Narva_RAAS_v1")
         self.assertEqual(code, 200)
-        self.assertEqual((body["matches"], body["count"]), (1, 3))
+        self.assertEqual((body["matches"], body["count"]), (1, 4))
         self.assertEqual(body["records"][0], {"match": "c", "layer": "Narva_RAAS_v1", "variant": "narvamain", "kind": "impact",
                                               "x": 500.0, "y": 600.0, "t": 90, "weapon": "Mortar", "count": 1, "my_team": 1})
+        self.assertEqual(body["records"][2]["weapon"], "mortar")
+        code, body = self.get("/api/v2/history/impacts?layer=Narva_RAAS_v1&kind=weapon&weapon=mortar")
+        self.assertEqual(body["count"], 2)
         code, body = self.get("/api/v2/history/impacts?layer=Narva_RAAS_v1&kind=impact&weapon=mortar&res=16")
         self.assertEqual(body["count"], 1)
         self.assertEqual(len(body["grid"]), 256)

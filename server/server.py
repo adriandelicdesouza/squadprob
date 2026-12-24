@@ -402,7 +402,7 @@ class Handler(BaseHTTPRequestHandler):
                 kind = k.get("kind")
                 if kind not in self.IMPACT_KINDS or (want_kind and kind != want_kind):
                     continue
-                weapon = k.get("weapon") or k.get("kit") or k.get("vehicle") or None
+                weapon = k.get("weapon") or k.get("deployable") or k.get("kit") or k.get("vehicle") or None
                 if want_weapon and (weapon or "").lower() != want_weapon:
                     continue
                 try:
