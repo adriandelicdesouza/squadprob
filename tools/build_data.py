@@ -121,6 +121,17 @@ def covers(src, dst, need=0.9):
     return ix > 0 and iy > 0 and area > 0 and ix * iy >= need * area
 
 
+def squadmc_zscale(extra: dict) -> float:
+    """Metres per decoded heightmap unit for a squadmc-maps entry. squadmc's own generator (mapdata.js
+    `scale()`) multiplies the level range (levels[1] - levels[0]) / 10000 by the z factor; the z factor
+    alone is 1 for Belaya, which made its relief about 14x too tall (#393)."""
+    z = (extra.get("scale") or [1, 1, 0.1])[2]
+    levels = extra.get("levels")
+    if levels and len(levels) == 2:
+        return (levels[1] - levels[0]) / 10000 * z
+    return z
+
+
 def square_frame(c0, c1):
     """World corners (x0, y0, x1, y1) of a SquadCalc map picture. The pictures are square, but Skorpo's
     corners are 6849 x 6869 m, which put everything on it up to 20 m off: the longer side is the true one."""
@@ -518,7 +529,7 @@ def main():
             if p.exists():
                 (ax, ay), (bx, by) = mm
                 hsources.append((1, slug(m["name"]), (min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)),
-                                 ex.get("scale", [1, 1, 0.1])[2], p, "squadmc"))
+                                 squadmc_zscale(ex), p, "squadmc"))
 
     # group layers into variants by (mapId, minimap, corners)
     variants: dict[str, dict] = {}
