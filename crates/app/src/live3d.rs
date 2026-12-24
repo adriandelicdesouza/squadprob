@@ -44,6 +44,7 @@ impl Live {
         self.hover_world = v3.hover_surface.map(|(x, y, _)| (x, y)).or(v3.hover);
         self.hover_elev = v3.hover_surface.map(|(_, _, e)| e).unwrap_or(0.0);
         self.update_exposure(&ctx);
+        self.sync_reach(&ctx, settings.show_emplacement_reach);
         self.update_route(&ctx);
         self.update_cones3d(&ctx);
 
@@ -52,8 +53,17 @@ impl Live {
         let g = &self.data.grid;
         let heat = (self.heat_dims.0 > 0).then(|| (self.rgba.as_slice(), self.heat_dims.0, self.heat_dims.1, self.heat_rev, (g.w as f32 * g.cell, g.h as f32 * g.cell)));
         let e = &self.exposure;
-        // the exposure tool's shading, else where the route is seen from (#121)
-        let exposure = e.has_image().then(|| (e.img.as_slice(), e.img_w, e.img_h, e.rev, e.img_rect)).or(self.route.image());
+        // the exposure tool's shading, else where the route is seen from (#121), blended with emplacement reach (#303)
+        let base_expo = e.has_image().then(|| (e.img.as_slice(), e.img_w, e.img_h, e.rev, e.img_rect)).or(self.route.image());
+        let reach_list: Vec<&crate::reach::ReachOverlay> = self.reach.overlays().collect();
+        let blended = if reach_list.is_empty() {
+            None
+        } else {
+            let b = base_expo.map(|(px, w, h, _, r)| (px, w, h, r));
+            let base_rev = base_expo.map(|x| x.3).unwrap_or(0);
+            crate::reach::blend_for_3d(b, &reach_list).map(|(px, w, h, r)| (px, w, h, base_rev.wrapping_add(self.reach.rev.wrapping_mul(31)), r))
+        };
+        let exposure = blended.as_ref().map(|(px, w, h, rev, r)| (px.as_slice(), *w, *h, *rev, *r)).or(base_expo);
         let zones = if settings.show3d_zones { self.zone_volumes(&v3) } else { Vec::new() };
         let units = self.units3d();
         let scene = Scene { minimap: self.data.minimap.as_deref(), overlay, heat, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, zones: &zones, units: &units };

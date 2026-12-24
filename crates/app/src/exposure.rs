@@ -34,9 +34,9 @@ pub fn surface_of(g: &crate::view3d::Ground) -> Surface {
 
 pub struct Exposure {
     pub range: f32,
-    surface: Option<Arc<Surface>>,
+    pub(super) surface: Option<Arc<Surface>>,
     /// Bumps when the surface changes (the buildings and trees arrived).
-    surface_rev: u64,
+    pub(super) surface_rev: u64,
     /// The surface includes buildings and trees.
     pub with_scenery: bool,
     /// Waiting for the 3D buildings and trees before anything is shaded.
