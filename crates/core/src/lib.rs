@@ -15,6 +15,7 @@ pub mod mortar;
 pub mod navmesh;
 pub mod plan;
 pub mod precomputed;
+pub mod reach;
 pub mod roads;
 pub mod route;
 pub mod refine;

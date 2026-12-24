@@ -376,6 +376,7 @@ pub struct Live {
     /// Scenery that arrived before the 3D view was opened.
     scenery_wait: Option<crate::scenery::Built>,
     exposure: exposure::Exposure,
+    reach: crate::reach::ReachCache,
     route: route::RouteTool,
     /// Sightlines over the 3D scene for the enemy model (#95), and the surface they are from.
     sight: Option<Arc<Sight>>,
@@ -511,6 +512,7 @@ impl Live {
             scenery_note: None,
             scenery_wait: None,
             exposure: exposure::Exposure::default(),
+            reach: crate::reach::ReachCache::default(),
             route: route::RouteTool::default(),
             sight: None,
             sight_rev: 0,
@@ -1095,6 +1097,8 @@ impl Live {
         ui.checkbox(&mut settings.show_coord_tip, "Cursor tooltip (grid, height, heat, zone, mortar)");
         ui.checkbox(&mut settings.show_respawn_cam, "Respawn screen camera")
             .on_hover_text("Camera dot and view wedge where the respawn screen looks: the selected mark's spot and heading, else the view centre");
+        ui.checkbox(&mut settings.show_emplacement_reach, "Enemy emplacement reach")
+            .on_hover_text("Shade the ground every active typed enemy emplacement can reach and see (selected one always shows)");
         ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
         ui.label(RichText::new(format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell,
             if self.data.has_heights { "" } else { " · no heightmap for this map" })).size(11.0).color(style::TEXT_DIM));
@@ -1281,6 +1285,16 @@ impl Live {
                 }
                 if let Some(t) = e.end {
                     ui.label(RichText::new(format!("at {}", fmt_clock(t))).color(style::TEXT_DIM));
+                }
+            }
+            if m.kind == MarkKind::Weapon {
+                if let Some(d) = m.deployable {
+                    let msg = if squadprob_core::reach::reach_spec(d).is_some() {
+                        "Estimate: range not tested in game"
+                    } else {
+                        "No range data for this type"
+                    };
+                    ui.label(RichText::new(msg).size(11.0).color(style::TEXT_DIM));
                 }
             }
             // only enemy infantry can be killed (#143)
@@ -1983,6 +1997,26 @@ impl Live {
 
     /// Where the shell from `a` to `b` first meets the terrain (heightmap sampled along the bearing):
     /// `(ground distance m, clearance m (<= 0))`. None when clear, or without a heightmap or solution.
+    pub(super) fn sync_reach(&mut self, ctx: &egui::Context, show_all: bool) {
+        let Some(surf) = self.exposure.surface.clone() else { return };
+        let rev = self.exposure.surface_rev;
+        let sel = self.selected;
+        let t = self.view_t;
+        let mut want = Vec::new();
+        for m in &self.session.state.marks {
+            if m.kind != MarkKind::Weapon || m.t > t || m.end.is_some_and(|e| e <= t) {
+                continue;
+            }
+            let Some(d) = m.deployable else { continue };
+            if !show_all && Some(m.id) != sel {
+                continue;
+            }
+            want.push((crate::reach::ReachKey::new(m.id, m.x, m.y, d, rev), m.x, m.y));
+        }
+        let cell = (surf.cell * 2.0).max(12.0);
+        self.reach.sync(ctx, &surf, &want, cell);
+    }
+
     pub(super) fn shot_obstruction(&self, a: (f32, f32), b: (f32, f32), v: f32, dh: f32) -> Option<(f32, f32)> {
         let ha = self.data.height_at(a.0, a.1)?;
         let d = (b.0 - a.0).hypot(b.1 - a.1);
@@ -2201,6 +2235,13 @@ impl Live {
         }
         self.draw_route_origins(&ctx, &painter, rect);
         self.draw_exposure(&ctx, &painter, rect);
+        self.sync_reach(&ctx, settings.show_emplacement_reach);
+        let view = &self.view;
+        for o in self.reach.overlays_mut() {
+            let r = egui::Rect::from_two_pos(view.to_screen(rect, o.rect[0], o.rect[1]), view.to_screen(rect, o.rect[2], o.rect[3]));
+            let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.image(o.texture(&ctx).id(), r, uv, Color32::WHITE);
+        }
         self.draw_layer(&painter, rect);
         self.draw2d_cones(rect, &painter);
         let at = |x: f32, y: f32| Some(self.to_screen(rect, x, y));
