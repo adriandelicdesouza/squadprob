@@ -1211,6 +1211,285 @@ pub fn structure_rally() -> Geo {
     ])
 }
 
+// ---------------------------------------------------------------- deployable 3D models
+
+/// Toy-soldier low-poly mesh for a FOB deployable (facing `+X`, standing on `y = 0`).
+/// Each kind gets its own silhouette; colours are neutral bright/dark so the side tint reads.
+pub fn deployable_mesh(kind: squadprob_core::session::DeployableKind) -> Geo {
+    use squadprob_core::session::DeployableKind as D;
+    match kind {
+        D::AmmoCrate => dep_ammo_crate(),
+        D::RepairStation => dep_repair_station(),
+        D::Mortar => dep_mortar(),
+        D::Hmg => dep_hmg(),
+        D::Bunker => dep_bunker(),
+        D::Tow => dep_tow(),
+        D::AntiAir => dep_anti_air(),
+        D::Spg => dep_spg(),
+        D::RocketPod => dep_rocket_pod(),
+        D::Sandbags => dep_sandbags(),
+        D::Hesco => dep_hesco(),
+        D::RazorWire => dep_razor_wire(),
+        D::Tower => dep_tower(),
+        D::VehicleShelter => dep_vehicle_shelter(),
+        D::FireShelter => dep_fire_shelter(),
+    }
+}
+
+/// Two stacked supply crates on a pallet, strap across the big one.
+fn dep_ammo_crate() -> Geo {
+    let wood = hex(0xc8c8c8);
+    let crate_c = hex(0xe8e8e8);
+    let trim = hex(0x9a9a9a);
+    let strap = hex(0x3a3c3e);
+    Geo::merge(vec![
+        boxg(2.0, 0.12, 1.2).translate(0.0, 0.06, 0.0).color(wood),
+        boxg(1.0, 0.62, 1.0).translate(-0.45, 0.43, 0.0).color(crate_c),
+        boxg(0.9, 0.5, 1.0).translate(0.55, 0.37, 0.0).color(trim),
+        boxg(0.5, 0.3, 0.6).translate(0.55, 0.77, 0.0).color(crate_c),
+        boxg(0.14, 0.04, 1.05).translate(-0.45, 0.75, 0.0).color(strap),
+    ])
+}
+
+/// Workbench with a toolbox, a canopy on corner posts and a hanging wrench.
+fn dep_repair_station() -> Geo {
+    let bench = hex(0xd4d4d4);
+    let leg = hex(0x6a6e72);
+    let tool = hex(0x3a3c3e);
+    let accent = hex(0xb8b8b8);
+    Geo::merge(vec![
+        boxg(1.8, 0.12, 1.0).translate(0.0, 0.92, 0.0).color(bench),
+        boxg(0.12, 0.9, 0.12).translate(-0.8, 0.45, -0.42).color(leg),
+        boxg(0.12, 0.9, 0.12).translate(0.8, 0.45, -0.42).color(leg),
+        boxg(0.12, 0.9, 0.12).translate(-0.8, 0.45, 0.42).color(leg),
+        boxg(0.12, 0.9, 0.12).translate(0.8, 0.45, 0.42).color(leg),
+        boxg(0.7, 0.4, 0.6).translate(0.25, 1.18, 0.0).color(accent),
+        cylinder(0.05, 0.05, 2.2, 6).translate(-0.95, 1.1, -0.45).color(leg),
+        cylinder(0.05, 0.05, 2.2, 6).translate(0.95, 1.1, -0.45).color(leg),
+        boxg(2.0, 0.08, 1.2).translate(0.0, 2.2, 0.0).color(accent),
+        cylinder(0.04, 0.04, 0.7, 6).rotate_z(-PI / 2.0).translate(0.6, 1.6, 0.6).color(tool),
+        boxg(0.14, 0.22, 0.1).translate(0.25, 1.6, 0.6).color(tool),
+    ])
+}
+
+/// Mortar: round baseplate, tube raised at 57 degrees, bipod and sight.
+fn dep_mortar() -> Geo {
+    let plate = hex(0xd4d4d4);
+    let tube = hex(0x3a3c3e);
+    let trim = hex(0xb8b8b8);
+    Geo::merge(vec![
+        cylinder(0.7, 0.78, 0.08, 12).translate(0.0, 0.04, 0.0).color(plate),
+        cylinder(0.12, 0.14, 1.4, 8).rotate_z(-PI / 2.0 + 1.0).translate(0.35, 0.95, 0.0).color(tube),
+        boxg(0.06, 0.7, 0.06).rotate_z(0.35).translate(-0.2, 0.36, 0.12).color(tube),
+        boxg(0.06, 0.7, 0.06).rotate_z(0.35).translate(-0.2, 0.36, -0.12).color(tube),
+        boxg(0.1, 0.18, 0.1).translate(-0.1, 0.9, 0.0).color(trim),
+    ])
+}
+
+/// HMG on a tripod inside a four-sided sandbag ring, long barrel out front.
+fn dep_hmg() -> Geo {
+    let bags = hex(0xe6e6e6);
+    let gun = hex(0x3a3c3e);
+    let shield = hex(0xb8b8b8);
+    Geo::merge(vec![
+        boxg(0.45, 0.5, 2.1).translate(1.0, 0.25, 0.0).color(bags),
+        boxg(0.45, 0.5, 2.1).translate(-1.0, 0.25, 0.0).color(bags),
+        boxg(2.1, 0.5, 0.45).translate(0.0, 0.25, -1.0).color(bags),
+        boxg(2.1, 0.5, 0.45).translate(0.0, 0.25, 1.0).color(bags),
+        cylinder(0.07, 0.07, 0.6, 6).translate(0.0, 0.8, 0.0).color(gun),
+        boxg(0.9, 0.2, 0.22).translate(0.25, 1.12, 0.0).color(gun),
+        cylinder(0.04, 0.05, 1.2, 6).rotate_z(-PI / 2.0).translate(0.95, 1.12, 0.0).color(gun),
+        boxg(0.08, 0.4, 0.5).translate(-0.2, 1.12, 0.0).color(shield),
+    ])
+}
+
+/// Concrete bunker block with a firing slit, roof slab, sandbag front and a periscope.
+fn dep_bunker() -> Geo {
+    let concrete = hex(0xe2e2e2);
+    let roof = hex(0xb4b4b4);
+    let dark = hex(0x46484a);
+    let bags = hex(0xd8d8d8);
+    Geo::merge(vec![
+        boxg(2.2, 1.2, 2.2).translate(0.0, 0.6, 0.0).color(concrete),
+        boxg(2.5, 0.22, 2.5).translate(0.0, 1.31, 0.0).color(roof),
+        boxg(0.1, 0.22, 1.4).translate(1.12, 0.9, 0.0).color(dark),
+        boxg(0.1, 0.6, 0.6).translate(-1.12, 0.3, 0.0).color(dark),
+        boxg(0.5, 0.4, 2.6).translate(1.6, 0.2, 0.0).color(bags),
+        cylinder(0.05, 0.05, 0.5, 6).translate(-0.5, 1.7, 0.5).color(dark),
+    ])
+}
+
+/// TOW / ATGM: tripod on a base plate, long launcher tube with two missile noses and a sight.
+fn dep_tow() -> Geo {
+    let plate = hex(0xd4d4d4);
+    let leg = hex(0x3a3c3e);
+    let tube = hex(0xe8e8e8);
+    let trim = hex(0xb4b4b4);
+    Geo::merge(vec![
+        cylinder(0.75, 0.8, 0.1, 10).translate(0.0, 0.05, 0.0).color(plate),
+        cylinder(0.05, 0.06, 1.1, 6).rotate_z(0.4).translate(-0.25, 0.55, 0.0).color(leg),
+        cylinder(0.05, 0.06, 1.1, 6).rotate_z(-0.2).rotate_x_half_pi().translate(0.25, 0.55, 0.3).color(leg),
+        cylinder(0.05, 0.06, 1.1, 6).rotate_z(-0.2).rotate_x_half_pi().translate(0.25, 0.55, -0.3).color(leg),
+        boxg(1.5, 0.26, 0.26).translate(0.15, 1.25, 0.0).color(tube),
+        icosahedron(0.16).translate(0.95, 1.25, 0.0).color(trim),
+        icosahedron(0.12).translate(-0.6, 1.25, 0.0).color(trim),
+        boxg(0.2, 0.2, 0.2).translate(-0.45, 1.42, 0.0).color(leg),
+    ])
+}
+
+/// Twin-barrel AA gun: round platform, pedestal, boxy turret, two barrels angled up.
+fn dep_anti_air() -> Geo {
+    let plate = hex(0xd4d4d4);
+    let body = hex(0xe8e8e8);
+    let gun = hex(0x3a3c3e);
+    let trim = hex(0xb8b8b8);
+    let mut parts = vec![
+        cylinder(1.0, 1.05, 0.14, 12).translate(0.0, 0.07, 0.0).color(plate),
+        cylinder(0.25, 0.3, 0.7, 8).translate(0.0, 0.5, 0.0).color(trim),
+        boxg(0.9, 0.35, 0.9).translate(0.0, 1.0, 0.0).color(body),
+        boxg(0.08, 0.4, 0.9).translate(-0.4, 1.3, 0.0).color(trim),
+    ];
+    for z in [-0.2, 0.2] {
+        parts.push(cylinder(0.05, 0.06, 1.6, 6).rotate_z(-PI / 2.0 + 0.9).translate(0.45, 1.3, z).color(gun));
+    }
+    Geo::merge(parts)
+}
+
+/// Recoilless / SPG: boxy chassis on four wheels, long barrel with a breech shield.
+fn dep_spg() -> Geo {
+    let frame = hex(0x4a4a4a);
+    let wheel = hex(0x2a2c2e);
+    let barrel = hex(0x3a3c3e);
+    let shield = hex(0xb8b8b8);
+    let mut parts = vec![
+        boxg(1.6, 0.3, 1.2).translate(0.0, 0.3, 0.0).color(frame),
+        boxg(0.1, 0.6, 0.9).translate(0.2, 0.95, 0.0).color(shield),
+        cylinder(0.12, 0.1, 1.9, 8).rotate_z(-PI / 2.0).translate(0.85, 0.95, 0.0).color(barrel),
+    ];
+    for x in [-0.55, 0.55] {
+        for z in [-0.7, 0.7] {
+            parts.push(cylinder(0.32, 0.32, 0.22, 10).rotate_x_half_pi().translate(x, 0.32, z).color(wheel));
+        }
+    }
+    Geo::merge(parts)
+}
+
+/// UB-32 style pod: two rows of three rocket tubes on a stand, with nose caps.
+fn dep_rocket_pod() -> Geo {
+    let stand = hex(0x6a6e72);
+    let tube = hex(0xd4d4d4);
+    let nose = hex(0xb8b8b8);
+    let mut parts = vec![
+        boxg(1.0, 0.3, 1.2).translate(0.0, 0.15, 0.0).color(stand),
+        boxg(0.12, 1.2, 1.2).translate(-0.6, 0.9, 0.0).color(stand),
+    ];
+    for y in [0.7, 1.2] {
+        for z in [-0.35, 0.0, 0.35] {
+            parts.push(cylinder(0.14, 0.14, 1.6, 8).rotate_z(-PI / 2.0).translate(0.1, y, z).color(tube));
+            parts.push(icosahedron(0.14).translate(0.95, y, z).color(nose));
+        }
+    }
+    Geo::merge(parts)
+}
+
+/// Two layers of sandbags laid end to end in a wall along Z.
+fn dep_sandbags() -> Geo {
+    let bags = hex(0xe6e6e6);
+    let dark = hex(0xb4b4b4);
+    let mut parts = Vec::new();
+    for j in 0..2 {
+        for i in 0..4 {
+            let z = -1.05 + i as f32 * 0.7 + if j == 1 { 0.35 } else { 0.0 };
+            let c = if j == 0 { bags } else { dark };
+            let x = if j == 1 { 0.12 } else { 0.0 };
+            parts.push(capsule(0.25, 0.4, 2, 6).rotate_x_half_pi().translate(x, 0.25 + j as f32 * 0.45, z).color(c));
+        }
+    }
+    Geo::merge(parts)
+}
+
+/// HESCO gabion: grey fill block, darker wire mesh bars on the front and a top band.
+fn dep_hesco() -> Geo {
+    let fill = hex(0xb8bcb8);
+    let wire = hex(0x4a4f4a);
+    let mut parts = vec![
+        boxg(1.7, 0.85, 0.92).translate(0.0, 0.5, 0.0).color(fill),
+        boxg(1.85, 0.06, 1.05).translate(0.0, 0.97, 0.0).color(wire),
+    ];
+    for k in 0..5 {
+        parts.push(boxg(0.05, 0.95, 0.05).translate(-0.8 + k as f32 * 0.4, 0.48, 0.47).color(wire));
+    }
+    Geo::merge(parts)
+}
+
+/// Razor wire run: three posts, two taut wire strands and a row of blade clumps.
+fn dep_razor_wire() -> Geo {
+    let post = hex(0x6a6e72);
+    let wire = hex(0x9a9a9a);
+    let blade = hex(0xd8d8d8);
+    let mut parts = Vec::new();
+    for x in [-1.0, 0.0, 1.0] {
+        parts.push(cylinder(0.04, 0.04, 1.0, 5).translate(x, 0.5, 0.0).color(post));
+    }
+    for h in [0.35, 0.65] {
+        parts.push(capsule(0.05, 1.8, 2, 4).rotate_z(PI / 2.0).translate(0.0, h, 0.0).color(wire));
+    }
+    for k in 0..8 {
+        let x = -0.9 + k as f32 * 0.26;
+        let h = if k % 2 == 0 { 0.35 } else { 0.65 };
+        parts.push(icosahedron(0.09).scale(1.0, 0.35, 1.0).translate(x, h, 0.0).color(blade));
+    }
+    Geo::merge(parts)
+}
+
+/// Observation tower: four straight legs, a platform, a cabin with windows, pyramid roof and a beacon mast.
+fn dep_tower() -> Geo {
+    let leg = hex(0x6a6e72);
+    let deck = hex(0xb8b8b8);
+    let cabin = hex(0xe8e8e8);
+    let glass = hex(0x3a4450);
+    let mut parts = Vec::new();
+    for (x, z) in [(-0.6, -0.6), (0.6, -0.6), (-0.6, 0.6), (0.6, 0.6)] {
+        parts.push(cylinder(0.06, 0.09, 3.0, 6).translate(x, 1.5, z).color(leg));
+    }
+    parts.push(boxg(1.9, 0.12, 1.9).translate(0.0, 3.06, 0.0).color(deck));
+    parts.push(boxg(1.4, 0.9, 1.4).translate(0.0, 3.56, 0.0).color(cabin));
+    parts.push(boxg(0.05, 0.5, 1.0).translate(0.71, 3.6, 0.0).color(glass));
+    parts.push(cylinder(0.0, 1.2, 0.4, 4).translate(0.0, 4.1, 0.0).color(deck));
+    parts.push(cylinder(0.04, 0.04, 1.0, 5).translate(0.0, 4.6, 0.0).color(leg));
+    parts.push(icosahedron(0.12).translate(0.0, 5.2, 0.0).color(cabin));
+    Geo::merge(parts)
+}
+
+/// Half-buried Quonset-style vehicle shelter: arched tube on a pad with a dark door at the front.
+fn dep_vehicle_shelter() -> Geo {
+    let arch = hex(0xc8c8c8);
+    let pad = hex(0x6a6e72);
+    let door = hex(0x3a3c3e);
+    let end = hex(0xe2e2e2);
+    Geo::merge(vec![
+        boxg(2.4, 0.08, 3.0).translate(0.0, 0.04, 0.0).color(pad),
+        cylinder(1.0, 1.0, 2.6, 10).rotate_x_half_pi().translate(0.0, 1.0, 0.0).color(arch),
+        boxg(1.3, 1.1, 0.05).translate(0.0, 0.55, 1.3).color(door),
+        boxg(1.3, 1.1, 0.05).translate(0.0, 0.55, -1.3).color(end),
+    ])
+}
+
+/// Indirect fire shelter: earthen mound with a dark doorway, a vent pipe and a sandbag lip.
+fn dep_fire_shelter() -> Geo {
+    let earth = hex(0x8a8f7a);
+    let door = hex(0x2a2c2e);
+    let pipe = hex(0x6a6e72);
+    let bags = hex(0xe6e6e6);
+    Geo::merge(vec![
+        icosahedron(1.1).scale(1.0, 0.55, 0.9).translate(0.0, 0.5, 0.0).color(earth),
+        boxg(0.1, 0.5, 0.6).translate(0.95, 0.25, 0.0).color(door),
+        cylinder(0.12, 0.12, 1.2, 8).translate(-0.6, 1.5, 0.3).color(pipe),
+        cylinder(0.2, 0.12, 0.1, 8).translate(-0.6, 2.15, 0.3).color(pipe),
+        boxg(0.25, 0.25, 2.4).translate(1.3, 0.12, 0.0).color(bags),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1267,5 +1546,18 @@ mod tests {
         assert_eq!(classify_vehicle(Some("Helicopter"), None), UnitModel::Heli);
         assert_eq!(classify_vehicle(Some("Boat"), None), UnitModel::Boat);
         assert_eq!(classify_vehicle(Some("Jeep"), Some("MATV")), UnitModel::Car);
+    }
+
+    #[test]
+    fn deployable_meshes_valid() {
+        use squadprob_core::session::DeployableKind;
+        for k in DeployableKind::ALL {
+            let g = deployable_mesh(k);
+            assert!(!g.pos.is_empty(), "{k:?} empty");
+            assert_eq!(g.pos.len() % 3, 0, "{k:?} not whole triangles");
+            assert_eq!(g.pos.len(), g.col.len(), "{k:?} colour count mismatch");
+            let (lo, _) = g.bbox();
+            assert!(lo[1] >= -0.05, "{k:?} below ground: {}", lo[1]);
+        }
     }
 }
