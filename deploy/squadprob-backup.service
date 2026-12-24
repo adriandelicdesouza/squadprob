@@ -1,0 +1,7 @@
+[Unit]
+Description=squadprob backup of saved matches, scenarios and learned weights
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/squadprob-backup/backup_store.py
+Nice=10

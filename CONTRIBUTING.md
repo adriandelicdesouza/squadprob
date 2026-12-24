@@ -65,3 +65,12 @@ cd ~/squadprob && git pull --ff-only && systemctl --user restart squadprob.servi
 ```
 
 Add `bash deploy/refresh_data.sh --force` if the built map data changed.
+
+### Backup of the saved matches
+`bash deploy/install_backup.sh` installs a timer that backs up the saved matches, scenarios and learned weights
+every night at 03:30 to `~/squadprob-backups`, when something changed. The newest 30 are kept, and the last one
+of each month for a year. `python3 tools/backup_store.py --check` reads the newest one back; the same file says how
+to restore.
+
+The backups are the plain JSON files, so they don't depend on the version that made them. Newer versions must keep
+opening them: `crates/core/tests/old_saves.rs` loads made-up matches written by old versions.
