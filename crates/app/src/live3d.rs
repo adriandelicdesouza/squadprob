@@ -155,6 +155,9 @@ impl Live {
                     let t = self.stamp_t();
                     let units = self.encounter_units(w, t);
                     self.add_outcome(kind, t, Some(w), units);
+                } else if let Some(id) = self.pending_move.take() {
+                    let hit = self.mark_hit3d(&v3, p);
+                    self.moved_to(id, w, hit);
                 } else if self.plan_click(w) {
                     // a planned unit or way-point, as in 2D (#241)
                 } else if self.tool == Tool::Exposure {
@@ -541,6 +544,12 @@ impl Live {
                 continue;
             }
             let Some((foot, head)) = self.mark3d_pos(v3, m) else { continue };
+            // a dashed line along the ground back to where it moved from, as in 2D (#354)
+            if let Some(from) = m.prev.and_then(|id| self.session.mark(id)).filter(|q| q.t <= t) {
+                for run in Self::draped(v3, &[(from.x, from.y), (m.x, m.y)], false, 2.0) {
+                    draw_link(painter, &run);
+                }
+            }
             let sel = self.selected == Some(m.id);
             // dim marks the ground hides from the camera
             let hidden = !v3.ground.clear_line(v3.cam.eye(), v3.on_ground(m.x, m.y, 14.0), v3.exag);

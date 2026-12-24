@@ -9,7 +9,7 @@ use crate::rules::{Config, Rules};
 use crate::session::{point_key, EditState, FlagState, FriendlyKind, Mark, MarkId, MarkKind};
 use crate::sight::{Sight, CLOSE_M};
 use crate::stamina::{sprint_distance, sprint_time};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Everything the field reads. Cheap to clone (big parts are shared).
@@ -83,6 +83,14 @@ fn compute_chains(marks: &[&Mark], cfg: &Config) -> HashMap<MarkId, ChainInfo> {
     let mut next: HashMap<MarkId, &Mark> = HashMap::new();
     let mut prev: HashMap<MarkId, &Mark> = HashMap::new();
     let mut groups: HashMap<u32, Vec<&Mark>> = HashMap::new();
+    // linked by hand (#370): certain, so before any guess
+    for m in &movers {
+        if let Some(p) = m.prev.and_then(|id| movers.iter().find(|p| p.id == id && p.t < m.t)) {
+            next.insert(p.id, m);
+            prev.insert(m.id, p);
+        }
+    }
+    let by_hand: HashSet<MarkId> = prev.keys().copied().collect();
     for m in &movers {
         if let Some(g) = m.group {
             groups.entry(g).or_default().push(m);
@@ -146,7 +154,7 @@ fn compute_chains(marks: &[&Mark], cfg: &Config) -> HashMap<MarkId, ChainInfo> {
                 }
             }
         }
-        let mut manual = m.group.is_some() && p.is_some_and(|p| m.t > p.t) && vx.hypot(vy) > 0.05;
+        let mut manual = (m.group.is_some() || by_hand.contains(&m.id)) && p.is_some_and(|p| m.t > p.t) && vx.hypot(vy) > 0.05;
         if let Some(hd) = m.heading {
             let sp = m.speed.unwrap_or(cfg.moving_speed);
             vx = hd.cos() * sp;
@@ -155,7 +163,10 @@ fn compute_chains(marks: &[&Mark], cfg: &Config) -> HashMap<MarkId, ChainInfo> {
         }
         let n = next.get(&m.id);
         let carry = n.map(|n| {
-            if m.kind == MarkKind::Vehicle {
+            if by_hand.contains(&n.id) {
+                // we know they went there: only those not seen again can still be here
+                (1.0 - n.count as f32 / m.alive(n.t).max(1) as f32).clamp(0.0, 1.0)
+            } else if m.kind == MarkKind::Vehicle {
                 0.25
             } else {
                 (1.0 - n.count as f32 / m.count.max(1) as f32).clamp(0.35, 1.0)
@@ -1024,6 +1035,32 @@ mod tests {
         // before the mark existed it contributes nothing
         let before = mass_near(&evaluate(&inp, 50.0), 600.0, 400.0, 60.0);
         assert!(before < 1.0, "before {before}");
+    }
+
+    /// Contacts linked by hand are one group: the forecast leaves the old place and follows it on, also when
+    /// they are too far apart in time to be linked by themselves (#370).
+    #[test]
+    fn a_link_by_hand_moves_the_forecast() {
+        for kind in [MarkKind::Seen, MarkKind::Vehicle] {
+            let mut a = Mark::new(1, kind, 500.0, 600.0, 100.0);
+            a.count = 6;
+            let b = Mark { count: 6, ..Mark::new(2, kind, 1100.0, 600.0, 400.0) };
+            let near = |link: bool, x: f32, t: f32| {
+                let mut inp = test_input(vec![a.clone(), b.clone()]);
+                let st = Arc::make_mut(&mut inp.state);
+                assert!(!link || st.link_moved(1, 2));
+                inp.cfg.enemy_count = 12.0;
+                inp.rules.main_spawn = 0.0;
+                let f = evaluate(&inp, t);
+                let src = if kind == MarkKind::Vehicle { &f.vehicles } else { &f.intel };
+                (0..f.w * f.h).filter(|&c| { let (cx, cy) = inp.grid.center(c); (cx - x).hypot(cy - 600.0) < 250.0 }).map(|c| src[c]).sum::<f32>()
+            };
+            assert!(near(true, 500.0, 410.0) < 0.2 * near(false, 500.0, 410.0), "{kind:?}: gone from the old place");
+            assert!((near(true, 500.0, 390.0) - near(false, 500.0, 390.0)).abs() < 1e-3, "{kind:?}: not before it was seen again");
+            // 600 m in 300 s is 2 m/s east, so a minute later they are more to the east than to the west
+            let (east, west) = (near(true, 1350.0, 460.0), near(true, 850.0, 460.0));
+            assert!(east > 1.5 * west, "{kind:?}: east {east} west {west}");
+        }
     }
 
     #[test]

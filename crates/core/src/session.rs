@@ -246,7 +246,8 @@ pub struct Mark {
     /// Never auto-chain this mark.
     #[serde(default, skip_serializing_if = "is_false")]
     pub solo: bool,
-    /// Continuation link (#354): this mark flowed on from `prev` (which ends where this one starts).
+    /// Continuation link (#354): this mark flowed on from `prev`. One of ours then ends where this one
+    /// starts; an enemy contact doesn't (#370, see `EditState::link_moved`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prev: Option<MarkId>,
     /// Cleared circle radius (m).
@@ -640,6 +641,25 @@ impl EditState {
         }
         prev.group.get_or_insert(group);
         true
+    }
+
+    /// An enemy contact or vehicle seen again further on (#370): `next` is where `prev` went. The model then
+    /// takes them for one group on the move, so `prev` needs no end: that would read as gone or destroyed.
+    /// Both must be contacts, vehicles or both not, and `next` the later one. Returns whether linked.
+    pub fn link_moved(&mut self, prev_id: MarkId, next_id: MarkId) -> bool {
+        let find = |id: MarkId| self.marks.iter().find(|m| m.id == id);
+        let (Some(a), Some(b)) = (find(prev_id), find(next_id)) else { return false };
+        let fits = a.kind.is_contact() && b.kind.is_contact() && a.is_vehicle() == b.is_vehicle() && b.t > a.t;
+        if fits {
+            for m in &mut self.marks {
+                if m.id == next_id {
+                    m.prev = Some(prev_id);
+                } else if m.prev == Some(prev_id) && m.kind.is_contact() {
+                    m.prev = None; // it can only have gone to one place
+                }
+            }
+        }
+        fits
     }
 
     /// A group id no mark uses yet.
@@ -1220,6 +1240,25 @@ mod link_tests {
         assert_eq!(st.marks[0].end, Some(30.0));
         assert_eq!(st.marks[0].group, Some(4));
         assert_eq!(st.marks[1].group, Some(4));
+    }
+
+    #[test]
+    fn a_contact_links_to_a_later_one_of_its_sort() {
+        let of = |id, kind, t| Mark { kind, ..at(id, t) };
+        let mut st = EditState {
+            marks: vec![of(1, MarkKind::Seen, 10.0), of(2, MarkKind::Sound, 50.0), of(3, MarkKind::Vehicle, 60.0), of(4, MarkKind::Hab, 60.0), of(5, MarkKind::Seen, 70.0)],
+            ..Default::default()
+        };
+        let before = st.clone();
+        for (a, b, why) in [(2, 1, "back in time"), (1, 1, "itself"), (1, 3, "men into a vehicle"), (1, 4, "a HAB"), (1, 9, "unknown")] {
+            assert!(!st.link_moved(a, b), "{why}");
+        }
+        assert_eq!(st, before);
+        assert!(st.link_moved(1, 2));
+        assert_eq!((st.marks[1].prev, st.marks[0].end), (Some(1), None));
+        // linked again elsewhere: the first link goes
+        assert!(st.link_moved(1, 5));
+        assert_eq!((st.marks[1].prev, st.marks[4].prev), (None, Some(1)));
     }
 
     #[test]
