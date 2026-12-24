@@ -104,7 +104,8 @@ enum Drag {
     Waypoint { idx: usize, to: (f32, f32) },
     /// Moving a placed exposure point (#199).
     Exposure { idx: usize, to: (f32, f32), elev: f32 },
-    /// Placing a mark while dragging out its heading (or a cleared circle's radius).
+    /// Placing a mark while dragging out its heading (or a cleared circle's radius). With the select tool,
+    /// re-aiming the selected mark.
     Place { kind: MarkKind, from: (f32, f32), to: (f32, f32) },
     /// Moving every mark of the box selection by the same offset (world units).
     MoveSet { anchor: (f32, f32), to: (f32, f32) },
@@ -1253,7 +1254,10 @@ impl Live {
                     }
                 }
             });
-            ui.checkbox(&mut e.solo, "Separate group (never auto-link)");
+            // only enemy contacts are linked by themselves
+            if m.kind.is_contact() {
+                ui.checkbox(&mut e.solo, "Separate group (never auto-link)");
+            }
         }
         // destroyed / left / kills
         ui.horizontal(|ui| {
@@ -2453,11 +2457,11 @@ impl Live {
                     if self.tool == Tool::Select {
                         // Ctrl+drag re-aims the selected contact or vehicle
                         if let (Some(id), true) = (self.selected, moved) {
-                            let px = len * self.view.zoom;
+                            let speed = self.drag_speed(kind, len * self.view.zoom);
                             self.edit(|st, _| {
                                 if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
                                     m.heading = Some(dy.atan2(dx));
-                                    m.speed = Some(speed_for_drag(m.is_vehicle(), px));
+                                    m.speed = speed;
                                 }
                             });
                         }
@@ -2467,8 +2471,7 @@ impl Live {
                         } else {
                             self.poly.push(from);
                         }
-                    } else if moved && heading_kind(kind, Some(self.friendly_kind)) {
-                        let speed = speed_for_drag(vehicle_kind(kind, Some(self.friendly_kind)), len * self.view.zoom);
+                    } else if let Some(speed) = self.drag_speed(kind, len * self.view.zoom).filter(|_| moved) {
                         self.place(kind, from.0, from.1, Some((dy.atan2(dx), speed)), None);
                     } else {
                         self.place(kind, from.0, from.1, None, None);
@@ -2624,7 +2627,8 @@ impl Live {
                 if *kind == MarkKind::Cleared && self.tool != Tool::Select {
                     painter.circle(a, a.distance(b), style::CLEARED.gamma_multiply(0.15), Stroke::new(2.0, style::CLEARED));
                 } else {
-                    if heading_kind(*kind, Some(self.friendly_kind)) {
+                    let speed = self.drag_speed(*kind, (to.0 - from.0).hypot(to.1 - from.1) * self.view.zoom);
+                    if speed.is_some() {
                         painter.arrow(a, b - a, Stroke::new(2.5, style::ACCENT));
                     }
                     if self.tool != Tool::Select {
@@ -2636,10 +2640,9 @@ impl Live {
                     // velocity tooltip: what the drag means, live while held
                     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
                     let px = dx.hypot(dy) * self.view.zoom;
-                    if heading_kind(*kind, Some(self.friendly_kind)) && px > 8.0 {
+                    if let Some(speed) = speed.filter(|_| px > 8.0) {
                         let h = dy.atan2(dx);
                         let bearing = radial::bearing_of_heading(h);
-                        let speed = speed_for_drag(vehicle_kind(*kind, Some(self.friendly_kind)), px);
                         let text = format!("{} {:03.0}° · {:.1} m/s", radial::compass_name(bearing), bearing, speed);
                         let p = b + Vec2::new(18.0, -22.0);
                         let w = text.chars().count() as f32 * 7.2 + 14.0;
@@ -2797,6 +2800,16 @@ impl Live {
         if let Some(ids) = self.move_marks(&[id], (to.0 - x, to.1 - y)) {
             self.selected = ids.first().copied();
         }
+    }
+
+    /// The speed a drag of `px` screen points gives: to the selected mark when it is being re-aimed, else to
+    /// the mark of `kind` about to be placed. None when it takes no heading.
+    fn drag_speed(&self, kind: MarkKind, px: f32) -> Option<f32> {
+        let friendly = match self.tool {
+            Tool::Select => self.selected.and_then(|id| self.session.mark(id)).and_then(|m| m.friendly),
+            _ => Some(self.friendly_kind),
+        };
+        heading_kind(kind, friendly).then(|| speed_for_drag(vehicle_kind(kind, friendly), px))
     }
 
     /// Move marks by an offset. One of our units moved during the match starts a new position and keeps
@@ -4082,5 +4095,33 @@ mod reach_tests {
             l.sync_reach(&ctx, true);
             l.reach.overlays().any(|o| o.key.id == 1)
         });
+    }
+}
+
+#[cfg(test)]
+mod drag_speed_tests {
+    use super::*;
+
+    /// Re-aiming follows the unit that is dragged, not the type armed for placing (#369).
+    #[test]
+    fn re_aiming_uses_the_selected_unit() {
+        let (mut l, _) = testlive::live();
+        let ours = |id, fk| Mark { friendly: Some(fk), ..Mark::new(id, MarkKind::Friendly, 100.0, 100.0, 0.0) };
+        l.session.state.marks = vec![ours(1, FriendlyKind::Squad), ours(2, FriendlyKind::Vehicle)];
+        let (on_foot, driving) = (Some(speed_for_drag(false, 200.0)), Some(speed_for_drag(true, 200.0)));
+        l.tool = Tool::Select;
+        for armed in [FriendlyKind::Fob, FriendlyKind::Squad, FriendlyKind::Vehicle] {
+            l.friendly_kind = armed;
+            l.selected = Some(1);
+            assert_eq!(l.drag_speed(MarkKind::Friendly, 200.0), on_foot, "{armed:?} armed");
+            l.selected = Some(2);
+            assert_eq!(l.drag_speed(MarkKind::Friendly, 200.0), driving, "{armed:?} armed");
+        }
+        // placing goes by what is armed, whatever is selected
+        l.tool = Tool::Place(MarkKind::Friendly);
+        assert_eq!(l.drag_speed(MarkKind::Friendly, 200.0), driving);
+        l.friendly_kind = FriendlyKind::Fob;
+        assert_eq!(l.drag_speed(MarkKind::Friendly, 200.0), None);
+        assert_eq!(l.drag_speed(MarkKind::Vehicle, 200.0), driving);
     }
 }
