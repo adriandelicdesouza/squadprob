@@ -99,6 +99,25 @@ impl Rules {
         r
     }
 
+    /// The lowest and highest value each weight may have, however much is learned: half and double its
+    /// default, and shares stay below 1 (#360).
+    pub fn limits() -> (Rules, Rules) {
+        let d = Rules::default().to_array();
+        let lo = Rules::from_array(&d.map(|v| v * 0.5));
+        let mut hi = Rules::from_array(&d.map(|v| v * 2.0));
+        hi.lane = hi.lane.min(1.0);
+        hi.info_floor = hi.info_floor.min(1.0);
+        hi.avoid_open = hi.avoid_open.min(0.9);
+        (lo, hi)
+    }
+
+    /// These weights, each brought within its limits.
+    pub fn limited(&self) -> Rules {
+        let (v, (lo, hi)) = (self.to_array(), Rules::limits());
+        let (lo, hi) = (lo.to_array(), hi.to_array());
+        Rules::from_array(&std::array::from_fn(|i| v[i].clamp(lo[i], hi[i])))
+    }
+
     pub fn as_pairs(&self) -> Vec<(&'static str, f32)> {
         let mut v = Vec::new();
         macro_rules! push {
@@ -109,12 +128,40 @@ impl Rules {
     }
 }
 
+/// How the stored weights were learned. Raise it when weights from before must no longer be used:
+/// those without a number were spoiled by the first refit, which pushed them below zero (#360).
+const FIT: u32 = 2;
+
+/// Learned weights as they are stored on the homeserver.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    #[serde(default)]
+    fit: u32,
+    #[serde(flatten)]
+    rules: Rules,
+}
+
+impl Stored {
+    /// The weights, unless an older way of learning made them.
+    fn usable(self) -> Option<Rules> {
+        (self.fit == FIT).then(|| self.rules.limited())
+    }
+}
+
+fn read_global<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rules, D::Error> {
+    Ok(Stored::deserialize(d)?.usable().unwrap_or_default())
+}
+
+fn read_layer<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Rules>, D::Error> {
+    Ok(Option::<Stored>::deserialize(d)?.and_then(Stored::usable))
+}
+
 /// Weights as stored on the homeserver: global, and per layer with the outcome count behind them.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct WeightSet {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_global")]
     pub global: Rules,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_layer")]
     pub layer: Option<Rules>,
     /// Logged outcomes on this layer.
     #[serde(default)]
@@ -126,6 +173,13 @@ pub struct WeightSet {
 
 fn default_k() -> f32 {
     20.0
+}
+
+impl Rules {
+    /// The form in which learned weights are uploaded.
+    pub fn to_stored(self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&Stored { fit: FIT, rules: self })
+    }
 }
 
 impl WeightSet {
@@ -239,11 +293,30 @@ mod tests {
 
     #[test]
     fn weightset_parses_partial_json() {
-        let w: WeightSet = serde_json::from_str(r#"{"global":{"objective":2.0},"layer_outcomes":4}"#).unwrap();
+        let w: WeightSet = serde_json::from_str(r#"{"global":{"fit":2,"objective":2.0},"layer_outcomes":4}"#).unwrap();
         assert_eq!(w.global.objective, 2.0);
         assert_eq!(w.global.lane, Rules::default().lane);
         assert_eq!(w.k, 20.0);
         assert_eq!(w.effective().objective, 2.0);
+    }
+
+    #[test]
+    fn spoiled_weights_are_not_used() {
+        // as v4.3.2 to v5.0.0 uploaded them: no number, some below zero
+        let w: WeightSet = serde_json::from_str(r#"{"global":{"hab_spawn":-1.0,"rally_spawn":0.1},"layer":{"hab_spawn":2.0},"layer_outcomes":40}"#).unwrap();
+        assert_eq!(w.effective(), Rules::default());
+        // and nothing gets past the limits, whoever wrote it
+        let w: WeightSet = serde_json::from_str(r#"{"global":{"fit":2,"hab_spawn":-1.0,"engage_friendly":22.3},"layer":null}"#).unwrap();
+        assert_eq!((w.global.hab_spawn, w.global.engage_friendly), (2.0, 2.0));
+        assert_eq!(serde_json::from_str::<WeightSet>(r#"{"global":{},"layer":null,"layer_outcomes":0,"k":20}"#).unwrap().effective(), Rules::default());
+    }
+
+    #[test]
+    fn learned_weights_come_back_as_they_were_stored() {
+        let r = Rules { hab_spawn: 5.0, lane: 0.7, ..Rules::default() };
+        let body = format!(r#"{{"global":{0},"layer":{0},"layer_outcomes":10}}"#, String::from_utf8(r.to_stored().unwrap()).unwrap());
+        let w: WeightSet = serde_json::from_str(&body).unwrap();
+        assert_eq!((w.global, w.layer), (r, Some(r)));
     }
 
     #[test]
