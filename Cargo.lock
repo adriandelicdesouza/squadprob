@@ -3391,7 +3391,7 @@ dependencies = [
 
 [[package]]
 name = "squadprob"
-version = "5.0.2"
+version = "5.0.3"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -3414,7 +3414,7 @@ dependencies = [
 
 [[package]]
 name = "squadprob-core"
-version = "5.0.2"
+version = "5.0.3"
 dependencies = [
  "image",
  "parking_lot",
@@ -3425,7 +3425,7 @@ dependencies = [
 
 [[package]]
 name = "squadprob-precompute"
-version = "5.0.2"
+version = "5.0.3"
 dependencies = [
  "image",
  "rayon",
