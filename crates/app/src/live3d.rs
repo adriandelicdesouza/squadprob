@@ -55,15 +55,8 @@ impl Live {
         let e = &self.exposure;
         // the exposure tool's shading, else where the route is seen from (#121), blended with emplacement reach (#303)
         let base_expo = e.has_image().then(|| (e.img.as_slice(), e.img_w, e.img_h, e.rev, e.img_rect)).or(self.route.image());
-        let reach_list: Vec<&crate::reach::ReachOverlay> = self.reach.overlays().collect();
-        let blended = if reach_list.is_empty() {
-            None
-        } else {
-            let b = base_expo.map(|(px, w, h, _, r)| (px, w, h, r));
-            let base_rev = base_expo.map(|x| x.3).unwrap_or(0);
-            crate::reach::blend_for_3d(b, &reach_list).map(|(px, w, h, r)| (px, w, h, base_rev.wrapping_add(self.reach.rev.wrapping_mul(31)), r))
-        };
-        let exposure = blended.as_ref().map(|(px, w, h, rev, r)| (px.as_slice(), *w, *h, *rev, *r)).or(base_expo);
+        let blended = self.reach_blend.update(base_expo, &self.reach);
+        let exposure = if blended { Some(self.reach_blend.image()) } else { base_expo };
         let zones = if settings.show3d_zones { self.zone_volumes(&v3) } else { Vec::new() };
         let units = self.units3d();
         let scene = Scene { minimap: self.data.minimap.as_deref(), overlay, heat, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, zones: &zones, units: &units };
