@@ -174,8 +174,6 @@ pub struct Settings {
     /// Keep the enemy vehicle board on the map (#247), and play a sound when a heavy one can be out.
     pub pin_vehicles: bool,
     pub vehicle_sound: bool,
-    /// Muzzle speed (m/s) of each mortar charge, for the calculator.
-    pub mortar_charges: Vec<f32>,
     /// The weapon the mortar window solves for (a name from squadprob_core::mortar::WEAPONS).
     pub mortar_weapon: String,
     /// Mortar window toggles (#273): the mil/azimuth deviation grid, the spread ellipse and the
@@ -259,8 +257,6 @@ impl Default for Settings {
             marker_size: 1.0,
             pin_vehicles: false,
             vehicle_sound: true,
-            // placeholder speeds: replace with values checked against the game
-            mortar_charges: vec![110.0],
             mortar_weapon: "Mortar".into(),
             mortar_show_grid: true,
             mortar_show_spread: true,
@@ -470,6 +466,15 @@ mod settings_tests {
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(back, view);
         assert!(!s.merge_changes(&view, &view.clone()));
+    }
+
+    /// Settings files from before `mortar_charges` was removed (#394) still load.
+    #[test]
+    fn older_settings_load_with_removed_mortar_charges() {
+        let mut old = serde_json::to_value(Settings { mortar_weapon: "UB-32".into(), ..Settings::default() }).unwrap();
+        old.as_object_mut().unwrap().insert("mortar_charges".into(), serde_json::json!([70.0, 110.0, 150.0]));
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert_eq!(s.mortar_weapon, "UB-32");
     }
 
     /// Settings files from before the supply roads (#364) still load, with the layer off.

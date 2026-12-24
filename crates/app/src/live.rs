@@ -396,7 +396,7 @@ pub struct Live {
     mortar_pick: Option<bool>,
     mortar_from: Option<(f32, f32)>,
     /// Ordered fire missions: firing point, target, charge index (0-based), height difference.
-    mortar_missions: Vec<((f32, f32), (f32, f32), usize, f32)>,
+    mortar_missions: Vec<((f32, f32), (f32, f32), f32)>,
     mortar_to: Option<(f32, f32)>,
     mortar_dh: f32,
     /// Take the height difference from the heightmap at the two points (SquadCalc's method).
@@ -413,12 +413,6 @@ pub struct Live {
     own_hab: Option<hunt::OwnHab>,
     /// A message for the next toast.
     notice: Option<String>,
-    mortar_charge: usize,
-    /// Copy of Settings.mortar_charges, so the map can draw the impact ellipse.
-    mortar_speed_cache: Vec<f32>,
-    /// Gravity scale of the selected mortar weapon (1.0 for the standard mortar).
-    /// Dispersion of the selected mortar weapon, MOA.
-    mortar_moa: f32,
     /// Copy of the mortar overlay toggles: deviation grid, spread, damage outlines (#273).
     mortar_show: (bool, bool, bool),
     /// Copies of Settings.mortar_last3 / mortar_real_range.
@@ -568,9 +562,6 @@ impl Live {
             tab: Some(layout::Tab::Contacts),
             find: None,
             veh_watch: Default::default(),
-            mortar_charge: 0,
-            mortar_speed_cache: vec![110.0],
-            mortar_moa: 50.0,
             mortar_show: (true, true, true),
             mortar_last3: false,
             mortar_real_range: false,
@@ -602,7 +593,7 @@ impl Live {
             heat_dims: (0, 0),
             heat_rev: 0,
             frame_cache: Default::default(),
-            mortar_weapon_name: String::new(),
+            mortar_weapon_name: "Mortar".into(),
             session,
             data,
         };
@@ -1680,15 +1671,8 @@ impl Live {
     }
 
     /// Mortar calculator: firing point and target from the map, the height difference, and the
-    /// elevation in mils for each charge.
+    /// ballistic solution for the selected weapon.
     fn mortar_panel(&mut self, ctx: &egui::Context, settings: &mut Settings) {
-        // older settings files hold the placeholder charges; the standard mortar has one speed
-        if settings.mortar_charges == [70.0, 110.0, 150.0, 190.0, 240.0] {
-            settings.mortar_charges = vec![110.0];
-        }
-        self.mortar_speed_cache = settings.mortar_charges.clone();
-        let wpn = squadprob_core::mortar::weapon(&settings.mortar_weapon);
-        self.mortar_moa = wpn.moa;
         self.mortar_weapon_name = settings.mortar_weapon.clone();
         self.mortar_show = (settings.mortar_show_grid, settings.mortar_show_spread, settings.mortar_show_damage);
         self.mortar_last3 = settings.mortar_last3;
@@ -1776,31 +1760,28 @@ impl Live {
                     let elev = aimed.map(|m| self.arcs_text(v, d, self.mortar_dh, m)).unwrap_or_else(|| "–".into());
                     ui.label(format!("TOF {tof}  ·  Distance {d:.0} m  ·  Height {:+.0} m  ·  Bearing {bearing}  ·  Elevation {elev}", self.mortar_dh));
                 }
-                egui::Grid::new("mortar-grid").num_columns(4).striped(true).show(ui, |ui| {
-                    ui.label(RichText::new("Charge").strong());
+                egui::Grid::new("mortar-grid").num_columns(3).striped(true).show(ui, |ui| {
                     ui.label(RichText::new("Max range").strong());
                     ui.label(RichText::new("Elevation").strong());
                     ui.label(RichText::new("Spread (deep × wide)").strong());
                     ui.end_row();
-                    for (i, v) in settings.mortar_charges.iter().enumerate() {
-                        ui.label(format!("{}", i + 1));
-                        let wpn = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
-                        ui.label(format!("{:.0} m", squadprob_core::mortar::max_range(&wpn, *v)));
-                        match self.aim(*v, d, self.mortar_dh) {
-                            Ok(m) => {
-                                ui.label(RichText::new(self.arcs_text(*v, d, self.mortar_dh, m)).color(style::ACCENT));
-                                let rad = m / squadprob_core::mortar::MILS_PER_RAD;
-                                let deep = squadprob_core::mortar::spread_vertical_moa(&wpn, *v, rad, self.mortar_moa);
-                                let wide = squadprob_core::mortar::spread_horizontal_moa(&wpn, *v, rad, self.mortar_moa);
-                                ui.label(format!("{deep:.0} × {wide:.0} m"));
-                            }
-                            Err(e) => {
-                                ui.label(RichText::new(e.message()).color(style::TEXT_DIM));
-                                ui.label("");
-                            }
-                        };
-                        ui.end_row();
-                    }
+                    let wpn = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
+                    let v = wpn.velocity;
+                    ui.label(format!("{:.0} m", squadprob_core::mortar::max_range(&wpn, v)));
+                    match self.aim(v, d, self.mortar_dh) {
+                        Ok(m) => {
+                            ui.label(RichText::new(self.arcs_text(v, d, self.mortar_dh, m)).color(style::ACCENT));
+                            let rad = m / squadprob_core::mortar::MILS_PER_RAD;
+                            let deep = squadprob_core::mortar::spread_vertical_moa(&wpn, v, rad, wpn.moa);
+                            let wide = squadprob_core::mortar::spread_horizontal_moa(&wpn, v, rad, wpn.moa);
+                            ui.label(format!("{deep:.0} × {wide:.0} m"));
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(e.message()).color(style::TEXT_DIM));
+                            ui.label("");
+                        }
+                    };
+                    ui.end_row();
                 });
                 if let Some((od, clear)) = self.shot_obstruction(a, b, self.settings_mortar_speed(), self.mortar_dh) {
                     ui.label(RichText::new(format!("Shot blocked by terrain {od:.0} m from the firing point ({:.0} m short of the target); the shell is {:.0} m below the ground there.", (d - od).max(0.0), -clear)).color(Color32::from_rgb(255, 90, 70)).strong());
@@ -1824,39 +1805,30 @@ impl Live {
                     ui.checkbox(&mut settings.mortar_real_range, "Real max range").on_hover_text("Max range ring that accounts for the height difference to the target");
                 });
             });
-            // shot sequencing: the current firing point and target, with a chosen charge, added in order
+            // shot sequencing: the current firing point and target, added in order
             ui.separator();
             ui.label(RichText::new("Fire missions (in order)").size(11.0).strong());
             ui.horizontal(|ui| {
                 let can = self.mortar_from.is_some() && self.mortar_to.is_some();
                 if ui.add_enabled(can, egui::Button::new("Add mission")).clicked() {
                     if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
-                        self.mortar_missions.push((a, b, self.mortar_charge, self.mortar_dh));
+                        self.mortar_missions.push((a, b, self.mortar_dh));
                     }
                 }
                 if ui.add_enabled(!self.mortar_missions.is_empty(), egui::Button::new("Clear missions")).clicked() {
                     self.mortar_missions.clear();
                 }
             });
-            ui.horizontal(|ui| {
-                ui.label("Charge for next mission");
-                let cur = self.mortar_charge;
-                egui::ComboBox::from_id_salt("mortar-charge").selected_text(format!("{}", cur + 1)).show_ui(ui, |ui| {
-                    for i in 0..settings.mortar_charges.len() {
-                        ui.selectable_value(&mut self.mortar_charge, i, format!("{}", i + 1));
-                    }
-                });
-            });
             let mut remove = None;
-            for (k, (a, b, ci, dh)) in self.mortar_missions.clone().iter().enumerate() {
-                let v = settings.mortar_charges.get(*ci).copied().unwrap_or(0.0);
+            let v = self.settings_mortar_speed();
+            for (k, (a, b, dh)) in self.mortar_missions.clone().iter().enumerate() {
                 let d = (b.0 - a.0).hypot(b.1 - a.1);
                 let text = match self.aim(v, d, *dh) {
                     Ok(m) => {
                         let r = self.readout(m);
-                        format!("{:>2}. {} → {}  charge {}  {:.0} mil ({:.1}°)  {:.0} m", k + 1, style::grid_ref_sub(a.0, a.1), style::grid_ref_sub(b.0, b.1), ci + 1, r, squadprob_core::mortar::mils_to_degrees(r), d)
+                        format!("{:>2}. {} → {}  {:.0} mil ({:.1}°)  {:.0} m", k + 1, style::grid_ref_sub(a.0, a.1), style::grid_ref_sub(b.0, b.1), r, squadprob_core::mortar::mils_to_degrees(r), d)
                     }
-                    Err(e) => format!("{:>2}. {} → {}  charge {}  {}", k + 1, style::grid_ref_sub(a.0, a.1), style::grid_ref_sub(b.0, b.1), ci + 1, e.message()),
+                    Err(e) => format!("{:>2}. {} → {}  {}", k + 1, style::grid_ref_sub(a.0, a.1), style::grid_ref_sub(b.0, b.1), e.message()),
                 };
                 ui.horizontal(|ui| {
                     if ui.small_button("X").on_hover_text("Remove this mission").clicked() {
@@ -1869,7 +1841,7 @@ impl Live {
                 self.mortar_missions.remove(k);
             }
             ui.separator();
-            // weapon picker: the speeds and gravity below follow the chosen weapon
+            // weapon picker: ballistics come straight from SquadCalc's weapon table
             ui.horizontal(|ui| {
                 ui.label("Weapon");
                 let cur = settings.mortar_weapon.clone();
@@ -1877,21 +1849,12 @@ impl Live {
                     for w in squadprob_core::mortar::WEAPONS.iter() {
                         if ui.selectable_label(cur == w.name, w.name).clicked() {
                             settings.mortar_weapon = w.name.to_string();
-                            settings.mortar_charges = vec![w.velocity];
-                            self.mortar_charge = 0;
+                            self.mortar_weapon_name = w.name.to_string();
                         }
                     }
                 });
             });
-            ui.label(RichText::new("Speeds and gravity from SquadCalc's weapon data (credited). Spread uses each weapon's MOA.").size(10.5).color(style::TEXT_DIM));
-            ui.label(RichText::new("Muzzle speed per charge (m/s)").size(11.0).strong());
-            ui.label(RichText::new("The standard mortar fires at 110 m/s with no charges (SquadCalc weapons.js and wiki).").size(10.5).color(style::TEXT_DIM));
-            for (i, v) in settings.mortar_charges.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(format!("Charge {}", i + 1));
-                    ui.add(egui::DragValue::new(v).speed(1.0).range(10.0..=400.0));
-                });
-            }
+            ui.label(RichText::new("Speeds, gravity and spread come from SquadCalc's weapon data (credited).").size(10.5).color(style::TEXT_DIM));
         });
         if !open {
             self.mortar_open = false;
@@ -2167,7 +2130,7 @@ impl Live {
 
     /// Muzzle speed of the charge chosen in the mortar window (0 if none).
     fn settings_mortar_speed(&self) -> f32 {
-        self.mortar_speed_cache.get(self.mortar_charge).copied().unwrap_or(0.0)
+        squadprob_core::mortar::weapon(&self.mortar_weapon_name).velocity
     }
 
     fn to_screen(&self, rect: Rect, x: f32, y: f32) -> Pos2 {
@@ -2403,8 +2366,8 @@ impl Live {
             if let Some(m) = self.mils(v, d, self.mortar_dh) {
                 let rad = m / squadprob_core::mortar::MILS_PER_RAD;
                 let wpn = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
-                let deep = squadprob_core::mortar::spread_vertical_moa(&wpn, v, rad, self.mortar_moa) / 2.0;
-                let wide = squadprob_core::mortar::spread_horizontal_moa(&wpn, v, rad, self.mortar_moa) / 2.0;
+                let deep = squadprob_core::mortar::spread_vertical_moa(&wpn, v, rad, wpn.moa) / 2.0;
+                let wide = squadprob_core::mortar::spread_horizontal_moa(&wpn, v, rad, wpn.moa) / 2.0;
                 if d > 1.0 {
                     let (ux, uy) = ((b.0 - a.0) / d, (b.1 - a.1) / d);
                     let (px, py) = (-uy, ux);
