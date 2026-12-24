@@ -10,10 +10,11 @@ fn load(name: &str, json: &str) -> Session {
 
 #[test]
 fn matches_saved_by_old_versions_open_in_full() {
-    for (name, json) in [("v2.0.0-alpha.18", include_str!("saves/v2.0.0-alpha.18.json")), ("v4.1.1", include_str!("saves/v4.1.1.json"))] {
+    for (name, json) in [("v2.0.0-alpha.18", include_str!("saves/v2.0.0-alpha.18.json")), ("v4.1.1", include_str!("saves/v4.1.1.json")), ("after v5.0.1", include_str!("saves/after-v5.0.1.json"))] {
         let s = load(name, json);
         assert_eq!((s.layer.as_str(), s.my_team, s.team1.unit.as_deref()), ("Narva_RAAS_v1", 1, Some("USA")), "{name}");
-        for kind in MarkKind::ALL {
+        // bearings came after v5.0.1 (#365)
+        for kind in MarkKind::ALL.into_iter().filter(|k| *k != MarkKind::Bearing || name == "after v5.0.1") {
             assert!(s.state.marks.iter().any(|m| m.kind == kind), "{name}: the {kind:?} mark is gone");
         }
         let m = &s.state.marks[0];
@@ -23,6 +24,9 @@ fn matches_saved_by_old_versions_open_in_full() {
         assert!(matches!(s.state.outcomes[2].kind, OutcomeKind::MatchResult { winner: Side::Mine, tickets_left: Some(5) }), "{name}");
         assert!(s.is_real(), "{name}: still counts as played");
     }
+    let new = load("after v5.0.1", include_str!("saves/after-v5.0.1.json"));
+    let b = new.state.marks.iter().find_map(|m| m.bearing).expect("the called direction");
+    assert_eq!((b.deg, b.err, b.dist), (245.0, 4.0, Some(300.0)));
     // plans came in v3.4.0
     assert_eq!(load("v4.1.1", include_str!("saves/v4.1.1.json")).plans.list.len(), 1);
 }
