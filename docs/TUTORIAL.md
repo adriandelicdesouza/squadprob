@@ -1,12 +1,12 @@
 # squadprob Tutorial
 
-A quick-start guide to running a match in **squadprob** (v4.4.0), kept open on a second monitor. Every input is manual: no screen capture, no game API.
+A quick-start guide to running a match in **squadprob** (v5.0.2), kept open on a second monitor. Every input is manual: no screen capture, no game API.
 
 ---
 
 ## 1. Choose a Mode
 
-When you launch squadprob, the **Welcome** screen offers three modes plus **Settings**:
+When you launch squadprob, the **Welcome** screen offers three modes plus **Settings** and **Tutorial** (this guide):
 
 - **Live Match** — Pick the current map, layer, teams, factions, and units, then track the match as it happens.
 - **Scenario Builder** — Place squads, vehicles, FOBs, HABs, rallies, and waves on a map, tick success flags, save the setup, and run it in Plan mode.
