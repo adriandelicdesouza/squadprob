@@ -746,11 +746,43 @@ pub struct Route {
     pub mode: RouteMode,
     #[serde(default)]
     pub pts: Vec<(f32, f32)>,
+    /// 0.0 = fastest route, 1.0 = strongly prefer covered / least-visible ground (#397).
+    #[serde(default)]
+    pub stealth: f32,
 }
 
 impl Route {
     pub fn is_empty(&self) -> bool {
         self.pts.is_empty()
+    }
+}
+
+/// Preset weighting between travel time and avoiding exposed ground (#397).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RouteGoal {
+    #[default]
+    Fastest,
+    Balanced,
+    Stealth,
+}
+
+impl RouteGoal {
+    pub const ALL: [RouteGoal; 3] = [RouteGoal::Fastest, RouteGoal::Balanced, RouteGoal::Stealth];
+
+    pub fn stealth_weight(self) -> f32 {
+        match self {
+            RouteGoal::Fastest => 0.0,
+            RouteGoal::Balanced => 0.5,
+            RouteGoal::Stealth => 1.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RouteGoal::Fastest => "Fastest",
+            RouteGoal::Balanced => "Balanced",
+            RouteGoal::Stealth => "Stealth",
+        }
     }
 }
 
