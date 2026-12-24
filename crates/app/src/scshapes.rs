@@ -60,6 +60,26 @@ impl Geo {
         }
         self
     }
+    /// Rotate about the Y axis by `a` radians.
+    fn rotate_y(mut self, a: f32) -> Geo {
+        let (s, c) = a.sin_cos();
+        for p in &mut self.pos {
+            let (x, z) = (p[0], p[2]);
+            p[0] = x * c + z * s;
+            p[2] = -x * s + z * c;
+        }
+        self
+    }
+    /// Rotate about the Z axis by `a` radians (positive tilts `+X` up toward `+Y`).
+    fn rotate_z(mut self, a: f32) -> Geo {
+        let (s, c) = a.sin_cos();
+        for p in &mut self.pos {
+            let (x, y) = (p[0], p[1]);
+            p[0] = x * c - y * s;
+            p[1] = x * s + y * c;
+        }
+        self
+    }
     fn color(mut self, c: V3) -> Geo {
         self.col = vec![c; self.pos.len()];
         self
@@ -840,189 +860,354 @@ pub fn unit_mesh(m: UnitModel) -> Geo {
     }
 }
 
-/// Standing infantry soldier (~1.8 m tall, facing `+X`).
+/// Standing toy-soldier infantry figurine (~1.8 m tall, circular base, facing `+X`).
+/// Neutral bright/dark shading so side colour tint reads cleanly.
 pub fn infantry_figure() -> Geo {
-    let dark = hex(0x3a3e38);
-    let vest = hex(0xb8b29e);
-    let skin = hex(0xd4b292);
-    let gun = hex(0x282a2c);
+    let base = hex(0xc8c8c8);
+    let main = hex(0xe8e8e8);
+    let trim = hex(0xb0b0b0);
+    let dark = hex(0x4a4a4a);
+    let skin = hex(0xdcc2aa);
+    let gun = hex(0x323438);
     Geo::merge(vec![
-        // boots + legs
-        boxg(0.22, 0.78, 0.16).translate(0.0, 0.39, -0.11).color(dark),
-        boxg(0.22, 0.78, 0.16).translate(0.0, 0.39, 0.11).color(dark),
+        // chunky tabletop miniature plinth
+        cylinder(0.50, 0.56, 0.10, 12).translate(0.0, 0.05, 0.0).color(base),
+        // boots
+        boxg(0.28, 0.14, 0.16).translate(0.04, 0.17, -0.13).color(dark),
+        boxg(0.28, 0.14, 0.16).translate(-0.02, 0.17, 0.13).color(dark),
+        // legs
+        cylinder(0.09, 0.11, 0.62, 8).translate(0.01, 0.52, -0.13).color(main),
+        cylinder(0.09, 0.11, 0.62, 8).translate(-0.02, 0.52, 0.13).color(main),
+        // belt + pouches
+        boxg(0.28, 0.10, 0.44).translate(0.0, 0.84, 0.0).color(dark),
+        boxg(0.10, 0.12, 0.10).translate(0.15, 0.84, -0.12).color(trim),
+        boxg(0.10, 0.12, 0.10).translate(0.15, 0.84, 0.12).color(trim),
         // torso / plate carrier
-        boxg(0.30, 0.62, 0.44).translate(0.0, 1.09, 0.0).color(vest),
-        // arms
-        boxg(0.16, 0.48, 0.13).translate(0.05, 1.08, -0.28).color(vest),
-        boxg(0.16, 0.48, 0.13).translate(0.05, 1.08, 0.28).color(vest),
-        // head + helmet
-        boxg(0.22, 0.22, 0.22).translate(0.0, 1.52, 0.0).color(skin),
-        boxg(0.28, 0.16, 0.28).translate(-0.01, 1.66, 0.0).color(vest),
-        // rifle pointing +X
-        boxg(0.85, 0.10, 0.08).translate(0.45, 1.12, 0.10).color(gun),
+        boxg(0.30, 0.52, 0.44).translate(0.0, 1.14, 0.0).color(main),
+        boxg(0.33, 0.34, 0.34).translate(0.01, 1.16, 0.0).color(trim),
+        // backpack + bedroll
+        boxg(0.18, 0.42, 0.34).translate(-0.22, 1.16, 0.0).color(trim),
+        cylinder(0.07, 0.07, 0.32, 8).rotate_x_half_pi().translate(-0.24, 1.41, 0.0).color(dark),
+        // shoulder pads + arms angled forward onto rifle
+        cylinder(0.09, 0.09, 0.24, 8).rotate_z(0.6).translate(0.08, 1.24, -0.25).color(main),
+        cylinder(0.09, 0.09, 0.24, 8).rotate_z(0.8).translate(0.16, 1.20, 0.23).color(main),
+        boxg(0.28, 0.11, 0.11).translate(0.26, 1.16, -0.14).color(main),
+        boxg(0.28, 0.11, 0.11).translate(0.24, 1.16, 0.14).color(main),
+        // head + rounded helmet + NVG mount
+        cylinder(0.11, 0.12, 0.20, 10).translate(0.01, 1.51, 0.0).color(skin),
+        cylinder(0.10, 0.16, 0.16, 10).translate(0.0, 1.67, 0.0).color(main),
+        boxg(0.30, 0.05, 0.30).translate(0.01, 1.60, 0.0).color(trim),
+        boxg(0.06, 0.07, 0.08).translate(0.14, 1.66, 0.0).color(dark),
+        // rifle + magazine + optic pointing +X
+        boxg(0.92, 0.09, 0.07).translate(0.46, 1.18, 0.06).color(gun),
+        boxg(0.18, 0.12, 0.06).translate(0.08, 1.14, 0.06).color(dark),
+        boxg(0.07, 0.14, 0.05).translate(0.46, 1.09, 0.06).color(dark),
+        boxg(0.16, 0.07, 0.05).translate(0.36, 1.25, 0.06).color(dark),
     ])
 }
 
-/// Main Battle Tank (~7.2 m hull, turret + barrel facing `+X`).
+/// Toy-soldier Main Battle Tank (~7.4 m hull, roadwheels, sloped glacis, turret bustle & fume extractor, facing `+X`).
 pub fn vehicle_tank() -> Geo {
-    let body = hex(0xb6b29a);
-    let dark = hex(0x2e302c);
-    let gun = hex(0x4a4c46);
-    Geo::merge(vec![
-        // left and right tracks
-        boxg(6.8, 0.95, 0.75).translate(0.0, 0.475, -1.45).color(dark),
-        boxg(6.8, 0.95, 0.75).translate(0.0, 0.475, 1.45).color(dark),
-        // main hull
-        boxg(7.0, 0.95, 2.3).translate(0.0, 1.10, 0.0).color(body),
+    let body = hex(0xe6e6e6);
+    let shade = hex(0xc2c2c2);
+    let dark = hex(0x3a3c3e);
+    let metal = hex(0x64686c);
+    let mut parts = vec![
+        // track housings & armored side skirts
+        boxg(6.9, 0.62, 0.78).translate(0.0, 0.62, -1.48).color(dark),
+        boxg(6.9, 0.62, 0.78).translate(0.0, 0.62, 1.48).color(dark),
+        boxg(6.6, 0.36, 0.16).translate(0.0, 0.88, -1.88).color(shade),
+        boxg(6.6, 0.36, 0.16).translate(0.0, 0.88, 1.88).color(shade),
+        // main hull & rear engine deck
+        boxg(7.0, 0.82, 2.34).translate(-0.1, 1.12, 0.0).color(body),
+        boxg(2.0, 0.16, 2.04).translate(-2.4, 1.56, 0.0).color(dark),
         // sloped front glacis
-        boxg(1.2, 0.55, 2.2).translate(3.2, 0.95, 0.0).color(body),
-        // turret
-        boxg(2.9, 0.80, 2.0).translate(-0.2, 1.95, 0.0).color(body),
-        // cupola
-        cylinder(0.38, 0.40, 0.28, 8).translate(-0.7, 2.48, -0.45).color(dark),
-        // main gun barrel pointing +X
-        boxg(4.2, 0.22, 0.22).translate(3.1, 1.95, 0.0).color(gun),
-    ])
+        boxg(1.6, 0.56, 2.32).rotate_z(-0.34).translate(3.05, 1.02, 0.0).color(body),
+        // fenders
+        boxg(1.0, 0.12, 0.82).rotate_z(-0.25).translate(3.45, 0.96, -1.48).color(shade),
+        boxg(1.0, 0.12, 0.82).rotate_z(-0.25).translate(3.45, 0.96, 1.48).color(shade),
+        // chamfered turret + cheeks + bustle rack
+        boxg(3.1, 0.78, 2.22).translate(-0.15, 1.90, 0.0).color(body),
+        boxg(1.1, 0.68, 1.88).rotate_z(-0.32).translate(1.30, 1.88, 0.0).color(shade),
+        boxg(1.2, 0.64, 2.10).translate(-2.05, 1.98, 0.0).color(shade),
+        boxg(0.85, 0.28, 1.85).translate(-2.25, 2.36, 0.0).color(dark),
+        // smoke grenade dischargers
+        cylinder(0.14, 0.14, 0.42, 6).rotate_z(0.9).translate(1.25, 2.02, -1.16).color(dark),
+        cylinder(0.14, 0.14, 0.42, 6).rotate_z(0.9).translate(1.25, 2.02, 1.16).color(dark),
+        // commander cupola, hatch, optic & whip antenna
+        cylinder(0.38, 0.42, 0.28, 10).translate(-0.75, 2.40, -0.48).color(shade),
+        cylinder(0.32, 0.34, 0.18, 10).translate(-0.75, 2.36, 0.48).color(shade),
+        boxg(0.36, 0.22, 0.28).translate(0.55, 2.40, 0.52).color(dark),
+        cylinder(0.03, 0.04, 1.85, 6).translate(-1.85, 3.25, -0.82).color(dark),
+        // stepped main gun barrel + bore evacuator (fume extractor) + coax mount
+        boxg(0.75, 0.42, 0.58).translate(1.65, 1.92, 0.0).color(shade),
+        cylinder(0.12, 0.13, 4.4, 10).rotate_z(-PI / 2.0).translate(3.85, 1.92, 0.0).color(metal),
+        cylinder(0.20, 0.20, 0.95, 10).rotate_z(-PI / 2.0).translate(3.75, 1.92, 0.0).color(metal),
+        cylinder(0.14, 0.14, 0.25, 8).rotate_z(-PI / 2.0).translate(6.05, 1.92, 0.0).color(dark),
+    ];
+    // 6 pairs of roadwheels + drive sprockets
+    for x in [-2.7, -1.62, -0.54, 0.54, 1.62, 2.7] {
+        for z in [-1.48, 1.48] {
+            parts.push(cylinder(0.42, 0.42, 0.84, 10).rotate_x_half_pi().translate(x, 0.42, z).color(dark));
+            parts.push(cylinder(0.20, 0.20, 0.88, 8).rotate_x_half_pi().translate(x, 0.42, z).color(shade));
+        }
+    }
+    Geo::merge(parts)
 }
 
-/// IFV / APC (~6.4 m hull, 8 wheels + autocannon turret facing `+X`).
+/// Toy-soldier IFV / APC (~6.5 m hull, 8 hubcap wheels, sloped nose, autocannon turret facing `+X`).
 pub fn vehicle_ifv() -> Geo {
-    let body = hex(0x9ca28e);
-    let dark = hex(0x2a2c28);
-    let gun = hex(0x464842);
+    let body = hex(0xe2e2e2);
+    let shade = hex(0xbcbcbc);
+    let dark = hex(0x3a3c3e);
+    let metal = hex(0x606468);
     let mut parts = vec![
-        // hull
-        boxg(6.2, 1.15, 2.5).translate(0.0, 1.15, 0.0).color(body),
-        // nose
-        boxg(0.9, 0.75, 2.3).translate(3.1, 1.0, 0.0).color(body),
-        // turret + autocannon
-        boxg(1.8, 0.65, 1.45).translate(0.2, 2.05, 0.0).color(body),
-        boxg(2.3, 0.14, 0.14).translate(2.0, 2.05, 0.0).color(gun),
+        // lower chassis & hull
+        boxg(6.3, 0.58, 2.15).translate(0.0, 0.72, 0.0).color(dark),
+        boxg(6.2, 0.92, 2.54).translate(-0.1, 1.24, 0.0).color(body),
+        // sloped bow & upper glacis
+        boxg(1.3, 0.68, 2.46).rotate_z(-0.42).translate(3.05, 1.12, 0.0).color(body),
+        // rear troop ramp + trim
+        boxg(0.26, 1.05, 1.65).rotate_z(0.18).translate(-3.18, 1.16, 0.0).color(shade),
+        // roof hatches
+        boxg(1.1, 0.10, 1.4).translate(-1.85, 1.74, 0.0).color(shade),
+        // chamfered autocannon turret
+        boxg(1.95, 0.62, 1.58).translate(0.25, 2.02, 0.0).color(body),
+        boxg(0.75, 0.52, 1.38).rotate_z(-0.28).translate(1.10, 2.00, 0.0).color(shade),
+        cylinder(0.26, 0.28, 0.20, 8).translate(-0.15, 2.40, -0.32).color(shade),
+        boxg(0.32, 0.20, 0.24).translate(0.55, 2.40, 0.36).color(dark),
+        // autocannon barrel + muzzle brake + smoke tubes + antenna
+        cylinder(0.07, 0.09, 2.8, 8).rotate_z(-PI / 2.0).translate(2.35, 2.04, 0.0).color(metal),
+        cylinder(0.11, 0.11, 0.24, 8).rotate_z(-PI / 2.0).translate(3.75, 2.04, 0.0).color(dark),
+        cylinder(0.025, 0.035, 1.55, 6).translate(-0.55, 3.05, -0.58).color(dark),
     ];
-    for x in [-2.1, -0.7, 0.7, 2.1] {
-        for z in [-1.25, 1.25] {
-            parts.push(cylinder(0.55, 0.55, 0.36, 8).rotate_x_half_pi().translate(x, 0.55, z).color(dark));
+    for x in [-2.15, -0.72, 0.72, 2.15] {
+        for z in [-1.28, 1.28] {
+            parts.push(cylinder(0.56, 0.56, 0.40, 10).rotate_x_half_pi().translate(x, 0.56, z).color(dark));
+            parts.push(cylinder(0.26, 0.26, 0.44, 8).rotate_x_half_pi().translate(x, 0.56, z).color(shade));
         }
     }
     Geo::merge(parts)
 }
 
-/// Logistics / Transport Truck (~6.6 m, cab + cargo bed facing `+X`).
+/// Toy-soldier Logistics / Transport Truck (~6.7 m, cab, windshield, ribbed canvas canopy facing `+X`).
 pub fn vehicle_truck() -> Geo {
-    let body = hex(0x8e967c);
-    let canvas = hex(0xa89f82);
-    let dark = hex(0x282a28);
-    let glass = hex(0x4c6270);
+    let body = hex(0xe0e0e0);
+    let canvas = hex(0xeeeeee);
+    let shade = hex(0xb8b8b8);
+    let dark = hex(0x3a3c3e);
+    let glass = hex(0x526a7a);
     let mut parts = vec![
-        // chassis
-        boxg(6.4, 0.45, 2.2).translate(0.0, 0.72, 0.0).color(dark),
-        // cab
-        boxg(1.9, 1.55, 2.25).translate(2.0, 1.70, 0.0).color(body),
-        // windshield
-        boxg(0.10, 0.65, 1.95).translate(2.96, 1.95, 0.0).color(glass),
-        // cargo bed
-        boxg(4.1, 1.65, 2.35).translate(-1.1, 1.75, 0.0).color(canvas),
+        // frame rails & front bumper
+        boxg(6.5, 0.38, 1.95).translate(0.0, 0.74, 0.0).color(dark),
+        boxg(0.32, 0.34, 2.38).translate(3.32, 0.84, 0.0).color(dark),
+        // hood + cab
+        boxg(1.25, 0.88, 2.12).translate(2.55, 1.32, 0.0).color(body),
+        boxg(1.45, 1.48, 2.28).translate(1.65, 1.76, 0.0).color(body),
+        // windshield + side windows + roof rack
+        boxg(0.10, 0.58, 1.92).translate(2.38, 2.02, 0.0).color(glass),
+        boxg(0.85, 0.50, 2.32).translate(1.72, 2.02, 0.0).color(glass),
+        boxg(1.20, 0.10, 1.90).translate(1.62, 2.55, 0.0).color(dark),
+        // cargo bed sides + ribbed canvas canopy
+        boxg(4.25, 0.58, 2.40).translate(-1.12, 1.24, 0.0).color(shade),
+        boxg(4.18, 1.18, 2.32).translate(-1.12, 2.10, 0.0).color(canvas),
+        cylinder(1.16, 1.16, 4.18, 8).rotate_z(-PI / 2.0).scale(1.0, 0.28, 1.0).translate(-1.12, 2.66, 0.0).color(canvas),
+        // tailgate rib + fuel tank
+        boxg(0.14, 0.56, 2.36).translate(-3.24, 1.24, 0.0).color(dark),
+        cylinder(0.24, 0.24, 0.90, 8).rotate_x_half_pi().translate(0.55, 0.72, 1.15).color(dark),
     ];
-    for x in [-2.2, -1.0, 2.0] {
-        for z in [-1.1, 1.1] {
-            parts.push(cylinder(0.52, 0.52, 0.34, 8).rotate_x_half_pi().translate(x, 0.52, z).color(dark));
+    for x in [-2.25, -1.05, 2.15] {
+        for z in [-1.14, 1.14] {
+            parts.push(cylinder(0.52, 0.52, 0.36, 10).rotate_x_half_pi().translate(x, 0.52, z).color(dark));
+            parts.push(cylinder(0.24, 0.24, 0.40, 8).rotate_x_half_pi().translate(x, 0.52, z).color(shade));
         }
     }
     Geo::merge(parts)
 }
 
-/// Light tactical vehicle / MRAP / technical (~4.8 m, facing `+X`).
+/// Toy-soldier Light Tactical Vehicle / MRAP / Technical (~4.9 m, roof MG ring, spare tire, facing `+X`).
 pub fn vehicle_car() -> Geo {
-    let body = hex(0xa49c82);
-    let dark = hex(0x282a28);
-    let glass = hex(0x4c6270);
+    let body = hex(0xe4e4e4);
+    let shade = hex(0xbcbcbc);
+    let dark = hex(0x3a3c3e);
+    let glass = hex(0x526a7a);
+    let metal = hex(0x5a5e62);
     let mut parts = vec![
-        // body
-        boxg(4.6, 0.85, 1.95).translate(0.0, 0.90, 0.0).color(body),
-        // cabin
-        boxg(2.2, 0.75, 1.80).translate(-0.2, 1.68, 0.0).color(body),
-        boxg(0.10, 0.55, 1.60).translate(0.92, 1.65, 0.0).color(glass),
+        // armored chassis & bullbar
+        boxg(4.6, 0.34, 1.72).translate(0.0, 0.62, 0.0).color(dark),
+        boxg(0.22, 0.42, 1.98).translate(2.40, 0.88, 0.0).color(dark),
+        // lower body + sloped hood
+        boxg(4.7, 0.66, 2.02).translate(0.0, 1.02, 0.0).color(body),
+        boxg(1.35, 0.34, 1.88).rotate_z(-0.18).translate(1.55, 1.38, 0.0).color(body),
+        // cabin + windshield + side windows
+        boxg(2.35, 0.78, 1.86).translate(-0.20, 1.72, 0.0).color(body),
+        boxg(0.10, 0.54, 1.62).rotate_z(-0.24).translate(0.95, 1.74, 0.0).color(glass),
+        boxg(1.65, 0.44, 1.90).translate(-0.22, 1.78, 0.0).color(glass),
+        // roof turret ring + MG pintle
+        cylinder(0.46, 0.48, 0.16, 10).translate(-0.20, 2.18, 0.0).color(shade),
+        boxg(0.24, 0.28, 0.28).translate(-0.12, 2.34, 0.0).color(dark),
+        cylinder(0.045, 0.055, 1.25, 8).rotate_z(-PI / 2.0).translate(0.55, 2.38, 0.0).color(metal),
+        // rear spare wheel
+        cylinder(0.40, 0.40, 0.24, 10).rotate_z(-PI / 2.0).translate(-2.42, 1.18, 0.0).color(dark),
     ];
-    for x in [-1.45, 1.45] {
-        for z in [-0.98, 0.98] {
-            parts.push(cylinder(0.45, 0.45, 0.30, 8).rotate_x_half_pi().translate(x, 0.45, z).color(dark));
+    for x in [-1.52, 1.52] {
+        for z in [-1.02, 1.02] {
+            parts.push(cylinder(0.46, 0.46, 0.34, 10).rotate_x_half_pi().translate(x, 0.46, z).color(dark));
+            parts.push(cylinder(0.22, 0.22, 0.38, 8).rotate_x_half_pi().translate(x, 0.46, z).color(shade));
         }
     }
     Geo::merge(parts)
 }
 
-/// Transport helicopter (~11 m, hovering slightly above ground, facing `+X`).
+/// Toy-soldier Transport Helicopter (~11.5 m, skids, glass cockpit, sponsons, tail rotor, 4-blade main rotor, facing `+X`).
 pub fn vehicle_heli() -> Geo {
-    let body = hex(0x7c8476);
-    let dark = hex(0x2c2e30);
-    let glass = hex(0x4c6270);
-    Geo::merge(vec![
-        // skids
-        boxg(4.4, 0.14, 0.16).translate(0.4, 0.15, -1.05).color(dark),
-        boxg(4.4, 0.14, 0.16).translate(0.4, 0.15, 1.05).color(dark),
-        // fuselage
-        boxg(5.6, 1.75, 2.1).translate(0.5, 1.55, 0.0).color(body),
-        // cockpit nose
-        boxg(1.6, 1.25, 1.8).translate(3.6, 1.35, 0.0).color(glass),
-        // tail boom + fin
-        boxg(5.2, 0.55, 0.55).translate(-4.6, 1.85, 0.0).color(body),
-        boxg(0.75, 1.35, 0.18).translate(-7.1, 2.40, 0.0).color(body),
-        // rotor mast + blades
-        cylinder(0.22, 0.25, 0.65, 8).translate(0.4, 2.75, 0.0).color(dark),
-        boxg(10.5, 0.08, 0.35).translate(0.4, 3.08, 0.0).color(dark),
-        boxg(0.35, 0.08, 10.5).translate(0.4, 3.08, 0.0).color(dark),
-    ])
+    let body = hex(0xe2e2e2);
+    let shade = hex(0xb8b8b8);
+    let dark = hex(0x3a3c3e);
+    let glass = hex(0x526a7a);
+    let mut parts = vec![
+        // landing skids + cross struts
+        boxg(4.6, 0.14, 0.18).translate(0.4, 0.14, -1.12).color(dark),
+        boxg(4.6, 0.14, 0.18).translate(0.4, 0.14, 1.12).color(dark),
+        boxg(0.14, 0.56, 2.24).translate(-0.75, 0.42, 0.0).color(dark),
+        boxg(0.14, 0.56, 2.24).translate(1.55, 0.42, 0.0).color(dark),
+        // fuselage + side sponsons + turbine cowlings
+        boxg(5.5, 1.65, 2.18).translate(0.45, 1.55, 0.0).color(body),
+        boxg(2.8, 0.55, 0.55).translate(0.40, 0.96, -1.25).color(shade),
+        boxg(2.8, 0.55, 0.55).translate(0.40, 0.96, 1.25).color(shade),
+        cylinder(0.34, 0.38, 2.4, 8).rotate_z(-PI / 2.0).translate(0.25, 2.42, -0.56).color(shade),
+        cylinder(0.34, 0.38, 2.4, 8).rotate_z(-PI / 2.0).translate(0.25, 2.42, 0.56).color(shade),
+        // sculpted glass cockpit + nose cone
+        boxg(1.55, 1.15, 1.88).rotate_z(-0.22).translate(3.55, 1.38, 0.0).color(glass),
+        boxg(0.85, 0.62, 1.36).translate(4.35, 1.04, 0.0).color(shade),
+        // tapered tail boom + horizontal stabilizers + swept vertical fin
+        boxg(5.4, 0.60, 0.62).translate(-4.75, 1.88, 0.0).color(body),
+        boxg(0.85, 0.14, 2.90).translate(-6.75, 1.98, 0.0).color(shade),
+        boxg(0.95, 1.65, 0.22).rotate_z(-0.28).translate(-7.15, 2.65, 0.0).color(body),
+        // tail rotor
+        cylinder(0.12, 0.12, 0.26, 8).rotate_x_half_pi().translate(-7.35, 3.22, 0.22).color(dark),
+        boxg(2.2, 0.10, 0.06).rotate_z(0.5).translate(-7.35, 3.22, 0.34).color(dark),
+        boxg(0.10, 2.2, 0.06).rotate_z(0.5).translate(-7.35, 3.22, 0.34).color(dark),
+        // main rotor mast + hub
+        cylinder(0.22, 0.28, 0.72, 10).translate(0.4, 2.75, 0.0).color(dark),
+        cylinder(0.44, 0.38, 0.22, 10).translate(0.4, 3.12, 0.0).color(dark),
+    ];
+    // 4 main rotor blades
+    for k in 0..4 {
+        let a = k as f32 * PI / 2.0 + 0.35;
+        parts.push(boxg(5.5, 0.07, 0.34).translate(2.75, 3.16, 0.0).rotate_y(a).translate(0.4, 0.0, 0.0).color(dark));
+    }
+    Geo::merge(parts)
 }
 
-/// Patrol / RHIB boat (~6.8 m, facing `+X`).
+/// Toy-soldier RHIB / Patrol Boat (~7.0 m, inflatable pontoon tubes, console, radar arch, outboards, facing `+X`).
 pub fn vehicle_boat() -> Geo {
-    let hull = hex(0x5a6266);
-    let cabin = hex(0x9ea4a0);
+    let body = hex(0xe2e2e2);
+    let tube = hex(0x424448);
+    let glass = hex(0x526a7a);
+    let shade = hex(0xb8b8b8);
     Geo::merge(vec![
-        boxg(5.6, 0.75, 2.2).translate(-0.4, 0.45, 0.0).color(hull),
-        boxg(1.8, 0.60, 1.4).translate(2.8, 0.50, 0.0).color(hull),
-        boxg(1.4, 0.90, 1.3).translate(-0.4, 1.25, 0.0).color(cabin),
+        // deck floor & hull bottom
+        boxg(5.8, 0.42, 1.95).translate(-0.2, 0.26, 0.0).color(shade),
+        // inflatable pontoon tubes + tapered bow
+        cylinder(0.38, 0.38, 5.4, 10).rotate_z(-PI / 2.0).translate(-0.2, 0.48, -1.08).color(tube),
+        cylinder(0.38, 0.38, 5.4, 10).rotate_z(-PI / 2.0).translate(-0.2, 0.48, 1.08).color(tube),
+        cylinder(0.18, 0.38, 1.6, 10).rotate_z(-PI / 2.0).translate(3.05, 0.56, 0.0).color(tube),
+        // steering console + windshield + radar arch
+        boxg(1.35, 0.92, 1.18).translate(-0.15, 0.94, 0.0).color(body),
+        boxg(0.10, 0.48, 1.05).rotate_z(-0.25).translate(0.48, 1.50, 0.0).color(glass),
+        boxg(0.18, 1.05, 0.16).translate(-1.35, 1.25, -0.78).color(shade),
+        boxg(0.18, 1.05, 0.16).translate(-1.35, 1.25, 0.78).color(shade),
+        boxg(0.24, 0.16, 1.72).translate(-1.35, 1.76, 0.0).color(shade),
+        // twin outboard motors at stern
+        boxg(0.48, 0.72, 0.36).translate(-3.15, 0.56, -0.45).color(tube),
+        boxg(0.48, 0.72, 0.36).translate(-3.15, 0.56, 0.45).color(tube),
+        // bow mount gun post
+        cylinder(0.06, 0.08, 0.75, 6).translate(2.05, 0.85, 0.0).color(tube),
     ])
 }
 
-/// FOB radio station prop.
+/// Toy-soldier FOB radio station prop (sandbagged base, stacked crates, tall mast + dish).
 pub fn structure_fob() -> Geo {
-    let crate_c = hex(0x887c64);
-    let mast = hex(0x3a3e3c);
+    let base = hex(0xd4d4d4);
+    let crate_c = hex(0xe8e8e8);
+    let trim = hex(0xb8b8b8);
+    let mast = hex(0x3a3c3e);
     Geo::merge(vec![
-        boxg(2.4, 1.3, 1.8).translate(0.0, 0.65, 0.0).color(crate_c),
-        cylinder(0.08, 0.08, 4.2, 6).translate(0.7, 2.75, 0.0).color(mast),
+        cylinder(1.85, 2.0, 0.14, 12).translate(0.0, 0.07, 0.0).color(base),
+        // main radio box + generator
+        boxg(2.0, 1.15, 1.45).translate(-0.2, 0.70, 0.0).color(crate_c),
+        boxg(0.95, 0.72, 0.90).translate(0.95, 0.50, 0.32).color(trim),
+        // corner sandbag stacks
+        boxg(0.85, 0.52, 0.55).translate(-1.15, 0.40, -0.95).color(trim),
+        boxg(0.85, 0.52, 0.55).translate(-1.15, 0.40, 0.95).color(trim),
+        // tall radio mast + cross-arms + top beacon
+        cylinder(0.08, 0.11, 4.8, 8).translate(0.55, 2.95, -0.25).color(mast),
+        boxg(0.08, 0.08, 1.35).translate(0.55, 4.45, -0.25).color(mast),
+        boxg(0.08, 0.08, 0.95).translate(0.55, 4.95, -0.25).color(mast),
+        cylinder(0.18, 0.18, 0.24, 8).translate(0.55, 5.42, -0.25).color(crate_c),
     ])
 }
 
-/// HAB sandbag bunker prop.
+/// Toy-soldier HAB sandbag bunker prop (perimeter walls, doorway gap, ribbed roof, parapet).
 pub fn structure_hab() -> Geo {
-    let bag = hex(0xb0a07c);
-    let roof = hex(0x6e6858);
+    let wall = hex(0xe2e2e2);
+    let roof = hex(0xb4b4b4);
+    let dark = hex(0x46484a);
     Geo::merge(vec![
-        boxg(4.2, 1.8, 3.8).translate(0.0, 0.9, 0.0).color(bag),
-        boxg(4.5, 0.35, 4.1).translate(0.0, 1.95, 0.0).color(roof),
+        // floor slab
+        boxg(4.6, 0.16, 4.2).translate(0.0, 0.08, 0.0).color(dark),
+        // three solid walls + front wall with doorway gap
+        boxg(4.2, 1.75, 0.55).translate(0.0, 1.00, -1.72).color(wall),
+        boxg(4.2, 1.75, 0.55).translate(0.0, 1.00, 1.72).color(wall),
+        boxg(0.55, 1.75, 3.8).translate(-1.95, 1.00, 0.0).color(wall),
+        boxg(0.55, 1.75, 1.25).translate(1.95, 1.00, -1.25).color(wall),
+        boxg(0.55, 1.75, 1.25).translate(1.95, 1.00, 1.25).color(wall),
+        // overhead roof slab + sandbag parapet
+        boxg(4.65, 0.34, 4.25).translate(0.0, 1.98, 0.0).color(roof),
+        boxg(4.5, 0.30, 0.38).translate(0.0, 2.28, -1.85).color(wall),
+        boxg(4.5, 0.30, 0.38).translate(0.0, 2.28, 1.85).color(wall),
+        boxg(0.38, 0.30, 3.7).translate(-2.05, 2.28, 0.0).color(wall),
+        // short mast
+        cylinder(0.06, 0.07, 1.85, 6).translate(-1.65, 3.05, 1.35).color(dark),
     ])
 }
 
-/// Rally point prop (pack + small antenna).
-/// FOB deployable prop (#275): a sandbag ring with a barrel, the same for every kind (the 3D label says which).
+/// Toy-soldier FOB deployable prop (#275): circular base, sandbag arc, tripod, shield, angled barrel.
 pub fn structure_deployable() -> Geo {
-    let bags = hex(0xa89c7c);
-    let gun = hex(0x34383a);
+    let base = hex(0xd4d4d4);
+    let bags = hex(0xe6e6e6);
+    let gun = hex(0x3a3c3e);
+    let shield = hex(0xb8b8b8);
     Geo::merge(vec![
-        boxg(2.2, 0.8, 2.2).translate(0.0, 0.4, 0.0).color(bags),
-        boxg(1.0, 0.5, 1.0).translate(0.0, 1.05, 0.0).color(gun),
-        boxg(1.8, 0.14, 0.14).translate(0.9, 1.1, 0.0).color(gun),
+        cylinder(1.45, 1.55, 0.12, 12).translate(0.0, 0.06, 0.0).color(base),
+        // curved-feeling 3-segment sandbag parapet
+        boxg(0.45, 0.72, 1.70).translate(0.95, 0.44, 0.0).color(bags),
+        boxg(0.45, 0.72, 1.15).rotate_y(0.75).translate(0.55, 0.44, -0.92).color(bags),
+        boxg(0.45, 0.72, 1.15).rotate_y(-0.75).translate(0.55, 0.44, 0.92).color(bags),
+        // tripod legs
+        cylinder(0.06, 0.07, 1.05, 6).rotate_z(0.45).translate(-0.22, 0.56, 0.0).color(gun),
+        cylinder(0.06, 0.07, 1.05, 6).rotate_z(-0.35).rotate_x_half_pi().translate(0.18, 0.56, -0.35).color(gun),
+        cylinder(0.06, 0.07, 1.05, 6).rotate_z(-0.35).rotate_x_half_pi().translate(0.18, 0.56, 0.35).color(gun),
+        // gun shield + receiver + angled barrel
+        boxg(0.10, 0.58, 0.72).translate(0.35, 1.12, 0.0).color(shield),
+        boxg(0.68, 0.32, 0.34).translate(0.05, 1.12, 0.0).color(gun),
+        cylinder(0.07, 0.085, 1.85, 8).rotate_z(-PI / 2.0 + 0.14).translate(1.02, 1.24, 0.0).color(gun),
     ])
 }
 
+/// Toy-soldier Rally point prop (base plinth, backpack, rolled bedroll, antenna + beacon).
 pub fn structure_rally() -> Geo {
-    let pack = hex(0x7c8468);
-    let mast = hex(0x3a3e3c);
+    let base = hex(0xd4d4d4);
+    let pack = hex(0xe8e8e8);
+    let trim = hex(0xb4b4b4);
+    let mast = hex(0x3a3c3e);
     Geo::merge(vec![
-        boxg(1.1, 0.9, 1.1).translate(0.0, 0.45, 0.0).color(pack),
-        cylinder(0.05, 0.05, 2.2, 6).translate(0.25, 1.3, 0.0).color(mast),
+        cylinder(0.95, 1.05, 0.10, 12).translate(0.0, 0.05, 0.0).color(base),
+        boxg(0.92, 0.85, 1.05).translate(0.0, 0.52, 0.0).color(pack),
+        cylinder(0.18, 0.18, 0.96, 8).rotate_x_half_pi().translate(-0.18, 1.02, 0.0).color(trim),
+        cylinder(0.045, 0.055, 2.35, 6).rotate_z(-0.08).translate(0.30, 1.48, 0.22).color(mast),
+        boxg(0.42, 0.24, 0.06).translate(0.54, 2.48, 0.22).color(pack),
     ])
 }
 
