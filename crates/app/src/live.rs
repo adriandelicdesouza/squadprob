@@ -377,6 +377,8 @@ pub struct Live {
     scenery_wait: Option<crate::scenery::Built>,
     exposure: exposure::Exposure,
     reach: crate::reach::ReachCache,
+    /// The reach overlays and the exposure or route shading as one picture for the 3D ground.
+    reach_blend: crate::reach::Blend,
     route: route::RouteTool,
     /// Sightlines over the 3D scene for the enemy model (#95), and the surface they are from.
     sight: Option<Arc<Sight>>,
@@ -513,6 +515,7 @@ impl Live {
             scenery_wait: None,
             exposure: exposure::Exposure::default(),
             reach: crate::reach::ReachCache::default(),
+            reach_blend: Default::default(),
             route: route::RouteTool::default(),
             sight: None,
             sight_rev: 0,
