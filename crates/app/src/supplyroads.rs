@@ -128,9 +128,13 @@ impl Live {
         if self.supply.glance != Some(glance) {
             self.supply.glance = Some(glance);
             let faction = self.session.unit_of(team).and_then(|u| self.units.get(u)).and_then(|u| u.faction.clone());
+            let mut key_ctx = supply::context(&self.data.layer, &self.session.state, self.session.my_team, team, faction, t);
+            // Bucket time so small clock ticks don't recompute the entire road forecast.
+            key_ctx.t = (key_ctx.t / 120.0).floor() * 120.0;
+            key_ctx.phase_t = key_ctx.phase_t.map(|p| (p / 120.0).floor() * 120.0);
             self.supply.want = Some(Key {
                 view,
-                ctx: supply::context(&self.data.layer, &self.session.state, self.session.my_team, team, faction, t),
+                ctx: key_ctx,
                 fobs: self.supply_fobs(ours, t),
                 units: self.supply_units(team, t),
                 data_rev: self.intel.data_rev,

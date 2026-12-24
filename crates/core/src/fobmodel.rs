@@ -25,7 +25,7 @@
 
 use crate::data::Layer;
 use crate::emplacement::{buildable, fob_coupling, FOB_EMPLACEMENT_RADIUS, FOB_RADIUS};
-use crate::flags::{flags_at, situation, Target};
+use crate::flags::{flag_events, flags_at, situation, Target};
 use crate::grid::point_in_poly;
 use crate::session::{EditState, FlagEvent, FlagState, FriendlyKind, Mark, MarkKind};
 use serde::{Deserialize, Serialize};
@@ -73,11 +73,17 @@ pub struct Context {
     pub main: Option<(f32, f32)>,
     /// The flags that side attacks or defends; weights sum to 1. Empty when unknown.
     pub targets: Vec<Target>,
+    /// Match time (s) when this FOB/HAB was placed or when the live match is being evaluated.
+    pub t: f32,
+    /// Seconds elapsed since the last flag state change up to `t`, if any flag event occurred by `t`.
+    pub phase_t: Option<f32>,
 }
 
 impl Context {
     /// The situation of `team` at time `t`, from the flags as `my_team` marked them.
     pub fn at(layer: &Layer, state: &EditState, my_team: u8, team: u8, faction: Option<String>, t: f32) -> Context {
+        let evs = flag_events(layer, state);
+        let phase_t = evs.iter().rev().find(|e| e.t <= t).map(|e| (t - e.t).max(0.0));
         let mut flags = flags_at(layer, state, t);
         // no flag marked well into the match: whoever logged it skipped the flags
         let known = !flags.is_empty() || t < 600.0;
@@ -94,7 +100,7 @@ impl Context {
         targets.retain(|t| t.w > 0.0);
         let sum: f32 = targets.iter().map(|t| t.w).sum();
         targets.iter_mut().for_each(|t| t.w /= sum);
-        Context { team, faction, main: layer.main_of(team).map(|m| (m.x, m.y)), targets }
+        Context { team, faction, main: layer.main_of(team).map(|m| (m.x, m.y)), targets, t: t.max(0.0), phase_t }
     }
 }
 
@@ -153,11 +159,13 @@ pub struct Params {
     pub faction: f32,
     /// How many fitting past FOBs the general habit is worth.
     pub habit: f32,
+    /// Weight of a past FOB placed at a very different match/phase time (1 = timing doesn't matter).
+    pub time: f32,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { sigma: 50.0, objective: 0.35, faction: 0.6, habit: 5.0 }
+        Params { sigma: 50.0, objective: 0.35, faction: 0.6, habit: 5.0, time: 0.15 }
     }
 }
 
@@ -167,6 +175,11 @@ const SIGMA_DEFAULT: usize = 3;
 const OBJECTIVES: [f32; 3] = [0.1, 0.35, 1.0];
 const FACTIONS: [f32; 3] = [1.0, 0.6, 0.25];
 const HABITS: [f32; 3] = [12.0, 5.0, 2.0];
+const TIMES: [f32; 3] = [0.05, 0.15, 0.6];
+/// Match-time delta scale (s) for comparing when a past FOB/HAB was placed vs now.
+const TIME_SIGMA: f32 = 600.0;
+/// Flag-phase time delta scale (s) for comparing how long the current flag state has been active.
+const PHASE_SIGMA: f32 = 300.0;
 
 /// How alike two objectives are, 0..1: 1 for the same flags, 0 for flags far apart.
 fn alike(a: &[Target], b: &[Target]) -> f32 {
@@ -181,6 +194,15 @@ fn alike(a: &[Target], b: &[Target]) -> f32 {
 
 fn gauss(d: f32, sigma: f32) -> f32 {
     (-0.5 * (d / sigma) * (d / sigma)).exp()
+}
+
+/// How alike two contexts are in match time and flag-phase time, 0..=1.
+fn time_alike(a: &Context, b: &Context) -> f32 {
+    let match_sim = gauss((a.t - b.t).abs(), TIME_SIGMA);
+    match (a.phase_t, b.phase_t) {
+        (Some(pa), Some(pb)) => 0.65 * match_sim + 0.35 * gauss((pa - pb).abs(), PHASE_SIGMA),
+        _ => match_sim,
+    }
 }
 
 /// Relevance (0.08..=1.0) of a FOB at `(x, y)` to the active/contested objectives `targets`.
@@ -214,6 +236,7 @@ fn kernel(d: f32, sigma: f32) -> f32 {
 struct Fit {
     base: f32,
     objective: f32,
+    time: f32,
     /// Same faction: Some(true); different: Some(false); None when either is unknown.
     faction: Option<bool>,
 }
@@ -233,6 +256,7 @@ impl Fit {
             // good ground is good ground, but the other side comes from the wrong direction
             base: s.strength * if same_side { 1.0 } else { 0.15 },
             objective: alike(&s.ctx.targets, &ctx.targets),
+            time: time_alike(&s.ctx, ctx),
             faction: s.ctx.faction.as_ref().zip(ctx.faction.as_ref()).map(|(a, b)| a == b),
         }
     }
@@ -242,7 +266,7 @@ impl Fit {
             Some(false) => p.faction,
             None => (1.0 + p.faction) * 0.5,
         };
-        self.base * f * (p.objective + (1.0 - p.objective) * self.objective)
+        self.base * f * (p.objective + (1.0 - p.objective) * self.objective) * (p.time + (1.0 - p.time) * self.time)
     }
 }
 
@@ -624,22 +648,24 @@ impl Model {
             for (b, &objective) in OBJECTIVES.iter().enumerate() {
                 for (c, &faction) in FACTIONS.iter().enumerate() {
                     for (d, &habit) in HABITS.iter().enumerate() {
-                        let p = Params { sigma, objective, faction, habit };
-                        let mut score = 0.0;
-                        for ((case, near), &i) in cases.iter().zip(&near).zip(&tested) {
-                            let (mut num, mut den) = (habit * case.habit_here, habit);
-                            for ((_, f), k) in case.others.iter().zip(near) {
-                                let w = f.weight(&p);
-                                num += w * k;
-                                den += w;
+                        for (e, &time) in TIMES.iter().enumerate() {
+                            let p = Params { sigma, objective, faction, habit, time };
+                            let mut score = 0.0;
+                            for ((case, near), &i) in cases.iter().zip(&near).zip(&tested) {
+                                let (mut num, mut den) = (habit * case.habit_here, habit);
+                                for ((_, f), k) in case.others.iter().zip(near) {
+                                    let w = f.weight(&p);
+                                    num += w * k;
+                                    den += w;
+                                }
+                                score += self.here[i].strength * (num / den).max(1e-12).ln();
                             }
-                            score += self.here[i].strength * (num / den).max(1e-12).ln();
-                        }
-                        // a step away from the defaults has to earn it
-                        let steps = a.abs_diff(SIGMA_DEFAULT).min(2) + [b, c, d].iter().map(|k| k.abs_diff(1)).sum::<usize>();
-                        score -= 1.0 * steps as f32;
-                        if score > best.0 {
-                            best = (score, p);
+                            // a step away from the defaults has to earn it
+                            let steps = a.abs_diff(SIGMA_DEFAULT).min(2) + [b, c, d, e].iter().map(|k| k.abs_diff(1)).sum::<usize>();
+                            score -= 1.0 * steps as f32;
+                            if score > best.0 {
+                                best = (score, p);
+                            }
                         }
                     }
                 }
@@ -1117,5 +1143,37 @@ mod tests {
             let g = m.locate(&enemy("Y"), &live(&l, &known, 600.0));
             assert_eq!(g.sightings, 0, "{d:?}");
         }
+    }
+
+    #[test]
+    fn time_deltas_weight_matching_game_phase_and_flag_timing() {
+        let l = layer();
+        // Early-game HABs at (2200, 900) placed at t = 120 s; late-game HABs at (2200, 2100) placed at t = 2400 s.
+        let mut games = Vec::new();
+        for i in 0..4 {
+            games.push(game(&format!("early{i}"), 2, ["X", "Y"], vec![mark(1, MarkKind::Hab, 2200.0, 900.0, 120.0)]));
+            games.push(game(&format!("late{i}"), 2, ["X", "Y"], vec![mark(1, MarkKind::Hab, 2200.0, 2100.0, 2400.0)]));
+        }
+        let m = learn(&games);
+        // Querying early game (t = 150 s) favours the early-game HAB even before flags are marked.
+        let early_ctx = Context::at(&l, &EditState::default(), 1, 2, faction("Y"), 150.0);
+        let early_f = m.prior(&early_ctx, &live(&l, &[], 150.0));
+        assert!(early_f.within(2200.0, 900.0, 75.0) > 2.5 * early_f.within(2200.0, 2100.0, 75.0));
+
+        // Querying late game (t = 2350 s) favours the late-game HAB.
+        let late_ctx = Context::at(&l, &EditState::default(), 1, 2, faction("Y"), 2350.0);
+        let late_f = m.prior(&late_ctx, &live(&l, &[], 2350.0));
+        assert!(late_f.within(2200.0, 2100.0, 75.0) > 2.5 * late_f.within(2200.0, 900.0, 75.0));
+
+        // Flag-phase delta: both at similar match time, one placed 60 s after flag event vs 1200 s after.
+        let mut st_a = EditState::default();
+        st_a.flag_events.push(FlagEvent { t: 900.0, key: crate::session::point_key("C", "C"), state: FlagState::Active });
+        let mut st_b = EditState::default();
+        st_b.flag_events.push(FlagEvent { t: 100.0, key: crate::session::point_key("C", "C"), state: FlagState::Active });
+        let ctx_a = Context::at(&l, &st_a, 1, 2, faction("Y"), 960.0);
+        let ctx_b = Context::at(&l, &st_b, 1, 2, faction("Y"), 1300.0);
+        assert_eq!(ctx_a.phase_t, Some(60.0));
+        assert_eq!(ctx_b.phase_t, Some(1200.0));
+        assert!(time_alike(&ctx_a, &Context { phase_t: Some(60.0), t: 960.0, ..Default::default() }) > time_alike(&ctx_b, &ctx_a));
     }
 }
