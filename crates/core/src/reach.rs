@@ -91,7 +91,9 @@ pub fn compute(surface: &Surface, at: (f32, f32), kind: DeployableKind, cell: f3
         }
         ReachSpec::Ring { mortar_name } => {
             let w = mortar::weapon(mortar_name);
-            let max_r = mortar::max_range(&w, w.velocity).min(diag);
+            // a shell flies further to lower ground, so the ring reaches as far as the lowest place on
+            // the map allows (#362); `aim` then decides for each cell with its own height
+            let max_r = mortar::max_range_at(&w, w.velocity, (surface.lowest() - h0).min(0.0)).min(diag);
             let min_r = w.min_distance.max(0.0);
             let x0 = (at.0 - max_r).max(0.0);
             let y0 = (at.1 - max_r).max(0.0);
@@ -152,6 +154,26 @@ mod tests {
         let g = compute(&s, (1000.0, 1000.0), DeployableKind::Mortar, 20.0).expect("Mortar has reach data");
         assert_eq!(grid_at(&g, 1010.0, 1000.0), 0, "inside minimum range must stay clear");
         assert_eq!(grid_at(&g, 1400.0, 1000.0), 1, "mid-range should be shaded");
+    }
+
+    /// From a 100 m hill the shaded ground goes as far as the calculator says the weapon can shoot (#362).
+    #[test]
+    fn weapons_on_a_hill_reach_further() {
+        // a round hill 100 m high and 100 m across in the middle of flat ground
+        let hill = |x: f32, y: f32| if (x - 1600.0).hypot(y - 1600.0) < 50.0 { 100.0 } else { 0.0 };
+        for (kind, name) in [(DeployableKind::Mortar, "Mortar"), (DeployableKind::RocketPod, "UB-32")] {
+            let s = Surface::from_fn(3200.0, 3200.0, 10.0, 0.0, hill);
+            let w = mortar::weapon(name);
+            let far = mortar::max_range_at(&w, w.velocity, -100.0);
+            let flat = mortar::max_range(&w, w.velocity);
+            assert!(far > flat + 30.0, "{name}: {far} against {flat} on flat ground");
+            let g = compute(&s, (1600.0, 1600.0), kind, 10.0).unwrap();
+            let shaded = (0..g.w * g.h)
+                .filter(|&k| g.hits[k] == 1)
+                .map(|k| (g.x0 + ((k % g.w) as f32 + 0.5) * g.cell - 1600.0).hypot(g.y0 + ((k / g.w) as f32 + 0.5) * g.cell - 1600.0))
+                .fold(0.0, f32::max);
+            assert!((shaded - far).abs() < 15.0, "{name}: shaded to {shaded}, can shoot {far}");
+        }
     }
 
     #[test]
