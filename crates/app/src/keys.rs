@@ -31,12 +31,14 @@ pub enum Action {
     Exposure,
     Route,
     Command,
+    Bearing,
 }
 
 impl Action {
-    pub const ALL: [Action; 25] = [
+    pub const ALL: [Action; 26] = [
         Action::Seen,
         Action::Sound,
+        Action::Bearing,
         Action::Death,
         Action::RallyHab,
         Action::Fob,
@@ -65,6 +67,7 @@ impl Action {
         match self {
             Action::Seen => "Mark: seen",
             Action::Sound => "Mark: sound",
+            Action::Bearing => "Mark: bearing (a direction called to the enemy)",
             Action::Death => "Mark: teammate death",
             Action::RallyHab => "Mark: rally (again to pick rally or HAB)",
             Action::Fob => "Mark: FOB",
@@ -145,6 +148,7 @@ impl Default for Keymap {
         for (a, c) in [
             (Seen, Chord::new(Key::S)),
             (Sound, Chord::new(Key::H)),
+            (Bearing, Chord::new(Key::B)),
             (Death, Chord::new(Key::D)),
             (RallyHab, Chord::new(Key::R)),
             (Fob, Chord::new(Key::F)),

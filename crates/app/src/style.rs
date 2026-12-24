@@ -153,6 +153,16 @@ pub fn draw_mark_of(painter: &egui::Painter, p: Pos2, m: &Mark, s: f32, fade: f3
     }
 }
 
+/// A placed bearing (#365): an arrowhead along the called direction (`dir`, a unit vector on screen).
+pub fn draw_bearing(painter: &egui::Painter, p: Pos2, dir: Vec2, s: f32, fade: f32, selected: bool) {
+    if selected {
+        painter.circle_stroke(p, s * 1.7, Stroke::new(2.0, ACCENT));
+    }
+    let col = ENEMY.gamma_multiply(0.35 + 0.65 * fade);
+    let pts = vec![p + dir * s * 1.2, p - dir * s * 0.8 + dir.rot90() * s * 0.85, p - dir * s * 0.8 - dir.rot90() * s * 0.85];
+    painter.add(Shape::convex_polygon(pts, col, outline()));
+}
+
 /// A FOB deployable's icon: the shape says what it does (weapons are diamonds-with-barrel, walls and
 /// wire are bars, shelters and towers are houses and triangles, supplies are squares), the two or three
 /// letters say which, and the colour says whose.
@@ -267,6 +277,16 @@ pub fn draw_mark(painter: &egui::Painter, p: Pos2, kind: MarkKind, friendly: Opt
             // a fired weapon's emplacement: a square with a barrel (#36)
             painter.rect_filled(egui::Rect::from_center_size(p, Vec2::splat(s * 1.4)), 2.0, col);
             painter.line_segment([p, p + Vec2::new(s * 1.1, -s * 1.1)], Stroke::new(3.0, col));
+        }
+        MarkKind::Bearing => {
+            // the caller, and a line of sight opening to one side (#365)
+            let from = p + Vec2::new(-s * 0.7, s * 0.7);
+            for w in [4.0, 2.0] {
+                let c = if w > 3.0 { Color32::from_black_alpha(200) } else { col };
+                painter.line_segment([from, p + Vec2::new(s * 0.2, -s)], Stroke::new(w, c));
+                painter.line_segment([from, p + Vec2::new(s, -s * 0.2)], Stroke::new(w, c));
+            }
+            painter.circle(from, s * 0.4, col, outline());
         }
         MarkKind::Friendly => {
             let fk = friendly.unwrap_or_default();

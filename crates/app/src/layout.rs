@@ -269,13 +269,14 @@ impl Live {
     /// Width of one tool on the mark bar: words when they fit between the bottom corners, else icons.
     fn bar_cell(&self, rect: Rect) -> f32 {
         let corners = if self.show_3d { 480.0 } else { 320.0 };
-        if rect.width() - corners >= 84.0 * 10.0 { 84.0 } else { 44.0 }
+        if rect.width() - corners >= 84.0 * 11.0 { 84.0 } else { 44.0 }
     }
 
     fn mark_bar(&mut self, ctx: &egui::Context, keymap: &Keymap) {
-        const TOOLS: [(Action, MarkKind); 8] = [
+        const TOOLS: [(Action, MarkKind); 9] = [
             (Action::Seen, MarkKind::Seen),
             (Action::Sound, MarkKind::Sound),
+            (Action::Bearing, MarkKind::Bearing),
             (Action::Death, MarkKind::Death),
             (Action::RallyHab, MarkKind::Rally),
             (Action::Fob, MarkKind::Fob),
@@ -324,6 +325,7 @@ impl Live {
                         let how = match k {
                             MarkKind::Cleared => "Click the corners of the area, then double-click or press Enter. Or drag out a circle.",
                             MarkKind::Rally | MarkKind::Fob => "Click the map to place it.",
+                            MarkKind::Bearing => "For a call such as \"contact, 245 from me\". Drag from the caller towards the enemy, or click the caller and type the degrees.",
                             _ => "Click the map to place it. Drag while placing to set its heading.",
                         };
                         let resp = resp.on_hover_text(format!("{} ({})\n{how}", if k == MarkKind::Rally { "Rally or HAB" } else { k.label() }, keymap.text(a)));
@@ -333,7 +335,10 @@ impl Live {
                                 MarkKind::Rally => self.toggle_picker(Picker::RallyHab),
                                 MarkKind::Friendly => self.toggle_picker(Picker::Friendly),
                                 MarkKind::Fob => self.toggle_picker(Picker::Fob),
-                                _ if armed => self.tool = Tool::Select,
+                                _ if armed => {
+                                    self.cancel_bearing();
+                                    self.tool = Tool::Select;
+                                }
                                 _ => self.arm(k),
                             }
                         }
@@ -352,6 +357,8 @@ impl Live {
             Tool::Place(MarkKind::Friendly) if self.friendly_kind == FriendlyKind::Deployable => format!("Click to place: our {}", self.deploy_kind.label()),
             Tool::Place(MarkKind::Friendly) => format!("Click to place: Friendly {}", self.friendly_kind.label()),
             Tool::Place(MarkKind::Weapon) => format!("Click to place: enemy {}", self.deploy_kind.label()),
+            Tool::Place(MarkKind::Bearing) if self.show_3d => "Click where the caller stands, then type the degrees or click towards the enemy".into(),
+            Tool::Place(MarkKind::Bearing) => "Drag from the caller towards the enemy, or click the caller and type the degrees".into(),
             Tool::Place(k) => format!("Click to place: {}", k.label()),
             Tool::Exposure => self.exposure_hud(),
             Tool::Route => self.route_hud(),
@@ -447,6 +454,7 @@ impl Live {
         for (k, a) in [
             (MarkKind::Seen, Action::Seen),
             (MarkKind::Sound, Action::Sound),
+            (MarkKind::Bearing, Action::Bearing),
             (MarkKind::Death, Action::Death),
             (MarkKind::Rally, Action::RallyHab),
             (MarkKind::Hab, Action::RallyHab),
@@ -577,6 +585,7 @@ impl Live {
                 }
                 self.tool = Tool::Place(k);
                 self.poly.clear();
+                self.cancel_bearing();
             }
             Do::Style(i) => settings.map_look = i as u8,
             Do::Heat(m) => settings.heat_mode = m,

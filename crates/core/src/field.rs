@@ -2,6 +2,7 @@
 //! drifting toward objectives under the rule weights, drained by cleared areas and our own eyes.
 //! Ported from v1's model.ts and evaluated at any match time, past or future.
 
+use crate::bearing::{areas, Area, ShapeCache};
 use crate::data::{is_air, vehicle_speed, Layer, Vehicle};
 use crate::flags::{flag_events, flags_at, invasion_attacker, situation, Route, Target};
 use crate::grid::{Grid, Mobility};
@@ -26,6 +27,8 @@ pub struct ModelInput {
     /// Sightlines over the 3D scene (#95). None until it has loaded: then our squads see all of the
     /// circle around them.
     pub sight: Option<Arc<Sight>>,
+    /// The ground bearing marks point at (#365), kept between inputs.
+    pub shapes: ShapeCache,
 }
 
 /// How far a squad at (x, y) sees and clears (m). Ground cover shortens it only while there are no
@@ -610,6 +613,17 @@ fn reach_weight(arrive: f32, t: f32, edge: f32) -> f32 {
 }
 
 pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
+    evaluate_with(inp, t, &areas(inp, t), true)
+}
+
+/// Expected enemies per cell at `t` as it stood before a call at `t` (#365). What our own squads see is left
+/// in: the call says someone is there after all.
+pub(crate) fn evaluate_before(inp: &ModelInput, t: f32, areas: &[Area]) -> Vec<f32> {
+    evaluate_with(inp, t, areas, false).expected
+}
+
+/// `areas`: where the bearing marks point. `eyes`: whether our squads clear what they can see.
+fn evaluate_with(inp: &ModelInput, t: f32, areas: &[Area], eyes: bool) -> Field {
     let g = &*inp.grid;
     let cfg = &inp.cfg;
     let rules = &inp.rules;
@@ -661,6 +675,16 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
         e
     };
 
+    // the share of a contact still known about after `age` seconds
+    let lasting = |age: f32, info: f32, eng: f32| -> f32 {
+        // the diffuse floor is only for contacts near our squads or still fresh: it fades
+        // with age (time constant twice the detail decay), so a marker far from any
+        // objective decays to about zero instead of staying a permanent presence (#223)
+        let fade = (-age / (2.0 * info)).exp();
+        let fl = rules.info_floor.clamp(0.0, 1.0) * (1.0 - eng) * fade;
+        fl + (1.0 - fl) * (-age / (info * (1.0 - 0.6 * eng))).exp()
+    };
+
     for m in &marks {
         let age = t - m.t;
         // a friendly FOB/HAB the enemy destroyed is a contact at its spot, fading like a sighting (#225).
@@ -672,7 +696,8 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
             continue;
         }
         match m.kind {
-            MarkKind::Cleared | MarkKind::Friendly | MarkKind::Impact | MarkKind::Weapon => continue,
+            // a bearing mark is where the caller stands: its area comes below
+            MarkKind::Cleared | MarkKind::Friendly | MarkKind::Impact | MarkKind::Weapon | MarkKind::Bearing => continue,
             MarkKind::Rally | MarkKind::Hab | MarkKind::Fob => {
                 let weight = match m.kind {
                     MarkKind::Hab => rules.hab_spawn,
@@ -730,13 +755,7 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
                     MarkKind::Sound => cfg.info_sound,
                     _ => cfg.info_death,
                 };
-                let eng = engagement(m.x, m.y);
-                // the diffuse floor is only for contacts near our squads or still fresh: it fades
-                // with age (time constant twice the detail decay), so a marker far from any
-                // objective decays to about zero instead of staying a permanent presence (#223)
-                let fade = (-age / (2.0 * info)).exp();
-                let fl = rules.info_floor.clamp(0.0, 1.0) * (1.0 - eng) * fade;
-                let mut mass = m.alive(t) as f32 * (fl + (1.0 - fl) * (-age / (info * (1.0 - 0.6 * eng))).exp());
+                let mut mass = m.alive(t) as f32 * lasting(age, info, engagement(m.x, m.y));
                 if ch.superseded.is_some_and(|s| s <= t) {
                     mass *= ch.carry.unwrap_or(0.5);
                 }
@@ -752,6 +771,25 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
                 }
             }
         }
+    }
+
+    // bearing marks (#365), each on its own: who already stood there when it was called doesn't clear it
+    let mut called: Vec<(f32, Vec<f32>)> = Vec::new();
+    for a in areas.iter().filter(|a| a.active_at(t)) {
+        let Some(&(x, y, _)) = a.shape.spots.first() else { continue };
+        let age = t - a.t;
+        let mass = a.count as f32 * lasting(age, cfg.info_seen, engagement(x, y));
+        mark_mass += mass;
+        // the area as it was called, which within a minute or so turns into people on the move
+        let still = (-age / 60.0).exp();
+        let mut buf = vec![0f32; n];
+        for &(c, w) in &a.shape.cells {
+            buf[c] += mass * still * w;
+        }
+        for &(x, y, w) in &a.shape.spots {
+            add_kernel(&ctx, &mut buf, x, y, age, cfg.sigma_seen, mass * (1.0 - still) * w, 0.0, 0.0, &inf(rules.spread_speed));
+        }
+        called.push((a.t, buf));
     }
 
     let mut intel = acc.clone();
@@ -828,7 +866,7 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
         if m.kind != MarkKind::Cleared && !friendly {
             continue;
         }
-        if friendly && !m.friendly.unwrap_or_default().observes() {
+        if friendly && !(eyes && m.friendly.unwrap_or_default().observes()) {
             continue;
         }
         let age = t - m.t;
@@ -888,7 +926,16 @@ pub fn evaluate(inp: &ModelInput, t: f32) -> Field {
                 let c = j * w + i;
                 acc[c] *= f;
                 intel[c] *= f;
+                for (_, buf) in called.iter_mut().filter(|b| m.t > b.0) {
+                    buf[c] *= f;
+                }
             }
+        }
+    }
+    for (_, buf) in &called {
+        for c in 0..n {
+            acc[c] += buf[c];
+            intel[c] += buf[c];
         }
     }
 
@@ -954,6 +1001,7 @@ pub(crate) mod tests_support {
             cfg,
             enemy_vehicles: Arc::new(HashMap::new()),
             sight: None,
+            shapes: Default::default(),
         }
     }
 

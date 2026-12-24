@@ -31,6 +31,10 @@ fn main() {
         id += 1;
     }
     st.marks.push(Mark::new(id, MarkKind::Hab, 2500.0, 1200.0, 100.0));
+    for k in 0..6 {
+        let b = Some(Bearing::new(60.0 * k as f32));
+        st.marks.push(Mark { bearing: b, ..Mark::new(id + 1 + k, MarkKind::Bearing, 2000.0, 1800.0 + 50.0 * k as f32, 60.0 * k as f32) });
+    }
     let inp = ModelInput {
         grid: Arc::new(grid),
         layer: Arc::new(layer),
@@ -40,6 +44,7 @@ fn main() {
         cfg,
         enemy_vehicles: Arc::new(Default::default()),
         sight: None,
+        shapes: Default::default(),
     };
     for t in [600.0, 610.0, 900.0, 1200.0] {
         let t1 = Instant::now();

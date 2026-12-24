@@ -24,10 +24,13 @@ pub enum MarkKind {
     Impact,
     /// Where a mortar, rocket or other emplacement was seen (#36).
     Weapon,
+    /// A caller gave a direction to the enemy and no place (#365). The mark is where the caller stands, so
+    /// it is not a contact: nothing may take its spot for the enemy's. See `bearing`.
+    Bearing,
 }
 
 impl MarkKind {
-    pub const ALL: [MarkKind; 11] = [
+    pub const ALL: [MarkKind; 12] = [
         MarkKind::Seen,
         MarkKind::Sound,
         MarkKind::Death,
@@ -39,6 +42,7 @@ impl MarkKind {
         MarkKind::Friendly,
         MarkKind::Impact,
         MarkKind::Weapon,
+        MarkKind::Bearing,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -53,6 +57,7 @@ impl MarkKind {
             MarkKind::Friendly => "Friendly",
             MarkKind::Impact => "Impact",
             MarkKind::Weapon => "Weapon",
+            MarkKind::Bearing => "Bearing",
         }
     }
     /// Enemy contacts that move and decay (as opposed to spawns, areas and our own units).
@@ -257,6 +262,29 @@ pub struct Kill {
     pub n: u32,
 }
 
+/// What was called on a bearing mark (#365).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Bearing {
+    /// Compass degrees, 0 = north, clockwise.
+    pub deg: f32,
+    /// How far off the reading may be (degrees, one sigma).
+    #[serde(default = "Bearing::read_error")]
+    pub err: f32,
+    /// The distance, when the caller gave one (m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dist: Option<f32>,
+}
+
+impl Bearing {
+    pub fn new(deg: f32) -> Bearing {
+        Bearing { deg: deg.rem_euclid(360.0), err: Bearing::read_error(), dist: None }
+    }
+    /// A guess: nobody has measured how well players read the compass in a fight.
+    fn read_error() -> f32 {
+        4.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Mark {
     pub id: MarkId,
@@ -320,6 +348,9 @@ pub struct Mark {
     /// enemy. Such an end is not enemy presence. Unset means destroyed (#225).
     #[serde(default, skip_serializing_if = "is_false")]
     pub removed: bool,
+    /// The direction called, on a bearing mark (#365).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearing: Option<Bearing>,
 }
 
 /// Squad's match time limit (#108): every vanilla round is capped at two hours. Not a setting.
@@ -364,6 +395,7 @@ impl Mark {
             label: String::new(),
             fob: None,
             removed: false,
+            bearing: None,
         }
     }
     /// Whether a drag can give this mark a heading and speed.
@@ -1008,6 +1040,19 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bearing_is_saved_and_older_marks_still_open() {
+        // a mark as saved before bearings
+        let old: Mark = serde_json::from_str(r#"{"id":4,"kind":"seen","x":10.0,"y":20.0,"t":30.0}"#).unwrap();
+        assert_eq!(old, Mark::new(4, MarkKind::Seen, 10.0, 20.0, 30.0));
+        assert!(!serde_json::to_string(&old).unwrap().contains("bearing"));
+        let m = Mark { bearing: Some(Bearing { dist: Some(200.0), ..Bearing::new(245.0) }), ..Mark::new(5, MarkKind::Bearing, 1.0, 2.0, 3.0) };
+        assert_eq!(serde_json::from_str::<Mark>(&serde_json::to_string(&m).unwrap()).unwrap(), m);
+        // the reading error and the distance may be left out
+        let b: Bearing = serde_json::from_str(r#"{"deg":245.0}"#).unwrap();
+        assert_eq!(b, Bearing::new(245.0));
+    }
 
     #[test]
     fn fob_and_hab_marks_take_no_heading() {
