@@ -62,11 +62,23 @@ impl MarkKind {
     pub fn is_spawn(self) -> bool {
         matches!(self, MarkKind::Rally | MarkKind::Hab | MarkKind::Fob)
     }
-    /// Whether a dragged direction (heading and speed) means anything for this mark.
-    /// Only moving contacts take one; spawns (rally, HAB, FOB), areas and our own units are stationary.
+    /// Whether a dragged direction (heading and speed) means anything for an enemy mark of this kind.
+    /// Only moving contacts take one; spawns (rally, HAB, FOB), areas and impacts are stationary.
+    /// Our own units take one by their `FriendlyKind`, see `heading_kind`.
     pub fn takes_heading(self) -> bool {
         self.is_contact()
     }
+}
+
+/// Whether a mark of this kind takes a heading and speed. Our moving units do (squads, fireteams, players,
+/// vehicles); our FOBs, HABs, rallies and deployables stay put.
+pub fn heading_kind(kind: MarkKind, friendly: Option<FriendlyKind>) -> bool {
+    kind.takes_heading() || (kind == MarkKind::Friendly && friendly.unwrap_or_default().moves())
+}
+
+/// Whether a mark of this kind is a vehicle, so it moves at vehicle speeds.
+pub fn vehicle_kind(kind: MarkKind, friendly: Option<FriendlyKind>) -> bool {
+    kind == MarkKind::Vehicle || (kind == MarkKind::Friendly && friendly == Some(FriendlyKind::Vehicle))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -85,6 +97,10 @@ pub enum FriendlyKind {
 }
 
 impl FriendlyKind {
+    /// Our units that move, so they take a heading and speed.
+    pub fn moves(self) -> bool {
+        matches!(self, FriendlyKind::Squad | FriendlyKind::Fireteam | FriendlyKind::Player | FriendlyKind::Vehicle)
+    }
     pub const ALL: [FriendlyKind; 8] = [
         FriendlyKind::Squad,
         FriendlyKind::Fireteam,
@@ -311,7 +327,15 @@ impl Mark {
             removed: false,
         }
     }
-    /// Move the mark, and its outline if it has one.
+    /// Whether a drag can give this mark a heading and speed.
+    pub fn takes_heading(&self) -> bool {
+        heading_kind(self.kind, self.friendly)
+    }
+    /// Whether this mark moves at vehicle speeds.
+    pub fn is_vehicle(&self) -> bool {
+        vehicle_kind(self.kind, self.friendly)
+    }
+    /// Move the mark, and its outline if it has one. Heading and speed are kept: a move is a new place, not a turn.
     pub fn shift(&mut self, d: (f32, f32)) {
         self.x += d.0;
         self.y += d.1;
@@ -931,6 +955,45 @@ mod tests {
         for kind in [MarkKind::Seen, MarkKind::Sound, MarkKind::Vehicle] {
             assert!(kind.takes_heading(), "{kind:?} should take a heading");
         }
+    }
+
+    #[test]
+    fn our_moving_units_take_heading_and_stationary_ones_do_not() {
+        let friendly = |fk: FriendlyKind| Mark { friendly: Some(fk), ..Mark::new(1, MarkKind::Friendly, 0.0, 0.0, 0.0) };
+        for fk in [FriendlyKind::Squad, FriendlyKind::Fireteam, FriendlyKind::Player, FriendlyKind::Vehicle] {
+            assert!(friendly(fk).takes_heading(), "our {fk:?} moves, so it takes a heading");
+        }
+        for fk in [FriendlyKind::Fob, FriendlyKind::Hab, FriendlyKind::Rally, FriendlyKind::Deployable] {
+            assert!(!friendly(fk).takes_heading(), "our {fk:?} stays put");
+        }
+        // a new friendly mark defaults to a squad, which moves
+        assert!(Mark::new(1, MarkKind::Friendly, 0.0, 0.0, 0.0).takes_heading());
+        // enemy moving units take one; enemy spawns, areas and impacts do not
+        for kind in [MarkKind::Seen, MarkKind::Sound, MarkKind::Death, MarkKind::Vehicle] {
+            assert!(Mark::new(1, kind, 0.0, 0.0, 0.0).takes_heading(), "{kind:?} should take a heading");
+        }
+        for kind in [MarkKind::Rally, MarkKind::Hab, MarkKind::Fob, MarkKind::Cleared, MarkKind::Impact, MarkKind::Weapon] {
+            assert!(!Mark::new(1, kind, 0.0, 0.0, 0.0).takes_heading(), "{kind:?} must not take a heading");
+        }
+        // only vehicles, ours or theirs, move at vehicle speed
+        assert!(friendly(FriendlyKind::Vehicle).is_vehicle());
+        assert!(Mark::new(1, MarkKind::Vehicle, 0.0, 0.0, 0.0).is_vehicle());
+        assert!(!friendly(FriendlyKind::Squad).is_vehicle());
+        assert!(!Mark::new(1, MarkKind::Seen, 0.0, 0.0, 0.0).is_vehicle());
+    }
+
+    #[test]
+    fn shift_moves_outline_and_keeps_heading_and_speed() {
+        let mut squad = Mark { friendly: Some(FriendlyKind::Squad), heading: Some(1.0), speed: Some(3.5), ..Mark::new(1, MarkKind::Friendly, 10.0, 20.0, 0.0) };
+        squad.shift((5.0, -2.0));
+        assert_eq!((squad.x, squad.y), (15.0, 18.0));
+        assert_eq!((squad.heading, squad.speed), (Some(1.0), Some(3.5)));
+
+        let mut area = Mark { poly: vec![(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)], heading: Some(0.5), speed: Some(0.0), ..Mark::new(2, MarkKind::Seen, 1.0, 1.0, 0.0) };
+        area.shift((-1.0, 2.0));
+        assert_eq!((area.x, area.y), (0.0, 3.0));
+        assert_eq!(area.poly, vec![(-1.0, 2.0), (9.0, 2.0), (-1.0, 12.0)]);
+        assert_eq!((area.heading, area.speed), (Some(0.5), Some(0.0)));
     }
 
     #[test]

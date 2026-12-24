@@ -66,6 +66,23 @@ pub fn our_fob_in_range(marks: &[Mark], x: f32, y: f32, t: f32) -> bool {
         .any(|m| m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Fob) && m.active_at(t) && (m.x - x).hypot(m.y - y) <= FOB_RADIUS)
 }
 
+/// Whether moving `moved` by `d` leaves one of our HABs without one of our FOBs in range at `t`. A HAB that
+/// moves is checked where it lands. A HAB that stays put is checked only when it was in range before and the
+/// move takes it out, so moving a FOB away from its HABs is refused, and moving the pair together is fine.
+pub fn move_strands_hab(marks: &[Mark], moved: &[MarkId], d: (f32, f32), t: f32) -> bool {
+    let mut after = marks.to_vec();
+    after.iter_mut().filter(|m| moved.contains(&m.id)).for_each(|m| m.shift(d));
+    let is_hab = |m: &Mark| m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Hab);
+    let stranded = |m: &Mark| is_hab(m) && !our_fob_in_range(&after, m.x, m.y, t);
+    after.iter().any(|m| {
+        if moved.contains(&m.id) {
+            stranded(m)
+        } else {
+            m.active_at(t) && stranded(m) && our_fob_in_range(marks, m.x, m.y, t)
+        }
+    })
+}
+
 /// Enemy HABs standing at `t` whose radio wasn't marked by then.
 pub fn orphans(marks: &[Mark], t: f32) -> Vec<&Mark> {
     let known: Vec<Mark> = marks.iter().filter(|m| m.kind == MarkKind::Fob && m.t <= t).cloned().collect();
@@ -314,6 +331,36 @@ fn find_spots(s: &Search) -> Vec<Spot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ours(id: MarkId, fk: FriendlyKind, x: f32, y: f32) -> Mark {
+        Mark { friendly: Some(fk), ..Mark::new(id, MarkKind::Friendly, x, y, 0.0) }
+    }
+
+    #[test]
+    fn hab_and_fob_move_together_or_not_at_all() {
+        let marks = [ours(1, FriendlyKind::Fob, 0.0, 0.0), ours(2, FriendlyKind::Hab, 50.0, 0.0)];
+        // the pair moves as one: the HAB keeps its distance to the FOB
+        assert!(!move_strands_hab(&marks, &[1, 2], (800.0, 300.0), 10.0));
+        // the FOB alone leaves the HAB 800 m out of range
+        assert!(move_strands_hab(&marks, &[1], (800.0, 0.0), 10.0));
+        // a small FOB move keeps the HAB in range
+        assert!(!move_strands_hab(&marks, &[1], (20.0, 0.0), 10.0));
+        // the HAB alone must still land in range of a FOB
+        assert!(move_strands_hab(&marks, &[2], (500.0, 0.0), 10.0));
+        assert!(!move_strands_hab(&marks, &[2], (60.0, 0.0), 10.0));
+    }
+
+    #[test]
+    fn move_ignores_hab_already_out_of_range_or_ended() {
+        // a HAB already out of range of any FOB is not the move's doing
+        let marks = [ours(1, FriendlyKind::Fob, 0.0, 0.0), ours(2, FriendlyKind::Hab, 900.0, 0.0)];
+        assert!(!move_strands_hab(&marks, &[1], (10.0, 0.0), 10.0));
+        // an ended HAB has no radio to keep
+        let mut gone = ours(3, FriendlyKind::Hab, 50.0, 0.0);
+        gone.end = Some(5.0);
+        let marks = [ours(1, FriendlyKind::Fob, 0.0, 0.0), gone];
+        assert!(!move_strands_hab(&marks, &[1], (800.0, 0.0), 10.0));
+    }
 
     fn layer() -> Layer {
         serde_json::from_value(serde_json::json!({
