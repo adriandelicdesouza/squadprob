@@ -403,6 +403,84 @@ impl Live {
         }
     }
 
+    /// Standalone Route tool controls: mode, visibility optimization, exposure range,
+    /// seen-from overlay, and live route summary.
+    pub(super) fn route_controls(&mut self, ui: &mut egui::Ui) {
+        let has_pts = !self.session.state.route.pts.is_empty();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Route").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Done").clicked() {
+                    self.tool = Tool::Select;
+                }
+                if ui.add_enabled(has_pts, egui::Button::new("Clear").small()).on_hover_text("Remove all route waypoints").clicked() {
+                    self.edit(|st, _| st.route.pts.clear());
+                }
+            });
+        });
+
+        // Travel mode
+        let cur_mode = self.route_mode();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Mode").size(11.5).color(style::TEXT_DIM));
+            for (m, name) in [(RouteMode::Drive, "Drive"), (RouteMode::Foot, "Foot")] {
+                if ui.selectable_label(cur_mode == m, name).clicked() && cur_mode != m {
+                    self.set_route_mode(m);
+                }
+            }
+        });
+
+        // Optimization goal presets
+        let cur_stealth = self.session.state.route.stealth.clamp(0.0, 1.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Goal").size(11.5).color(style::TEXT_DIM));
+            for g in squadprob_core::session::RouteGoal::ALL {
+                let active = (cur_stealth - g.stealth_weight()).abs() < 0.05;
+                if ui.selectable_label(active, g.label()).clicked() {
+                    let w = g.stealth_weight();
+                    self.edit(|st, _| st.route.stealth = w);
+                }
+            }
+        });
+
+        // Fine visibility penalty slider
+        let mut pct = (cur_stealth * 100.0).round();
+        if ui
+            .add(egui::Slider::new(&mut pct, 0.0..=100.0).text("Avoid visibility").suffix("%"))
+            .on_hover_text("0% takes the fastest route; higher values detour behind terrain and buildings to stay hidden")
+            .changed()
+        {
+            let w = (pct / 100.0).clamp(0.0, 1.0);
+            self.edit(|st, _| st.route.stealth = w);
+        }
+
+        // Sightline look range for exposure and seen-from shading
+        ui.add(egui::Slider::new(&mut self.exposure.range, 200.0..=2000.0).text("Look range").suffix(" m"));
+        ui.checkbox(&mut self.route.show_origins, "Show seen-from shading");
+
+        // Route stats summary
+        if let Some(p) = self.route.way_plan() {
+            let km = if p.length() < 1000.0 { format!("{:.0} m", p.length()) } else { format!("{:.1} km", p.length() / 1000.0) };
+            let road = if p.length() > 0.0 { p.on_road / p.length() * 100.0 } else { 0.0 };
+            let busy = if self.route.busy() { " · updating…" } else { "" };
+            ui.label(RichText::new(format!("{km} · ~{} · {road:.0}% roads{busy}", fmt_clock(p.duration()))).size(11.5));
+            if cur_stealth > 0.0 || p.avg_exposure > 0.0 {
+                ui.label(
+                    RichText::new(format!("Exposure: avg {:.0}% · peak {:.0}%", p.avg_exposure * 100.0, p.peak_exposure * 100.0))
+                        .size(11.0)
+                        .color(style::TEXT_DIM),
+                );
+            }
+            if let Some(risk) = self.route.total_risk() {
+                ui.label(RichText::new(format!("Estimated detection: {:.0}%", risk * 100.0)).size(11.5).color(risk_color(risk)));
+            }
+        } else if self.session.state.route.pts.len() >= 2 {
+            ui.label(RichText::new("Finding route…").size(11.0).color(style::TEXT_DIM));
+        } else {
+            ui.label(RichText::new("Click waypoints on the 2D or 3D map.").size(11.0).color(style::TEXT_DIM));
+        }
+    }
+
     /// One line for the HUD while the tool is armed.
     pub(super) fn route_hud(&self) -> String {
         let r = &self.session.state.route;
@@ -420,12 +498,17 @@ impl Live {
         let p = &way.plan;
         let km = if p.length() < 1000.0 { format!("{:.0} m", p.length()) } else { format!("{:.1} km", p.length() / 1000.0) };
         let road = if p.length() > 0.0 { p.on_road / p.length() * 100.0 } else { 0.0 };
+        let exp = if r.stealth > 0.01 || p.avg_exposure > 0.0 {
+            format!(" · avg {:.0}% / peak {:.0}% exposed", p.avg_exposure * 100.0, p.peak_exposure * 100.0)
+        } else {
+            String::new()
+        };
         let risk = match &self.route.risk {
             Some(k) => format!("{:.0}% chance an enemy sees it", k.total * 100.0),
             None if way.samples.is_empty() => "loading the 3D buildings and trees…".into(),
             None => "working out the risk…".into(),
         };
-        format!("Route {mode}{stealth} · {km}, about {} · {road:.0}% on roads · {risk}", fmt_clock(p.duration()))
+        format!("Route {mode}{stealth} · {km}, about {} · {road:.0}% on roads{exp} · {risk}", fmt_clock(p.duration()))
     }
 }
 

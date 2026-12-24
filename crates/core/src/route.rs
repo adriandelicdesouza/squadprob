@@ -18,7 +18,7 @@ const MAX_SAMPLES: usize = 120;
 /// detours around open fields without breaking connectivity.
 pub const STEALTH_MAX_PENALTY: f32 = 12.0;
 /// Resolution cap for the coarse exposure grid used when optimizing stealth routes (#397).
-const STEALTH_GRID_RES: usize = 48;
+const STEALTH_GRID_RES: usize = 96;
 /// Distances at which an enemy on foot, and one in a vehicle, that has a clear line counts about a
 /// third (m). Guesses: a rifle squad can be ignored at 600 m, an autocannon can't.
 pub const FOOT_THREAT_M: f32 = 300.0;
@@ -71,7 +71,7 @@ pub fn exposure_field(s: &Surface, g: &Grid, mode: RouteMode, range: f32) -> Vec
     let res = STEALTH_GRID_RES;
     let params = GridParams {
         res,
-        observer_spacing_m: (s.width.max(s.height) / 16.0).max(120.0),
+        observer_spacing_m: (s.width.max(s.height) / 24.0).max(90.0),
         range_m: range.max(100.0),
         eye_m: 1.8,
         target_m: target_h,

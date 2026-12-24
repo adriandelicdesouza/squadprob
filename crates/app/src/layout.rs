@@ -149,7 +149,11 @@ impl Live {
         self.tab_panel(ctx, settings, settings_ui);
         self.mark_bar(ctx, keymap);
         self.vehicles_card(ctx, settings);
-        self.details_card(ctx);
+        if self.tool == Tool::Route {
+            self.route_card(ctx);
+        } else {
+            self.details_card(ctx);
+        }
         let e = self.find_box(ctx, settings, keymap);
         if !matches!(e, LiveEvent::None) {
             ev = e;
@@ -392,6 +396,18 @@ impl Live {
         } else {
             Pos2::new(rect.right() - w - GAP, rect.top() + GAP + 2.0)
         }
+    }
+
+    /// Standalone Route tool controls, beside the tool column whenever Route is armed.
+    fn route_card(&mut self, ctx: &egui::Context) {
+        let rect = self.map_rect;
+        let top = self.legend_at(rect, 0.0).y + 54.0;
+        egui::Area::new(egui::Id::unique("route-card")).order(egui::Order::Middle).pivot(Align2::RIGHT_TOP).fixed_pos(Pos2::new(rect.right() - GAP - 30.0 - GAP, top)).show(ctx, |ui| {
+            card().inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(DETAILS_W - 20.0);
+                self.route_controls(ui);
+            });
+        });
     }
 
     /// The selected mark, editable, beside the tool column.
