@@ -930,6 +930,7 @@ pub(crate) mod tests_support {
             protection_zones: vec![],
             no_deploy_zones: vec![],
             border: vec![],
+            camera: None,
             units: Default::default(),
             default_units: Default::default(),
         };

@@ -342,6 +342,26 @@ pub struct NoDeployZone {
     pub shapes: Vec<Shape>,
 }
 
+/// The camera of Squad's respawn screen, from the layer data (#271).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MapCamera {
+    pub x: f32,
+    pub y: f32,
+    /// Absolute game height (m), like the capture zones'.
+    pub z: f32,
+    /// Degrees clockwise from east.
+    pub yaw: f32,
+    /// Degrees, up is positive.
+    pub pitch: f32,
+}
+
+impl MapCamera {
+    /// The way it faces, as a mark's heading (radians clockwise from east).
+    pub fn heading(&self) -> f32 {
+        self.yaw.to_radians()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Layer {
@@ -367,6 +387,9 @@ pub struct Layer {
     pub no_deploy_zones: Vec<NoDeployZone>,
     #[serde(default)]
     pub border: Vec<(f32, f32)>,
+    /// Where the respawn screen's camera sits (#271). None in older map data and on layers without one.
+    #[serde(default)]
+    pub camera: Option<MapCamera>,
     /// "1" / "2" -> unit ids allowed for that team.
     #[serde(default)]
     pub units: HashMap<String, Vec<String>>,
@@ -513,5 +536,22 @@ impl Layer {
             }
             s.points = out;
         }
+    }
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::*;
+
+    #[test]
+    fn a_layer_has_a_camera_only_when_the_data_does() {
+        let mut j = serde_json::json!({"rawName": "T", "name": "T", "variant": "t", "gamemode": "AAS", "slots": []});
+        let old: Layer = serde_json::from_value(j.clone()).unwrap();
+        assert_eq!(old.camera, None);
+        j["camera"] = serde_json::json!({"x": 1213.9, "y": 1849.5, "z": 63.5, "yaw": 90.0, "pitch": -0.77});
+        let cam = serde_json::from_value::<Layer>(j).unwrap().camera.unwrap();
+        // game yaw 90 is south on the map, where y grows
+        let (dx, dy) = (cam.heading().cos(), cam.heading().sin());
+        assert!((cam.x, cam.y) == (1213.9, 1849.5) && dx.abs() < 1e-6 && (dy - 1.0).abs() < 1e-6);
     }
 }

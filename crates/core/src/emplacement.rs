@@ -397,7 +397,7 @@ mod tests {
                 ProtectionZone { team: 2, x: 4000.0, y: 500.0, r: 200.0, shapes: vec![], lock_distance: 100.0 },
             ],
             no_deploy_zones: vec![],
-            border: vec![],
+            border: vec![], camera: None,
             units: Default::default(),
             default_units: Default::default(),
         }

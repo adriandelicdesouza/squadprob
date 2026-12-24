@@ -732,15 +732,18 @@ impl Live {
             let dt = painter.ctx().input(|i| i.stable_dt).max(1e-4);
             style::label(painter, rect.left_top() + Vec2::new(10.0, 10.0), Align2::LEFT_TOP, &format!("{:.0} FPS", 1.0 / dt), 12.0, style::TEXT);
         }
-        // respawn screen camera (#271): a wedge on the ground at the selected mark, else under the camera
-        if settings.show_respawn_cam {
-            let ahead = v3.cam.ahead();
-            let eye = v3.cam.eye();
-            let (x, y, h) = self.respawn_cam_pose((eye.x, eye.z, ahead.z.atan2(ahead.x)));
+        // respawn screen camera (#271): the camera at its height, a line down to the ground under it, and
+        // the way it faces as a wedge there
+        if let Some(cam) = self.data.layer.camera.filter(|_| settings.show_respawn_cam) {
+            let (x, y, h) = (cam.x, cam.y, cam.heading());
+            let all: Vec<&squadprob_core::data::Shape> = self.data.layer.slots.iter().filter(|s| s.team.is_none()).flat_map(|s| &s.points).flat_map(|p| &p.shapes).collect();
+            let up = respawn_cam_up(cam.z, v3.ground.at(x, y), crate::zones3d::datum(&v3.ground, &all));
             let ground = |a: f32, len: f32| v3.project(v3.on_ground(x + len * a.cos(), y + len * a.sin(), 1.5));
-            let apex = ground(0.0, 0.0);
-            if let (Some(apex), Some(l), Some(r)) = (apex, ground(h - RESPAWN_CAM_HALF_FOV, RESPAWN_CAM_WORLD_LEN), ground(h + RESPAWN_CAM_HALF_FOV, RESPAWN_CAM_WORLD_LEN)) {
-                draw_respawn_cam(painter, apex, l, r);
+            let foot = ground(0.0, 0.0);
+            if let (Some(foot), Some(l), Some(r)) = (foot, ground(h - RESPAWN_CAM_HALF_FOV, RESPAWN_CAM_WORLD_LEN), ground(h + RESPAWN_CAM_HALF_FOV, RESPAWN_CAM_WORLD_LEN)) {
+                let eye = v3.project(v3.on_ground(x, y, up * v3.exag)).unwrap_or(foot);
+                painter.line_segment([foot, eye], Stroke::new(1.0, style::ACCENT.gamma_multiply(0.8)));
+                draw_respawn_cam(painter, foot, l, r, eye);
             }
         }
         // minimap inset, bottom right, with the camera position and heading
