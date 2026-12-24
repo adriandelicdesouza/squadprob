@@ -59,6 +59,12 @@ are sent when it is back.
   where the enemy FOB is now. The ▲ button on the map or "FOB spots" under the **Intel** tab; it reports how
   often its top spots were right for past matches. The enemy estimates use what it learned whether or not the
   layer is shown. Scenario runs, and Planning Tool matches whose clock was never started, teach it nothing.
+- **Supply roads** (View or Intel panel, or `Ctrl+K`): colours the roads by how many of a side's logistics trips are
+  likely to pass, from its main to its marked FOBs, or to the likely FOB spots while none is marked. It rings
+  the up to three best places to stop them, each with its share of the trips, when the first truck can get
+  there and how long your units need. Switch it to **Our trucks** to see where ours are easiest to catch. The
+  shares come from simulated trips by road (`crates/core/src/supply.rs`), so they are estimates. Helicopters
+  are not counted, and spots stay 300 m outside the mains' protection zones.
 - **Search areas for hidden FOBs** (View panel): once an enemy HAB is marked whose FOB is unknown, shades where
   its radio can be.
 - **Routes** (U, or the route button on the map): click waypoints and the route follows the roads. The

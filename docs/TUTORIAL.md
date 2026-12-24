@@ -62,6 +62,7 @@ Mark tools sit along the bottom bar. Select a tool and click on the map:
 ## 5. FOB Finding & Enemy Emplacement Reach
 
 - **FOB spots (▲ button / Intel tab):** Combines learned FOB locations from past matches with current contacts, emplacements, and HABs to shade likely enemy FOB positions.
+- **Supply roads (View / Intel panel or Ctrl+K):** Colours the roads enemy logistics trucks are likely to use and rings the best places to stop them. Mark an enemy FOB and it works out the trips to that FOB. **Our trucks** shows where ours are easiest to catch. The shares are estimates.
 - **Search areas for hidden FOBs (View panel):** When an enemy HAB or deployable is marked without a known radio within 150 m, squadprob highlights the valid buildable search area.
 - **Enemy emplacement reach (View panel):** Toggle **Enemy emplacement reach** to shade the ground a marked enemy emplacement can cover (`SPG-9` direct viewshed up to 2,600 m; `Mortar` / `UB-32` indirect rings) in both 2D and 3D.
 

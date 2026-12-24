@@ -34,6 +34,8 @@ mod cones3d;
 mod hunt;
 #[path = "fobspots.rs"]
 mod fobspots;
+#[path = "supplyroads.rs"]
+mod supplyroads;
 #[path = "coordtip.rs"]
 mod coordtip;
 #[path = "flagframe.rs"]
@@ -382,6 +384,8 @@ pub struct Live {
     mortar_auto: bool,
     /// The FOB probability field learned from past matches (#62).
     fobs: fobspots::FobSpots,
+    /// The roads logistics trucks use, and where to stop them (#364).
+    supply: supplyroads::SupplyRoads,
     /// Search areas for the radios of enemy HABs with no FOB mark in range (#157).
     hunts: Vec<squadprob_core::fobhunt::Search>,
     hunt_key: Option<(u64, i64, u64)>,
@@ -532,6 +536,7 @@ impl Live {
             mortar_dh: 0.0,
             mortar_auto: true,
             fobs: fobspots::FobSpots::default(),
+            supply: Default::default(),
             hunts: Vec::new(),
             hunt_key: None,
             show_hunts: true,
@@ -1019,6 +1024,7 @@ impl Live {
         self.intel.poll_jobs();
         self.update_hunts();
         self.update_fobs(&ctx);
+        self.update_supply(&ctx, settings.supply_roads);
         self.update_plan_scores(&ctx);
         self.update_topo(&ctx, settings);
         self.watch_vehicles(settings.vehicle_sound);
@@ -1089,6 +1095,9 @@ impl Live {
         if let Some(why) = self.no_hunts_reason().filter(|_| self.show_hunts) {
             ui.label(RichText::new(why).size(11.0).color(style::TEXT_DIM));
         }
+        ui.label("Supply roads")
+            .on_hover_text("The roads logistics trucks are likely to use between their main and their FOBs, and the best places to stop them. The Intel panel lists the places.");
+        self.supply_choice(ui, settings);
         ui.horizontal_wrapped(|ui| {
             ui.label("Map");
             for (i, n) in MAP_STYLES.iter().enumerate() {
@@ -2308,6 +2317,7 @@ impl Live {
             let p = |k: usize| (k as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
             vec![(0..=64).map(|k| self.to_screen(rect, c.0 + r * p(k).1, c.1 + r * p(k).0)).collect()]
         };
+        self.draw_supply(&painter, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()], ring);
         self.draw_fobs(&painter, at, ring);
         self.draw_hunts(&painter, at, ring);
         self.draw_route(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);

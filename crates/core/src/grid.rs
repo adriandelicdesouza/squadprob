@@ -229,7 +229,7 @@ impl Grid {
     pub fn path(&self, from: (f32, f32), to: (f32, f32), mode: Mobility) -> Option<(Vec<usize>, f32)> {
         let (s, goal) = (self.cell_of(from.0, from.1), self.cell_of(to.0, to.1));
         let mut prev = vec![u32::MAX; self.w * self.h];
-        let d = self.search(s, mode, Some(goal), Some(&mut prev));
+        let d = self.search(s, self.speed(mode), Some(goal), Some(&mut prev));
         if !d[goal].is_finite() {
             return None;
         }
@@ -299,12 +299,20 @@ impl Grid {
     }
 
     fn dijkstra(&self, s: usize, mode: Mobility) -> Vec<f32> {
-        self.search(s, mode, None, None)
+        self.search(s, self.speed(mode), None, None)
+    }
+
+    /// The quickest ways from cell `s` to every cell at the given speed per cell (`speed`, or a changed copy of
+    /// it): effective metres, and the cell each one is reached from (`u32::MAX` for `s` and where none leads).
+    pub fn tree(&self, s: usize, speed: &[f32]) -> (Vec<f32>, Vec<u32>) {
+        let mut prev = vec![u32::MAX; self.w * self.h];
+        let d = self.search(s, speed, None, Some(&mut prev));
+        (d, prev)
     }
 
     /// Dijkstra over the cells from `s`: to every cell, or until `goal` is settled. `prev` gets the
     /// cell each one is reached from.
-    fn search(&self, s: usize, mode: Mobility, goal: Option<usize>, mut prev: Option<&mut Vec<u32>>) -> Vec<f32> {
+    fn search(&self, s: usize, speed: &[f32], goal: Option<usize>, mut prev: Option<&mut Vec<u32>>) -> Vec<f32> {
         #[derive(PartialEq)]
         struct Item(f32, usize);
         impl Eq for Item {}
@@ -322,7 +330,6 @@ impl Grid {
         const NB: [(i32, i32, f32); 8] =
             [(1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, SQ2), (1, -1, SQ2), (-1, 1, SQ2), (-1, -1, SQ2)];
         let (w, h, cell) = (self.w as i32, self.h as i32, self.cell);
-        let speed = self.speed(mode);
         let mut d = vec![f32::INFINITY; self.w * self.h];
         let mut done = vec![false; self.w * self.h];
         let mut heap = BinaryHeap::with_capacity(4096);
