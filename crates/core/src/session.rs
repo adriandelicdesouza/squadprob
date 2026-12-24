@@ -207,9 +207,47 @@ impl DeployableKind {
             DeployableKind::FireShelter => "FS",
         }
     }
+    /// The list it is picked from, so that the number keys reach every deployable (#363).
+    pub fn group(self) -> DeployableGroup {
+        match self {
+            DeployableKind::AmmoCrate | DeployableKind::RepairStation | DeployableKind::VehicleShelter | DeployableKind::FireShelter => DeployableGroup::Support,
+            DeployableKind::Bunker | DeployableKind::Sandbags | DeployableKind::Hesco | DeployableKind::RazorWire | DeployableKind::Tower => DeployableGroup::Fortifications,
+            _ => DeployableGroup::Weapons,
+        }
+    }
     /// Weapons shoot; the rest only support or protect.
     pub fn is_weapon(self) -> bool {
         matches!(self, DeployableKind::Mortar | DeployableKind::Hmg | DeployableKind::Tow | DeployableKind::AntiAir | DeployableKind::Spg | DeployableKind::RocketPod)
+    }
+}
+
+/// The deployables in lists short enough for the number keys (#363).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeployableGroup {
+    Weapons,
+    Support,
+    Fortifications,
+}
+
+impl DeployableGroup {
+    pub const ALL: [DeployableGroup; 3] = [DeployableGroup::Weapons, DeployableGroup::Support, DeployableGroup::Fortifications];
+    pub fn label(self) -> &'static str {
+        match self {
+            DeployableGroup::Weapons => "Weapons",
+            DeployableGroup::Support => "Support",
+            DeployableGroup::Fortifications => "Fortifications",
+        }
+    }
+    /// What is in it, for hover text.
+    pub fn hint(self) -> &'static str {
+        match self {
+            DeployableGroup::Weapons => "Mortar, HMG, TOW, AA, SPG and rockets",
+            DeployableGroup::Support => "Ammo crate, repair station and shelters",
+            DeployableGroup::Fortifications => "Bunker, sandbags, Hesco, razor wire and tower",
+        }
+    }
+    pub fn kinds(self) -> impl Iterator<Item = DeployableKind> {
+        DeployableKind::ALL.into_iter().filter(move |d| d.group() == self)
     }
 }
 

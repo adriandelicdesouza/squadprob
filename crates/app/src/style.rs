@@ -571,3 +571,27 @@ mod marker_size_tests {
         assert_eq!(label_pt(11.0, 2.0), 22.0);
     }
 }
+
+#[cfg(test)]
+mod glyph_tests {
+    use super::*;
+
+    /// A symbol missing from every font is drawn as an empty box (#363).
+    #[test]
+    fn symbols_in_the_interface_are_in_our_fonts() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        let font = egui::FontId::proportional(13.0);
+        // every symbol in the source, comments left out
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+            let path = file.unwrap().path();
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            for line in text.lines().map(|l| l.split("//").next().unwrap()) {
+                for c in line.chars().filter(|c| !c.is_ascii()) {
+                    assert!(ctx.fonts_mut(|f| f.has_glyph(&font, c)), "{c} in {} is not in our fonts", path.display());
+                }
+            }
+        }
+    }
+}

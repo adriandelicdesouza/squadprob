@@ -82,6 +82,43 @@ enum Picker {
     Fob = 7,
 }
 
+/// What a row of the F or Friendly list does. The deployables open in a second list, so that no list is
+/// longer than the number keys reach (#363).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PlaceRow {
+    Fob,
+    Friendly(FriendlyKind),
+    /// Opens the list of groups.
+    Groups,
+    /// Opens the deployables of one group.
+    Group(DeployableGroup),
+    Deploy(DeployableKind),
+}
+
+/// Which page of the F or Friendly list is open.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PlacePage {
+    First,
+    Groups,
+    Group(DeployableGroup),
+}
+
+/// The rows of the F list (`ours` false) or the Friendly list.
+fn place_rows(ours: bool, page: PlacePage) -> Vec<PlaceRow> {
+    let groups = DeployableGroup::ALL.iter().map(|g| PlaceRow::Group(*g));
+    match page {
+        PlacePage::First if ours => FriendlyKind::ALL
+            .iter()
+            .filter(|k| **k != FriendlyKind::Deployable)
+            .map(|k| PlaceRow::Friendly(*k))
+            .chain(std::iter::once(PlaceRow::Groups))
+            .collect(),
+        PlacePage::First => std::iter::once(PlaceRow::Fob).chain(groups).collect(),
+        PlacePage::Groups => groups.collect(),
+        PlacePage::Group(g) => g.kinds().map(PlaceRow::Deploy).collect(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tool {
     Select,
@@ -331,6 +368,8 @@ pub struct Live {
     mortar_was_open: bool,
     /// The open option list, if any, and where each picker's button was drawn last frame.
     picker: Option<Picker>,
+    /// The page of the F or Friendly list on show.
+    place_page: PlacePage,
     picker_anchor: [Rect; 9],
     /// The next map click sets the firing point (true) or the target (false).
     mortar_pick: Option<bool>,
@@ -484,6 +523,7 @@ impl Live {
             matchup_sel: None,
             mortar_was_open: false,
             picker: None,
+            place_page: PlacePage::First,
             picker_anchor: [Rect::NOTHING; 9],
             mortar_pick: None,
             mortar_missions: Vec::new(),
@@ -1723,7 +1763,7 @@ impl Live {
                     }
                 });
                 if let Some((od, clear)) = self.shot_obstruction(a, b, self.settings_mortar_speed(), self.mortar_dh) {
-                    ui.label(RichText::new(format!("⚠ Shot blocked by terrain {od:.0} m from the firing point ({:.0} m short of the target); the shell is {:.0} m below the ground there.", (d - od).max(0.0), -clear)).color(Color32::from_rgb(255, 90, 70)).strong());
+                    ui.label(RichText::new(format!("Shot blocked by terrain {od:.0} m from the firing point ({:.0} m short of the target); the shell is {:.0} m below the ground there.", (d - od).max(0.0), -clear)).color(Color32::from_rgb(255, 90, 70)).strong());
                 }
             }
             // damage radii of the standard mortar (SquadCalc's values, editable later with the other weapons)
@@ -1779,7 +1819,7 @@ impl Live {
                     Err(e) => format!("{:>2}. {} → {}  charge {}  {}", k + 1, style::grid_ref_sub(a.0, a.1), style::grid_ref_sub(b.0, b.1), ci + 1, e.message()),
                 };
                 ui.horizontal(|ui| {
-                    if ui.small_button("✖").on_hover_text("Remove this mission").clicked() {
+                    if ui.small_button("X").on_hover_text("Remove this mission").clicked() {
                         remove = Some(k);
                     }
                     ui.label(RichText::new(text).size(11.0));
@@ -3178,7 +3218,13 @@ impl Live {
         let deploy = |ours: bool, col: Color32| {
             Ring::new(
                 if ours { "Our deployable" } else { "Enemy deployable" },
-                DeployableKind::ALL.iter().map(|d| Node::leaf(d.short(), col, ROp::Deploy { kind: *d, ours, x, y }).titled(d.label())).collect(),
+                DeployableGroup::ALL
+                    .iter()
+                    .map(|g| {
+                        let kids = g.kinds().map(|d| Node::leaf(d.short(), col, ROp::Deploy { kind: d, ours, x, y }).titled(d.label())).collect();
+                        Node::sub(g.label(), col, Ring::new(g.label(), kids)).titled(g.hint())
+                    })
+                    .collect(),
             )
         };
         let fob_c = style::mark_color(MarkKind::Fob);
@@ -3552,11 +3598,38 @@ impl Live {
     }
 
     fn toggle_picker(&mut self, p: Picker) {
+        self.place_page = PlacePage::First;
         self.picker = if self.picker == Some(p) {
             None
         } else {
             Some(p)
         };
+    }
+
+    /// Pick row `i` of the F or Friendly list. True when it opened another page, so the list stays open.
+    fn pick_place(&mut self, ours: bool, i: usize) -> bool {
+        match place_rows(ours, self.place_page).get(i).copied() {
+            Some(PlaceRow::Groups) => {
+                self.place_page = PlacePage::Groups;
+                return true;
+            }
+            Some(PlaceRow::Group(g)) => {
+                self.place_page = PlacePage::Group(g);
+                return true;
+            }
+            Some(PlaceRow::Fob) => {
+                self.tool = Tool::Place(MarkKind::Fob);
+                self.poly.clear();
+            }
+            Some(PlaceRow::Friendly(k)) => {
+                self.friendly_kind = k;
+                self.tool = Tool::Place(MarkKind::Friendly);
+                self.poly.clear();
+            }
+            Some(PlaceRow::Deploy(d)) => self.arm_deployable(d, ours),
+            None => {}
+        }
+        false
     }
 
     /// The open option list (#107): beside its button, every option listed with the current one
@@ -3648,33 +3721,27 @@ impl Live {
                     ),
                 ],
             ),
-            Picker::Fob => {
-                let fob = self.tool == Tool::Place(MarkKind::Fob);
-                let armed = self.tool == Tool::Place(MarkKind::Weapon);
-                let mut v = vec![("FOB", Icon::Mark(MarkKind::Fob, None), fob, true)];
-                v.extend(DeployableKind::ALL.iter().map(|d| (d.label(), Icon::Deploy(*d, false), armed && *d == self.deploy_kind, true)));
-                ("Place enemy FOB / deployable", v)
-            }
-            Picker::Friendly => {
-                let armed = self.tool == Tool::Place(MarkKind::Friendly);
-                (
-                    "Place friendly",
-                    FriendlyKind::ALL
-                        .iter()
-                        .filter(|k| **k != FriendlyKind::Deployable)
-                        .map(|k| {
-                            (
-                                k.label(),
-                                Icon::Mark(MarkKind::Friendly, Some(*k)),
-                                armed && *k == self.friendly_kind,
-                                true,
-                            )
-                        })
-                        .chain(DeployableKind::ALL.iter().map(|d| {
-                            (d.label(), Icon::Deploy(*d, true), armed && self.friendly_kind == FriendlyKind::Deployable && *d == self.deploy_kind, true)
-                        }))
-                        .collect(),
-                )
+            Picker::Fob | Picker::Friendly => {
+                let ours = p == Picker::Friendly;
+                let armed = self.tool == Tool::Place(if ours { MarkKind::Friendly } else { MarkKind::Weapon });
+                let deploy = armed && (!ours || self.friendly_kind == FriendlyKind::Deployable);
+                let rows = place_rows(ours, self.place_page)
+                    .into_iter()
+                    .map(|r| match r {
+                        PlaceRow::Fob => ("FOB", Icon::Mark(MarkKind::Fob, None), self.tool == Tool::Place(MarkKind::Fob), true),
+                        PlaceRow::Friendly(k) => (k.label(), Icon::Mark(MarkKind::Friendly, Some(k)), armed && k == self.friendly_kind, true),
+                        PlaceRow::Groups => ("Deployables", Icon::Glyph("›"), deploy, true),
+                        PlaceRow::Group(g) => (g.label(), Icon::Glyph("›"), deploy && self.deploy_kind.group() == g, true),
+                        PlaceRow::Deploy(d) => (d.label(), Icon::Deploy(d, ours), deploy && d == self.deploy_kind, true),
+                    })
+                    .collect();
+                let title = match (self.place_page, ours) {
+                    (PlacePage::First, false) => "Place enemy FOB / deployable",
+                    (PlacePage::First, true) => "Place friendly",
+                    (_, false) => "Place enemy deployable",
+                    (_, true) => "Place our deployable",
+                };
+                (title, rows)
             }
         };
         // map buttons sit on the right edge, so their list opens to the left; the mark bar's open upward
@@ -3816,22 +3883,9 @@ impl Live {
                     });
                     self.poly.clear();
                 }
-                Picker::Fob => {
-                    if i == 0 {
-                        self.tool = Tool::Place(MarkKind::Fob);
-                        self.poly.clear();
-                    } else {
-                        self.arm_deployable(DeployableKind::ALL[i - 1], false);
-                    }
-                }
-                Picker::Friendly => {
-                    let kinds: Vec<FriendlyKind> = FriendlyKind::ALL.iter().copied().filter(|k| *k != FriendlyKind::Deployable).collect();
-                    if i < kinds.len() {
-                        self.friendly_kind = kinds[i];
-                        self.tool = Tool::Place(MarkKind::Friendly);
-                        self.poly.clear();
-                    } else {
-                        self.arm_deployable(DeployableKind::ALL[i - kinds.len()], true);
+                Picker::Fob | Picker::Friendly => {
+                    if self.pick_place(p == Picker::Friendly, i) {
+                        return;
                     }
                 }
                 Picker::Route => match i {
@@ -4048,6 +4102,32 @@ mod move_tests {
         assert!(old.end.is_some() && old.removed);
         assert!(!l.session.mark(4).unwrap().removed);
         assert_eq!(l.selected, Some(4));
+    }
+
+    #[test]
+    fn number_keys_reach_every_deployable() {
+        for ours in [false, true] {
+            let mut l = live();
+            let mut reached = Vec::new();
+            // walk every page, picking each row in turn
+            let mut pages = vec![PlacePage::First];
+            while let Some(page) = pages.pop() {
+                let n = place_rows(ours, page).len();
+                assert!(n <= 9, "{page:?} has {n} rows");
+                for i in 0..n {
+                    l.place_page = page;
+                    l.deploy_kind = DeployableKind::Hmg;
+                    l.tool = Tool::Select;
+                    if l.pick_place(ours, i) {
+                        pages.push(l.place_page);
+                    } else if l.tool == Tool::Place(MarkKind::Weapon) || (ours && l.friendly_kind == FriendlyKind::Deployable) {
+                        reached.push(l.deploy_kind);
+                    }
+                }
+            }
+            assert_eq!(reached.len(), DeployableKind::ALL.len());
+            assert!(DeployableKind::ALL.iter().all(|d| reached.contains(d)), "{reached:?}");
+        }
     }
 
     #[test]

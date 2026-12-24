@@ -46,8 +46,8 @@ Once loaded, open the **Matchup Drawer** to inspect both teams' vehicles (with q
 
 Mark tools sit along the bottom bar. Select a tool and click on the map:
 
-- **Enemy marks:** Seen, Sound, Teammate Death, Rally, HAB, FOB (`F` — deployables nested underneath), Vehicle, Cleared (circle or polygon).
-- **Friendly marks:** Squad, Fireteam, Player, Vehicle, FOB (deployables nested underneath), HAB, Rally.
+- **Enemy marks:** Seen, Sound, Teammate Death, Rally, HAB, FOB (`F`; press it again for the deployables, grouped into Weapons, Support and Fortifications), Vehicle, Cleared (circle or polygon).
+- **Friendly marks:** Squad, Fireteam, Player, Vehicle, FOB, HAB, Rally, and a Deployables entry with the same groups.
 - **Direction & speed:** While placing a moving mark (squad, vehicle, contact), **drag** out from the click point to set its heading and speed.
 - **Move a mark:** In **Select** mode, **drag** any mark to preview and release to move it.
   - Dragging a **box (`Shift+drag`)** on empty map selects multiple marks so you can move or delete them together.
