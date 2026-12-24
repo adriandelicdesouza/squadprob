@@ -1847,9 +1847,9 @@ impl Live {
                 let cur = settings.mortar_weapon.clone();
                 egui::ComboBox::from_id_salt("mortar-weapon").selected_text(cur.clone()).show_ui(ui, |ui| {
                     for w in squadprob_core::mortar::WEAPONS.iter() {
-                        if ui.selectable_label(cur == w.name, w.name).clicked() {
-                            settings.mortar_weapon = w.name.to_string();
-                            self.mortar_weapon_name = w.name.to_string();
+                        if ui.selectable_label(cur == w.name, w.name).clicked() && cur != w.name {
+                            self.set_mortar_weapon(settings, w.name);
+                            ctx.request_repaint();
                         }
                     }
                 });
@@ -1860,6 +1860,12 @@ impl Live {
             self.mortar_open = false;
             self.mortar_pick = None;
         }
+    }
+
+    /// Keep the active mortar weapon in sync between settings and the live calculator (#395).
+    fn set_mortar_weapon(&mut self, settings: &mut Settings, name: &str) {
+        settings.mortar_weapon = name.to_string();
+        self.mortar_weapon_name = name.to_string();
     }
 
     /// Adds an outcome with the full map state at time t.
@@ -4403,5 +4409,43 @@ mod obstruction_tests {
         assert_eq!(shot(on(|x, _| 0.05 * x)), None);
         let (d, _) = shot(on(|x, _| if (x - 800.0).abs() < 30.0 { 60.0 } else { 0.0 })).expect("the ridge is in the way");
         assert!((240.0..300.0).contains(&d), "blocked {d} m out");
+    }
+
+    /// Switching the weapon with firing point and target already placed updates every calculation (#395).
+    #[test]
+    fn switching_weapon_updates_calculations_with_existing_marks() {
+        let mut l = on(|x, _| if (x - 800.0).abs() < 30.0 { 60.0 } else { 0.0 });
+        let mut settings = Settings::default();
+        let (a, b) = ((503.0, 1000.0), (1103.0, 1000.0));
+        l.mortar_from = Some(a);
+        l.mortar_to = Some(b);
+        l.mortar_dh = 0.0;
+        let d = (b.0 - a.0).hypot(b.1 - a.1);
+
+        l.set_mortar_weapon(&mut settings, "Mortar");
+        let v_mortar = l.settings_mortar_speed();
+        let aim_mortar = l.aim(v_mortar, d, l.mortar_dh).expect("mortar hits 600 m");
+        let read_mortar = l.readout(aim_mortar);
+        let range_mortar = squadprob_core::mortar::max_range(&squadprob_core::mortar::weapon(&l.mortar_weapon_name), v_mortar);
+        let blocked_mortar = l.shot_obstruction(a, b, v_mortar, l.mortar_dh);
+
+        l.set_mortar_weapon(&mut settings, "UB-32");
+        assert_eq!(settings.mortar_weapon, "UB-32");
+        assert_eq!(l.mortar_weapon_name, "UB-32");
+        assert_eq!(l.mortar_from, Some(a));
+        assert_eq!(l.mortar_to, Some(b));
+        let v_ub = l.settings_mortar_speed();
+        let aim_ub = l.aim(v_ub, d, l.mortar_dh).expect("UB-32 hits 600 m");
+        let read_ub = l.readout(aim_ub);
+        let range_ub = squadprob_core::mortar::max_range(&squadprob_core::mortar::weapon(&l.mortar_weapon_name), v_ub);
+        let blocked_ub = l.shot_obstruction(a, b, v_ub, l.mortar_dh);
+
+        assert_ne!(v_mortar, v_ub);
+        assert_ne!(range_mortar, range_ub);
+        assert_ne!(aim_mortar, aim_ub);
+        assert_ne!(read_mortar, read_ub);
+        // Mortar lobs over the 60 m ridge; UB-32's flatter arc hits it.
+        assert_eq!(blocked_mortar, None);
+        assert!(blocked_ub.is_some());
     }
 }
