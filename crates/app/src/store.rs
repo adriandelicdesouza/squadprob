@@ -91,6 +91,15 @@ pub enum HeatMode {
     Headcount,
 }
 
+/// Whose logistics trucks the supply roads show (#364).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SupplyView {
+    #[default]
+    Off,
+    Enemy,
+    Ours,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -149,6 +158,9 @@ pub struct Settings {
     /// Shade the ground marked enemy emplacements can reach and see (#303). Off by default.
     #[serde(default)]
     pub show_emplacement_reach: bool,
+    /// Colour the roads logistics trucks are likely to use (#364). Off by default.
+    #[serde(default)]
+    pub supply_roads: SupplyView,
     /// Layer toggles (#283): all on by default; older config files lack them and get the default.
     pub show_flags: bool,
     pub show_mains: bool,
@@ -237,6 +249,7 @@ impl Default for Settings {
             show_coord_tip: true,
             show_respawn_cam: false,
             show_emplacement_reach: false,
+            supply_roads: SupplyView::Off,
             show_flags: true,
             show_mains: true,
             show_border: true,
@@ -459,6 +472,18 @@ mod settings_tests {
         assert!(!s.merge_changes(&view, &view.clone()));
     }
 
+    /// Settings files from before the supply roads (#364) still load, with the layer off.
+    #[test]
+    fn older_settings_load_without_supply_roads() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("supply_roads").is_some());
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert_eq!((s.supply_roads, s.show_grid), (SupplyView::Off, false));
+        let on = Settings { supply_roads: SupplyView::Ours, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
+        assert_eq!(back.supply_roads, SupplyView::Ours);
+    }
+
     /// Flips each switch and moves each number in turn, so an option added later is covered too.
     #[test]
     fn no_option_is_left_behind() {
@@ -471,7 +496,7 @@ mod settings_tests {
                 Value::Bool(b) => Value::Bool(!b),
                 Value::Number(n) if n.is_f64() => Value::from(n.as_f64().unwrap() + 1.0),
                 Value::Number(n) => Value::from(n.as_u64().unwrap() + 1),
-                Value::String(x) if k != "heat_mode" => Value::from(format!("{x}!")),
+                Value::String(x) if !["heat_mode", "supply_roads"].contains(&k.as_str()) => Value::from(format!("{x}!")),
                 _ => continue,
             };
             let view: Settings = serde_json::from_value(changed).unwrap();

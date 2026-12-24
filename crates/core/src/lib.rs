@@ -24,6 +24,7 @@ pub mod scenario;
 pub mod session;
 pub mod sight;
 pub mod stamina;
+pub mod supply;
 pub mod terrain;
 pub mod topo;
 pub mod vehicles;

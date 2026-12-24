@@ -3,6 +3,7 @@
 //! Right: the details of the selected mark, beside the tool column. Ctrl+K: find anything.
 
 use super::*;
+use crate::store::SupplyView;
 use crate::style::card;
 
 /// What the panel under the top bar shows.
@@ -59,6 +60,7 @@ enum Do {
     Place(MarkKind, Option<FriendlyKind>),
     Style(usize),
     Heat(HeatMode),
+    Supply(SupplyView),
     Act(Action),
     Tab(Tab),
     PinVehicles,
@@ -258,6 +260,9 @@ impl Live {
                         ui.separator();
                         ui.label(RichText::new("FOB spots").strong());
                         self.fobs_section(ui);
+                        ui.separator();
+                        ui.label(RichText::new("Supply roads").strong());
+                        self.supply_section(ui, settings);
                     }
                     Tab::View => self.view_section(ui, settings),
                     Tab::Settings => settings_ui(ui),
@@ -468,6 +473,13 @@ impl Live {
             HeatMode::Relative => add("Heat: expected headcount".into(), keymap.text(Action::HeatMode), Do::Heat(HeatMode::Headcount)),
             HeatMode::Headcount => add("Heat: likelihood".into(), keymap.text(Action::HeatMode), Do::Heat(HeatMode::Relative)),
         }
+        if self.no_supply_reason().is_none() {
+            for (label, v) in [("Hide the supply roads", SupplyView::Off), ("Supply roads: enemy trucks", SupplyView::Enemy), ("Supply roads: our trucks", SupplyView::Ours)] {
+                if settings.supply_roads != v {
+                    add(label.into(), String::new(), Do::Supply(v));
+                }
+            }
+        }
         if self.gpu.is_some() {
             add(if self.show_3d { "Switch to 2D" } else { "Switch to 3D" }.into(), keymap.text(Action::View3d), Do::Act(Action::View3d));
         }
@@ -580,6 +592,7 @@ impl Live {
             }
             Do::Style(i) => settings.map_look = i as u8,
             Do::Heat(m) => settings.heat_mode = m,
+            Do::Supply(v) => settings.supply_roads = v,
             Do::Act(a) => return self.handle_actions(&[a], settings),
             Do::Tab(t) => self.tab = Some(t),
             Do::PinVehicles => settings.pin_vehicles = !settings.pin_vehicles,
