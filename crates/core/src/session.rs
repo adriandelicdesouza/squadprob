@@ -828,6 +828,9 @@ pub struct Session {
     /// Plan-mode forks of the match. Kept apart from the live marks.
     #[serde(default, skip_serializing_if = "crate::plan::Plans::is_empty")]
     pub plans: crate::plan::Plans,
+    /// Outcomes the rule weights have already learned from, by id (#360).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learned: Vec<u64>,
     pub created: i64,
     pub updated: i64,
     /// Bumped on every change; the sync queue uses it to drop stale uploads.
@@ -851,6 +854,7 @@ impl Session {
             state: EditState::default(),
             next_id: 1,
             plans: Default::default(),
+            learned: Vec::new(),
             created: wall_ms,
             updated: wall_ms,
             revision: 0,

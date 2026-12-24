@@ -556,7 +556,13 @@ impl Live {
         (name, t)
     }
 
-    fn model_input(&self) -> ModelInput {
+    /// The outcomes so far have gone into the rule weights (#360).
+    pub fn note_learned(&mut self) {
+        squadprob_core::refine::mark_learned(&mut self.session);
+        self.after_change(None);
+    }
+
+    pub fn model_input(&self) -> ModelInput {
         ModelInput {
             grid: self.data.grid.clone(),
             layer: self.data.layer.clone(),
@@ -1523,7 +1529,7 @@ impl Live {
         }
         ui.label(RichText::new(format!("Logged at {} (the {}).", fmt_clock(t), if self.follow { "match clock" } else { "scrub cursor" })).size(10.5).color(style::TEXT_DIM));
         ui.separator();
-        ui.label(RichText::new(format!("When you leave the match, the outcomes with a place refit the rule weights for this layer and globally, if there are at least {} of them. Outcomes without a place, scenario runs and unstarted plans don't count. The new weights are used from the next match.", squadprob_core::refine::MIN_OUTCOMES)).size(10.5).color(style::TEXT_DIM));
+        ui.label(RichText::new(format!("When you leave the match, new outcomes that say where the enemy was adjust the rule weights a little, for this layer and globally, if there are at least {} of them. Match results, enemy vehicles, outcomes without a place, scenario runs and unstarted plans don't count. The new weights are used from the next match.", squadprob_core::refine::MIN_OUTCOMES)).size(10.5).color(style::TEXT_DIM));
         if ui.button("Undo last weight update").on_hover_text("Takes back the weights from the last refit, for this layer and globally.").clicked() {
             self.undo_weights = true;
         }

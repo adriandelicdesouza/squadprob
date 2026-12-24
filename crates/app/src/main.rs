@@ -203,24 +203,26 @@ impl App {
     }
 
     /// At match end: refit the layer and global weights to this match's outcomes, in the background (#342).
-    /// Nothing is sent when the match has too few outcomes with a place, or wasn't played.
-    fn refit_weights(&mut self, ctx: &egui::Context, s: &Session) {
-        if refine::examples_from_session(s).is_none() {
+    /// Nothing is sent when the match has too few new outcomes that place the enemy, or wasn't played.
+    /// The outcomes are noted as used, so opening the match again teaches nothing twice (#360).
+    fn refit_weights(&mut self, ctx: &egui::Context, live: &mut Live) {
+        // without the homeserver there is nowhere to keep what was learned: leave them for another time
+        if self.refit.is_some() || self.sync.status.lock().online == Some(false) || refine::new_outcomes(&live.session).is_none() {
             return;
         }
         let r = self.remote.read().clone();
-        let session = s.clone();
+        let session = live.session.clone();
+        let input = live.model_input();
+        live.note_learned();
         self.refit = Some(Job::spawn("refit", ctx, move || {
             let layer = session.layer.clone();
             let body = r.api_get(&format!("weights?layer={layer}"))?;
             let ws: WeightSet = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
             let layer_start = ws.layer.unwrap_or(ws.global);
-            let Some(f) = refine::refit_session(&session, &layer_start, &ws.global) else { return Ok(String::new()) };
-            let layer_body = serde_json::to_vec(&f.layer.rules).map_err(|e| e.to_string())?;
-            let global_body = serde_json::to_vec(&f.global.rules).map_err(|e| e.to_string())?;
-            r.api_put(&format!("weights/layer/{layer}"), &layer_body)?;
-            r.api_put("weights/global", &global_body)?;
-            Ok(format!("Learned from {} outcomes (layer loss {:.3} to {:.3}). Used from the next match.", f.outcomes, f.layer.loss_before, f.layer.loss_after))
+            let Some(f) = refine::refit_session(&session, &input, &layer_start, &ws.global) else { return Ok(String::new()) };
+            r.api_put(&format!("weights/layer/{layer}"), &f.layer.rules.to_stored().map_err(|e| e.to_string())?)?;
+            r.api_put("weights/global", &f.global.rules.to_stored().map_err(|e| e.to_string())?)?;
+            Ok(format!("Learned from {} outcomes. Used from the next match.", f.outcomes))
         }));
     }
 
@@ -505,7 +507,7 @@ impl eframe::App for App {
             match ev {
                 LiveEvent::BackToPicker => {
                     // leaving the match is its end: learn from its outcomes in the background (#342)
-                    self.refit_weights(&ctx, &live.session);
+                    self.refit_weights(&ctx, &mut live);
                     self.live = Some(live);
                     self.save_live(true);
                     self.live = None;
