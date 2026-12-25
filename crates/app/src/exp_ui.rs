@@ -77,6 +77,8 @@ impl<K: Copy + PartialEq, T: Send + 'static> Bg<K, T> {
 type SearchKey = (u64, i64, bool, u64);
 /// Input revision, 5 s bucket, sight revision.
 type RingKey = (u64, i64, u64);
+/// Input revision, match revision (flags/marks), 5 s bucket, sight revision (#433).
+type FobKey = (u64, u64, i64, u64);
 /// Input revision, match revision, 5 s bucket.
 type IntelKey = (u64, u64, i64);
 
@@ -118,7 +120,7 @@ pub(super) struct ExpState {
     search_coarse: Option<(u64, search_overlay::Coarse)>,
     pub search_uav: bool,
     pub fob_advice: Option<Advice>,
-    fob: Bg<RingKey, Advice>,
+    fob: Bg<FobKey, Advice>,
     pub hab_risks: Vec<HabProxyRisk>,
     pub threat_rings: Vec<ThreatRing>,
     threats: Bg<RingKey, (Vec<ThreatRing>, Vec<HabProxyRisk>)>,
@@ -272,7 +274,7 @@ impl Live {
 
         let want_search = (settings.show_recon_gaps || intel_open).then_some((self.input_rev, bucket, self.exp.search_uav, self.sight_rev));
         let want_rings = (settings.show_hab_proxy || settings.show_threat_rings || intel_open).then_some((self.input_rev, bucket, self.sight_rev));
-        let want_fob = (settings.show_fob_advisor || intel_open).then_some((self.input_rev, bucket, self.sight_rev));
+        let want_fob = (settings.show_fob_advisor || intel_open).then_some((self.input_rev, self.session.revision, bucket, self.sight_rev));
         let search_due = want_search.filter(|k| self.exp.search.due(*k));
         let rings_due = want_rings.filter(|k| self.exp.threats.due(*k));
         let fob_due = want_fob.filter(|k| self.exp.fob.due(*k));

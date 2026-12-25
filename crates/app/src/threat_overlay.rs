@@ -278,15 +278,16 @@ pub fn fob_advisor_section(ui: &mut egui::Ui, advice: Option<&Advice>, risks: &[
         }
         Some(a) => {
             for (n, s) in a.spots.iter().enumerate() {
-                let t = format!("FOB #{}  {}  {}%", n + 1, style::grid_ref(s.x, s.y), pct(s.score));
+                let t = format!("FOB #{} ({})  {}  {}%", n + 1, s.role.label(), style::grid_ref(s.x, s.y), pct(s.score));
                 if ui.add(egui::Button::new(RichText::new(t).strong().color(ADVISOR)).frame(false)).on_hover_text("Go to this spot").clicked() {
                     go = Some((s.x, s.y));
                 }
                 ui.label(dim(s.summary.clone())).on_hover_text(format!(
-                    "Cover {} · road {} · reach {} · few enemies {} (out of 100)",
+                    "Cover {} · road {} · reach {} · side {} · few enemies {} (out of 100)",
                     pct(s.concealment),
                     pct(s.road),
                     pct(s.reach),
+                    pct(s.flank),
                     pct(s.low_enemy)
                 ));
             }
@@ -376,11 +377,13 @@ mod tests {
             road: 0.5,
             reach: 0.5,
             low_enemy: 0.5,
+            flank: 0.8,
+            role: squadprob_core::fob_advisor::ObjectiveRole::Attack,
             objective: "B".into(),
             objective_m: 450.0,
             road_m: None,
             enemies: None,
-            summary: "Good cover".into(),
+            summary: "Attack FOB, 450 m from B, good cover".into(),
         };
         Advice { spots: vec![spot.clone(), FriendlyFobCandidate { score: 0.6, ..spot }], exclusions: vec![(200.0, 200.0, 400.0)], tried: 10, allowed: 4 }
     }

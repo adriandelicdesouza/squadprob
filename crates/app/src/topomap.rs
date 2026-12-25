@@ -72,6 +72,8 @@ pub struct Source {
     pub roads: Arc<squadprob_core::roads::Roads>,
     /// The playable area's box in metres, for the height colours.
     pub playable: Option<[f32; 4]>,
+    /// The playable border polygon in metres, used to cull out-of-bounds contours and features (#434).
+    pub border: Vec<(f32, f32)>,
 }
 
 /// The box round a playable border.
@@ -102,6 +104,7 @@ impl Source {
             roads: if detail >= 1 { &topo_roads } else { &[] },
             paved: if detail >= 1 { &self.roads.paved } else { &[] },
             playable: if look == HEIGHT_LOOK { self.playable } else { None },
+            border: &self.border,
         };
         let (px, pw, ph) = topo::render(&scene, SIDE, [&topo::DAY, &topo::NIGHT, &topo::HEIGHT][look]);
         (egui::ColorImage::from_rgba_unmultiplied([pw, ph], &px), topo::contour_lines(&scene))
@@ -146,6 +149,7 @@ impl Live {
             heights: if plan.as_ref().is_some_and(|p| p.ground.is_some()) { None } else { d.heights.clone() },
             roads: d.roads.clone(),
             playable: border_box(&d.layer.border),
+            border: d.layer.border.clone(),
         };
         let job = Job::spawn("topo", ctx, move || Ok(from.draw(plan.as_deref().unwrap_or(&Plan::default()), l, detail)));
         t.job = Some((l, t.rev, detail, job));

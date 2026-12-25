@@ -128,6 +128,44 @@ class MatchRouteTests(unittest.TestCase):
         self.assertEqual(self.call("/api/v2/scenarios/keep", "DELETE")[0], 404)
         self.assertTrue((self.md / "keep.json").exists())
 
+    def post_raw(self, path, data: bytes):
+        req = Request(self.base + path, data=data, method="POST", headers={"content-type": "application/json"})
+        try:
+            with urlopen(req) as r:
+                return r.status, json.loads(r.read())
+        except Exception as e:  # HTTPError
+            return e.code, json.loads(e.read())
+
+    def test_crash_upload_and_list(self):
+        payload = {
+            "id": "crash-1700000000000-42",
+            "version": "6.1.0-rc3",
+            "os": "windows",
+            "arch": "aarch64",
+            "timestamp_ms": 1700000000000,
+            "thread": "main",
+            "message": "test panic",
+            "location": "crates/app/src/live.rs:10:1",
+            "backtrace": "0: main",
+            "context": {"screen": "Live", "layer": "Narva_RAAS_v1", "view_3d": True},
+        }
+        code, body = self.post_raw("/api/v2/crashes", json.dumps(payload).encode())
+        self.assertEqual(code, 200)
+        self.assertEqual(body, {"ok": True, "id": "crash-1700000000000-42"})
+        code, listed = self.call("/api/v2/crashes")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["id"], "crash-1700000000000-42")
+        self.assertEqual(listed[0]["version"], "6.1.0-rc3")
+        self.assertEqual(listed[0]["message"], "test panic")
+        self.assertNotIn("backtrace", listed[0])
+
+    def test_crash_upload_rejects_bad_and_oversized(self):
+        self.assertEqual(self.post_raw("/api/v2/crashes", b"not json")[0], 400)
+        self.assertEqual(self.post_raw("/api/v2/crashes", b"[1, 2]")[0], 400)
+        big = b'{"x":"' + (b"a" * (260 * 1024)) + b'"}'
+        self.assertEqual(self.post_raw("/api/v2/crashes", big)[0], 413)
+
 
 if __name__ == "__main__":
     unittest.main()

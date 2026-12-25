@@ -313,10 +313,11 @@ impl Live {
         let (map, w, h) = (meta.map_id.clone(), meta.width, meta.height);
         let hs = self.data.heights.clone();
         let frame = meta.squadcalc3d.clone();
+        let border = self.data.layer.border.clone();
         self.scenery_note = Some("loading buildings and trees…".into());
         self.scenery_job = Some(crate::assets::Job::spawn("scenery", ctx, move || {
             let own = hs.clone();
-            let b = crate::scenery::load(&remote, &map, w, h, corners, hs, frame)?;
+            let b = crate::scenery::load(&remote, &map, w, h, corners, hs, frame, &border)?;
             // the same ground the 3D view will draw: SquadCalc's when it came, else our heightmap
             let mut s = match &b.ground {
                 Some(g) => super::exposure::surface_of(g),

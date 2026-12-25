@@ -29,7 +29,7 @@ impl Paths {
             .or_else(|| directories::ProjectDirs::from("com", "delicsouza", "squadprob").map(|p| p.data_local_dir().to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("squadprob-data"));
         let p = Paths { root };
-        for d in [p.sessions(), p.scenarios(), p.stats(), p.stats_import(), p.cache(), p.exports()] {
+        for d in [p.sessions(), p.scenarios(), p.stats(), p.stats_import(), p.cache(), p.exports(), p.crashes()] {
             let _ = std::fs::create_dir_all(d);
         }
         p
@@ -72,6 +72,9 @@ impl Paths {
     }
     pub fn exports(&self) -> PathBuf {
         self.root.join("exports")
+    }
+    pub fn crashes(&self) -> PathBuf {
+        self.root.join("crashes")
     }
 }
 
@@ -286,6 +289,9 @@ pub struct Settings {
     pub game_server: String,
     /// Take the enemy headcount from the linked server's player count.
     pub server_headcount: bool,
+    /// Upload scrubbed crash logs to the homeserver on the next launch (#435).
+    #[serde(default = "yes")]
+    pub upload_crashes: bool,
     /// A Cloudflare Access token was saved to the credential store. Credential Manager is only read
     /// when this is set, so a copy without a token never touches it (#135: reading stored
     /// credentials and then going online is a pattern Defender's behaviour model scores as hostile).
@@ -370,6 +376,7 @@ impl Default for Settings {
             future_span: 600.0,
             game_server: String::new(),
             server_headcount: true,
+            upload_crashes: true,
             cf_token_saved: false,
             dev_token: None,
         }
@@ -727,6 +734,19 @@ mod settings_tests {
         let on = Settings { show_rollout: true, rollout_mode: 2, show_defilade: true, mortar_show_ranges: false, mortar_show_cone: false, ..s };
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
         assert_eq!(back, on);
+    }
+
+    #[test]
+    fn older_settings_load_without_upload_crashes() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        let obj = old.as_object_mut().unwrap();
+        assert!(obj.remove("upload_crashes").is_some());
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert!(s.upload_crashes);
+        assert!(!s.show_grid);
+        let off = Settings { upload_crashes: false, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&off).unwrap()).unwrap();
+        assert_eq!(back, off);
     }
 
     /// Flips each switch and moves each number in turn, so an option added later is covered too.

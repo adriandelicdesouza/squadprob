@@ -58,6 +58,92 @@ pub fn point_in_poly(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
     inside
 }
 
+/// Fast playable-area culling test with a margin in metres (#434).
+/// When `poly.len() < 3` (a layer with no playable border), every point is accepted.
+#[derive(Clone, Copy)]
+pub struct PlayableBorder<'a> {
+    poly: &'a [(f32, f32)],
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    margin: f32,
+    margin_sq: f32,
+}
+
+impl<'a> PlayableBorder<'a> {
+    pub fn new(poly: &'a [(f32, f32)], margin: f32) -> Self {
+        let margin = margin.max(0.0);
+        if poly.len() < 3 {
+            return Self { poly: &[], min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0, margin, margin_sq: margin * margin };
+        }
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for &(x, y) in poly {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        Self { poly, min_x, min_y, max_x, max_y, margin, margin_sq: margin * margin }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.poly.len() >= 3
+    }
+
+    /// True if `(x, y)` lies inside the playable polygon or within `margin` metres of its edge.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        if self.poly.len() < 3 {
+            return true;
+        }
+        if x < self.min_x - self.margin || x > self.max_x + self.margin || y < self.min_y - self.margin || y > self.max_y + self.margin {
+            return false;
+        }
+        if point_in_poly(x, y, self.poly) {
+            return true;
+        }
+        if self.margin <= 0.0 {
+            return false;
+        }
+        let n = self.poly.len();
+        let mut j = n - 1;
+        for i in 0..n {
+            let (ax, ay) = self.poly[j];
+            let (bx, by) = self.poly[i];
+            let (dx, dy) = (bx - ax, by - ay);
+            let l2 = dx * dx + dy * dy;
+            let u = if l2 > 1e-6 { (((x - ax) * dx + (y - ay) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            let ex = ax + u * dx - x;
+            let ey = ay + u * dy - y;
+            if ex * ex + ey * ey <= self.margin_sq {
+                return true;
+            }
+            j = i;
+        }
+        false
+    }
+
+    /// True if an axis-aligned box `[lx..hx] x [ly..hy]` intersects or lies within `margin` of the playable area.
+    pub fn intersects_aabb(&self, lx: f32, ly: f32, hx: f32, hy: f32) -> bool {
+        if self.poly.len() < 3 {
+            return true;
+        }
+        if hx < self.min_x - self.margin || lx > self.max_x + self.margin || hy < self.min_y - self.margin || ly > self.max_y + self.margin {
+            return false;
+        }
+        if self.contains((lx + hx) * 0.5, (ly + hy) * 0.5)
+            || self.contains(lx, ly)
+            || self.contains(hx, ly)
+            || self.contains(hx, hy)
+            || self.contains(lx, hy)
+        {
+            return true;
+        }
+        // Handle a very large building/box that encloses part of the border polygon.
+        self.poly.iter().any(|&(px, py)| px >= lx - self.margin && px <= hx + self.margin && py >= ly - self.margin && py <= hy + self.margin)
+    }
+}
+
 impl Grid {
     pub fn build(
         meta: &VariantMeta,

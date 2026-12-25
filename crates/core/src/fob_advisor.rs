@@ -210,35 +210,201 @@ const ROAD_FAR: f32 = 300.0;
 const SPREAD_M: f32 = 120.0;
 /// How many candidates get the (slower) line-of-sight check.
 const SIGHT_CHECKS: usize = 30;
-/// How much each part counts in the total. Guesses.
-const W_CONCEAL: f32 = 0.3;
-const W_ROAD: f32 = 0.2;
-const W_REACH: f32 = 0.3;
-const W_ENEMY: f32 = 0.2;
+/// Whether our FOB supports a flag we are defending or one we are attacking (#433).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectiveRole {
+    Defense,
+    Attack,
+}
 
-/// A flag our FOB should support, with how much it matters.
+impl ObjectiveRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            ObjectiveRole::Defense => "Defense",
+            ObjectiveRole::Attack => "Attack",
+        }
+    }
+}
+
+/// How much each part counts in the total. Guesses.
+const W_CONCEAL: f32 = 0.25;
+const W_ROAD: f32 = 0.18;
+const W_REACH: f32 = 0.25;
+const W_ENEMY: f32 = 0.17;
+const W_FLANK: f32 = 0.15;
+
+/// A flag our FOB should support, with how much it matters and which side the enemy approaches from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Objective {
     pub name: String,
     pub x: f32,
     pub y: f32,
     pub w: f32,
+    pub role: ObjectiveRole,
+    /// Unit vector from this objective toward the enemy approach (enemy frontline flag or enemy main).
+    pub threat_dir: Option<(f32, f32)>,
 }
 
-/// The flags our side attacks or defends now, from the flag states as marked.
+fn unit_dir(from: (f32, f32), to: (f32, f32)) -> Option<(f32, f32)> {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let d = dx.hypot(dy);
+    (d > 1.0).then(|| (dx / d, dy / d))
+}
+
+/// The flags our side attacks or defends now, from the flag states as marked (#433).
 pub fn objectives(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> Vec<Objective> {
-    let points: Vec<(&str, f32, f32)> =
-        layer.slots.iter().filter(|s| s.team.is_none()).flat_map(|s| s.points.iter().map(|p| (p.name.as_str(), p.x, p.y))).collect();
-    situation(layer, flags, my_team, 1.0, 0.4)
-        .targets
-        .iter()
-        .filter(|t| t.w > 0.0)
-        .map(|t| {
-            let name = points
-                .iter()
-                .min_by(|a, b| (a.1 - t.x).hypot(a.2 - t.y).total_cmp(&(b.1 - t.x).hypot(b.2 - t.y)))
-                .map_or("Objective".to_string(), |p| p.0.to_string());
-            Objective { name, x: t.x, y: t.y, w: t.w }
+    let enemy_team = if my_team == 1 { 2 } else { 1 };
+    let enemy_main = layer.main_of(enemy_team).map(|m| (m.x, m.y));
+    let slot_name = |si: usize, x: f32, y: f32| -> String {
+        layer
+            .slots
+            .get(si)
+            .and_then(|s| {
+                s.points
+                    .iter()
+                    .min_by(|a, b| (a.x - x).hypot(a.y - y).total_cmp(&(b.x - x).hypot(b.y - y)))
+                    .map(|p| p.name.clone())
+                    .or_else(|| (!s.name.is_empty()).then(|| s.name.clone()))
+            })
+            .unwrap_or_else(|| "Objective".to_string())
+    };
+
+    let sit = situation(layer, flags, my_team, 1.0, 0.4);
+    let active: Vec<usize> = (0..sit.slots.len())
+        .filter(|&i| layer.slots[i].team.is_none() && sit.slots[i].state == FlagState::Active)
+        .collect();
+    let any_confirmed = sit.slots.iter().enumerate().any(|(i, sv)| layer.slots[i].team.is_none() && sv.state.confirms());
+
+    // When no flag states are marked yet, fall back to the situation's default targets.
+    if !any_confirmed {
+        let points: Vec<(&str, f32, f32)> =
+            layer.slots.iter().filter(|s| s.team.is_none()).flat_map(|s| s.points.iter().map(|p| (p.name.as_str(), p.x, p.y))).collect();
+        return sit
+            .targets
+            .iter()
+            .filter(|t| t.w > 0.0)
+            .map(|t| {
+                let name = points
+                    .iter()
+                    .min_by(|a, b| (a.1 - t.x).hypot(a.2 - t.y).total_cmp(&(b.1 - t.x).hypot(b.2 - t.y)))
+                    .map_or("Objective".to_string(), |p| p.0.to_string());
+                Objective { name, x: t.x, y: t.y, w: t.w, role: ObjectiveRole::Attack, threat_dir: enemy_main.and_then(|em| unit_dir((t.x, t.y), em)) }
+            })
+            .collect();
+    }
+
+    // Build consistent lane slot sequences oriented from our main toward the enemy main.
+    let seqs = crate::flags::frontline_lanes(layer, flags, my_team);
+    let inv_attacker = crate::flags::invasion_attacker(layer);
+    // slot -> (weight, role, weighted threat vector sum)
+    let mut picked: BTreeMap<usize, (f32, ObjectiveRole, (f32, f32))> = BTreeMap::new();
+    let mut add_obj = |si: usize, w: f32, role: ObjectiveRole, threat: Option<(f32, f32)>| {
+        let entry = picked.entry(si).or_insert((0.0, role, (0.0, 0.0)));
+        entry.0 += w;
+        // Defense takes precedence if a slot is held by us.
+        if role == ObjectiveRole::Defense {
+            entry.1 = ObjectiveRole::Defense;
+        }
+        if let Some((tx, ty)) = threat {
+            entry.2.0 += tx * w;
+            entry.2.1 += ty * w;
+        }
+    };
+
+    if !active.is_empty() {
+        for &si in &active {
+            let pos = (sit.slots[si].x, sit.slots[si].y);
+            let mut threat = None;
+            for (seq, _) in &seqs {
+                if let Some(idx) = seq.iter().position(|&s| s == si) {
+                    if let Some(&nxt) = seq.get(idx + 1) {
+                        threat = unit_dir(pos, (sit.slots[nxt].x, sit.slots[nxt].y));
+                        break;
+                    }
+                }
+            }
+            add_obj(si, 1.0, ObjectiveRole::Attack, threat.or_else(|| enemy_main.and_then(|em| unit_dir(pos, em))));
+        }
+    } else {
+        for (seq, wl) in &seqs {
+            if *wl <= 0.0 {
+                continue;
+            }
+            // seq is ordered from our main -> enemy main.
+            if inv_attacker == Some(my_team) {
+                // We attack Invasion: captured flags cannot be lost, so only support our next attack flag.
+                let last_ours = seq.iter().enumerate().rfind(|&(_, &si)| layer.slots[si].team.is_none() && sit.slots[si].state == FlagState::Ours).map(|(i, _)| i);
+                let start = last_ours.map_or(0, |i| i + 1);
+                if let Some((idx, &att)) = seq.iter().enumerate().skip(start).find(|&(_, &si)| layer.slots[si].team.is_none() && sit.slots[si].state != FlagState::Ours) {
+                    let pos = (sit.slots[att].x, sit.slots[att].y);
+                    let nxt = seq.get(idx + 1).map(|&s| (sit.slots[s].x, sit.slots[s].y)).or(enemy_main);
+                    add_obj(att, *wl, ObjectiveRole::Attack, nxt.and_then(|n| unit_dir(pos, n)));
+                }
+            } else if inv_attacker == Some(enemy_team) {
+                // We defend Invasion: we cannot retake lost flags, so defend the first non-enemy flag from enemy main.
+                let rev_first = seq
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|&(_, &si)| layer.slots[si].team.is_none() && sit.slots[si].state != FlagState::Theirs);
+                if let Some((idx, &def)) = rev_first {
+                    let pos = (sit.slots[def].x, sit.slots[def].y);
+                    let nxt = seq.get(idx + 1).map(|&s| (sit.slots[s].x, sit.slots[s].y)).or(enemy_main);
+                    add_obj(def, *wl, ObjectiveRole::Defense, nxt.and_then(|n| unit_dir(pos, n)));
+                }
+            } else {
+                // AAS / RAAS: our furthest held flag is our Defense objective, the next flag toward enemy main is our Attack objective.
+                let last_ours = seq
+                    .iter()
+                    .enumerate()
+                    .rfind(|&(_, &si)| layer.slots[si].team.is_none() && sit.slots[si].state == FlagState::Ours)
+                    .map(|(i, _)| i);
+                let first_theirs = seq
+                    .iter()
+                    .enumerate()
+                    .find(|&(_, &si)| layer.slots[si].team.is_none() && sit.slots[si].state == FlagState::Theirs)
+                    .map(|(i, _)| i);
+                if let Some(oi) = last_ours {
+                    let def = seq[oi];
+                    let pos = (sit.slots[def].x, sit.slots[def].y);
+                    let nxt = seq.get(oi + 1).map(|&s| (sit.slots[s].x, sit.slots[s].y)).or(enemy_main);
+                    add_obj(def, 0.8 * wl, ObjectiveRole::Defense, nxt.and_then(|n| unit_dir(pos, n)));
+                    if let Some(&att) = seq.get(oi + 1).filter(|&&s| layer.slots[s].team.is_none()) {
+                        let apos = (sit.slots[att].x, sit.slots[att].y);
+                        let anxt = seq.get(oi + 2).map(|&s| (sit.slots[s].x, sit.slots[s].y)).or(enemy_main);
+                        add_obj(att, 1.0 * wl, ObjectiveRole::Attack, anxt.and_then(|n| unit_dir(apos, n)));
+                    }
+                } else if let Some(ti) = first_theirs {
+                    // Only enemy flags marked so far: attack their closest flag, defend the adjacent uncaptured flag behind it.
+                    let att = seq[ti];
+                    let apos = (sit.slots[att].x, sit.slots[att].y);
+                    let anxt = seq.get(ti + 1).map(|&s| (sit.slots[s].x, sit.slots[s].y)).or(enemy_main);
+                    add_obj(att, 1.0 * wl, ObjectiveRole::Attack, anxt.and_then(|n| unit_dir(apos, n)));
+                    if ti > 0 {
+                        let def = seq[ti - 1];
+                        if layer.slots[def].team.is_none() {
+                            let dpos = (sit.slots[def].x, sit.slots[def].y);
+                            add_obj(def, 0.8 * wl, ObjectiveRole::Defense, unit_dir(dpos, apos));
+                        }
+                    }
+                } else {
+                    // Confirmed neutral flags only: support the first confirmed capture flag along the lane.
+                    if let Some((idx, &si)) = seq.iter().enumerate().find(|&(_, &s)| layer.slots[s].team.is_none() && sit.slots[s].state.confirms()) {
+                        let pos = (sit.slots[si].x, sit.slots[si].y);
+                        let nxt = seq.get(idx + 1).map(|&s| (sit.slots[s].x, sit.slots[s].y)).or(enemy_main);
+                        add_obj(si, *wl, ObjectiveRole::Attack, nxt.and_then(|n| unit_dir(pos, n)));
+                    }
+                }
+            }
+        }
+    }
+
+    picked
+        .into_iter()
+        .map(|(si, (w, role, (tx, ty)))| {
+            let (x, y) = (sit.slots[si].x, sit.slots[si].y);
+            let threat_dir = unit_dir((0.0, 0.0), (tx, ty)).or_else(|| enemy_main.and_then(|em| unit_dir((x, y), em)));
+            Objective { name: slot_name(si, x, y), x, y, w, role, threat_dir }
         })
         .collect()
 }
@@ -295,6 +461,10 @@ pub struct FriendlyFobCandidate {
     pub reach: f32,
     /// Few enemies expected around it.
     pub low_enemy: f32,
+    /// Positioned on the safe/flank side relative to the frontline (#433).
+    pub flank: f32,
+    /// Whether this FOB supports a Defense or Attack objective (#433).
+    pub role: ObjectiveRole,
     /// The objective it supports and how far it is (m).
     pub objective: String,
     pub objective_m: f32,
@@ -412,6 +582,35 @@ fn road_score(d: Option<f32>) -> f32 {
     }
 }
 
+/// Tactical-side / flank score (0..1) relative to the enemy approach vector `threat_dir` (#433).
+/// Penalises placing a FOB directly on the enemy's main attack axis (in front of a defended flag or
+/// behind an attacked flag toward enemy main) and favours friendly-side or flanking positions.
+fn flank_score(obj: &Objective, x: f32, y: f32) -> f32 {
+    let Some((ux, uy)) = obj.threat_dir else { return 0.5 };
+    let Some((dx, dy)) = unit_dir((obj.x, obj.y), (x, y)) else { return 0.5 };
+    // dot = +1 directly toward the enemy; 0 perpendicular flank; -1 directly toward our friendly rear
+    let dot = (dx * ux + dy * uy).clamp(-1.0, 1.0);
+    match obj.role {
+        ObjectiveRole::Defense => {
+            // Safe rear and flanks (dot <= 0.1) score 1.0; directly on the enemy's incoming axis drops toward 0.05.
+            if dot <= 0.1 {
+                1.0
+            } else {
+                (1.0 - 0.95 * ((dot - 0.1) / 0.9)).clamp(0.05, 1.0)
+            }
+        }
+        ObjectiveRole::Attack => {
+            // Friendly approach flanks (-0.85..=0.15) score highest; behind the enemy flag (dot > 0.2) drops sharply.
+            if dot <= 0.15 {
+                let rear_trim = if dot < -0.85 { 0.12 * ((-0.85 - dot) / 0.15) } else { 0.0 };
+                (1.0 - rear_trim).clamp(0.85, 1.0)
+            } else {
+                (1.0 - 0.95 * ((dot - 0.15) / 0.85)).clamp(0.05, 1.0)
+            }
+        }
+    }
+}
+
 /// Up to five places for our next FOB radio, best first. Heavy with line of sight loaded: run it off
 /// the UI thread.
 pub fn advise(inp: &AdvisorInputs) -> Advice {
@@ -457,6 +656,7 @@ pub fn advise(inp: &AdvisorInputs) -> Advice {
                     }
                     _ => 0.5,
                 };
+                let flank = flank_score(obj, x, y);
                 cands.push(FriendlyFobCandidate {
                     x,
                     y,
@@ -465,6 +665,8 @@ pub fn advise(inp: &AdvisorInputs) -> Advice {
                     road,
                     reach,
                     low_enemy,
+                    flank,
+                    role: obj.role,
                     objective: obj.name.clone(),
                     objective_m: d,
                     road_m,
@@ -475,7 +677,9 @@ pub fn advise(inp: &AdvisorInputs) -> Advice {
             r += RING_STEP;
         }
     }
-    let total = |c: &FriendlyFobCandidate| W_CONCEAL * c.concealment + W_ROAD * c.road + W_REACH * c.reach + W_ENEMY * c.low_enemy;
+    let total = |c: &FriendlyFobCandidate| {
+        W_CONCEAL * c.concealment + W_ROAD * c.road + W_REACH * c.reach + W_ENEMY * c.low_enemy + W_FLANK * c.flank
+    };
     cands.iter_mut().for_each(|c| c.score = total(c));
     cands.sort_by(|a, b| b.score.total_cmp(&a.score));
     if let Some(s) = inp.sight {
@@ -506,7 +710,7 @@ pub fn advise(inp: &AdvisorInputs) -> Advice {
 
 /// What speaks for a spot, in a few words.
 fn summary(c: &FriendlyFobCandidate, concealed: bool) -> String {
-    let mut out = vec![format!("{:.0} m from {}", c.objective_m, c.objective)];
+    let mut out = vec![format!("{} FOB, {:.0} m from {}", c.role.label(), c.objective_m, c.objective)];
     out.push(match c.road_m {
         Some(d) if d <= 40.0 => "on a road".into(),
         Some(d) => format!("{d:.0} m from a road"),
@@ -665,7 +869,7 @@ mod tests {
     }
 
     fn obj(x: f32, y: f32) -> Vec<Objective> {
-        vec![Objective { name: "Bridge".into(), x, y, w: 1.0 }]
+        vec![Objective { name: "Bridge".into(), x, y, w: 1.0, role: ObjectiveRole::Attack, threat_dir: Some((1.0, 0.0)) }]
     }
 
     fn inputs<'a>(l: &'a Layer, marks: &'a [Mark], objs: &'a [Objective]) -> AdvisorInputs<'a> {
@@ -901,6 +1105,51 @@ mod tests {
         let o = objectives(&l, &BTreeMap::new(), 1);
         assert!(!o.is_empty());
         assert!(o.iter().all(|o| o.name == "Bridge" && o.w > 0.0));
+    }
+
+    #[test]
+    fn flipping_flag_state_shifts_fob_roles_and_favours_safe_side() {
+        let mut l: Layer = serde_json::from_value(serde_json::json!({
+            "rawName": "T3", "name": "T3", "gamemode": "AAS", "variant": "t",
+            "slots": [
+                {"id": "M1", "name": "M1", "team": 1, "x": 200.0, "y": 2000.0},
+                {"id": "A", "name": "A", "x": 1200.0, "y": 2000.0, "points": [{"name": "Alpha", "x": 1200.0, "y": 2000.0}]},
+                {"id": "B", "name": "B", "x": 2000.0, "y": 2000.0, "points": [{"name": "Bravo", "x": 2000.0, "y": 2000.0}]},
+                {"id": "C", "name": "C", "x": 2800.0, "y": 2000.0, "points": [{"name": "Charlie", "x": 2800.0, "y": 2000.0}]},
+                {"id": "M2", "name": "M2", "team": 2, "x": 3800.0, "y": 2000.0}
+            ],
+            "lanes": [{"name": "L", "slots": ["M1", "A", "B", "C", "M2"]}]
+        }))
+        .unwrap();
+        l.protection_zones = vec![
+            ProtectionZone { team: 1, x: 200.0, y: 2000.0, r: 200.0, shapes: vec![], lock_distance: 0.0 },
+            ProtectionZone { team: 2, x: 3800.0, y: 2000.0, r: 200.0, shapes: vec![], lock_distance: 0.0 },
+        ];
+        // Frontline between Alpha (Ours) and Bravo (Theirs): Alpha is Defense, Bravo is Attack.
+        let mut flags = BTreeMap::new();
+        flags.insert(crate::session::point_key("A", "Alpha"), FlagState::Ours);
+        flags.insert(crate::session::point_key("B", "Bravo"), FlagState::Theirs);
+        let o1 = objectives(&l, &flags, 1);
+        assert!(o1.iter().any(|o| o.name == "Alpha" && o.role == ObjectiveRole::Defense), "{o1:?}");
+        assert!(o1.iter().any(|o| o.name == "Bravo" && o.role == ObjectiveRole::Attack), "{o1:?}");
+        assert!(!o1.iter().any(|o| o.name == "Charlie"), "{o1:?}");
+
+        // Now we capture Bravo: frontline shifts forward -> Bravo becomes Defense, Charlie becomes Attack.
+        flags.insert(crate::session::point_key("B", "Bravo"), FlagState::Ours);
+        flags.insert(crate::session::point_key("C", "Charlie"), FlagState::Theirs);
+        let o2 = objectives(&l, &flags, 1);
+        assert!(o2.iter().any(|o| o.name == "Bravo" && o.role == ObjectiveRole::Defense), "{o2:?}");
+        assert!(o2.iter().any(|o| o.name == "Charlie" && o.role == ObjectiveRole::Attack), "{o2:?}");
+        assert!(!o2.iter().any(|o| o.name == "Alpha"), "{o2:?}");
+
+        // For a single Defense flag at Bravo with enemy east (+x), top spot sits on the friendly/flank side (x <= 2050),
+        // not directly in front of Bravo toward the enemy (x > 2200).
+        let def_only: Vec<Objective> = o2.into_iter().filter(|o| o.role == ObjectiveRole::Defense).collect();
+        let a = advise(&inputs(&l, &[], &def_only));
+        assert!(!a.spots.is_empty());
+        assert_eq!(a.spots[0].role, ObjectiveRole::Defense);
+        assert!(a.spots[0].summary.starts_with("Defense FOB"), "{}", a.spots[0].summary);
+        assert!(a.spots[0].x <= 2100.0, "defense FOB should avoid the enemy's incoming axis: {:?}", a.spots[0]);
     }
 
     fn flat_sight(wall: bool) -> Sight {

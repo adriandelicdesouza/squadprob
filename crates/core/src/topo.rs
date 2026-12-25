@@ -6,6 +6,7 @@
 //! The picture is drawn in square tiles on all cores; each tile carries a margin, so the blurs in it
 //! don't show at its edges.
 
+use crate::grid::PlayableBorder;
 use crate::roads::{RoadKind, Roads};
 use rayon::prelude::*;
 
@@ -31,6 +32,9 @@ pub struct Scene<'a> {
     /// The playable area as a box in metres (min x, min y, max x, max y). A height-coloured style
     /// spreads its ramp over the ground inside it and shows the game picture outside it.
     pub playable: Option<[f32; 4]>,
+    /// The playable border polygon in metres; when non-empty (>= 3 vertices), contours, trees,
+    /// buildings, roads and paved areas outside it are culled (#434).
+    pub border: &'a [(f32, f32)],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -320,11 +324,30 @@ pub fn contour_lines(scene: &Scene) -> Contours {
         return Contours::default();
     }
     let (ds, w, ht) = downsample_heights(h, w, ht, MAX_CONTOUR_GRID);
-    let (lo, hi) = height_span(ds.iter().step_by(7).copied());
+    let bounds = PlayableBorder::new(scene.border, 25.0);
+    let (dx, dy) = (scene.width / (w - 1) as f32, scene.height / (ht - 1) as f32);
+    let (lo, hi) = if bounds.is_active() {
+        let mut inside_vals = Vec::new();
+        for j in (0..ht).step_by(2) {
+            let y = j as f32 * dy;
+            for i in (0..w).step_by(2) {
+                let x = i as f32 * dx;
+                if bounds.contains(x, y) {
+                    inside_vals.push(ds[j * w + i]);
+                }
+            }
+        }
+        if inside_vals.len() >= 16 {
+            height_span(inside_vals.into_iter())
+        } else {
+            height_span(ds.iter().step_by(7).copied())
+        }
+    } else {
+        height_span(ds.iter().step_by(7).copied())
+    };
     let step = contour_step(hi - lo);
     // more blurring would spread the wall where the data ends into slopes that get lines
     let g = calm(&ds, w, ht, 1, 2);
-    let (dx, dy) = (scene.width / (w - 1) as f32, scene.height / (ht - 1) as f32);
     let wet = |x: f32, y: f32| {
         scene.water.is_some_and(|(m, n)| {
             let (i, j) = (((x / scene.width * n as f32) as usize).min(n - 1), ((y / scene.height * n as f32) as usize).min(n - 1));
@@ -333,7 +356,14 @@ pub fn contour_lines(scene: &Scene) -> Contours {
     };
     let mut out = Contours::default();
     for j in 0..ht - 1 {
+        let y0 = j as f32 * dy;
+        let cy = y0 + dy * 0.5;
         for i in 0..w - 1 {
+            let x0 = i as f32 * dx;
+            let cx = x0 + dx * 0.5;
+            if !bounds.contains(cx, cy) {
+                continue;
+            }
             // corners clockwise from the top left
             let z = [g[j * w + i], g[j * w + i + 1], g[(j + 1) * w + i + 1], g[(j + 1) * w + i]];
             let (zmin, zmax) = z.iter().fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
@@ -342,8 +372,7 @@ pub fn contour_lines(scene: &Scene) -> Contours {
             if !(0.01..=5.0).contains(&slope) {
                 continue;
             }
-            let (x0, y0) = (i as f32 * dx, j as f32 * dy);
-            if wet(x0 + dx * 0.5, y0 + dy * 0.5) {
+            if wet(cx, cy) {
                 continue;
             }
             let p = [(x0, y0), (x0 + dx, y0), (x0 + dx, y0 + dy), (x0, y0 + dy)];
@@ -725,22 +754,41 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
     let (pw, ph) = size(scene, side);
     let k = pw as f32 / scene.width; // pixels per metre
     let (nx, ny) = (pw.div_ceil(TILE), ph.div_ceil(TILE));
+    let bounds = PlayableBorder::new(scene.border, 60.0);
 
     let trees = bucket(scene.trees.len(), nx, ny, |i| {
         let [x, y, r] = scene.trees[i];
+        if !bounds.contains(x, y) {
+            return [f32::NAN; 4];
+        }
         [(x - r) * k, (y - r) * k, (x + r) * k, (y + r) * k]
     });
     let buildings = bucket(scene.buildings.len(), nx, ny, |i| {
         let t = &scene.buildings[i];
-        let f = |a: usize, g: fn(f32, f32) -> f32| g(g(t[0][a], t[1][a]), t[2][a]) * k;
-        [f(0, f32::min), f(1, f32::min), f(0, f32::max), f(1, f32::max)]
+        let lx = t[0][0].min(t[1][0]).min(t[2][0]);
+        let ly = t[0][1].min(t[1][1]).min(t[2][1]);
+        let hx = t[0][0].max(t[1][0]).max(t[2][0]);
+        let hy = t[0][1].max(t[1][1]).max(t[2][1]);
+        if !bounds.intersects_aabb(lx, ly, hx, hy) {
+            return [f32::NAN; 4];
+        }
+        [lx * k, ly * k, hx * k, hy * k]
     });
     let pieces: Vec<([f32; 2], [f32; 2], f32, RoadKind)> = scene
         .roads
         .iter()
         .flat_map(|r| {
             let kind = if r.main && r.kind == RoadKind::Secondary { RoadKind::Highway } else { r.kind };
-            r.points.windows(2).map(move |p| ([p[0].0 * k, p[0].1 * k], [p[1].0 * k, p[1].1 * k], (r.width * 0.5 * k).max(0.9), kind))
+            r.points.windows(2).filter_map(move |p| {
+                let lx = p[0].0.min(p[1].0);
+                let ly = p[0].1.min(p[1].1);
+                let hx = p[0].0.max(p[1].0);
+                let hy = p[0].1.max(p[1].1);
+                if !bounds.intersects_aabb(lx, ly, hx, hy) {
+                    return None;
+                }
+                Some(([p[0].0 * k, p[0].1 * k], [p[1].0 * k, p[1].1 * k], (r.width * 0.5 * k).max(0.9), kind))
+            })
         })
         .collect();
     let roads = bucket(pieces.len(), nx, ny, |i| {
@@ -748,7 +796,24 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
         let r = r + PAINT * k;
         [a[0].min(b[0]) - r, a[1].min(b[1]) - r, a[0].max(b[0]) + r, a[1].max(b[1]) + r]
     });
-    let paved_px: Vec<Vec<[f32; 2]>> = scene.paved.iter().map(|poly| poly.iter().map(|p| [p.0 * k, p.1 * k]).collect()).collect();
+    let paved_px: Vec<Vec<[f32; 2]>> = scene
+        .paved
+        .iter()
+        .filter(|poly| {
+            if !bounds.is_active() {
+                return true;
+            }
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(x, y) in *poly {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+            bounds.intersects_aabb(x0, y0, x1, y1)
+        })
+        .map(|poly| poly.iter().map(|p| [p.0 * k, p.1 * k]).collect())
+        .collect();
     let paved = bucket(paved_px.len(), nx, ny, |i| {
         let poly = &paved_px[i];
         let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -766,6 +831,9 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
     let mut woods = vec![0f32; if scene.trees.is_empty() { 0 } else { cw * ch }];
     if !woods.is_empty() {
         for [x, y, r] in scene.trees {
+            if !bounds.contains(*x, *y) {
+                continue;
+            }
             let (i, j) = ((x / CELL) as usize, (y / CELL) as usize);
             if *x >= 0.0 && *y >= 0.0 && i < cw && j < ch {
                 woods[j * cw + i] += std::f32::consts::PI * r * r / (CELL * CELL);
@@ -1385,5 +1453,39 @@ mod tests {
         assert!(!c.major.is_empty() && !c.minor.is_empty());
         // On a 512x512 grid, a single hill produces far fewer segments than on 1024x1024.
         assert!(c.major.len() + c.minor.len() < 40_000, "too many segments: {}", c.major.len() + c.minor.len());
+    }
+
+    #[test]
+    fn contours_and_features_outside_playable_border_are_culled() {
+        // Plane rising west-to-east across 1000x1000 m, with playable border only in x=250..750, y=250..750.
+        let h: Vec<f32> = (0..101 * 101).map(|i| (i % 101) as f32).collect();
+        let border = [(250.0, 250.0), (750.0, 250.0), (750.0, 750.0), (250.0, 750.0)];
+        // One building inside (500, 500) and one well outside (80, 80).
+        let b = [
+            [[480.0, 480.0], [520.0, 480.0], [520.0, 520.0]],
+            [[480.0, 480.0], [520.0, 520.0], [480.0, 520.0]],
+            [[60.0, 60.0], [100.0, 60.0], [100.0, 100.0]],
+            [[60.0, 60.0], [100.0, 100.0], [60.0, 100.0]],
+        ];
+        let s = Scene {
+            width: 1000.0,
+            height: 1000.0,
+            heights: Some((&h, 101, 101)),
+            buildings: &b,
+            border: &border,
+            ..Default::default()
+        };
+        let c = contour_lines(&s);
+        assert!(!c.minor.is_empty() || !c.major.is_empty());
+        // No contour segment should appear far outside the 250..750 playable border (margin 25 m).
+        for seg in c.minor.iter().chain(&c.major) {
+            let mx = (seg[0] + seg[2]) * 0.5;
+            let my = (seg[1] + seg[3]) * 0.5;
+            assert!(mx >= 215.0 && mx <= 785.0 && my >= 215.0 && my <= 785.0, "out-of-bounds contour {seg:?}");
+        }
+        // Inside building is rendered dark; outside building at (80, 80) is culled.
+        let img = render(&s, 1000, &DAY);
+        assert!(px(&img, 500, 500)[0] < 120, "inside building should render");
+        assert!(px(&img, 80, 80)[0] > 180, "outside building should be culled, got {:?}", px(&img, 80, 80));
     }
 }

@@ -625,6 +625,10 @@ impl Live {
         self.session.clock.now(wall_ms())
     }
 
+    pub fn is_3d(&self) -> bool {
+        self.show_3d
+    }
+
     pub(super) fn open_plan(&mut self, plan_id: u64) {
         self.plan_view = Some(plan_id);
         self.plan_rev += 1;

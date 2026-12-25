@@ -444,6 +444,102 @@ pub fn situation(
     Situation { slots, lanes, split, targets, routes, candidates }
 }
 
+/// An enemy-held frontline objective and the adjacent objective they can advance to along a live
+/// lane (#436).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrontlineTransit {
+    pub from_slot: usize,
+    pub to_slot: usize,
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub w: f32,
+}
+
+/// Frontline enemy objectives paired with the adjacent next objective toward our main along every
+/// consistent lane (#436). Empty when the enemy is defending Invasion (defenders cannot retake
+/// fallen flags) or holds no capture zone.
+pub fn enemy_transits(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> Vec<FrontlineTransit> {
+    let enemy_team = if my_team == 1 { 2 } else { 1 };
+    if invasion_attacker(layer).is_some_and(|a| a != enemy_team) {
+        return Vec::new();
+    }
+    let slots: Vec<SlotView> = layer.slots.iter().map(|s| slot_view(s, flags)).collect();
+    let seqs = lane_seqs(layer, enemy_team);
+    let LaneFit { picks, mut ok, split, .. } = lane_fit(layer, flags, &seqs);
+    let lanes: Vec<(usize, f32)> = if split {
+        ok = (0..seqs.len()).collect();
+        let hits: Vec<usize> = ok.iter().map(|&l| picks.iter().filter(|p| p.iter().any(|s| seqs[l].contains(s))).count()).collect();
+        let best = hits.iter().copied().max().unwrap_or(0);
+        let winners: Vec<usize> = ok.iter().zip(&hits).filter(|(_, &h)| h == best).map(|(&l, _)| l).collect();
+        let w = 1.0 / winners.len().max(1) as f32;
+        winners.into_iter().map(|l| (l, w)).collect()
+    } else {
+        if ok.is_empty() {
+            ok = (0..seqs.len()).collect();
+        }
+        let wl = 1.0 / ok.len().max(1) as f32;
+        ok.iter().map(|&l| (l, wl)).collect()
+    };
+    let mut edges: BTreeMap<(usize, usize), f32> = BTreeMap::new();
+    for (l, wl) in lanes {
+        if wl <= 0.0 {
+            continue;
+        }
+        let seq = &seqs[l];
+        let last_theirs = seq
+            .iter()
+            .enumerate()
+            .rfind(|&(_, &si)| layer.slots[si].team.is_none() && slots[si].state == FlagState::Theirs)
+            .map(|(idx, _)| idx);
+        let Some(idx) = last_theirs else { continue };
+        let from_slot = seq[idx];
+        let Some(&to_slot) = seq.get(idx + 1) else { continue };
+        if layer.slots[to_slot].team.is_some() || slots[to_slot].state == FlagState::Theirs {
+            continue;
+        }
+        *edges.entry((from_slot, to_slot)).or_default() += wl;
+    }
+    edges
+        .into_iter()
+        .map(|((from_slot, to_slot), w)| FrontlineTransit {
+            from_slot,
+            to_slot,
+            from: (slots[from_slot].x, slots[from_slot].y),
+            to: (slots[to_slot].x, slots[to_slot].y),
+            w,
+        })
+        .collect()
+}
+
+/// Consistent lane slot sequences oriented from our main toward the enemy main, with their weights (#433).
+pub fn frontline_lanes(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> Vec<(Vec<usize>, f32)> {
+    let enemy_team = if my_team == 1 { 2 } else { 1 };
+    let seqs = lane_seqs(layer, enemy_team);
+    let LaneFit { picks, mut ok, split, .. } = lane_fit(layer, flags, &seqs);
+    let lanes: Vec<(usize, f32)> = if split {
+        ok = (0..seqs.len()).collect();
+        let hits: Vec<usize> = ok.iter().map(|&l| picks.iter().filter(|p| p.iter().any(|s| seqs[l].contains(s))).count()).collect();
+        let best = hits.iter().copied().max().unwrap_or(0);
+        let winners: Vec<usize> = ok.iter().zip(&hits).filter(|(_, &h)| h == best).map(|(&l, _)| l).collect();
+        let w = 1.0 / winners.len().max(1) as f32;
+        winners.into_iter().map(|l| (l, w)).collect()
+    } else {
+        if ok.is_empty() {
+            ok = (0..seqs.len()).collect();
+        }
+        let wl = 1.0 / ok.len().max(1) as f32;
+        ok.iter().map(|&l| (l, wl)).collect()
+    };
+    lanes
+        .into_iter()
+        .map(|(l, wl)| {
+            let mut rev = seqs[l].clone();
+            rev.reverse();
+            (rev, wl)
+        })
+        .collect()
+}
+
 /// The lanes the picks point to, read from our main outward: flags confirmed on a lane imply the
 /// states of the other flags on it, every flag gets its number in the capture sequence, and the
 /// next flag to pick is the lowest-numbered one nothing has decided.

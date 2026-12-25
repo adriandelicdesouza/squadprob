@@ -8,6 +8,7 @@ mod armor_ui;
 mod assets;
 mod changelog;
 mod chime;
+mod crash;
 mod defilade_overlay;
 mod feeds;
 // icon key registry (#274); the drawn icons in style.rs don't use it yet
@@ -154,6 +155,7 @@ impl App {
         let scenarios = scenario_sync::Scenarios::start(remote.clone(), paths.clone(), move || ctx.request_repaint());
         let ctx = cc.egui_ctx.clone();
         let stat_sync = stat_sync::StatSync::start(remote.clone(), paths.clone(), move || ctx.request_repaint());
+        crash::upload_pending(paths.clone(), remote.read().clone(), settings.upload_crashes);
         let mut app = App {
             scenarios,
             stat_sync,
@@ -344,7 +346,27 @@ impl App {
             if ui.button("Open data folder").on_hover_text(self.paths.root.display().to_string()).clicked() {
                 let _ = open_folder(&self.paths.root);
             }
+            if ui.button("Open crashes folder").on_hover_text(self.paths.crashes().display().to_string()).clicked() {
+                let _ = open_folder(&self.paths.crashes());
+            }
         });
+        if ui
+            .checkbox(&mut self.settings.upload_crashes, "Upload crash logs to homeserver")
+            .on_hover_text("Sends scrubbed panic reports (version, OS, stack trace, active screen and layer) on next launch. No saved matches or tokens.")
+            .changed()
+        {
+            self.settings_dirty = true;
+        }
+        let total_crashes = crash::total_count(&self.paths);
+        if total_crashes > 0 {
+            let pending = crash::pending_count(&self.paths);
+            let msg = if pending > 0 {
+                format!("{total_crashes} local crash log(s) saved, {pending} pending upload.")
+            } else {
+                format!("{total_crashes} local crash log(s) saved.")
+            };
+            ui.label(egui::RichText::new(msg).size(11.0).color(style::TEXT_DIM));
+        }
         ui.label(egui::RichText::new("Import: drop a match .json file onto the window.").size(11.0).color(style::TEXT_DIM));
         ui.separator();
         egui::CollapsingHeader::new("Hotkeys").id_salt("hotkeys").show(ui, |ui| {
@@ -514,6 +536,7 @@ impl eframe::App for App {
         }
 
         if let Some(mut live) = self.live.take() {
+            crash::set_context("Live", Some(&live.session.layer), live.is_3d());
             live.gpu = frame.wgpu_render_state().cloned();
             let keymap = self.settings.keymap.clone();
             let status = self.sync.status.lock().clone();
@@ -579,6 +602,21 @@ impl eframe::App for App {
             }
             self.save_live(false);
         } else {
+            let scr = if self.pending.is_some() {
+                "LoadingMatch"
+            } else if self.scenario_builder.is_some() {
+                "ScenarioBuilder"
+            } else {
+                match self.screen {
+                    Screen::Welcome => "Welcome",
+                    Screen::Tutorial => "Tutorial",
+                    Screen::Settings => "Settings",
+                    Screen::Picker => "Picker",
+                    Screen::Stats => "Stats",
+                    Screen::Matches => "Matches",
+                }
+            };
+            crash::set_context(scr, None, false);
             egui::CentralPanel::default().show(ui, |ui| {
                 if self.pending.is_some() {
                     ui.vertical_centered(|ui| {
@@ -777,6 +815,7 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    crash::install(Paths::detect());
     let mut local_data = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
