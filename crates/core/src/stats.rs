@@ -263,6 +263,11 @@ impl StatEntry {
             self.kills as f32 / self.deaths as f32
         }
     }
+
+    /// MBT, IFV and other vehicle kills together.
+    pub fn vehicle_kills(&self) -> u32 {
+        self.mbt + self.ifv + self.other_vehicles
+    }
 }
 
 /// Mastery tier for a kit, requiring both cumulative kills and minimum rounds played
@@ -584,6 +589,8 @@ pub fn parse_delimited_stats(text: &str, now_ms: i64) -> Result<Vec<StatEntry>, 
     let c_gamemode = col(&["gamemode", "game mode"], &[]);
     let c_friendly = col(&["friendly faction", "friendly"], &[]);
     let c_tickets = col(&["tickets"], &[]);
+    // Our own CSV export names it; the tracker layout puts it two columns after "Tickets".
+    let c_enemy_tickets = col(&["enemy tickets"], &[]).or(c_tickets.map(|i| i + 2));
     let c_enemy = col(&["enemy faction", "enemy"], &[]);
     let c_matchup = col(&["matchup", "factions", "teams", "vs"], &[]);
     let c_revives = col(&["r", "revives", "revive", "rev"], &["revive"]);
@@ -676,7 +683,7 @@ pub fn parse_delimited_stats(text: &str, now_ms: i64) -> Result<Vec<StatEntry>, 
         };
 
         let friendly_tickets = parse_i32_opt(&row, c_tickets);
-        let enemy_tickets = parse_i32_opt(&row, c_tickets.map(|i| i + 2));
+        let enemy_tickets = parse_i32_opt(&row, c_enemy_tickets);
         let win = match get_str(&row, c_wl).to_ascii_uppercase().as_str() {
             "W" | "WIN" => Some(true),
             "L" | "LOSS" => Some(false),
@@ -748,6 +755,515 @@ fn split_delimited_row(line: &str, delim: char) -> Vec<String> {
     }
     out.push(cur);
     out
+}
+
+// Analytics: trends, map and faction breakdowns, records, and export.
+
+/// Kills over deaths, counting zero deaths as one, as `StatEntry::kd` does.
+fn ratio(kills: u32, deaths: u32) -> f32 {
+    if deaths == 0 {
+        kills as f32
+    } else {
+        kills as f32 / deaths as f32
+    }
+}
+
+/// Calendar date of a `played_at` string as (year, month, day). Reads ISO dates ("2026-12-24",
+/// optionally followed by a time) and US spreadsheet dates ("5/29/2025" or "5/29/25").
+pub fn parse_played_date(s: &str) -> Option<(i32, u32, u32)> {
+    let head = s.trim().split([' ', 'T']).next().unwrap_or("");
+    let valid = |y: i32, m: u32, d: u32| y > 0 && (1..=12).contains(&m) && (1..=31).contains(&d);
+    if let Some((y, rest)) = head.split_once('-') {
+        let (m, d) = rest.split_once('-')?;
+        let (y, m, d) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
+        return valid(y, m, d).then_some((y, m, d));
+    }
+    let mut parts = head.split('/');
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    let y_raw = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut y: i32 = y_raw.parse().ok()?;
+    if y_raw.len() <= 2 {
+        y += 2000;
+    }
+    valid(y, m, d).then_some((y, m, d))
+}
+
+fn match_number(e: &StatEntry) -> Option<u32> {
+    e.ext_match_id.trim().trim_start_matches('#').parse().ok()
+}
+
+/// Oldest first: by played date, then spreadsheet match number, then save time. Entries without a
+/// readable date go last.
+pub fn chrono_cmp(a: &StatEntry, b: &StatEntry) -> std::cmp::Ordering {
+    let da = parse_played_date(&a.played_at);
+    let db = parse_played_date(&b.played_at);
+    da.is_none()
+        .cmp(&db.is_none())
+        .then(da.cmp(&db))
+        .then_with(|| a.played_at.cmp(&b.played_at))
+        .then_with(|| match_number(a).cmp(&match_number(b)))
+        .then_with(|| a.updated_ms.cmp(&b.updated_ms))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// The entries oldest first (see `chrono_cmp`).
+pub fn chronological(entries: &[StatEntry]) -> Vec<&StatEntry> {
+    let mut list: Vec<&StatEntry> = entries.iter().collect();
+    list.sort_by(|a, b| chrono_cmp(a, b));
+    list
+}
+
+/// The map of a layer name: "Gorodok_RAAS_v1", "Gorodok RAAS v1" and "Gorodok (RAAS)" are all
+/// "Gorodok". Falls back to the whole layer name, or "Unknown" when it is empty.
+pub fn map_name(layer: &str) -> String {
+    const MODES: [&str; 16] = [
+        "aas", "raas", "fraas", "invasion", "inv", "tc", "territory", "skirmish", "destruction", "insurgency", "ins",
+        "seed", "training", "track", "ta", "conquest",
+    ];
+    let base = layer.split('(').next().unwrap_or("").replace('_', " ");
+    let mut words = Vec::new();
+    for w in base.split_whitespace() {
+        let lw = w.to_ascii_lowercase();
+        let is_version = lw.len() > 1 && lw.starts_with('v') && lw[1..].chars().all(|c| c.is_ascii_digit());
+        if is_version || MODES.contains(&lw.as_str()) {
+            break;
+        }
+        words.push(w);
+    }
+    let name = words.join(" ");
+    if !name.is_empty() {
+        name
+    } else if !layer.trim().is_empty() {
+        layer.trim().to_string()
+    } else {
+        "Unknown".into()
+    }
+}
+
+/// Our faction in a match: `friendly_faction`, else the left side of the matchup, else "Unknown".
+pub fn friendly_side(e: &StatEntry) -> String {
+    let f = e.friendly_faction.trim();
+    if !f.is_empty() {
+        return f.to_string();
+    }
+    let m = e.matchup.trim();
+    let lower = m.to_ascii_lowercase();
+    let side = if lower.starts_with("vs") {
+        ""
+    } else if let Some(i) = lower.find(" vs") {
+        m[..i].trim()
+    } else {
+        m
+    };
+    if side.is_empty() {
+        "Unknown".into()
+    } else {
+        side.to_string()
+    }
+}
+
+/// One match on the K/D trend line, oldest first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KdPoint {
+    pub id: String,
+    pub played_at: String,
+    pub ext_match_id: String,
+    pub layer: String,
+    pub kit: String,
+    pub win: Option<bool>,
+    pub kills: u32,
+    pub deaths: u32,
+    /// This match's K/D.
+    pub kd: f32,
+    /// Kills over deaths across this match and the ones before it, up to the window size.
+    pub rolling_kd: f32,
+}
+
+/// Each match's K/D in play order, with a rolling K/D over the last `window` matches (at least 1).
+/// The rolling value sums kills and deaths across the window, so one deathless match doesn't spike it.
+pub fn rolling_kd_series(entries: &[StatEntry], window: usize) -> Vec<KdPoint> {
+    let window = window.max(1);
+    let list = chronological(entries);
+    list.iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let start = (i + 1).saturating_sub(window);
+            let (k, d) = list[start..=i].iter().fold((0u32, 0u32), |(k, d), x| (k + x.kills, d + x.deaths));
+            KdPoint {
+                id: e.id.clone(),
+                played_at: e.played_at.clone(),
+                ext_match_id: e.ext_match_id.clone(),
+                layer: e.layer.clone(),
+                kit: e.kit.label().to_string(),
+                win: e.win,
+                kills: e.kills,
+                deaths: e.deaths,
+                kd: e.kd(),
+                rolling_kd: ratio(k, d),
+            }
+        })
+        .collect()
+}
+
+/// One match's kills, deaths, revives, vehicle kills and score, oldest first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImpactPoint {
+    pub id: String,
+    pub played_at: String,
+    pub ext_match_id: String,
+    pub layer: String,
+    pub kit: String,
+    pub kills: u32,
+    pub deaths: u32,
+    pub revives: u32,
+    pub vehicle_kills: u32,
+    pub score: u32,
+}
+
+/// Per-match impact in play order, for the kills and revives chart.
+pub fn rolling_impact_series(entries: &[StatEntry]) -> Vec<ImpactPoint> {
+    chronological(entries)
+        .into_iter()
+        .map(|e| ImpactPoint {
+            id: e.id.clone(),
+            played_at: e.played_at.clone(),
+            ext_match_id: e.ext_match_id.clone(),
+            layer: e.layer.clone(),
+            kit: e.kit.label().to_string(),
+            kills: e.kills,
+            deaths: e.deaths,
+            revives: e.revives,
+            vehicle_kills: e.vehicle_kills(),
+            score: e.total_score,
+        })
+        .collect()
+}
+
+/// Results for one map or faction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Breakdown {
+    pub name: String,
+    pub matches: u32,
+    pub wins: u32,
+    pub losses: u32,
+    /// Wins over decided matches; `None` when no match has a result.
+    pub win_rate: Option<f32>,
+    pub kills: u32,
+    pub deaths: u32,
+    /// Kills over deaths across these matches.
+    pub avg_kd: f32,
+    pub avg_score: f32,
+}
+
+fn breakdown_by(entries: &[StatEntry], key: impl Fn(&StatEntry) -> String) -> Vec<Breakdown> {
+    let mut groups: BTreeMap<String, (String, Vec<&StatEntry>)> = BTreeMap::new();
+    for e in entries {
+        let name = key(e);
+        groups.entry(name.to_lowercase()).or_insert_with(|| (name, Vec::new())).1.push(e);
+    }
+    let mut out: Vec<Breakdown> = groups
+        .into_values()
+        .map(|(name, list)| {
+            let matches = list.len() as u32;
+            let wins = list.iter().filter(|e| e.win == Some(true)).count() as u32;
+            let losses = list.iter().filter(|e| e.win == Some(false)).count() as u32;
+            let kills: u32 = list.iter().map(|e| e.kills).sum();
+            let deaths: u32 = list.iter().map(|e| e.deaths).sum();
+            let score: u64 = list.iter().map(|e| e.total_score as u64).sum();
+            Breakdown {
+                name,
+                matches,
+                wins,
+                losses,
+                win_rate: (wins + losses > 0).then(|| wins as f32 / (wins + losses) as f32),
+                kills,
+                deaths,
+                avg_kd: ratio(kills, deaths),
+                avg_score: score as f32 / matches.max(1) as f32,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.matches.cmp(&a.matches).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// Results per map (see `map_name`), most played first.
+pub fn breakdown_by_map(entries: &[StatEntry]) -> Vec<Breakdown> {
+    breakdown_by(entries, |e| map_name(&e.layer))
+}
+
+/// Results per faction we played (see `friendly_side`), most played first.
+pub fn breakdown_by_faction(entries: &[StatEntry]) -> Vec<Breakdown> {
+    breakdown_by(entries, friendly_side)
+}
+
+/// The match that holds a personal record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordMatch {
+    pub value: u32,
+    pub id: String,
+    pub played_at: String,
+    pub ext_match_id: String,
+    pub layer: String,
+    pub kit: String,
+}
+
+impl RecordMatch {
+    fn of(e: &StatEntry, value: u32) -> Self {
+        Self {
+            value,
+            id: e.id.clone(),
+            played_at: e.played_at.clone(),
+            ext_match_id: e.ext_match_id.clone(),
+            layer: e.layer.clone(),
+            kit: e.kit.label().to_string(),
+        }
+    }
+
+    /// "Gorodok, 2026-12-20, #030, Medic", skipping what is blank.
+    pub fn detail(&self) -> String {
+        let map = if self.layer.trim().is_empty() { String::new() } else { map_name(&self.layer) };
+        [map.as_str(), self.played_at.trim(), self.ext_match_id.trim(), self.kit.as_str()]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Streaks {
+    /// Wins in a row up to the latest decided match.
+    pub current_win_streak: u32,
+    pub best_win_streak: u32,
+    pub best_kills: Option<RecordMatch>,
+    pub best_revives: Option<RecordMatch>,
+    pub best_vehicle_kills: Option<RecordMatch>,
+}
+
+/// Win streaks in play order and single-match records. Matches without a result neither extend nor
+/// break a streak. A record is the first match to reach the highest value, and `None` while it is 0.
+pub fn compute_streaks(entries: &[StatEntry]) -> Streaks {
+    let list = chronological(entries);
+    let (mut current, mut best) = (0u32, 0u32);
+    for e in &list {
+        match e.win {
+            Some(true) => {
+                current += 1;
+                best = best.max(current);
+            }
+            Some(false) => current = 0,
+            None => {}
+        }
+    }
+    let record = |value: fn(&StatEntry) -> u32| -> Option<RecordMatch> {
+        let mut top: Option<(&StatEntry, u32)> = None;
+        for e in &list {
+            let v = value(e);
+            if v > 0 && top.is_none_or(|(_, t)| v > t) {
+                top = Some((e, v));
+            }
+        }
+        top.map(|(e, v)| RecordMatch::of(e, v))
+    };
+    Streaks {
+        current_win_streak: current,
+        best_win_streak: best,
+        best_kills: record(|e| e.kills),
+        best_revives: record(|e| e.revives),
+        best_vehicle_kills: record(StatEntry::vehicle_kills),
+    }
+}
+
+fn win_rate_text(rate: Option<f32>) -> String {
+    rate.map_or_else(|| "-".into(), |r| format!("{:.0}%", r * 100.0))
+}
+
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|")
+}
+
+/// A Markdown career summary for pasting into Discord, a forum or notes: totals, records, kits,
+/// maps and factions.
+pub fn format_career_markdown(entries: &[StatEntry]) -> String {
+    use std::fmt::Write;
+    let mut s = String::from("# Squad Prob career summary\n\n");
+    if entries.is_empty() {
+        s.push_str("No matches logged yet.\n");
+        return s;
+    }
+    let c = compute_career_summary(entries);
+    let wins = entries.iter().filter(|e| e.win == Some(true)).count() as u32;
+    let losses = entries.iter().filter(|e| e.win == Some(false)).count() as u32;
+    let rate = (wins + losses > 0).then(|| wins as f32 / (wins + losses) as f32);
+    let _ = writeln!(s, "| Matches | Wins | Losses | Win rate | Kills | Deaths | K/D | Revives | Avg score |");
+    let _ = writeln!(s, "|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    let _ = writeln!(
+        s,
+        "| {} | {wins} | {losses} | {} | {} | {} | {:.2} | {} | {:.0} |",
+        c.matches,
+        win_rate_text(rate),
+        c.kills,
+        c.deaths,
+        c.kd,
+        c.revives,
+        c.total_score as f32 / c.matches.max(1) as f32
+    );
+
+    let st = compute_streaks(entries);
+    s.push_str("\n## Records\n\n");
+    let _ = writeln!(s, "- Current win streak: {}", st.current_win_streak);
+    let _ = writeln!(s, "- Best win streak: {}", st.best_win_streak);
+    for (label, rec) in [
+        ("Most kills", &st.best_kills),
+        ("Most revives", &st.best_revives),
+        ("Most vehicle kills", &st.best_vehicle_kills),
+    ] {
+        match rec {
+            Some(r) => {
+                let detail = r.detail();
+                if detail.is_empty() {
+                    let _ = writeln!(s, "- {label}: {}", r.value);
+                } else {
+                    let _ = writeln!(s, "- {label}: {} ({detail})", r.value);
+                }
+            }
+            None => {
+                let _ = writeln!(s, "- {label}: none yet");
+            }
+        }
+    }
+
+    s.push_str("\n## Kits\n\n| Kit | Rank | Matches | K/D | Avg kills | Avg revives | Avg score |\n|---|---|---:|---:|---:|---:|---:|\n");
+    for k in compute_kit_summaries(entries) {
+        let _ = writeln!(
+            s,
+            "| {} | {} | {} | {:.2} | {:.1} | {:.1} | {:.0} |",
+            md_cell(k.kit.label()),
+            k.tier.label(),
+            k.matches,
+            k.kd,
+            k.avg_kills,
+            k.avg_revives,
+            k.avg_score
+        );
+    }
+    for (title, first, rows) in [
+        ("Maps", "Map", breakdown_by_map(entries)),
+        ("Factions", "Faction", breakdown_by_faction(entries)),
+    ] {
+        let _ = write!(
+            s,
+            "\n## {title}\n\n| {first} | Matches | W-L | Win rate | K/D | Avg score |\n|---|---:|---:|---:|---:|---:|\n"
+        );
+        for b in rows {
+            let _ = writeln!(
+                s,
+                "| {} | {} | {}-{} | {} | {:.2} | {:.0} |",
+                md_cell(&b.name),
+                b.matches,
+                b.wins,
+                b.losses,
+                win_rate_text(b.win_rate),
+                b.avg_kd,
+                b.avg_score
+            );
+        }
+    }
+    s
+}
+
+/// Column headers of `export_stats_csv`. `parse_delimited_stats` reads them all back.
+pub const EXPORT_CSV_HEADERS: [&str; 30] = [
+    "Date", "Match ID", "Rating", "Server", "Layer", "Gamemode", "Friendly Faction", "Enemy Faction", "Matchup",
+    "Tickets", "Enemy Tickets", "Ticket Diff", "W/L", "Kit", "Squad", "Mode", "Point", "Kills", "Downs", "Deaths",
+    "Revives", "MBT", "IFV", "Other Vehicles", "Combat", "Teamwork", "Objective", "Total Score", "Tix", "Notes",
+];
+
+fn csv_field(s: &str) -> String {
+    let s = s.replace(['\r', '\n'], " ");
+    if s.contains([',', '"']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s
+    }
+}
+
+fn opt_text<T: ToString>(v: Option<T>) -> String {
+    v.map(|v| v.to_string()).unwrap_or_default()
+}
+
+/// Every entry as CSV, oldest first. Importing the file again (`parse_delimited_stats`) gives the
+/// same entries and IDs, so matches already logged are skipped. The importer rebuilds the matchup
+/// from the two factions when either is set, so an entry whose matchup disagrees with them, or
+/// whose layer lacks its game mode, comes back with a new ID.
+pub fn export_stats_csv(entries: &[StatEntry]) -> String {
+    let mut s = EXPORT_CSV_HEADERS.join(",");
+    s.push('\n');
+    for e in chronological(entries) {
+        let wl = match e.win {
+            Some(true) => "W",
+            Some(false) => "L",
+            None => "",
+        };
+        let row = [
+            csv_field(&e.played_at),
+            csv_field(&e.ext_match_id),
+            opt_text(e.rating),
+            csv_field(&e.server),
+            csv_field(&e.layer),
+            csv_field(&e.gamemode),
+            csv_field(&e.friendly_faction),
+            csv_field(&e.enemy_faction),
+            csv_field(&e.matchup),
+            opt_text(e.friendly_tickets),
+            opt_text(e.enemy_tickets),
+            opt_text(e.ticket_diff),
+            wl.to_string(),
+            csv_field(e.kit.label()),
+            opt_text(e.squad_num),
+            csv_field(&e.play_mode),
+            csv_field(&e.point),
+            e.kills.to_string(),
+            e.downs.to_string(),
+            e.deaths.to_string(),
+            e.revives.to_string(),
+            e.mbt.to_string(),
+            e.ifv.to_string(),
+            e.other_vehicles.to_string(),
+            e.combat_score.to_string(),
+            e.teamwork_score.to_string(),
+            e.objective_score.to_string(),
+            e.total_score.to_string(),
+            e.tix.to_string(),
+            csv_field(&e.notes),
+        ];
+        s.push_str(&row.join(","));
+        s.push('\n');
+    }
+    s
+}
+
+/// UTC "YYYY-MM-DD-HHMM" for export file names.
+pub fn export_file_stamp(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let mins = ms.rem_euclid(86_400_000) / 60_000;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's days_from_civil, inverted).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}-{:02}{:02}", mins / 60, mins % 60)
 }
 
 #[cfg(test)]
@@ -843,5 +1359,318 @@ RTG,Date,Match ID,Server,Maps,Gamemode,Friendly Faction,,Tickets,,,,Enemy Factio
         let rows = parse_delimited_stats(csv, 1000).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].ext_match_id, "#030");
+    }
+
+    // Analytics fixture. Expected values in the tests below are worked out by hand from this table:
+    //
+    // id    date        layer                    side       kit       K  D  R   score  W/L  veh (mbt/ifv/o)
+    // #001  12/1/2026   Gorodok RAAS v1          USA v RGF  Medic     2  4  10  1200   W    0/0/0
+    // #002  2026-12-02  Fool's Road (Invasion)   RGF v USA  HAT       8  2  0   1400   W    1/1/0
+    // #003  2026-12-03  Gorodok_RAAS_v1          USA v RGF  Rifleman  6  3  1   900    L    0/0/0
+    // #004  2026-12-04  Narva_AAS_v1             USA v MEA  Rifleman  4  0  2   700    L    0/0/0
+    // #005  2026-12-05  Narva AAS v1             "USA vs MEA" matchup only  LAT  3  3  0  600  W  0/1/2
+    // #006  2026-12-06  Gorodok_RAAS_v1          USA v RGF  Rifleman  5  5  0   800    -    0/0/0
+    #[allow(clippy::too_many_arguments)]
+    fn fx(
+        date: &str,
+        id: &str,
+        layer: &str,
+        side: (&str, &str),
+        kit: KitRole,
+        krs: (u32, u32, u32),
+        score: u32,
+        win: Option<bool>,
+        veh: (u32, u32, u32),
+    ) -> StatEntry {
+        let mut e = StatEntry {
+            played_at: date.into(),
+            ext_match_id: id.into(),
+            layer: layer.into(),
+            friendly_faction: side.0.into(),
+            enemy_faction: side.1.into(),
+            matchup: format!("{} vs {}", side.0, side.1),
+            kit,
+            kills: krs.0,
+            deaths: krs.1,
+            revives: krs.2,
+            downs: krs.0 + 1,
+            total_score: score,
+            combat_score: score / 2,
+            teamwork_score: score / 4,
+            objective_score: score - score / 2 - score / 4,
+            win,
+            mbt: veh.0,
+            ifv: veh.1,
+            other_vehicles: veh.2,
+            ..Default::default()
+        };
+        e.ensure_id();
+        e
+    }
+
+    /// The fixture, deliberately out of play order (and with mixed date formats).
+    fn fixture() -> Vec<StatEntry> {
+        let usa_rgf = ("USA", "RGF");
+        let mut e5 = fx("2026-12-05", "#005", "Narva AAS v1", ("", ""), KitRole::LightAntiTank, (3, 3, 0), 600, Some(true), (0, 1, 2));
+        e5.matchup = "USA vs MEA".into();
+        e5.id.clear();
+        e5.ensure_id();
+        vec![
+            fx("2026-12-03", "#003", "Gorodok_RAAS_v1", usa_rgf, KitRole::Rifleman, (6, 3, 1), 900, Some(false), (0, 0, 0)),
+            fx("2026-12-06", "#006", "Gorodok_RAAS_v1", usa_rgf, KitRole::Rifleman, (5, 5, 0), 800, None, (0, 0, 0)),
+            fx("12/1/2026", "#001", "Gorodok RAAS v1", usa_rgf, KitRole::Medic, (2, 4, 10), 1200, Some(true), (0, 0, 0)),
+            e5,
+            fx("2026-12-02", "#002", "Fool's Road (Invasion)", ("RGF", "USA"), KitRole::HeavyAntiTank, (8, 2, 0), 1400, Some(true), (1, 1, 0)),
+            fx("2026-12-04", "#004", "Narva_AAS_v1", ("USA", "MEA"), KitRole::Rifleman, (4, 0, 2), 700, Some(false), (0, 0, 0)),
+        ]
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn parses_iso_and_spreadsheet_dates() {
+        assert_eq!(parse_played_date("2026-12-24"), Some((2026, 12, 24)));
+        assert_eq!(parse_played_date(" 2026-12-24 18:30 "), Some((2026, 12, 24)));
+        assert_eq!(parse_played_date("2026-12-24T18:30:00Z"), Some((2026, 12, 24)));
+        assert_eq!(parse_played_date("5/29/2025"), Some((2025, 5, 29)));
+        assert_eq!(parse_played_date("5/3/25"), Some((2025, 5, 3)));
+        assert_eq!(parse_played_date("13/1/2025"), None);
+        assert_eq!(parse_played_date("yesterday"), None);
+        assert_eq!(parse_played_date(""), None);
+    }
+
+    #[test]
+    fn chronological_reads_dates_not_strings() {
+        let rows = fixture();
+        let ids: Vec<&str> = chronological(&rows).iter().map(|e| e.ext_match_id.as_str()).collect();
+        // "12/1/2026" sorts after "2026-..." as text, but is the oldest match.
+        assert_eq!(ids, ["#001", "#002", "#003", "#004", "#005", "#006"]);
+
+        // Same day: spreadsheet match number decides; undated entries go last.
+        let a = StatEntry { played_at: "2026-12-01".into(), ext_match_id: "#10".into(), ..Default::default() };
+        let b = StatEntry { played_at: "2026-12-01".into(), ext_match_id: "#9".into(), ..Default::default() };
+        let c = StatEntry { played_at: String::new(), ext_match_id: "#1".into(), ..Default::default() };
+        let rows = vec![c, a, b];
+        let ids: Vec<&str> = chronological(&rows).iter().map(|e| e.ext_match_id.as_str()).collect();
+        assert_eq!(ids, ["#9", "#10", "#1"]);
+    }
+
+    #[test]
+    fn rolling_kd_sums_kills_and_deaths_over_the_window() {
+        let s = rolling_kd_series(&fixture(), 3);
+        assert_eq!(s.len(), 6);
+        let ids: Vec<&str> = s.iter().map(|p| p.ext_match_id.as_str()).collect();
+        assert_eq!(ids, ["#001", "#002", "#003", "#004", "#005", "#006"]);
+        // Per match: 2/4, 8/2, 6/3, 4/0 (zero deaths counts as kills), 3/3, 5/5.
+        let kd: Vec<f32> = s.iter().map(|p| p.kd).collect();
+        for (got, want) in kd.iter().zip([0.5, 4.0, 2.0, 4.0, 1.0, 1.0]) {
+            assert!(close(*got, want), "{kd:?}");
+        }
+        // Window 3: 2/4, 10/6, 16/9, 18/5, 13/6, 12/8.
+        let roll: Vec<f32> = s.iter().map(|p| p.rolling_kd).collect();
+        for (got, want) in roll.iter().zip([0.5, 10.0 / 6.0, 16.0 / 9.0, 3.6, 13.0 / 6.0, 1.5]) {
+            assert!(close(*got, want), "{roll:?}");
+        }
+        assert_eq!(s[1].kit, "Heavy Anti-Tank");
+        assert_eq!(s[1].layer, "Fool's Road (Invasion)");
+        assert_eq!(s[5].win, None);
+
+        // Window 1 is the match K/D itself; window 0 is treated as 1.
+        let one = rolling_kd_series(&fixture(), 0);
+        assert!(one.iter().all(|p| close(p.kd, p.rolling_kd)));
+        // A window wider than the history is the career K/D at each point: last = 28/17.
+        let all = rolling_kd_series(&fixture(), 100);
+        assert!(close(all[5].rolling_kd, 28.0 / 17.0));
+        assert!(rolling_kd_series(&[], 5).is_empty());
+    }
+
+    #[test]
+    fn impact_series_is_per_match_in_play_order() {
+        let s = rolling_impact_series(&fixture());
+        assert_eq!(s.iter().map(|p| p.kills).collect::<Vec<_>>(), [2, 8, 6, 4, 3, 5]);
+        assert_eq!(s.iter().map(|p| p.deaths).collect::<Vec<_>>(), [4, 2, 3, 0, 3, 5]);
+        assert_eq!(s.iter().map(|p| p.revives).collect::<Vec<_>>(), [10, 0, 1, 2, 0, 0]);
+        assert_eq!(s.iter().map(|p| p.score).collect::<Vec<_>>(), [1200, 1400, 900, 700, 600, 800]);
+        assert_eq!(s.iter().map(|p| p.vehicle_kills).collect::<Vec<_>>(), [0, 2, 0, 0, 3, 0]);
+    }
+
+    #[test]
+    fn map_names_drop_mode_and_version() {
+        assert_eq!(map_name("Gorodok_RAAS_v1"), "Gorodok");
+        assert_eq!(map_name("Gorodok RAAS v1"), "Gorodok");
+        assert_eq!(map_name("Fool's Road (Invasion)"), "Fool's Road");
+        assert_eq!(map_name("Sanxian Islands RAAS v1"), "Sanxian Islands");
+        assert_eq!(map_name("Al Basrah_Insurgency_v1"), "Al Basrah");
+        assert_eq!(map_name("Manicouagan"), "Manicouagan");
+        assert_eq!(map_name("RAAS v2"), "RAAS v2");
+        assert_eq!(map_name("  "), "Unknown");
+    }
+
+    #[test]
+    fn friendly_side_falls_back_to_matchup() {
+        let mut e = StatEntry { matchup: "USMC vs. INS".into(), ..Default::default() };
+        assert_eq!(friendly_side(&e), "USMC");
+        e.matchup = "vs RGF".into();
+        assert_eq!(friendly_side(&e), "Unknown");
+        e.matchup = "CAF".into();
+        assert_eq!(friendly_side(&e), "CAF");
+        e.friendly_faction = "BAF".into();
+        assert_eq!(friendly_side(&e), "BAF");
+    }
+
+    #[test]
+    fn breakdown_by_map_groups_layers_of_one_map() {
+        let b = breakdown_by_map(&fixture());
+        let names: Vec<&str> = b.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["Gorodok", "Narva", "Fool's Road"]);
+
+        // Gorodok: #001 W, #003 L, #006 no result. Kills 2+6+5, deaths 4+3+5, score 2900/3.
+        let g = &b[0];
+        assert_eq!((g.matches, g.wins, g.losses, g.kills, g.deaths), (3, 1, 1, 13, 12));
+        assert!(close(g.win_rate.unwrap(), 0.5));
+        assert!(close(g.avg_kd, 13.0 / 12.0));
+        assert!(close(g.avg_score, 2900.0 / 3.0));
+
+        // Narva: #004 L, #005 W. Kills 4+3, deaths 0+3, score 1300/2.
+        let n = &b[1];
+        assert_eq!((n.matches, n.wins, n.losses, n.kills, n.deaths), (2, 1, 1, 7, 3));
+        assert!(close(n.avg_kd, 7.0 / 3.0));
+        assert!(close(n.avg_score, 650.0));
+
+        let f = &b[2];
+        assert_eq!((f.matches, f.wins, f.losses), (1, 1, 0));
+        assert!(close(f.win_rate.unwrap(), 1.0));
+        assert!(close(f.avg_kd, 4.0));
+
+        // No decided match: no win rate.
+        let undecided = breakdown_by_map(&[StatEntry { layer: "Mestia".into(), ..Default::default() }]);
+        assert_eq!(undecided[0].win_rate, None);
+    }
+
+    #[test]
+    fn breakdown_by_faction_uses_our_side() {
+        let b = breakdown_by_faction(&fixture());
+        let names: Vec<&str> = b.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["USA", "RGF"]);
+        // USA: #001 W, #003 L, #004 L, #005 W (from the matchup), #006 no result.
+        let usa = &b[0];
+        assert_eq!((usa.matches, usa.wins, usa.losses, usa.kills, usa.deaths), (5, 2, 2, 20, 15));
+        assert!(close(usa.win_rate.unwrap(), 0.5));
+        assert!(close(usa.avg_kd, 20.0 / 15.0));
+        assert!(close(usa.avg_score, 840.0));
+        let rgf = &b[1];
+        assert_eq!((rgf.matches, rgf.wins, rgf.kills, rgf.deaths), (1, 1, 8, 2));
+        assert!(close(rgf.avg_score, 1400.0));
+    }
+
+    #[test]
+    fn streaks_and_records() {
+        let st = compute_streaks(&fixture());
+        // Play order W W L L W -, and the undecided #006 doesn't break the last streak.
+        assert_eq!(st.best_win_streak, 2);
+        assert_eq!(st.current_win_streak, 1);
+        let k = st.best_kills.unwrap();
+        assert_eq!((k.value, k.ext_match_id.as_str()), (8, "#002"));
+        assert_eq!(k.detail(), "Fool's Road, 2026-12-02, #002, Heavy Anti-Tank");
+        let r = st.best_revives.unwrap();
+        assert_eq!((r.value, r.ext_match_id.as_str()), (10, "#001"));
+        let v = st.best_vehicle_kills.unwrap();
+        assert_eq!((v.value, v.ext_match_id.as_str()), (3, "#005"));
+
+        // A tie goes to the first match to reach it; nothing logged gives no records.
+        let a = StatEntry { played_at: "2026-01-02".into(), ext_match_id: "#2".into(), kills: 7, ..Default::default() };
+        let b = StatEntry { played_at: "2026-01-01".into(), ext_match_id: "#1".into(), kills: 7, ..Default::default() };
+        let st = compute_streaks(&[a, b]);
+        assert_eq!(st.best_kills.unwrap().ext_match_id, "#1");
+        assert_eq!(st.best_revives, None);
+        assert_eq!(st.best_win_streak, 0);
+        assert_eq!(compute_streaks(&[]), Streaks::default());
+
+        // A loss ends the current streak.
+        let w = |d: &str, win| StatEntry { played_at: d.into(), win: Some(win), ..Default::default() };
+        let st = compute_streaks(&[w("2026-01-01", true), w("2026-01-02", true), w("2026-01-03", true), w("2026-01-04", false)]);
+        assert_eq!((st.best_win_streak, st.current_win_streak), (3, 0));
+    }
+
+    #[test]
+    fn markdown_summary_has_totals_records_and_tables() {
+        let md = format_career_markdown(&fixture());
+        assert!(md.starts_with("# Squad Prob career summary\n"));
+        // 6 matches, 3 W, 2 L (60%), kills 28, deaths 17 (1.65), revives 13, score 5600/6.
+        assert!(md.contains("| 6 | 3 | 2 | 60% | 28 | 17 | 1.65 | 13 | 933 |"), "{md}");
+        assert!(md.contains("- Current win streak: 1\n"));
+        assert!(md.contains("- Best win streak: 2\n"));
+        assert!(md.contains("- Most kills: 8 (Fool's Road, 2026-12-02, #002, Heavy Anti-Tank)\n"), "{md}");
+        assert!(md.contains("- Most revives: 10 (Gorodok, 12/1/2026, #001, Medic)\n"), "{md}");
+        assert!(md.contains("- Most vehicle kills: 3 (Narva, 2026-12-05, #005, Light Anti-Tank)\n"), "{md}");
+        assert!(md.contains("## Kits\n"));
+        // Rifleman: 3 matches, kills 15, deaths 8, revives 3, score 2400; 15 + 3/2 effective kills is Bronze.
+        assert!(md.contains("| Rifleman | Bronze | 3 | 1.88 | 5.0 | 1.0 | 800 |"), "{md}");
+        assert!(md.contains("| Gorodok | 3 | 1-1 | 50% | 1.08 | 967 |"), "{md}");
+        assert!(md.contains("| USA | 5 | 2-2 | 50% | 1.33 | 840 |"), "{md}");
+        assert!(md.contains("| RGF | 1 | 1-0 | 100% | 4.00 | 1400 |"), "{md}");
+
+        // Pipes in names don't break the tables; an empty log says so.
+        let odd = StatEntry { layer: "Odd|Map".into(), kills: 1, ..Default::default() };
+        assert!(format_career_markdown(&[odd]).contains("| Odd\\|Map | 1 | 0-0 | - |"));
+        assert_eq!(format_career_markdown(&[]), "# Squad Prob career summary\n\nNo matches logged yet.\n");
+    }
+
+    #[test]
+    fn csv_export_round_trips_through_the_importer() {
+        let mut rows = fixture();
+        rows[0].rating = Some(4);
+        rows[0].server = "NPF1".into();
+        rows[0].friendly_tickets = Some(120);
+        rows[0].enemy_tickets = Some(0);
+        rows[0].ticket_diff = Some(120);
+        rows[0].squad_num = Some(3);
+        rows[0].play_mode = "Attack".into();
+        rows[0].point = "1st".into();
+        rows[0].tix = 12;
+        rows[0].notes = "Held \"B\", then pushed,\nlost on C".into();
+        rows[1].kit = KitRole::Other("Fireteam Lead".into());
+        rows[1].id = rows[1].compute_id();
+
+        let csv = export_stats_csv(&rows);
+        let mut lines = csv.lines();
+        assert_eq!(lines.next().unwrap(), EXPORT_CSV_HEADERS.join(","));
+        // Oldest first; the note is quoted and kept on one line.
+        assert!(lines.next().unwrap().starts_with("12/1/2026,#001,"));
+        assert_eq!(csv.lines().count(), 7);
+        assert!(csv.contains(",\"Held \"\"B\"\", then pushed, lost on C\"\n"));
+
+        let back = parse_delimited_stats(&csv, 5).unwrap();
+        assert_eq!(back.len(), 6);
+        for orig in &rows {
+            let got = back.iter().find(|b| b.id == orig.id).unwrap_or_else(|| panic!("lost {}", orig.ext_match_id));
+            let mut want = orig.clone();
+            want.notes = want.notes.replace('\n', " ");
+            want.source = StatSource::Import;
+            want.updated_ms = 5;
+            assert_eq!(got, &want);
+        }
+        assert_eq!(export_stats_csv(&[]), format!("{}\n", EXPORT_CSV_HEADERS.join(",")));
+    }
+
+    #[test]
+    fn tracker_layout_still_reads_enemy_tickets_two_columns_over() {
+        let csv = "\
+Date,Kit,K,Tickets,,,Enemy Faction
+2026-12-01,Rifleman,3,150,vs.,40,RGF
+";
+        let rows = parse_delimited_stats(csv, 0).unwrap();
+        assert_eq!((rows[0].friendly_tickets, rows[0].enemy_tickets), (Some(150), Some(40)));
+    }
+
+    #[test]
+    fn export_stamp_is_utc_calendar_time() {
+        // 2026-12-25 is 20812 days after 1970-01-01 (56 years with 14 leap days, plus day 358).
+        assert_eq!(export_file_stamp(20_812 * 86_400_000 + (14 * 60 + 30) * 60_000), "2026-12-25-1430");
+        assert_eq!(export_file_stamp(0), "1970-01-01-0000");
+        // 2000-02-29: 10957 days to 2000-01-01, plus 59.
+        assert_eq!(export_file_stamp(11_016 * 86_400_000), "2000-02-29-0000");
     }
 }

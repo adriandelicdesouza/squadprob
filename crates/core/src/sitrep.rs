@@ -1,0 +1,714 @@
+//! Quick callouts and the tactical sitrep: read a short Squad radio call such as "btr C4-5 heading nw"
+//! into a mark, and write the state of the match as four short lines for squad or command chat.
+//!
+//! Everything here works from what the user typed and what the app already worked out. Nothing reads
+//! the game.
+
+use crate::data::Layer;
+use crate::field::Field;
+use crate::flags;
+use crate::fobhunt::Spot;
+use crate::session::{point_key, DeployableKind, FlagState, MarkKind};
+use crate::vehicles::Row;
+use std::collections::{BTreeMap, HashMap};
+
+/// Side of a map grid square (m). Squad's map grid is 300 m squares split into 3 x 3 keypads of 100 m,
+/// numbered like a phone keypad turned over (7 8 9 on top), as the app's `style::grid_ref` draws it.
+pub const GRID_M: f32 = 300.0;
+const KEYPAD_M: f32 = GRID_M / 3.0;
+
+/// Column letters of the grid: A..Z, then AA, AB and so on.
+pub fn grid_letter(i: usize) -> String {
+    let mut i = i;
+    let mut s = String::new();
+    loop {
+        s.insert(0, (b'A' + (i % 26) as u8) as char);
+        if i < 26 {
+            break;
+        }
+        i = i / 26 - 1;
+    }
+    s
+}
+
+/// How deep a grid reference goes: 0 a square ("C4"), 1 a keypad ("C4-5"), 2 a sub-keypad ("C4-5-7").
+pub type GridDepth = u8;
+
+/// The middle of a typed grid square, keypad or sub-keypad, in metres from the north-west corner, and
+/// how deep the reference went. The same reading as the app's grid search box.
+pub fn parse_grid(s: &str) -> Option<(f32, f32, GridDepth)> {
+    let s = s.trim().to_uppercase();
+    let split = s.find(|c: char| c.is_ascii_digit())?;
+    let (letters, rest) = s.split_at(split);
+    if letters.is_empty() || letters.len() > 2 || !letters.chars().all(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    let col = letters.bytes().fold(0usize, |a, b| a * 26 + (b - b'A') as usize + 1) - 1;
+    let mut parts = rest.split('-');
+    let row = parts.next()?;
+    let digit = |p: Option<&str>| -> Option<Option<usize>> {
+        match p {
+            None => Some(None),
+            Some(k) => Some(Some(k.parse::<usize>().ok().filter(|k| (1..=9).contains(k))?)),
+        }
+    };
+    let key = digit(parts.next())?;
+    let sub = if key.is_some() { digit(parts.next())? } else { None };
+    if parts.next().is_some() {
+        return None;
+    }
+    let row = row.parse::<usize>().ok().filter(|r| (1..=99).contains(r))? - 1;
+    let (mut dx, mut dy) = (GRID_M / 2.0, GRID_M / 2.0);
+    let mut depth = 0;
+    if let Some(k) = key {
+        dx = ((k - 1) % 3) as f32 * KEYPAD_M + KEYPAD_M / 2.0;
+        dy = (2 - (k - 1) / 3) as f32 * KEYPAD_M + KEYPAD_M / 2.0;
+        depth = 1;
+        if let Some(u) = sub {
+            let t = KEYPAD_M / 3.0;
+            dx += ((u - 1) % 3) as f32 * t - t;
+            dy += (1 - ((u - 1) / 3) as i32) as f32 * t;
+            depth = 2;
+        }
+    }
+    Some((col as f32 * GRID_M + dx, row as f32 * GRID_M + dy, depth))
+}
+
+/// The grid reference of a point, to the given depth: "C4", "C4-5" or "C4-5-7".
+pub fn grid_label(x: f32, y: f32, depth: GridDepth) -> String {
+    if x < 0.0 || y < 0.0 {
+        return String::new();
+    }
+    let mut s = format!("{}{}", grid_letter((x / GRID_M) as usize), (y / GRID_M) as usize + 1);
+    if depth >= 1 {
+        let kx = (((x % GRID_M) / KEYPAD_M) as usize).min(2);
+        let ky = (((y % GRID_M) / KEYPAD_M) as usize).min(2);
+        s += &format!("-{}", 7 - ky * 3 + kx);
+    }
+    if depth >= 2 {
+        let t = KEYPAD_M / 3.0;
+        let sx = (((x % KEYPAD_M) / t) as usize).min(2);
+        let sy = (((y % KEYPAD_M) / t) as usize).min(2);
+        s += &format!("-{}", 7 - sy * 3 + sx);
+    }
+    s
+}
+
+/// Half the side of the area a grid reference of this depth names (m): how far off the mark can be.
+pub fn grid_radius(depth: GridDepth) -> f32 {
+    match depth {
+        0 => GRID_M / 2.0,
+        1 => KEYPAD_M / 2.0,
+        _ => KEYPAD_M / 6.0,
+    }
+}
+
+/// A quick callout read into a mark.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedCallout {
+    pub kind: MarkKind,
+    /// The middle of the grid reference (m).
+    pub x: f32,
+    pub y: f32,
+    /// Half the side of the grid area named (m): 150 for a square, 50 for a keypad.
+    pub radius_m: f32,
+    pub count: u32,
+    /// Radians clockwise from east, as marks store it. Only for marks that move.
+    pub heading_rad: Option<f32>,
+    /// What was named, as it reads: "BTR", "tank", "mortar".
+    pub vehicle_or_weapon_hint: Option<String>,
+    /// Vehicle class in the unit data's terms (MBT, IFV, APC ...), when the word names one.
+    pub vclass: Option<String>,
+    /// The deployable, for a weapon.
+    pub deployable: Option<DeployableKind>,
+    /// The grid as typed, tidied: "C4-5".
+    pub grid_label: String,
+    /// One line for the log: "Enemy BTR at C4-5, heading north-west".
+    pub summary: String,
+}
+
+/// Why a callout could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalloutError {
+    /// No grid reference in it.
+    NoGrid,
+    /// The grid is past the map's edge.
+    OffMap,
+}
+
+impl CalloutError {
+    pub fn message(self) -> &'static str {
+        match self {
+            CalloutError::NoGrid => "no grid in the callout, try C4-5",
+            CalloutError::OffMap => "that grid is off the map",
+        }
+    }
+}
+
+impl std::fmt::Display for CalloutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// What a word of a callout says.
+#[derive(Clone, Copy)]
+struct Thing {
+    kind: MarkKind,
+    /// The word as the summary writes it.
+    hint: Option<&'static str>,
+    vclass: Option<&'static str>,
+    deployable: Option<DeployableKind>,
+}
+
+fn thing(word: &str) -> Option<Thing> {
+    let t = |kind, hint, vclass, deployable| Some(Thing { kind, hint, vclass, deployable });
+    let veh = |hint: &'static str, vclass: Option<&'static str>| t(MarkKind::Vehicle, Some(hint), vclass, None);
+    let gun = |hint: &'static str, d: DeployableKind| t(MarkKind::Weapon, Some(hint), None, Some(d));
+    match word {
+        "inf" | "infantry" | "troops" | "enemy" | "enemies" | "contact" | "contacts" | "guys" | "men" | "soldiers" => t(MarkKind::Seen, None, None, None),
+        "heard" | "sound" | "sounds" | "shots" | "gunfire" => t(MarkKind::Sound, None, None, None),
+        "hab" | "habs" => t(MarkKind::Hab, None, None, None),
+        "fob" | "fobs" | "radio" => t(MarkKind::Fob, None, None, None),
+        "rally" | "rallies" | "rp" => t(MarkKind::Rally, None, None, None),
+        "cleared" | "clear" => t(MarkKind::Cleared, None, None, None),
+        "tank" | "tanks" | "mbt" | "armor" | "armour" => veh("tank", Some("MBT")),
+        "t72" | "t-72" => veh("T-72", Some("MBT")),
+        "t90" | "t-90" => veh("T-90", Some("MBT")),
+        "abrams" => veh("Abrams", Some("MBT")),
+        "leopard" | "leo" => veh("Leopard", Some("MBT")),
+        "challenger" => veh("Challenger", Some("MBT")),
+        "ifv" | "ifvs" => veh("IFV", Some("IFV")),
+        "bmp" | "bmps" | "bmp2" | "bmp-2" | "bmp3" | "bmp-3" => veh("BMP", Some("IFV")),
+        "bradley" => veh("Bradley", Some("IFV")),
+        "warrior" => veh("Warrior", Some("IFV")),
+        "apc" | "apcs" => veh("APC", Some("APC")),
+        "btr" | "btrs" => veh("BTR", None),
+        "mtlb" | "mt-lb" => veh("MT-LB", Some("APC")),
+        "m113" => veh("M113", Some("APC")),
+        "mrap" | "mraps" => veh("MRAP", Some("MRAP")),
+        "technical" | "technicals" | "tech" => veh("technical", None),
+        "truck" | "trucks" => veh("truck", Some("TRAN")),
+        "logi" | "logis" => veh("logi truck", Some("LOGI")),
+        "heli" | "helo" | "chopper" | "helicopter" => veh("helicopter", None),
+        "vic" | "vehicle" | "vehicles" | "veh" => veh("vehicle", None),
+        "mortar" | "mortars" => gun("mortar", DeployableKind::Mortar),
+        "hmg" => gun("HMG", DeployableKind::Hmg),
+        "tow" | "atgm" | "kornet" => gun("TOW", DeployableKind::Tow),
+        "aa" | "zu" | "zu23" | "zu-23" => gun("AA", DeployableKind::AntiAir),
+        "spg" => gun("SPG", DeployableKind::Spg),
+        "rockets" | "rocket" | "ub32" | "ub-32" => gun("rockets", DeployableKind::RocketPod),
+        _ => None,
+    }
+}
+
+/// Which word wins when a callout names several things: a spawn or a cleared area over a weapon, a
+/// weapon over a vehicle, a vehicle over infantry ("enemy btr" is a vehicle).
+fn priority(k: MarkKind) -> u8 {
+    match k {
+        MarkKind::Cleared => 6,
+        MarkKind::Hab | MarkKind::Fob | MarkKind::Rally => 5,
+        MarkKind::Weapon => 4,
+        MarkKind::Vehicle => 3,
+        MarkKind::Sound => 2,
+        _ => 1,
+    }
+}
+
+/// Compass degrees (0 north, clockwise) for a direction word.
+fn compass(word: &str) -> Option<f32> {
+    Some(match word {
+        "n" | "north" => 0.0,
+        "ne" | "northeast" | "north-east" => 45.0,
+        "e" | "east" => 90.0,
+        "se" | "southeast" | "south-east" => 135.0,
+        "s" | "south" => 180.0,
+        "sw" | "southwest" | "south-west" => 225.0,
+        "w" | "west" => 270.0,
+        "nw" | "northwest" | "north-west" => 315.0,
+        _ => return None,
+    })
+}
+
+fn number_word(word: &str) -> Option<u32> {
+    const WORDS: [&str; 10] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+    WORDS.iter().position(|w| *w == word).map(|i| i as u32 + 1)
+}
+
+/// A count written "4", "x4" or "4x".
+fn count_of(word: &str) -> Option<u32> {
+    let digits = word.strip_prefix('x').or_else(|| word.strip_suffix('x')).unwrap_or(word);
+    digits.parse::<u32>().ok().filter(|n| (1..=99).contains(n)).or_else(|| number_word(word))
+}
+
+/// Mark heading (radians clockwise from east, y south) for compass degrees.
+pub fn heading_from_compass(deg: f32) -> f32 {
+    let r = (deg - 90.0).to_radians();
+    // keep it in (-π, π], as atan2 gives
+    let tau = std::f32::consts::TAU;
+    let r = r.rem_euclid(tau);
+    if r > std::f32::consts::PI { r - tau } else { r }
+}
+
+/// The eight compass points by name, for a heading in radians clockwise from east.
+pub fn compass_name(heading: f32) -> &'static str {
+    const NAMES: [&str; 8] = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"];
+    let deg = (heading.to_degrees() + 90.0).rem_euclid(360.0);
+    NAMES[((deg + 22.5) / 45.0) as usize % 8]
+}
+
+fn sentence(s: String) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => s,
+    }
+}
+
+/// Read a quick callout as players type it in Squad comms: a kind ("inf", "btr", "hab", "fob", "rally",
+/// "cleared", "mortar"), a grid ("C4", "C4-5", "C4-5-7"), and for things that move a count ("4",
+/// "x4") and a direction ("nw", "heading 300"). Words it doesn't know are skipped, so "enemy btr
+/// spotted at C4-5 heading nw" reads too. With no kind, the call is infantry seen. `map_w` and `map_h`
+/// are the map's size in metres.
+pub fn parse_callout(input: &str, map_w: f32, map_h: f32) -> Result<ParsedCallout, CalloutError> {
+    let lower = input.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|w| !w.is_empty()).collect();
+    let mut found: Option<Thing> = None;
+    let mut grid: Option<(f32, f32, GridDepth)> = None;
+    let mut count: Option<u32> = None;
+    let mut deg: Option<f32> = None;
+    let mut after_heading = false;
+    for w in words {
+        let w = w.trim_matches(|c: char| c == '.' || c == '!' || c == '?' || c == ':');
+        let was_heading = std::mem::replace(&mut after_heading, false);
+        if let Some(t) = thing(w) {
+            if found.is_none_or(|f| priority(t.kind) > priority(f.kind)) {
+                found = Some(t);
+            }
+        } else if let Some(d) = compass(w) {
+            deg = Some(d);
+        } else if matches!(w, "heading" | "bearing" | "moving" | "going" | "towards" | "toward") {
+            after_heading = true;
+        } else if was_heading && w.parse::<f32>().is_ok_and(|d| (0.0..=360.0).contains(&d)) {
+            deg = w.parse::<f32>().ok();
+        } else if let Some(n) = count_of(w) {
+            count.get_or_insert(n);
+        } else if grid.is_none() {
+            grid = parse_grid(w);
+        }
+    }
+    let (x, y, depth) = grid.ok_or(CalloutError::NoGrid)?;
+    if x >= map_w || y >= map_h {
+        return Err(CalloutError::OffMap);
+    }
+    let t = found.unwrap_or(Thing { kind: MarkKind::Seen, hint: None, vclass: None, deployable: None });
+    // marks that don't move take no heading; only enemy contacts carry a count
+    let heading_rad = deg.filter(|_| t.kind.takes_heading()).map(heading_from_compass);
+    let count = if t.kind.is_contact() { count.unwrap_or(1) } else { 1 };
+    let label = grid_label(x, y, depth);
+    let what = match t.kind {
+        MarkKind::Seen if count > 1 => format!("{count} enemy infantry at {label}"),
+        MarkKind::Seen => format!("enemy infantry at {label}"),
+        MarkKind::Sound if count > 1 => format!("{count} enemy heard at {label}"),
+        MarkKind::Sound => format!("enemy heard at {label}"),
+        MarkKind::Vehicle if count > 1 => format!("{count} enemy {}s at {label}", t.hint.unwrap_or("vehicle")),
+        MarkKind::Vehicle => format!("enemy {} at {label}", t.hint.unwrap_or("vehicle")),
+        MarkKind::Hab => format!("enemy HAB at {label}"),
+        MarkKind::Fob => format!("enemy FOB at {label}"),
+        MarkKind::Rally => format!("enemy rally at {label}"),
+        MarkKind::Cleared => format!("cleared {label}"),
+        MarkKind::Weapon => format!("enemy {} at {label}", t.hint.unwrap_or("weapon")),
+        k => format!("{} at {label}", k.label()),
+    };
+    let summary = sentence(match heading_rad {
+        Some(h) => format!("{what}, heading {}", compass_name(h)),
+        None => what,
+    });
+    Ok(ParsedCallout {
+        kind: t.kind,
+        x,
+        y,
+        radius_m: grid_radius(depth),
+        count,
+        heading_rad,
+        vehicle_or_weapon_hint: t.hint.map(str::to_string),
+        vclass: t.vclass.map(str::to_string),
+        deployable: t.deployable,
+        grid_label: label,
+        summary,
+    })
+}
+
+/// What the sitrep is written from: all of it already worked out elsewhere.
+pub struct SitrepInput<'a> {
+    pub layer: &'a Layer,
+    /// Flag states now (`flags::flags_at`).
+    pub flags: &'a BTreeMap<String, FlagState>,
+    pub my_team: u8,
+    /// Match time now (s).
+    pub t: f32,
+    /// The enemy presence model now, if it has run.
+    pub field: Option<&'a Field>,
+    /// Likely places of the enemy FOB radio, from `fobhunt::search`, any order.
+    pub fob_spots: &'a [Spot],
+    /// The enemy vehicle board (`vehicles::board`), None when their unit is unknown.
+    pub armor: Option<&'a [Row]>,
+}
+
+/// Four short lines for squad or command chat.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sitrep {
+    pub lines: [String; 4],
+}
+
+impl Sitrep {
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+}
+
+fn pct(p: f32) -> String {
+    format!("{:.0}%", p * 100.0)
+}
+
+fn about(n: f32) -> String {
+    if n >= 1.0 { format!("{n:.0}") } else { format!("{n:.1}") }
+}
+
+/// The objective line: the active flag, then the odds of each zone the next step from our main can
+/// be, most likely first.
+fn objective_line(inp: &SitrepInput) -> String {
+    let l = inp.layer;
+    let mut active: Vec<String> = Vec::new();
+    for s in &l.slots {
+        for p in &s.points {
+            if inp.flags.get(&point_key(&s.id, &p.name)) == Some(&FlagState::Active) && !active.contains(&p.name) {
+                active.push(p.name.clone());
+            }
+        }
+    }
+    let head = if active.is_empty() { "Objective: none active.".to_string() } else { format!("Objective: {}.", active.join(", ")) };
+    let probs = flags::raas_point_probabilities(l, inp.flags);
+    let sn = flags::snap(l, inp.flags, inp.my_team);
+    // every copy key of a zone -> the slots the zone sits in
+    let mut slots_of: HashMap<String, Vec<usize>> = HashMap::new();
+    for z in flags::places(l) {
+        let slots: Vec<usize> = z.iter().map(|&(s, _)| s).collect();
+        for &(s, p) in &z {
+            slots_of.insert(point_key(&l.slots[s].id, &l.slots[s].points[p].name), slots.clone());
+        }
+    }
+    let step = sn.next.and_then(|n| sn.numbers.get(n).copied().flatten());
+    let on_step = |z: &&flags::ZoneProb| match step {
+        Some(n) => slots_of.get(&z.key).is_some_and(|ss| ss.iter().any(|&s| sn.numbers.get(s).copied().flatten() == Some(n))),
+        None => true,
+    };
+    let next: Vec<String> = probs.iter().filter(|z| z.prob > 0.005).filter(on_step).take(3).map(|z| format!("{} {}", z.name, pct(z.prob))).collect();
+    if next.is_empty() {
+        head
+    } else {
+        format!("{head} Next: {}.", next.join(", "))
+    }
+}
+
+/// The 100 m keypad holding the most expected enemies (infantry and vehicles), and how many.
+pub fn hottest_keypad(f: &Field) -> Option<(f32, f32, f32)> {
+    if f.w == 0 || f.h == 0 || f.cell <= 0.0 {
+        return None;
+    }
+    let mut sums: HashMap<(usize, usize), f32> = HashMap::new();
+    for j in 0..f.h {
+        for i in 0..f.w {
+            let c = j * f.w + i;
+            let n = f.expected.get(c).copied().unwrap_or(0.0) + f.vehicles.get(c).copied().unwrap_or(0.0);
+            if n > 0.0 {
+                let (x, y) = ((i as f32 + 0.5) * f.cell, (j as f32 + 0.5) * f.cell);
+                *sums.entry(((x / KEYPAD_M) as usize, (y / KEYPAD_M) as usize)).or_default() += n;
+            }
+        }
+    }
+    // ties go to the north-west-most keypad, so the line doesn't flicker between equal ones
+    let (&(kx, ky), &n) = sums.iter().max_by(|a, b| a.1.total_cmp(b.1).then_with(|| (b.0 .1, b.0 .0).cmp(&(a.0 .1, a.0 .0))))?;
+    Some(((kx as f32 + 0.5) * KEYPAD_M, (ky as f32 + 0.5) * KEYPAD_M, n))
+}
+
+fn enemy_line(f: Option<&Field>) -> String {
+    match f.and_then(hottest_keypad).filter(|h| h.2 >= 0.05) {
+        Some((x, y, n)) => format!("Most enemy: {}, about {} expected (estimate).", grid_label(x, y, 1), about(n)),
+        None => "Most enemy: no intel yet.".into(),
+    }
+}
+
+fn fob_line(spots: &[Spot]) -> String {
+    match spots.iter().max_by(|a, b| a.share.total_cmp(&b.share)) {
+        Some(s) => format!("Likely enemy FOB: {} ({} chance, estimate).", grid_label(s.x, s.y, 1), pct(s.share)),
+        None => "Likely enemy FOB: not found yet.".into(),
+    }
+}
+
+fn armor_line(rows: Option<&[Row]>, t: f32) -> String {
+    let Some(rows) = rows else { return "Enemy armor: unknown.".into() };
+    let heavy: Vec<&Row> = rows.iter().filter(|r| r.heavy).collect();
+    if heavy.is_empty() {
+        return "Enemy armor: none in their unit.".into();
+    }
+    let (out, total, seen) = heavy.iter().fold((0, 0, 0), |a, r| (a.0 + r.out, a.1 + r.total, a.2 + r.seen));
+    let mut s = format!("Enemy armor: {out} of {total} can be out");
+    if seen > 0 {
+        s += &format!(", {seen} seen");
+    }
+    let next = heavy.iter().flat_map(|r| r.first.iter().chain(&r.back)).copied().filter(|&at| at > t).fold(f32::INFINITY, f32::min);
+    if next.is_finite() {
+        s += &format!(", next in {} min", ((next - t) / 60.0).ceil().max(1.0) as u32);
+    }
+    s + "."
+}
+
+/// The tactical sitrep: the objective and the odds of the next flags, where most of the enemy is
+/// expected, the likeliest enemy FOB, and how much enemy heavy armor can be out. Four lines, short
+/// enough for chat. Odds and counts are the app's estimates and say so.
+pub fn generate_sitrep(inp: &SitrepInput) -> Sitrep {
+    Sitrep { lines: [objective_line(inp), enemy_line(inp.field), fob_line(inp.fob_spots), armor_line(inp.armor, inp.t)] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{Lane, Point, Slot};
+
+    const W: f32 = 3000.0;
+
+    fn parse(s: &str) -> ParsedCallout {
+        parse_callout(s, W, W).unwrap_or_else(|e| panic!("{s}: {e}"))
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn grids_read_like_the_search_box() {
+        // the app's own worked examples (layout.rs): C2 is the middle of the square at column 3, row 2
+        assert_eq!(parse_grid(" c2 "), Some((750.0, 450.0, 0)));
+        let (x, y, d) = parse_grid("g9-7-1").unwrap();
+        assert!((x - (6.0 * 300.0 + 16.667)).abs() < 0.1 && (y - (8.0 * 300.0 + 83.333)).abs() < 0.1 && d == 2);
+        for g in ["A1-7", "C2-4", "C2-6", "J13-5", "AA3-1"] {
+            let (x, y, d) = parse_grid(g).unwrap();
+            assert_eq!(grid_label(x, y, d), g);
+        }
+        for g in ["A1-7-7", "G9-7-1", "C2-4-5", "AA3-1-9", "J13-3-3", "C4"] {
+            let (x, y, d) = parse_grid(g).unwrap();
+            assert_eq!(grid_label(x, y, d), g);
+        }
+        for bad in ["", "C", "7", "C0", "C2-0", "C2-4-0", "C2-4-1-1", "C2--1", "C2-", "3D", "ABC1"] {
+            assert_eq!(parse_grid(bad), None, "{bad}");
+        }
+        // keypad 7 is the top left, 3 the bottom right (style.rs sub_keypads)
+        assert_eq!(grid_label(1.0, 1.0, 2), "A1-7-7");
+        assert_eq!(grid_label(99.0, 99.0, 2), "A1-7-3");
+        assert_eq!(grid_letter(26), "AA");
+        assert_eq!((grid_radius(0), grid_radius(1)), (150.0, 50.0));
+    }
+
+    #[test]
+    fn headings_turn_compass_into_mark_angles() {
+        // marks: 0 = east, +π/2 = south
+        assert!(near(heading_from_compass(90.0), 0.0));
+        assert!(near(heading_from_compass(180.0), std::f32::consts::FRAC_PI_2));
+        assert!(near(heading_from_compass(0.0), -std::f32::consts::FRAC_PI_2));
+        assert!(near(heading_from_compass(315.0), -3.0 * std::f32::consts::FRAC_PI_4));
+        assert!(near(heading_from_compass(270.0).abs(), std::f32::consts::PI));
+        for (deg, name) in [(0.0, "north"), (45.0, "north-east"), (100.0, "east"), (225.0, "south-west"), (350.0, "north")] {
+            assert_eq!(compass_name(heading_from_compass(deg)), name, "{deg}");
+        }
+    }
+
+    #[test]
+    fn callouts_from_the_spec() {
+        let c = parse("btr C4-5 heading nw");
+        assert_eq!(c.kind, MarkKind::Vehicle);
+        // C4-5: column C (600..900), row 4 (900..1200), keypad 5 is the middle
+        assert_eq!((c.x, c.y), (750.0, 1050.0));
+        assert!(near(c.heading_rad.unwrap(), -3.0 * std::f32::consts::FRAC_PI_4));
+        assert_eq!(c.vehicle_or_weapon_hint.as_deref(), Some("BTR"));
+        assert_eq!(c.summary, "Enemy BTR at C4-5, heading north-west");
+
+        let c = parse("hab D6-2");
+        assert_eq!((c.kind, c.grid_label.as_str(), c.heading_rad), (MarkKind::Hab, "D6-2", None));
+        // keypad 2: bottom middle of D6 (900..1200, 1500..1800)
+        assert_eq!((c.x, c.y), (1050.0, 1750.0));
+        assert_eq!(c.summary, "Enemy HAB at D6-2");
+
+        let c = parse("inf 4 E5-8");
+        assert_eq!((c.kind, c.count, c.grid_label.as_str()), (MarkKind::Seen, 4, "E5-8"));
+        assert_eq!((c.x, c.y), (1350.0, 1250.0));
+        assert_eq!(c.summary, "4 enemy infantry at E5-8");
+
+        let c = parse("fob G3");
+        assert_eq!((c.kind, c.x, c.y, c.radius_m), (MarkKind::Fob, 1950.0, 750.0, 150.0));
+        assert_eq!(c.summary, "Enemy FOB at G3");
+
+        let c = parse("tank F4-2-5 e");
+        assert_eq!((c.kind, c.vclass.as_deref()), (MarkKind::Vehicle, Some("MBT")));
+        assert!(near(c.heading_rad.unwrap(), 0.0));
+        assert_eq!(c.grid_label, "F4-2-5");
+        assert_eq!(c.summary, "Enemy tank at F4-2-5, heading east");
+        assert!((c.radius_m - 16.667).abs() < 0.01);
+
+        let c = parse("rally B2-9");
+        assert_eq!((c.kind, c.x, c.y), (MarkKind::Rally, 550.0, 350.0));
+        assert_eq!(c.summary, "Enemy rally at B2-9");
+
+        let c = parse("cleared F4");
+        assert_eq!((c.kind, c.summary.as_str()), (MarkKind::Cleared, "Cleared F4"));
+
+        let c = parse("mortar H7-1");
+        assert_eq!((c.kind, c.deployable), (MarkKind::Weapon, Some(DeployableKind::Mortar)));
+        assert_eq!(c.summary, "Enemy mortar at H7-1");
+    }
+
+    #[test]
+    fn callouts_take_the_ways_players_type() {
+        // counts before, after, with an x, or in words; plurals; filler words
+        assert_eq!(parse("4 inf C4").count, 4);
+        assert_eq!(parse("inf x3 C4").count, 3);
+        assert_eq!(parse("two tanks C4-1").count, 2);
+        assert_eq!(parse("two tanks C4-1").summary, "2 enemy tanks at C4-1");
+        let c = parse("Enemy BMP spotted at c4-5, moving south.");
+        assert_eq!((c.kind, c.vclass.as_deref(), c.grid_label.as_str()), (MarkKind::Vehicle, Some("IFV"), "C4-5"));
+        assert!(near(c.heading_rad.unwrap(), std::f32::consts::FRAC_PI_2));
+        // a bearing in degrees after "heading"; the number isn't a count
+        let c = parse("inf C4 heading 180");
+        assert!(near(c.heading_rad.unwrap(), std::f32::consts::FRAC_PI_2));
+        assert_eq!(c.count, 1);
+        // model names that look like grids are vehicles, not places
+        let c = parse("t72 B3-3");
+        assert_eq!((c.vehicle_or_weapon_hint.as_deref(), c.grid_label.as_str()), (Some("T-72"), "B3-3"));
+        assert_eq!(parse("ub32 B3").deployable, Some(DeployableKind::RocketPod));
+        // a weapon beats infantry, a spawn takes no heading and no count
+        assert_eq!(parse("enemy mortar H7").kind, MarkKind::Weapon);
+        let c = parse("hab 3 D6 nw");
+        assert_eq!((c.count, c.heading_rad), (1, None));
+        // no kind: infantry seen
+        assert_eq!(parse("C4-5").kind, MarkKind::Seen);
+        assert_eq!(parse("heard C4").kind, MarkKind::Sound);
+    }
+
+    #[test]
+    fn callouts_without_a_place_fail_clearly() {
+        assert_eq!(parse_callout("btr heading nw", W, W), Err(CalloutError::NoGrid));
+        assert_eq!(parse_callout("", W, W), Err(CalloutError::NoGrid));
+        // K1 starts at 3000 m: past a 3 km map
+        assert_eq!(parse_callout("inf K1", W, W), Err(CalloutError::OffMap));
+        assert_eq!(CalloutError::NoGrid.to_string(), "no grid in the callout, try C4-5");
+    }
+
+    fn slot(id: &str, team: Option<u8>, x: f32, pts: &[(&str, f32)]) -> Slot {
+        Slot {
+            id: id.into(),
+            order: 0,
+            team,
+            name: id.into(),
+            x,
+            y: 100.0,
+            points: pts.iter().map(|(n, px)| Point { name: (*n).into(), x: *px, y: 100.0, r: 50.0, shapes: vec![] }).collect(),
+        }
+    }
+
+    /// Two lanes: M1 - A - (B | C{C1|C2}) - M2.
+    fn layer() -> Layer {
+        Layer {
+            raw_name: "L".into(),
+            name: "L".into(),
+            gamemode: "RAAS".into(),
+            version: None,
+            variant: "v".into(),
+            team1: Default::default(),
+            team2: Default::default(),
+            slots: vec![
+                slot("M1", Some(1), 50.0, &[("Main", 50.0)]),
+                slot("A", None, 1000.0, &[("Alpha", 1000.0)]),
+                slot("B", None, 2000.0, &[("Bravo", 2000.0)]),
+                slot("C", None, 2000.0, &[("Charlie", 1900.0), ("Delta", 2200.0)]),
+                slot("M2", Some(2), 2900.0, &[("Main", 2900.0)]),
+            ],
+            edges: vec![],
+            lanes: vec![
+                Lane { name: "north".into(), slots: vec!["M1".into(), "A".into(), "B".into(), "M2".into()] },
+                Lane { name: "south".into(), slots: vec!["M1".into(), "A".into(), "C".into(), "M2".into()] },
+            ],
+            protection_zones: vec![],
+            no_deploy_zones: vec![],
+            border: vec![],
+            camera: None,
+            units: Default::default(),
+            default_units: Default::default(),
+        }
+    }
+
+    fn field() -> Field {
+        // 30 x 30 cells of 100 m; a group of 5 in the cell at (1350, 1250) and 2 elsewhere
+        let (w, h) = (30, 30);
+        let mut expected = vec![0.0; w * h];
+        expected[12 * w + 13] = 5.0;
+        expected[3 * w + 3] = 2.0;
+        let mut vehicles = vec![0.0; w * h];
+        vehicles[3 * w + 3] = 1.0;
+        Field { w, h, cell: 100.0, t: 0.0, expected, vehicles, intel: vec![0.0; w * h], total: 8.0 }
+    }
+
+    fn row(class: &str, total: u32, out: u32, seen: u32, back: Vec<f32>) -> Row {
+        Row { name: class.into(), class: class.into(), heavy: crate::vehicles::is_heavy(class), total, out, seen, back, ..Default::default() }
+    }
+
+    #[test]
+    fn hottest_keypad_sums_infantry_and_vehicles() {
+        let (x, y, n) = hottest_keypad(&field()).unwrap();
+        assert_eq!((grid_label(x, y, 1).as_str(), n), ("E5-8", 5.0));
+        // 2 infantry and 4 vehicles in the cell at (350, 350), keypad B2-7, beat the 5
+        let mut f = field();
+        f.vehicles[3 * f.w + 3] = 4.0;
+        let (x, y, n) = hottest_keypad(&f).unwrap();
+        assert_eq!((grid_label(x, y, 1).as_str(), n), ("B2-7", 6.0));
+    }
+
+    #[test]
+    fn sitrep_reads_four_lines() {
+        let l = layer();
+        // Alpha ours, Charlie active: the south lane, and the objective is Charlie
+        let flags = BTreeMap::from([(point_key("A", "Alpha"), FlagState::Ours), (point_key("C", "Charlie"), FlagState::Active)]);
+        let f = field();
+        let spots = [Spot { x: 2050.0, y: 650.0, share: 0.25 }, Spot { x: 1950.0, y: 750.0, share: 0.4 }];
+        let armor = [row("MBT", 2, 1, 1, vec![400.0]), row("IFV", 1, 1, 0, vec![]), row("LTV", 4, 4, 2, vec![])];
+        let inp = SitrepInput { layer: &l, flags: &flags, my_team: 1, t: 100.0, field: Some(&f), fob_spots: &spots, armor: Some(&armor) };
+        let s = generate_sitrep(&inp);
+        assert_eq!(s.lines[0], "Objective: Charlie.");
+        assert_eq!(s.lines[1], "Most enemy: E5-8, about 5 expected (estimate).");
+        // the 40% spot at (1950, 750) is G3-5
+        assert_eq!(s.lines[2], "Likely enemy FOB: G3-5 (40% chance, estimate).");
+        // heavy: 2 MBT + 1 IFV, 2 out, 1 seen; the lost MBT is back at 400 s, 300 s from now
+        assert_eq!(s.lines[3], "Enemy armor: 2 of 3 can be out, 1 seen, next in 5 min.");
+        assert_eq!(s.text().lines().count(), 4);
+    }
+
+    #[test]
+    fn sitrep_gives_the_next_flag_odds_and_says_when_it_knows_nothing() {
+        let l = layer();
+        // nothing set: our first flag is Alpha, certain on both lanes
+        let none = BTreeMap::new();
+        let inp = SitrepInput { layer: &l, flags: &none, my_team: 1, t: 0.0, field: None, fob_spots: &[], armor: None };
+        let s = generate_sitrep(&inp);
+        assert_eq!(s.lines[0], "Objective: none active. Next: Alpha 100%.");
+        assert_eq!(s.lines[1], "Most enemy: no intel yet.");
+        assert_eq!(s.lines[2], "Likely enemy FOB: not found yet.");
+        assert_eq!(s.lines[3], "Enemy armor: unknown.");
+        // Alpha ours: the next step is Bravo (north, 1/2) or one of C's two zones (south, 1/4 each)
+        let flags = BTreeMap::from([(point_key("A", "Alpha"), FlagState::Ours)]);
+        let inp = SitrepInput { flags: &flags, ..inp };
+        assert_eq!(generate_sitrep(&inp).lines[0], "Objective: none active. Next: Bravo 50%, Charlie 25%, Delta 25%.");
+        // a unit with no heavy armor
+        let light = [row("LTV", 4, 4, 0, vec![])];
+        let inp = SitrepInput { armor: Some(&light), ..inp };
+        assert_eq!(generate_sitrep(&inp).lines[3], "Enemy armor: none in their unit.");
+    }
+}

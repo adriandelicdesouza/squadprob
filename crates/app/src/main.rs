@@ -3,6 +3,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[allow(dead_code)]
+mod aar_ui;
+#[allow(dead_code)]
+mod armor_ui;
 mod assets;
 mod changelog;
 mod chime;
@@ -17,6 +21,10 @@ mod mortargrid;
 mod marquee;
 mod net;
 mod picker;
+#[allow(dead_code)]
+mod plan_mc;
+#[allow(dead_code)]
+mod profile_ui;
 mod radial;
 mod reach;
 mod scenario_map;
@@ -24,12 +32,18 @@ mod scenario_sync;
 mod scenario_ui;
 mod scenery;
 mod scshapes;
+#[allow(dead_code)]
+mod search_overlay;
 mod stat_sync;
 mod stats_parse;
 mod stats_ui;
 mod store;
 mod style;
+#[allow(dead_code)]
+mod tactics_ui;
 mod terrain3d;
+#[allow(dead_code)]
+mod threat_overlay;
 mod tutorial;
 mod tone;
 #[cfg(test)]
