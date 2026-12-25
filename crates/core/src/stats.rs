@@ -22,6 +22,8 @@ pub enum KitRole {
     CombatEngineer,
     Sapper,
     Crewman,
+    Driver,
+    Gunner,
     Pilot,
     Commander,
     Raider,
@@ -30,7 +32,7 @@ pub enum KitRole {
 }
 
 impl KitRole {
-    pub const STANDARD: [KitRole; 16] = [
+    pub const STANDARD: [KitRole; 18] = [
         KitRole::Rifleman,
         KitRole::SquadLeader,
         KitRole::Medic,
@@ -44,6 +46,8 @@ impl KitRole {
         KitRole::CombatEngineer,
         KitRole::Sapper,
         KitRole::Crewman,
+        KitRole::Driver,
+        KitRole::Gunner,
         KitRole::Pilot,
         KitRole::Commander,
         KitRole::Raider,
@@ -64,6 +68,8 @@ impl KitRole {
             KitRole::CombatEngineer => "Combat Engineer",
             KitRole::Sapper => "Sapper",
             KitRole::Crewman => "Crewman",
+            KitRole::Driver => "Driver",
+            KitRole::Gunner => "Gunner",
             KitRole::Pilot => "Pilot",
             KitRole::Commander => "Commander",
             KitRole::Raider => "Raider",
@@ -92,6 +98,8 @@ impl KitRole {
             "engineer" | "combat engineer" | "eng" => KitRole::CombatEngineer,
             "sapper" => KitRole::Sapper,
             "crewman" | "crew" | "armor" | "tanker" => KitRole::Crewman,
+            "driver" => KitRole::Driver,
+            "gunner" => KitRole::Gunner,
             "pilot" | "heli" | "helicopter pilot" => KitRole::Pilot,
             "commander" | "cmd" => KitRole::Commander,
             "raider" | "scout" => KitRole::Raider,
@@ -101,7 +109,10 @@ impl KitRole {
     }
 
     pub fn is_anti_armor(&self) -> bool {
-        matches!(self, KitRole::LightAntiTank | KitRole::HeavyAntiTank | KitRole::Crewman)
+        matches!(
+            self,
+            KitRole::LightAntiTank | KitRole::HeavyAntiTank | KitRole::Crewman | KitRole::Driver | KitRole::Gunner
+        )
     }
 }
 
@@ -130,19 +141,38 @@ pub struct StatEntry {
     pub id: String,
     pub revision: u64,
     pub updated_ms: i64,
-    /// ISO date or date-time string, e.g. "2026-12-24" or "2026-12-24 21:30".
+    /// ISO date or spreadsheet date string, e.g. "2026-12-24" or "5/3/2025".
     pub played_at: String,
+    /// Spreadsheet Match ID (e.g. "#001"), if any.
+    pub ext_match_id: String,
+    pub rating: Option<u8>,
+    pub server: String,
     pub layer: String,
+    pub gamemode: String,
+    pub friendly_faction: String,
+    pub enemy_faction: String,
     pub matchup: String,
+    pub friendly_tickets: Option<i32>,
+    pub enemy_tickets: Option<i32>,
+    pub ticket_diff: Option<i32>,
+    pub win: Option<bool>,
     pub kit: KitRole,
+    pub squad_num: Option<u32>,
+    /// Playstyle / role mode (e.g. "Attack", "Defense", "FLEX", "Armor", "Recon", "QRF").
+    pub play_mode: String,
+    pub point: String,
     pub kills: u32,
     pub downs: u32,
     pub deaths: u32,
     pub revives: u32,
+    pub mbt: u32,
+    pub ifv: u32,
+    pub other_vehicles: u32,
     pub teamwork_score: u32,
     pub combat_score: u32,
     pub objective_score: u32,
     pub total_score: u32,
+    pub tix: i32,
     pub source: StatSource,
     pub match_id: Option<String>,
     pub notes: String,
@@ -156,17 +186,34 @@ impl Default for StatEntry {
             revision: 1,
             updated_ms: 0,
             played_at: String::new(),
+            ext_match_id: String::new(),
+            rating: None,
+            server: String::new(),
             layer: String::new(),
+            gamemode: String::new(),
+            friendly_faction: String::new(),
+            enemy_faction: String::new(),
             matchup: String::new(),
+            friendly_tickets: None,
+            enemy_tickets: None,
+            ticket_diff: None,
+            win: None,
             kit: KitRole::Rifleman,
+            squad_num: None,
+            play_mode: String::new(),
+            point: String::new(),
             kills: 0,
             downs: 0,
             deaths: 0,
             revives: 0,
+            mbt: 0,
+            ifv: 0,
+            other_vehicles: 0,
             teamwork_score: 0,
             combat_score: 0,
             objective_score: 0,
             total_score: 0,
+            tix: 0,
             source: StatSource::Manual,
             match_id: None,
             notes: String::new(),
@@ -191,6 +238,7 @@ impl StatEntry {
             h = h.wrapping_mul(FNV_PRIME);
         };
         feed(&self.played_at.trim().to_ascii_lowercase());
+        feed(&self.ext_match_id.trim().to_ascii_lowercase());
         feed(&self.layer.trim().to_ascii_lowercase());
         feed(&self.matchup.trim().to_ascii_lowercase());
         feed(&self.kit.label().to_ascii_lowercase());
@@ -488,81 +536,177 @@ pub fn compute_medals(entries: &[StatEntry]) -> Vec<Medal> {
 }
 
 /// Parse a CSV or TSV spreadsheet export into `StatEntry` rows.
-/// Column matching is header-based and case-insensitive.
+/// Supports both generic exports and the Squad Statistics Tracker V2.0 multi-row header layout.
 pub fn parse_delimited_stats(text: &str, now_ms: i64) -> Result<Vec<StatEntry>, String> {
-    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let header_line = lines.next().ok_or_else(|| "Empty spreadsheet".to_string())?;
-    let delim = if header_line.matches('\t').count() > header_line.matches(',').count() {
-        '\t'
-    } else {
-        ','
-    };
-    let headers: Vec<String> = split_delimited_row(header_line, delim)
-        .into_iter()
-        .map(|h| h.trim().to_ascii_lowercase().replace(['_', '-'], " "))
-        .collect();
-
-    let col = |names: &[&str]| -> Option<usize> {
-        headers.iter().position(|h| names.iter().any(|n| h == n || h.contains(n)))
-    };
-
-    let c_date = col(&["date", "played at", "time", "timestamp"]);
-    let c_layer = col(&["layer", "map"]);
-    let c_matchup = col(&["matchup", "factions", "teams", "vs"]);
-    let c_kit = col(&["kit", "role", "class"]);
-    let c_kills = col(&["kills", "kill"]);
-    let c_downs = col(&["downs", "down", "incap"]);
-    let c_deaths = col(&["deaths", "death"]);
-    let c_revives = col(&["revives", "revive", "rev"]);
-    let c_teamwork = col(&["teamwork"]);
-    let c_combat = col(&["combat"]);
-    let c_objective = col(&["objective", "obj"]);
-    let c_total = col(&["total score", "total", "score"]);
-    let c_notes = col(&["notes", "note", "comment"]);
-
-    if c_kit.is_none() && c_kills.is_none() && c_total.is_none() {
-        return Err("Could not recognize stat columns (expected headers like Date, Layer, Kit, Kills, Deaths, Score)".into());
+    let all_lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if all_lines.is_empty() {
+        return Err("Empty spreadsheet".into());
     }
+
+    // Find the column header row (skipping section banner rows like "Match Overview,,,...").
+    let mut header_idx = None;
+    let mut delim = ',';
+    let mut headers: Vec<String> = Vec::new();
+    for (idx, line) in all_lines.iter().take(5).enumerate() {
+        let d = if line.matches('\t').count() > line.matches(',').count() { '\t' } else { ',' };
+        let h: Vec<String> = split_delimited_row(line, d)
+            .into_iter()
+            .map(|c| c.trim().to_ascii_lowercase().replace(['_', '-'], " "))
+            .collect();
+        let has_kit = h.iter().any(|x| x == "kit" || x == "role");
+        let has_kills = h.iter().any(|x| x == "k" || x == "kills" || x == "kill");
+        let has_score = h.iter().any(|x| x == "obj" || x == "total score" || x == "score");
+        if has_kit || has_kills || has_score {
+            header_idx = Some(idx);
+            delim = d;
+            headers = h;
+            break;
+        }
+    }
+
+    let header_idx = header_idx.ok_or_else(|| {
+        "Could not recognize stat columns (expected headers like Date, Maps/Layer, Kit, K/Kills, D/Deaths, OBJ/Score)".to_string()
+    })?;
+
+    // Exact match first so single-letter Squad headers ("r", "i", "k", "d", "o") don't collide.
+    let col = |exact: &[&str], contains: &[&str]| -> Option<usize> {
+        headers
+            .iter()
+            .position(|h| exact.iter().any(|e| h == e))
+            .or_else(|| headers.iter().position(|h| contains.iter().any(|c| h.contains(c))))
+    };
+
+    let c_rtg = col(&["rtg", "rating"], &[]);
+    let c_date = col(&["date", "played at", "timestamp"], &["played at"]);
+    let c_match_id = col(&["match id", "id"], &[]);
+    let c_server = col(&["server"], &[]);
+    let c_layer = col(&["maps", "map", "layer"], &["layer"]);
+    let c_gamemode = col(&["gamemode", "game mode"], &[]);
+    let c_friendly = col(&["friendly faction", "friendly"], &[]);
+    let c_tickets = col(&["tickets"], &[]);
+    let c_enemy = col(&["enemy faction", "enemy"], &[]);
+    let c_matchup = col(&["matchup", "factions", "teams", "vs"], &[]);
+    let c_revives = col(&["r", "revives", "revive", "rev"], &["revive"]);
+    let c_downs = col(&["i", "incaps", "downs", "down"], &["incap"]);
+    let c_kills = col(&["k", "kills", "kill"], &[]);
+    let c_deaths = col(&["d", "deaths", "death"], &[]);
+    let c_mbt = col(&["mbt"], &[]);
+    let c_ifv = col(&["ifv"], &[]);
+    let c_other_veh = col(&["o", "other vehicles", "others"], &[]);
+    let c_objective = col(&["obj", "objective"], &["objective"]);
+    let c_teamwork = col(&["team", "teamwork"], &["teamwork"]);
+    let c_combat = col(&["att", "combat", "attack"], &["combat"]);
+    let c_total = col(&["total score", "total", "score"], &["total score"]);
+    let c_tix = col(&["tix"], &[]);
+    let c_pt = col(&["pt.", "pt", "point"], &[]);
+    let c_wl = col(&["w/l", "wl", "win/loss", "result"], &[]);
+    let c_ticket_diff = col(&["ticket diff", "diff"], &[]);
+    let c_kit = col(&["kit", "role", "class"], &[]);
+    let c_sq = col(&["sq#", "sq", "squad"], &[]);
+    let c_mode = col(&["mode"], &[]);
+    let c_notes = col(&["notes", "note", "comment"], &[]);
 
     let parse_u32 = |row: &[String], idx: Option<usize>| -> u32 {
         idx.and_then(|i| row.get(i))
             .and_then(|s| s.trim().replace(',', "").parse::<u32>().ok())
             .unwrap_or(0)
     };
+    let parse_i32_opt = |row: &[String], idx: Option<usize>| -> Option<i32> {
+        idx.and_then(|i| row.get(i))
+            .and_then(|s| s.trim().replace(',', "").parse::<i32>().ok())
+    };
     let get_str = |row: &[String], idx: Option<usize>| -> String {
         idx.and_then(|i| row.get(i)).map(|s| s.trim().to_string()).unwrap_or_default()
     };
 
     let mut out = Vec::new();
-    for line in lines {
+    for line in all_lines.into_iter().skip(header_idx + 1) {
         let row = split_delimited_row(line, delim);
-        if row.iter().all(|c| c.trim().is_empty()) {
+        let kit_raw = get_str(&row, c_kit);
+        let ext_id = get_str(&row, c_match_id);
+        let map_raw = get_str(&row, c_layer);
+        let gamemode = get_str(&row, c_gamemode);
+        let kills = parse_u32(&row, c_kills);
+        let deaths = parse_u32(&row, c_deaths);
+        let revives = parse_u32(&row, c_revives);
+        let downs = parse_u32(&row, c_downs);
+        let objective_score = parse_u32(&row, c_objective);
+        let teamwork_score = parse_u32(&row, c_teamwork);
+        let combat_score = parse_u32(&row, c_combat);
+        let mut total_score = parse_u32(&row, c_total);
+        if total_score == 0 {
+            total_score = teamwork_score + combat_score + objective_score;
+        }
+
+        // Skip blank/placeholder rows (like ",,,,0,,,,").
+        if kit_raw.is_empty() && ext_id.is_empty() && map_raw.is_empty() && kills == 0 && deaths == 0 && total_score == 0 {
             continue;
         }
+
+        let friendly = get_str(&row, c_friendly);
+        let enemy = get_str(&row, c_enemy);
+        let mut matchup = get_str(&row, c_matchup);
+        if !friendly.is_empty() || !enemy.is_empty() {
+            matchup = match (friendly.is_empty(), enemy.is_empty()) {
+                (false, false) => format!("{friendly} vs {enemy}"),
+                (false, true) => friendly.clone(),
+                (true, false) => format!("vs {enemy}"),
+                (true, true) => String::new(),
+            };
+        }
+
+        let layer = if !map_raw.is_empty() && !gamemode.is_empty() && !map_raw.contains(&gamemode) {
+            format!("{map_raw} ({gamemode})")
+        } else {
+            map_raw
+        };
+
+        let friendly_tickets = parse_i32_opt(&row, c_tickets);
+        let enemy_tickets = parse_i32_opt(&row, c_tickets.map(|i| i + 2));
+        let win = match get_str(&row, c_wl).to_ascii_uppercase().as_str() {
+            "W" | "WIN" => Some(true),
+            "L" | "LOSS" => Some(false),
+            _ => None,
+        };
+
         let mut entry = StatEntry {
             schema_version: STAT_SCHEMA_VERSION,
             id: String::new(),
             revision: 1,
             updated_ms: now_ms,
             played_at: get_str(&row, c_date),
-            layer: get_str(&row, c_layer),
-            matchup: get_str(&row, c_matchup),
-            kit: KitRole::from_str_fuzzy(&get_str(&row, c_kit)),
-            kills: parse_u32(&row, c_kills),
-            downs: parse_u32(&row, c_downs),
-            deaths: parse_u32(&row, c_deaths),
-            revives: parse_u32(&row, c_revives),
-            teamwork_score: parse_u32(&row, c_teamwork),
-            combat_score: parse_u32(&row, c_combat),
-            objective_score: parse_u32(&row, c_objective),
-            total_score: parse_u32(&row, c_total),
+            ext_match_id: ext_id,
+            rating: parse_i32_opt(&row, c_rtg).and_then(|v| u8::try_from(v).ok()),
+            server: get_str(&row, c_server),
+            layer,
+            gamemode,
+            friendly_faction: friendly,
+            enemy_faction: enemy,
+            matchup,
+            friendly_tickets,
+            enemy_tickets,
+            ticket_diff: parse_i32_opt(&row, c_ticket_diff),
+            win,
+            kit: KitRole::from_str_fuzzy(&kit_raw),
+            squad_num: parse_i32_opt(&row, c_sq).and_then(|v| u32::try_from(v).ok()),
+            play_mode: get_str(&row, c_mode),
+            point: get_str(&row, c_pt),
+            kills,
+            downs,
+            deaths,
+            revives,
+            mbt: parse_u32(&row, c_mbt),
+            ifv: parse_u32(&row, c_ifv),
+            other_vehicles: parse_u32(&row, c_other_veh),
+            teamwork_score,
+            combat_score,
+            objective_score,
+            total_score,
+            tix: parse_i32_opt(&row, c_tix).unwrap_or(0),
             source: StatSource::Import,
             match_id: None,
             notes: get_str(&row, c_notes),
         };
-        if entry.total_score == 0 {
-            entry.total_score = entry.teamwork_score + entry.combat_score + entry.objective_score;
-        }
         entry.ensure_id();
         out.push(entry);
     }
@@ -646,5 +790,31 @@ Date,Layer,Matchup,Kit,Kills,Downs,Deaths,Revives,Combat,Teamwork,Objective,Tota
         assert!(medals.iter().find(|m| m.id == "combat_medic").unwrap().earned);
         assert!(medals.iter().find(|m| m.id == "armor_hunter").unwrap().earned);
         assert!(medals.iter().find(|m| m.id == "hot_streak").unwrap().earned);
+    }
+
+    #[test]
+    fn parses_squad_statistics_tracker_v2_csv_schema() {
+        let csv = "\
+Match Overview,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,Ratios,,,,,,,,,,,,,,,Compiled Statistics,,,,,,,,,,,,
+RTG,Date,Match ID,Server,Maps,Gamemode,Friendly Faction,,Tickets,,,,Enemy Faction,R,I,K,D,MBT,IFV,O,OBJ,TEAM,ATT,TIX,Pt.,W/L,Ticket Diff,Kit,SQ#,Mode,,R/I
+2,5/29/2025,#030,BAJA:SD,Fool's Road,Invasion,Western PMC,,0,vs.,386,,United States Army,0,13,9,9,0,0,1,300,40,340,5,1st,L,-386,Gunner,2,Armor,,0
+3,6/23/2025,#036,NPF1,Manicouagan,RAAS,PLAAGF,,98,vs.,0,,Canadian Army,0,15,14,0,1,0,2,0,150,500,39,3rd,W,98,Driver,5,Armor,,0
+,,,,,,,,,,,,,,,,,,,,,,,,,,0,,,,,,
+";
+        let rows = parse_delimited_stats(csv, 1000).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].ext_match_id, "#030");
+        assert_eq!(rows[0].server, "BAJA:SD");
+        assert_eq!(rows[0].kit, KitRole::Gunner);
+        assert_eq!(rows[0].win, Some(false));
+        assert_eq!(rows[0].ticket_diff, Some(-386));
+        assert_eq!(rows[0].other_vehicles, 1);
+        assert_eq!(rows[0].tix, 5);
+        assert_eq!(rows[0].play_mode, "Armor");
+
+        assert_eq!(rows[1].kit, KitRole::Driver);
+        assert_eq!(rows[1].win, Some(true));
+        assert_eq!(rows[1].mbt, 1);
+        assert_eq!(rows[1].other_vehicles, 2);
     }
 }

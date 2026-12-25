@@ -579,6 +579,10 @@ impl eframe::App for App {
                                 self.screen = Screen::Picker;
                             }
                             Some(WelcomeOutcome::Stats) => self.screen = Screen::Stats,
+                            Some(WelcomeOutcome::StatsScreenshot) => {
+                                self.stats_ui.open_screenshot_prompt();
+                                self.screen = Screen::Stats;
+                            }
                             Some(WelcomeOutcome::Tutorial) => self.screen = Screen::Tutorial,
                             Some(WelcomeOutcome::Settings) => self.screen = Screen::Settings,
                             None => {}
