@@ -266,4 +266,11 @@ impl Sync {
     pub fn kick(&self) {
         let _ = self.wake.send(());
     }
+
+    /// Drop a session from the upload queue, so a match deleted here isn't sent again (#427).
+    pub fn forget(&self, id: &str) {
+        let mut p = self.pending.lock();
+        p.remove(id);
+        self.status.lock().pending = p.len();
+    }
 }

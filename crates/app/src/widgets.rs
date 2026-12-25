@@ -88,7 +88,6 @@ pub fn field(ui: &mut Ui, text: &mut String, secret: bool, build: impl FnOnce(Te
 /// when on. A click anywhere on the row flips `value` and marks the response changed. When not
 /// `enabled` the row is dimmed, takes no clicks and shows `disabled_tip` on hover (say why there is
 /// nothing to show); otherwise `tip`. An empty tip shows none.
-#[allow(dead_code)] // the View panel switches over to it in #426's wiring
 pub fn toggle_row(ui: &mut Ui, value: &mut bool, label: &str, enabled: bool, tip: &str, disabled_tip: &str) -> Response {
     let enabled = enabled && ui.is_enabled();
     let w = ui.available_width();
@@ -135,7 +134,6 @@ pub fn toggle_row(ui: &mut Ui, value: &mut bool, label: &str, enabled: bool, tip
 /// A collapsible group for the View panel: a dark rounded card whose header (a turning chevron and
 /// `title`) opens and closes it, with an accent bar down its left edge, bright while open. `id` keeps
 /// it open or shut across frames and restarts; it must be unique among its siblings.
-#[allow(dead_code)]
 pub fn view_group(ui: &mut Ui, id: &str, title: &str, default_open: bool, add_contents: impl FnOnce(&mut Ui)) {
     let sid = ui.make_persistent_id(("view_group", id));
     let mut state = CollapsingState::load_with_default_open(ui.ctx(), sid, default_open);
@@ -183,6 +181,7 @@ pub fn view_group(ui: &mut Ui, id: &str, title: &str, default_open: bool, add_co
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn byte_offsets_respect_multibyte_chars() {
@@ -208,67 +207,69 @@ mod tests {
     #[test]
     fn a_toggle_row_flips_on_click_and_spans_the_row() {
         let ctx = egui::Context::default();
-        let mut on = false;
-        let (mut rect, mut changed) = (Rect::NOTHING, false);
+        let on = Cell::new(false);
+        let (rect, changed) = (Cell::new(Rect::NOTHING), Cell::new(false));
         let mut ui_fn = |ui: &mut Ui| {
-            let r = toggle_row(ui, &mut on, "Threat rings", true, "Show enemy weapon reach", "Nothing marked");
-            rect = r.rect;
-            changed |= r.changed();
+            let mut v = on.get();
+            let r = toggle_row(ui, &mut v, "Threat rings", true, "Show enemy weapon reach", "Nothing marked");
+            on.set(v);
+            rect.set(r.rect);
+            changed.set(changed.get() || r.changed());
         };
         frame(&ctx, Vec::new(), &mut ui_fn);
-        assert!(rect.width() > 300.0 && (rect.height() - ROW_H).abs() < 0.5, "{rect:?}");
+        let r = rect.get();
+        assert!(r.width() > 300.0 && (r.height() - ROW_H).abs() < 0.5, "{r:?}");
         // a click on the label, not just the switch, flips it
-        let at = rect.left_center() + Vec2::new(20.0, 0.0);
+        let at = r.left_center() + Vec2::new(20.0, 0.0);
         click(&ctx, at, &mut ui_fn);
-        drop(ui_fn);
-        assert!(on && changed);
+        assert!(on.get() && changed.get());
     }
 
     #[test]
     fn a_disabled_toggle_row_ignores_clicks() {
         let ctx = egui::Context::default();
-        let mut on = true;
-        let (mut rect, mut changed) = (Rect::NOTHING, false);
+        let on = Cell::new(true);
+        let (rect, changed) = (Cell::new(Rect::NOTHING), Cell::new(false));
         let mut ui_fn = |ui: &mut Ui| {
-            let r = toggle_row(ui, &mut on, "Recon gaps", false, "Show where nobody looked", "Mark our squads first");
-            rect = r.rect;
-            changed |= r.changed();
+            let mut v = on.get();
+            let r = toggle_row(ui, &mut v, "Recon gaps", false, "Show where nobody looked", "Mark our squads first");
+            on.set(v);
+            rect.set(r.rect);
+            changed.set(changed.get() || r.changed());
         };
         frame(&ctx, Vec::new(), &mut ui_fn);
-        let at = rect.right_center() - Vec2::new(15.0, 0.0);
+        let at = rect.get().right_center() - Vec2::new(15.0, 0.0);
         click(&ctx, at, &mut ui_fn);
-        drop(ui_fn);
-        assert!(on && !changed);
+        assert!(on.get() && !changed.get());
     }
 
     #[test]
     fn a_view_group_starts_as_asked_and_opens_on_a_header_click() {
         let ctx = egui::Context::default();
-        let (mut shut_ran, mut open_ran) = (0, 0);
-        let (mut start, mut id) = (Pos2::ZERO, egui::Id::NULL);
+        let (shut_ran, open_ran) = (Cell::new(0), Cell::new(0));
+        let (start, id) = (Cell::new(Pos2::ZERO), Cell::new(egui::Id::NULL));
         let mut ui_fn = |ui: &mut Ui| {
-            start = ui.cursor().min;
-            id = ui.make_persistent_id(("view_group", "overlays"));
+            start.set(ui.cursor().min);
+            id.set(ui.make_persistent_id(("view_group", "overlays")));
             view_group(ui, "overlays", "Overlays", false, |ui| {
-                shut_ran += 1;
+                shut_ran.set(shut_ran.get() + 1);
                 ui.label("inside");
             });
             view_group(ui, "map", "Map", true, |ui| {
-                open_ran += 1;
+                open_ran.set(open_ran.get() + 1);
                 ui.label("inside");
             });
         };
         frame(&ctx, Vec::new(), &mut ui_fn);
-        assert_eq!(shut_ran, 0);
-        assert!(open_ran > 0);
+        assert_eq!(shut_ran.get(), 0);
+        assert!(open_ran.get() > 0);
         // the shut group's header sits at the top: top margin, then the header row
-        let at = start + Vec2::new(60.0, 3.0 + ROW_H * 0.5);
+        let at = start.get() + Vec2::new(60.0, 3.0 + ROW_H * 0.5);
         click(&ctx, at, &mut ui_fn);
         for _ in 0..30 {
             frame(&ctx, Vec::new(), &mut ui_fn);
         }
-        drop(ui_fn);
-        assert_eq!(CollapsingState::load(&ctx, id).map(|s| s.is_open()), Some(true));
-        assert!(shut_ran > 0);
+        assert_eq!(CollapsingState::load(&ctx, id.get()).map(|s| s.is_open()), Some(true));
+        assert!(shut_ran.get() > 0);
     }
 }

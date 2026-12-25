@@ -264,6 +264,22 @@ pub struct Settings {
     /// Draw the max range ring for the target's height difference instead of flat ground.
     #[serde(default)]
     pub mortar_real_range: bool,
+    /// Draw the close and far range circles round the mortar's firing point and a selected mortar or
+    /// rocket mark (#429).
+    #[serde(default = "yes")]
+    pub mortar_show_ranges: bool,
+    /// Draw the spread of the shells along the flightpath and where it clips cover (#430).
+    #[serde(default = "yes")]
+    pub mortar_show_cone: bool,
+    /// The opening rollout map: who reaches each spot first from the mains (#419). Off by default.
+    #[serde(default)]
+    pub show_rollout: bool,
+    /// How both sides roll out for that map: 0 wheeled, 1 tracked, 2 on foot.
+    #[serde(default)]
+    pub rollout_mode: u8,
+    /// Hull-down defilade round one threat (#420). Off by default.
+    #[serde(default)]
+    pub show_defilade: bool,
     /// Seconds of future shown past "now" on the timeline.
     pub future_span: f32,
     /// Linked game server (ip:query port) for live layer and player counts. Empty = none.
@@ -346,6 +362,11 @@ impl Default for Settings {
             mortar_show_damage: true,
             mortar_last3: false,
             mortar_real_range: false,
+            mortar_show_ranges: true,
+            mortar_show_cone: true,
+            show_rollout: false,
+            rollout_mode: 0,
+            show_defilade: false,
             future_span: 600.0,
             game_server: String::new(),
             server_headcount: true,
@@ -686,6 +707,26 @@ mod settings_tests {
         assert!(!s.show_recon_gaps && !s.show_threat_rings && !s.show_fob_advisor && !s.pin_commander_hud);
         assert!(s.show_hab_proxy && s.show_commander_strikes && s.show_raas_probs && s.show_telemetry_strip);
         assert!(!s.show_grid);
+    }
+
+    /// Settings files from before the rollout, defilade and mortar circle options (#419, #420, #429,
+    /// #430) still load, with the maps off and the mortar circles and cone on.
+    #[test]
+    fn older_settings_load_without_rollout_defilade_or_mortar_circles() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, mortar_weapon: "UB-32".into(), ..Settings::default() }).unwrap();
+        let obj = old.as_object_mut().unwrap();
+        for key in ["show_rollout", "rollout_mode", "show_defilade", "mortar_show_ranges", "mortar_show_cone"] {
+            assert!(obj.remove(key).is_some(), "missing {key}");
+        }
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert!(!s.show_rollout && !s.show_defilade);
+        assert_eq!(s.rollout_mode, 0);
+        assert!(s.mortar_show_ranges && s.mortar_show_cone);
+        assert_eq!((s.show_grid, s.mortar_weapon.as_str()), (false, "UB-32"));
+        // and the new options survive a restart once changed
+        let on = Settings { show_rollout: true, rollout_mode: 2, show_defilade: true, mortar_show_ranges: false, mortar_show_cone: false, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
+        assert_eq!(back, on);
     }
 
     /// Flips each switch and moves each number in turn, so an option added later is covered too.

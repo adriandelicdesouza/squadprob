@@ -50,6 +50,10 @@ pub(crate) mod topomap;
 mod vehicleboard;
 #[path = "exp_ui.rs"]
 mod exp_ui;
+#[path = "mortar_overlay.rs"]
+mod mortar_overlay;
+#[path = "view_menu.rs"]
+mod view_menu;
 #[cfg(test)]
 #[path = "testlive.rs"]
 mod testlive;
@@ -323,6 +327,8 @@ pub enum LiveEvent {
     Export,
     /// Take back the last learned weight update for this layer and globally (#342).
     UndoWeights,
+    /// The match is over: leave it and open the Stat Tracker's review with this entry (#421).
+    LogToStats(squadprob_core::stats::StatEntry),
 }
 
 pub struct Live {
@@ -476,6 +482,11 @@ pub struct Live {
     veh_watch: vehicleboard::Watch,
     /// State and caches for v6.1 experimental intelligence & C2 HUD features.
     exp: exp_ui::ExpState,
+    /// With the Route tool armed, whether a map click adds a waypoint (#422). Esc pauses drawing
+    /// while the Route card stays open; a second Esc closes it.
+    route_drawing: bool,
+    /// Set by a "Log to Stat Tracker" button; `ui` turns it into `LiveEvent::LogToStats` (#421).
+    log_to_stats: bool,
 }
 
 /// Whether a mark is still on the map at `t` as far as its end goes: an old position of ours goes at
@@ -569,6 +580,8 @@ impl Live {
             find: None,
             veh_watch: Default::default(),
             exp: Default::default(),
+            route_drawing: false,
+            log_to_stats: false,
             mortar_show: (true, true, true),
             mortar_last3: false,
             mortar_real_range: false,
@@ -897,11 +910,19 @@ impl Live {
                         self.radial = None;
                     } else if !self.poly.is_empty() {
                         self.poly.clear();
+                    } else if self.tool == Tool::Route && self.route_drawing {
+                        // the first Esc stops the drawing, the Route card stays open (#422)
+                        self.route_drawing = false;
+                    } else if self.plan_view.is_some() && self.plan_placing.is_some() {
+                        self.plan_placing = None;
+                    } else if self.plan_view.is_some() && self.plan_drawing_route {
+                        self.plan_drawing_route = false;
                     } else if self.tool != Tool::Select {
                         self.tool = Tool::Select;
                     } else {
                         self.selected = None;
                         self.selection.clear();
+                        self.plan_selected_item = None;
                     }
                 }
                 Action::Plan => {
@@ -965,6 +986,7 @@ impl Live {
                 }
                 Action::Route => {
                     self.tool = if self.tool == Tool::Route { Tool::Select } else { Tool::Route };
+                    self.route_drawing = self.tool == Tool::Route;
                     self.poly.clear();
                 }
             }
@@ -1078,6 +1100,9 @@ impl Live {
         if std::mem::take(&mut self.undo_weights) {
             ev = LiveEvent::UndoWeights;
         }
+        if std::mem::take(&mut self.log_to_stats) {
+            ev = LiveEvent::LogToStats(self.stat_draft(settings));
+        }
         self.picker_ui(&ctx, settings);
         self.own_hab_ui(&ctx);
         self.bearing_box(&ctx);
@@ -1100,112 +1125,6 @@ impl Live {
     }
 
     // ---------------------------------------------------------------- panels
-
-    fn view_section(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
-        ui.horizontal(|ui| {
-            ui.label("Heat");
-            ui.selectable_value(&mut settings.heat_mode, HeatMode::Relative, "Likelihood");
-            ui.selectable_value(&mut settings.heat_mode, HeatMode::Headcount, "Headcount");
-        });
-        ui.add(egui::Slider::new(&mut settings.heat_opacity, 0.1..=1.0).text("Opacity"));
-        ui.checkbox(&mut settings.show_vehicles, "Include enemy vehicles in heat");
-        ui.checkbox(&mut settings.show_grid, "Grid and keypads");
-        egui::CollapsingHeader::new("Flags").id_salt("view-flags").default_open(true).show(ui, |ui| {
-            ui.checkbox(&mut settings.show_flags, "Flags");
-            ui.checkbox(&mut settings.show_mains, "Main zones and assets");
-            ui.checkbox(&mut settings.show_lanes, "Lane lines");
-            ui.checkbox(&mut settings.show_next_chances, "Next-flag chances (lane percentages)");
-            ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show3d_flag_order, "Flag order (3D)"));
-        });
-        ui.checkbox(&mut settings.show_border, "Map border");
-        ui.checkbox(&mut self.mortar_open, "Mortar calculator");
-        ui.checkbox(&mut self.show_hunts, "Search areas for hidden FOBs")
-            .on_hover_text("An enemy HAB with no FOB mark within 150 m means a radio nearby that nobody found: shade where it could be");
-        if let Some(why) = self.no_hunts_reason().filter(|_| self.show_hunts) {
-            ui.label(RichText::new(why).size(11.0).color(style::TEXT_DIM));
-        }
-        ui.label("Supply roads")
-            .on_hover_text("The roads logistics trucks are likely to use between their main and their FOBs, and the best places to stop them. The Intel panel lists the places.");
-        self.supply_choice(ui, settings);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Map");
-            for (i, n) in MAP_STYLES.iter().enumerate() {
-                ui.selectable_value(&mut settings.map_look, i as u8, *n);
-            }
-        });
-        ui.add_enabled(topomap::look(settings).is_some(), egui::Checkbox::new(&mut settings.show_contours, "Contour lines"));
-        if map_style(settings) == 3 {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Roads and buildings");
-                for (i, n) in ["Off", "Roads", "Roads + buildings"].iter().enumerate() {
-                    ui.selectable_value(&mut settings.map_detail, i as u8, *n);
-                }
-            });
-        }
-        ui.add_enabled_ui(self.gpu.is_some(), |ui| {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.show_3d, "3D view");
-                ui.add_enabled(self.show_3d, egui::Slider::new(&mut self.exag3d, 1.0..=3.0).text("Height ×"));
-            });
-            ui.horizontal(|ui| {
-                ui.add(egui::Slider::new(&mut settings.map_contrast, 0.5..=2.0).custom_formatter(|v, _| format!("{:.0}%", v * 100.0)).text("Map contrast"))
-                    .on_hover_text("Contrast of the map picture, in 2D and 3D. Heat, grid, zones and marks are not touched.");
-                if ui.small_button("Reset").on_hover_text("Back to 100%").clicked() {
-                    settings.map_contrast = 1.0;
-                }
-            });
-            ui.add(egui::Slider::new(&mut settings.ground_brightness, 0.5..=3.0).text("Map brightness"))
-                .on_hover_text("Extra brightness for the map picture, in 2D and 3D. Dark map pictures are brightened by themselves.");
-            ui.horizontal(|ui| {
-                ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_buildings, "Buildings"));
-                ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.show_trees, "Trees"));
-                ui.add_enabled(self.show_3d, egui::Checkbox::new(&mut settings.cam_collide, "Ground collision"))
-                    .on_hover_text("Keep the free camera above the terrain. Off lets it fly through hills.");
-            });
-            ui.horizontal_wrapped(|ui| {
-                let on = self.show_3d;
-                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_zones, "Capture zones"));
-                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_minimap, "Corner map"));
-                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_arcs, "Arcs"));
-                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_marks, "Markers"));
-                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_crosshair, "Crosshair"));
-                ui.add_enabled(on, egui::Checkbox::new(&mut settings.show3d_fps, "FPS"));
-            });
-            if let Some(n) = &self.scenery_note {
-                ui.label(RichText::new(n).small().color(style::TEXT_DIM));
-            }
-        });
-        // only Destruction layers have no-deploy zones; elsewhere the box would draw nothing (#123)
-        let has_nd = !self.data.layer.no_deploy_zones.is_empty();
-        ui.add_enabled(has_nd, egui::Checkbox::new(&mut settings.show_no_deploy,
-            if has_nd { "No-deploy zones (until a phase)" } else { "No-deploy zones (none on this layer)" }))
-            .on_disabled_hover_text("Only Destruction layers have no-deploy zones.");
-        ui.horizontal(|ui| {
-            let mut pct = settings.marker_size * 100.0;
-            if ui.add(egui::Slider::new(&mut pct, 50.0..=200.0).suffix("%").text("Marker size")).changed() {
-                settings.marker_size = (pct / 100.0).clamp(0.5, 2.0);
-            }
-            if ui.button("100%").on_hover_text("Reset marker size to 100%").clicked() {
-                settings.marker_size = 1.0;
-            }
-        });
-        ui.checkbox(&mut settings.show_coord_tip, "Cursor tooltip (grid, height, heat, zone, mortar)");
-        let has_cam = self.data.layer.camera.is_some();
-        ui.add_enabled(has_cam, egui::Checkbox::new(&mut settings.show_respawn_cam,
-            if has_cam { "Respawn screen camera" } else { "Respawn screen camera (no data for this layer)" }))
-            .on_hover_text("Where the camera of Squad's respawn screen sits on this layer, and the way it faces")
-            .on_disabled_hover_text("The map data has no camera position for this layer.");
-        ui.checkbox(&mut settings.show_emplacement_reach, "Enemy emplacement reach")
-            .on_hover_text("Shade the ground every active typed enemy emplacement can reach and see (selected one always shows)");
-        self.exp_view_section(ui, settings);
-        ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
-        ui.label(RichText::new(format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell,
-            if self.data.has_heights { "" } else { " · no heightmap for this map" })).size(11.0).color(style::TEXT_DIM));
-        ui.label(RichText::new(format!("Map prepared in {} ms{}", self.data.prep_ms, if self.data.precomputed { " (precomputed on the homeserver)" } else { "" })).size(11.0).color(style::TEXT_DIM));
-        if let Some(ms) = self.last_latency_ms {
-            ui.label(RichText::new(format!("Last update shown {ms:.0} ms after the edit")).size(11.0).color(style::TEXT_DIM));
-        }
-    }
 
     fn marks_section(&mut self, ui: &mut egui::Ui) {
         // recent marks, newest first
@@ -1636,6 +1555,7 @@ impl Live {
             }
         }
         ui.label(RichText::new(format!("Logged at {} (the {}).", fmt_clock(t), if self.follow { "match clock" } else { "scrub cursor" })).size(10.5).color(style::TEXT_DIM));
+        self.log_to_stats_button(ui);
         ui.separator();
         ui.label(RichText::new(format!("When you leave the match, new outcomes that say where the enemy was adjust the rule weights a little, for this layer and globally, if there are at least {} of them. Match results, enemy vehicles, outcomes without a place, scenario runs and unstarted plans don't count. The new weights are used from the next match.", squadprob_core::refine::MIN_OUTCOMES)).size(10.5).color(style::TEXT_DIM));
         if ui.button("Undo last weight update").on_hover_text("Takes back the weights from the last refit, for this layer and globally.").clicked() {
@@ -1806,6 +1726,18 @@ impl Live {
                 if let Some((od, clear)) = self.shot_obstruction(a, b, self.settings_mortar_speed(), self.mortar_dh) {
                     ui.label(RichText::new(format!("Shot blocked by terrain {od:.0} m from the firing point ({:.0} m short of the target); the shell is {:.0} m below the ground there.", (d - od).max(0.0), -clear)).color(Color32::from_rgb(255, 90, 70)).strong());
                 }
+                if settings.mortar_show_cone {
+                    match self.mortar_cone() {
+                        Some(c) => {
+                            let (txt, col) = mortar_overlay::cone_note(c);
+                            ui.label(RichText::new(txt).size(11.0).color(col)).on_hover_text("25 rays across the weapon's spread, checked against the ground, buildings and trees of the 3D scene");
+                        }
+                        None if self.exposure.surface().is_none() => {
+                            ui.label(RichText::new("The flightpath cone waits for the 3D scene's ground and buildings.").size(11.0).color(style::TEXT_DIM));
+                        }
+                        None => {}
+                    }
+                }
                 let v = self.settings_mortar_speed();
                 if let Ok(m) = self.aim(v, d, self.mortar_dh) {
                     self.exp_mortar_bracketing_ui(ui, &self.mortar_weapon_name, d, self.mortar_dh, v, m);
@@ -1827,6 +1759,8 @@ impl Live {
                     ui.checkbox(&mut settings.mortar_show_damage, "Damage outlines").on_hover_text("100 and 25 damage, as the spread plus the damage radius");
                     ui.checkbox(&mut settings.mortar_last3, "Last 3 digits").on_hover_text("Show 193 for 1193 mil. Weapons laid in degrees always show the full reading.");
                     ui.checkbox(&mut settings.mortar_real_range, "Real max range").on_hover_text("Max range ring that accounts for the height difference to the target");
+                    ui.checkbox(&mut settings.mortar_show_ranges, "Range circles").on_hover_text("The close and far circles round the firing point, shown once it is set, and round a selected mortar or rocket mark");
+                    ui.checkbox(&mut settings.mortar_show_cone, "Flightpath cone").on_hover_text("The spread of the shells along the flightpath, and where some of it may clip cover. An estimate.");
                 });
             });
             // shot sequencing: the current firing point and target, added in order
@@ -2376,6 +2310,7 @@ impl Live {
             let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
             painter.image(o.texture(&ctx).id(), r, uv, Color32::WHITE);
         }
+        self.draw_exp_ground_2d(&ctx, &painter, rect, settings);
         self.draw_layer(&painter, rect);
         self.draw2d_cones(rect, &painter);
         let at = |x: f32, y: f32| Some(self.to_screen(rect, x, y));
@@ -2399,6 +2334,11 @@ impl Live {
             let edge = |a: f32| apex + Vec2::new(a.cos(), a.sin()) * RESPAWN_CAM_SCREEN_LEN;
             draw_respawn_cam(&painter, apex, edge(l), edge(r), apex);
         }
+        // the calculator's close and far circles, from the moment the firing point is set (#429)
+        self.draw_mortar_ranges(&painter, settings, |x, y| Some(self.to_screen(rect, x, y)), |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);
+        if let (Some(a), None) = (self.mortar_from, self.mortar_to) {
+            painter.circle_filled(self.to_screen(rect, a.0, a.1), 5.0, style::FRIEND);
+        }
         // mortar calculator: firing point, target and the line between
         if let (Some(a), Some(b)) = (self.mortar_from, self.mortar_to) {
             let (pa, pb) = (self.to_screen(rect, a.0, a.1), self.to_screen(rect, b.0, b.1));
@@ -2415,19 +2355,8 @@ impl Live {
             }
             painter.circle_filled(pa, 5.0, style::FRIEND);
             painter.circle_filled(pb, 5.0, style::ENEMY);
-            if self.mortar_real_range {
-                let wpn = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
-                let r = squadprob_core::mortar::max_range_at(&wpn, self.settings_mortar_speed(), self.mortar_dh);
-                if r > 1.0 {
-                    let pts: Vec<Pos2> = (0..=64)
-                        .map(|k| {
-                            let t = k as f32 / 64.0 * std::f32::consts::TAU;
-                            self.to_screen(rect, a.0 + r * t.cos(), a.1 + r * t.sin())
-                        })
-                        .collect();
-                    painter.add(egui::Shape::line(pts, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 70, 60, 170))));
-                }
-            }
+            // the spread of the shells along the way and where it clips cover (#430)
+            self.draw_mortar_cone_2d(&painter, |x, y| Some(self.to_screen(rect, x, y)));
             // impact ellipse at the target for the chosen charge: depth along the line of fire, width across it
             let v = self.settings_mortar_speed();
             let d = (b.0 - a.0).hypot(b.1 - a.1);
@@ -4031,6 +3960,7 @@ impl Live {
                     1 | 2 => {
                         self.set_route_mode(if i == 1 { RouteMode::Drive } else { RouteMode::Foot });
                         self.tool = Tool::Route;
+                        self.route_drawing = true;
                         self.poly.clear();
                     }
                     3 => self.route.show_origins = !self.route.show_origins,
@@ -4057,7 +3987,15 @@ impl Live {
     }
 
     fn hud(&self, painter: &egui::Painter, rect: Rect, settings: &Settings) {
-        let readout = self.hover_world.filter(|_| !settings.show_coord_tip).map(|(x, y)| style::grid_ref_sub(x, y));
+        let readout = self.hover_world.filter(|_| !settings.show_coord_tip).map(|(x, y)| {
+            // without the cursor tooltip the rollout and defilade readouts go on this line (#419, #420)
+            let mut s = style::grid_ref_sub(x, y);
+            for (_, t, _) in self.exp_hover_rows(x, y) {
+                s += "  ·  ";
+                s += &t;
+            }
+            s
+        });
         self.draw_hint(painter, rect, readout);
         let w = 180.0;
         let lr = Rect::from_min_size(self.legend_at(rect, w), Vec2::new(w, 12.0));

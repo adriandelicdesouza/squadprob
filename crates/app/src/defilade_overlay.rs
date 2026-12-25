@@ -181,11 +181,6 @@ pub fn hover_line(k: DefiladeKind, dist_m: f32, threat: Threat) -> String {
     format!("{} estimate · {} · {:.0} m from the {}", k.label(), k.hint(), dist_m, threat.noun())
 }
 
-/// The hover readout as a coloured label.
-pub fn hover_label(ui: &mut egui::Ui, k: DefiladeKind, dist_m: f32, threat: Threat) -> egui::Response {
-    ui.label(RichText::new(hover_line(k, dist_m, threat)).color(kind_color(k)).size(12.0))
-}
-
 /// A small colour square and its label.
 fn swatch(ui: &mut egui::Ui, col: Color32, text: String) {
     ui.horizontal(|ui| {

@@ -208,6 +208,12 @@ impl RolloutOverlay {
     }
 }
 
+/// The mode saved in the settings (`Settings::rollout_mode`): 0 wheeled, 1 tracked, 2 on foot. Anything
+/// else reads as wheeled.
+pub fn mode_of(i: u8) -> RolloutMode {
+    RolloutMode::ALL.get(i as usize).copied().unwrap_or_default()
+}
+
 /// Seconds as minutes and seconds: 134 is "2:14". A dash where there is no time.
 pub fn fmt_clock(s: Option<f32>) -> String {
     match s.filter(|v| v.is_finite() && *v >= 0.0) {
@@ -255,11 +261,6 @@ pub fn hover_line(s: &RolloutSample) -> String {
     format!("Rollout estimate · {} · {}", lead_text(s.lead), sample_line(s))
 }
 
-/// The hover readout as a coloured label.
-pub fn hover_label(ui: &mut egui::Ui, s: &RolloutSample) -> egui::Response {
-    ui.label(RichText::new(hover_line(s)).color(lead_color(s.lead)).size(12.0))
-}
-
 /// The Intel panel's list: one row per capture zone still in play, first contact soonest first.
 pub fn intel_section(ui: &mut egui::Ui, mode: RolloutMode, flags: &[FlagRollout]) {
     ui.label(RichText::new(format!("Opening rollout · {} · estimate", mode.label().to_lowercase())).color(style::TEXT).size(13.0));
@@ -298,6 +299,14 @@ mod tests {
         assert_eq!(sample_line(&sample(Some(100.0), Some(120.0))), "Ours: 1:40 · Enemy: 2:00 (+20 s)");
         assert_eq!(fmt_delta(&sample(Some(100.0), None)), "only we get there");
         assert_eq!(fmt_delta(&sample(None, Some(100.0))), "only they get there");
+    }
+
+    #[test]
+    fn saved_modes_read_back() {
+        assert_eq!(mode_of(0), RolloutMode::Wheeled);
+        assert_eq!(mode_of(1), RolloutMode::Tracked);
+        assert_eq!(mode_of(2), RolloutMode::Foot);
+        assert_eq!(mode_of(9), RolloutMode::Wheeled);
     }
 
     #[test]

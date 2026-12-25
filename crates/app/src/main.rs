@@ -8,6 +8,7 @@ mod armor_ui;
 mod assets;
 mod changelog;
 mod chime;
+mod defilade_overlay;
 mod feeds;
 // icon key registry (#274); the drawn icons in style.rs don't use it yet
 #[allow(dead_code)]
@@ -15,6 +16,7 @@ mod icons;
 mod keys;
 mod live;
 mod mapview;
+mod matches_ui;
 mod mortargrid;
 mod marquee;
 mod net;
@@ -23,6 +25,7 @@ mod plan_mc;
 mod profile_ui;
 mod radial;
 mod reach;
+mod rollout_overlay;
 mod scenario_map;
 mod scenario_sync;
 mod scenario_ui;
@@ -84,6 +87,8 @@ enum Screen {
     Settings,
     Picker,
     Stats,
+    /// The saved matches (#427).
+    Matches,
 }
 
 /// What a match started from the picker is for.
@@ -104,6 +109,7 @@ struct App {
     scenarios: scenario_sync::Scenarios,
     stat_sync: stat_sync::StatSync,
     stats_ui: stats_ui::StatsState,
+    matches_ui: matches_ui::MatchesState,
     catalog: Option<Job<Catalog>>,
     thumbs: Thumbs,
     picker: Picker,
@@ -152,6 +158,7 @@ impl App {
             scenarios,
             stat_sync,
             stats_ui: stats_ui::StatsState::default(),
+            matches_ui: matches_ui::MatchesState::default(),
             screen: Screen::Welcome,
             mode: Mode::Live,
             thumbs: Thumbs::new(remote.clone()),
@@ -533,6 +540,17 @@ impl eframe::App for App {
                     self.save_live(true);
                     self.live = None;
                 }
+                LiveEvent::LogToStats(draft) => {
+                    // the match is over: leave it as Back does (learning from it if it was played),
+                    // then open the Stat Tracker's review with what the match already knows (#421)
+                    self.refit_weights(&ctx, &mut live);
+                    self.live = Some(live);
+                    self.save_live(true);
+                    self.live = None;
+                    self.screen = Screen::Stats;
+                    let existing = self.stat_sync.snapshot();
+                    self.stats_ui.open_prefilled(draft, &existing);
+                }
                 LiveEvent::UndoWeights => {
                     let layer = live.session.layer.clone();
                     self.undo_weights(&ctx, &layer);
@@ -590,6 +608,10 @@ impl eframe::App for App {
                                 self.stats_ui.open_screenshot_prompt();
                                 self.screen = Screen::Stats;
                             }
+                            Some(WelcomeOutcome::Matches) => {
+                                self.matches_ui.reload(&ctx, &self.paths);
+                                self.screen = Screen::Matches;
+                            }
                             Some(WelcomeOutcome::Tutorial) => self.screen = Screen::Tutorial,
                             Some(WelcomeOutcome::Settings) => self.screen = Screen::Settings,
                             None => {}
@@ -617,6 +639,21 @@ impl eframe::App for App {
                             stats_ui::ui(ui, &ctx, &mut self.stats_ui, &self.stat_sync, &self.paths)
                         {
                             self.screen = Screen::Welcome;
+                        }
+                        return;
+                    }
+                    Screen::Matches => {
+                        match matches_ui::ui(ui, &mut self.matches_ui, &self.paths, &self.sync, &self.remote) {
+                            Some(matches_ui::MatchesAction::Back) => self.screen = Screen::Welcome,
+                            Some(matches_ui::MatchesAction::Open(id)) => match store::load_session_local(&self.paths, &id) {
+                                Some(s) => {
+                                    self.mode = Mode::Live;
+                                    self.screen = Screen::Picker;
+                                    self.start_match(&ctx, s, Open::Live);
+                                }
+                                None => self.toast("That match is gone from this PC."),
+                            },
+                            None => {}
                         }
                         return;
                     }

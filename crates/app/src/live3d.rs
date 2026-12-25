@@ -53,8 +53,14 @@ impl Live {
         let g = &self.data.grid;
         let heat = (self.heat_dims.0 > 0).then(|| (self.rgba.as_slice(), self.heat_dims.0, self.heat_dims.1, self.heat_rev, (g.w as f32 * g.cell, g.h as f32 * g.cell)));
         let e = &self.exposure;
-        // the exposure tool's shading, else where the route is seen from (#121), blended with emplacement reach (#303)
-        let base_expo = e.has_image().then(|| (e.img.as_slice(), e.img_w, e.img_h, e.rev, e.img_rect)).or(self.route.image());
+        // the exposure tool's shading, else the defilade map (#420), else where the route is seen from (#121),
+        // else the opening rollout (#419); blended with emplacement reach (#303)
+        let base_expo = e
+            .has_image()
+            .then(|| (e.img.as_slice(), e.img_w, e.img_h, e.rev, e.img_rect))
+            .or(self.exp.defilade.picture())
+            .or(self.route.image())
+            .or(self.exp.rollout.picture());
         let blended = self.reach_blend.update(base_expo, &self.reach);
         let exposure = if blended { Some(self.reach_blend.image()) } else { base_expo };
         let zones = if settings.show3d_zones { self.zone_volumes(&v3) } else { Vec::new() };
@@ -80,13 +86,13 @@ impl Live {
         self.draw_hunts(&painter, at, ring);
         self.draw_route(&painter, at, |l| Self::draped(&v3, l, false, 1.5));
         self.draw_plan_overlay(&painter, at, |l| Self::draped(&v3, l, false, 1.5));
-        self.draw_exp_overlays_3d(&v3, &painter, settings);
+        self.draw_exp_overlays_3d(&v3, &painter, rect, settings);
         self.draw_bearings(&painter, settings.show3d_marks, at, |l| Self::draped(&v3, l, false, 1.5));
         if settings.show3d_marks {
             self.draw3d_marks(&v3, &painter);
         }
         if settings.show3d_arcs {
-            self.draw3d_mortar(&v3, &painter);
+            self.draw3d_mortar(&v3, &painter, settings);
         }
 
         // dragging an existing exposure point or mortar handle in 3D (onto ground or building surfaces, #199, #396)
@@ -596,7 +602,7 @@ impl Live {
         }
     }
 
-    fn draw3d_mortar(&self, v3: &View3d, painter: &egui::Painter) {
+    fn draw3d_mortar(&self, v3: &View3d, painter: &egui::Painter, settings: &Settings) {
         let wpn = squadprob_core::mortar::weapon(&self.mortar_weapon_name);
         let arc =|a: (f32, f32), b: (f32, f32), v: f32, dh_manual: f32, stroke: Stroke| -> Option<(f32, f32, f32)> {
             let (ha, hb) = (v3.ground.at(a.0, a.1), v3.ground.at(b.0, b.1));
@@ -631,13 +637,10 @@ impl Live {
         for (a, b, dh) in &self.mortar_missions {
             arc(*a, *b, v, *dh, Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 190, 40, 120)));
         }
+        // the close and far circles round the firing point (#429), and the shells' spread on the way (#430)
+        self.draw_mortar_ranges(painter, settings, |x, y| v3.project(v3.on_ground(x, y, 2.0)), |l| Self::draped(v3, l, false, 2.0));
+        self.draw_mortar_cone_3d(v3, painter);
         if let Some(a) = self.mortar_from {
-            // max range around the firing point (flat ground)
-            let dh_t = self.mortar_to.map(|b| if self.mortar_auto && self.data.heights.is_some() { v3.ground.at(b.0, b.1) - v3.ground.at(a.0, a.1) } else { self.mortar_dh }).unwrap_or(0.0);
-            let r = if self.mortar_real_range { squadprob_core::mortar::max_range_at(&wpn, v, dh_t) } else { squadprob_core::mortar::max_range(&wpn, v) };
-            for run in Self::draped(v3, &Self::ground_ring(v3, a, r), false, 2.0) {
-                painter.add(Shape::line(run, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 70, 60, 150))));
-            }
             if let Some(p) = v3.project(v3.on_ground(a.0, a.1, 0.0)) {
                 painter.circle(p, 6.0, style::FRIEND, Stroke::new(1.5, Color32::BLACK));
                 let h = v3.ground.at(a.0, a.1) + v3.ground.base;

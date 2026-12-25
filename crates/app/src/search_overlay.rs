@@ -3,9 +3,11 @@
 //! reticles of the next three checks ("UAV #1" or "Recon #1"). One renderer for 2D and 3D: it only
 //! needs a world-to-screen function.
 //!
-//! Speed (#423): the 2D map draws the shading as one cached texture (`search_image`), and the 3D view
-//! shades a coarse grid of at most `COARSE_SIDE` cells a side, so neither projects every cell each
-//! frame. The reticles are drawn apart (`draw_search_rings_only`) and stay crisp in both.
+//! Speed (#423): the 2D map draws the shading as one texture (`SearchTexture`), uploaded again only
+//! when the caller's version of the map moves, and the 3D view shades a coarse grid of at most
+//! `COARSE_SIDE` cells a side (`coarse_colors`, kept by the caller, drawn by `draw_coarse`), so
+//! neither looks at every cell each frame. The reticles are drawn apart (`draw_search_rings_only`)
+//! and stay crisp in both.
 
 use crate::style;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Shape, Stroke, Vec2};
@@ -117,15 +119,6 @@ fn shade(painter: &egui::Painter, w: usize, h: usize, cols: &[Color32], centre: 
     painter.add(Shape::mesh(mesh));
 }
 
-/// Every cell's shading as one mesh, full detail.
-pub fn draw_search_cells(painter: &egui::Painter, m: &SearchMap, at: impl Fn(f32, f32) -> Option<Pos2>) {
-    if !valid(m) {
-        return;
-    }
-    let cols: Vec<Color32> = (0..m.w * m.h).map(|c| cell_color(m, c)).collect();
-    shade(painter, m.w, m.h, &cols, |i, j| m.at(j * m.w + i), &at);
-}
-
 /// The shading on a grid of at most `side` cells a side: each coarse cell takes the boldest colour of
 /// the cells it covers, so a small blind spot doesn't vanish. Returns (width, height, cells per coarse
 /// cell along a side, colours).
@@ -147,17 +140,21 @@ pub fn coarse_colors(m: &SearchMap, side: usize) -> (usize, usize, usize, Vec<Co
     (cw, ch, k, cols)
 }
 
-/// The shading on a coarse grid (see `coarse_colors`), for the 3D view, where every point is projected
-/// on the CPU each frame.
-pub fn draw_search_coarse(painter: &egui::Painter, m: &SearchMap, side: usize, at: impl Fn(f32, f32) -> Option<Pos2>) {
-    let (cw, ch, k, cols) = coarse_colors(m, side);
-    if cols.is_empty() {
+/// A coarse grid of the shading: width, height, cells per coarse cell along a side, colours.
+pub type Coarse = (usize, usize, usize, Vec<Color32>);
+
+/// The shading on a coarse grid made by `coarse_colors` for this map, for the 3D view, where every
+/// point is projected on the CPU each frame.
+pub fn draw_coarse(painter: &egui::Painter, m: &SearchMap, coarse: &Coarse, at: impl Fn(f32, f32) -> Option<Pos2>) {
+    let (cw, ch, k, cols) = coarse;
+    let (cw, ch, k) = (*cw, *ch, *k);
+    if cols.is_empty() || !valid(m) {
         return;
     }
     let (wm, hm) = (m.w as f32 * m.cell, m.h as f32 * m.cell);
     let span = k as f32 * m.cell;
     let centre = |i: usize, j: usize| (((i as f32 + 0.5) * span).min(wm - m.cell * 0.5), ((j as f32 + 0.5) * span).min(hm - m.cell * 0.5));
-    shade(painter, cw, ch, &cols, centre, &at);
+    shade(painter, cw, ch, cols, centre, &at);
 }
 
 /// The shading as an image, one pixel per cell, row 0 at the north edge. Drawn over the map's
@@ -170,50 +167,38 @@ pub fn search_image(m: &SearchMap) -> egui::ColorImage {
     egui::ColorImage::new([m.w, m.h], (0..m.w * m.h).map(|c| cell_color(m, c)).collect())
 }
 
-/// A cheap fingerprint of everything the shading depends on, so the texture is made again only when
-/// the map changes.
-pub fn fingerprint(m: &SearchMap) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (m.w, m.h, m.cell.to_bits(), m.peak.to_bits()).hash(&mut h);
-    for v in m.post.iter().chain(m.pod.iter()) {
-        v.to_bits().hash(&mut h);
-    }
-    h.finish()
-}
-
-/// The shading as a texture, uploaded again only when the map changes (#423).
+/// The shading as a texture, uploaded again only when the caller's version of the map moves (#423).
 #[derive(Clone, Default)]
 pub struct SearchTexture {
     tex: Option<(egui::TextureHandle, u64)>,
 }
 
 impl SearchTexture {
-    /// The texture for `m`, made or refreshed when `m` changed. None when the map is empty.
-    pub fn texture(&mut self, ctx: &egui::Context, m: &SearchMap) -> Option<egui::TextureId> {
+    /// The texture for `m`, made or refreshed when `key` differs from the last one. None when the map
+    /// is empty.
+    pub fn texture(&mut self, ctx: &egui::Context, m: &SearchMap, key: u64) -> Option<egui::TextureId> {
         if !valid(m) {
             return None;
         }
-        let key = fingerprint(m);
         if !matches!(&self.tex, Some((_, k)) if *k == key) {
             let img = search_image(m);
-            if self.tex.is_none() {
-                self.tex = Some((ctx.load_texture("search-map", img, egui::TextureOptions::LINEAR), key));
-            } else if let Some((t, k)) = self.tex.as_mut() {
-                t.set(img, egui::TextureOptions::LINEAR);
-                *k = key;
+            match self.tex.as_mut() {
+                Some((t, k)) => {
+                    t.set(img, egui::TextureOptions::LINEAR);
+                    *k = key;
+                }
+                None => self.tex = Some((ctx.load_texture("search-map", img, egui::TextureOptions::LINEAR), key)),
             }
         }
         self.tex.as_ref().map(|(t, _)| t.id())
     }
 
-    /// The shading as one image quad on the 2D map, then the reticles.
-    pub fn draw_2d(&mut self, ctx: &egui::Context, painter: &egui::Painter, m: &SearchMap, to_screen: impl Fn(f32, f32) -> Pos2) {
-        if let Some(id) = self.texture(ctx, m) {
+    /// The shading as one image quad on the 2D map (the reticles are drawn apart, over the marks).
+    pub fn draw_shading(&mut self, ctx: &egui::Context, painter: &egui::Painter, m: &SearchMap, key: u64, to_screen: impl Fn(f32, f32) -> Pos2) {
+        if let Some(id) = self.texture(ctx, m, key) {
             let rect = Rect::from_two_pos(to_screen(0.0, 0.0), to_screen(m.w as f32 * m.cell, m.h as f32 * m.cell));
             painter.image(id, rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
-        draw_search_rings_only(painter, m, |x, y| Some(to_screen(x, y)));
     }
 }
 
@@ -263,41 +248,7 @@ pub fn draw_search_rings_only(painter: &egui::Painter, m: &SearchMap, at: impl F
     }
 }
 
-/// Draw the search map with any world-to-screen function, in full detail: shading, then the reticles.
-#[allow(dead_code)] // the 2D and 3D paths use the faster texture and coarse grid (#423)
-pub fn draw_search(painter: &egui::Painter, m: &SearchMap, at: impl Fn(f32, f32) -> Option<Pos2>) {
-    if !valid(m) {
-        return;
-    }
-    draw_search_cells(painter, m, &at);
-    draw_search_rings_only(painter, m, &at);
-}
-
-/// The search map on the 2D map: `to_screen` turns map metres into screen points. The shading is one
-/// texture, kept in the context's memory and uploaded again only when the map changes.
-pub fn draw_search_2d(painter: &egui::Painter, m: &SearchMap, to_screen: impl Fn(f32, f32) -> Pos2) {
-    if !valid(m) {
-        return;
-    }
-    let ctx = painter.ctx().clone();
-    let id = egui::Id::new("search_overlay::texture");
-    let mut cache: SearchTexture = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
-    cache.draw_2d(&ctx, painter, m, to_screen);
-    ctx.data_mut(|d| d.insert_temp(id, cache));
-}
-
-/// The search map in 3D: `at` puts a ground point on screen, None behind the camera. The shading is a
-/// coarse grid (see `COARSE_SIDE`); the reticles stay crisp.
-pub fn draw_search_3d(painter: &egui::Painter, m: &SearchMap, at: impl Fn(f32, f32) -> Option<Pos2>) {
-    if !valid(m) {
-        return;
-    }
-    draw_search_coarse(painter, m, COARSE_SIDE, &at);
-    draw_search_rings_only(painter, m, &at);
-}
-
 /// One kind of estimate circle, for the key shown when two or more kinds are on the map at once.
-#[allow(dead_code)] // shown on the map once the overlays are wired to it (#424)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CircleLegendItem {
     /// UAV loiter circles from the search map.
@@ -314,7 +265,6 @@ pub enum CircleLegendItem {
     Wez,
 }
 
-#[allow(dead_code)]
 impl CircleLegendItem {
     pub fn label(self) -> &'static str {
         match self {
@@ -378,7 +328,6 @@ impl CircleLegendItem {
 }
 
 /// The kinds in `active`, each once, in the order given.
-#[allow(dead_code)]
 pub fn legend_items(active: &[CircleLegendItem]) -> Vec<CircleLegendItem> {
     let mut items: Vec<CircleLegendItem> = Vec::new();
     for it in active {
@@ -391,7 +340,6 @@ pub fn legend_items(active: &[CircleLegendItem]) -> Vec<CircleLegendItem> {
 
 /// A small key in the bottom-left corner of `rect`, one row per kind of circle on show, when two or
 /// more kinds are. Returns the key's frame when one was drawn.
-#[allow(dead_code)]
 pub fn draw_circle_legend(painter: &egui::Painter, rect: Rect, active: &[CircleLegendItem]) -> Option<Rect> {
     let items = legend_items(active);
     if items.len() < 2 {
@@ -533,17 +481,6 @@ mod tests {
     }
 
     #[test]
-    fn the_fingerprint_follows_the_shading() {
-        let (a, b) = (map(), map());
-        assert_eq!(fingerprint(&a), fingerprint(&b));
-        // the checks are drawn apart: moving one needs no new texture
-        let moved = SearchMap { targets: Vec::new(), ..map() };
-        assert_eq!(fingerprint(&a), fingerprint(&moved));
-        let searched = SearchMap { pod: vec![1.0, 1.0], ..map() };
-        assert_ne!(fingerprint(&a), fingerprint(&searched));
-    }
-
-    #[test]
     fn a_coarse_grid_keeps_a_small_blind_spot() {
         // 100 x 3 cells, everything in cell (57, 1): 48 a side means blocks of 3 cells
         let m = grid(100, 3, 100 + 57);
@@ -561,17 +498,34 @@ mod tests {
     fn the_texture_is_uploaded_once_per_map() {
         let ctx = egui::Context::default();
         let mut cache = SearchTexture::default();
-        let (mut first, mut again, mut changed) = (None, None, None);
-        ctx.run_ui(Default::default(), |ui| {
-            first = cache.texture(ui.ctx(), &map());
-            again = cache.texture(ui.ctx(), &map());
-            changed = cache.texture(ui.ctx(), &SearchMap { pod: vec![1.0, 1.0], ..map() });
-        }).textures_delta.clear();
+        let mut first = None;
+        let mut out1 = ctx.run_ui(Default::default(), |ui| {
+            first = cache.texture(ui.ctx(), &map(), 1);
+        });
+        let up1 = first.is_some_and(|f| out1.textures_delta.set.contains_key(&f));
+        out1.textures_delta.clear();
+
+        let mut again = None;
+        let mut out2 = ctx.run_ui(Default::default(), |ui| {
+            again = cache.texture(ui.ctx(), &map(), 1);
+        });
+        let up2 = first.is_some_and(|f| out2.textures_delta.set.contains_key(&f));
+        out2.textures_delta.clear();
+
+        let mut changed = None;
+        let mut out3 = ctx.run_ui(Default::default(), |ui| {
+            changed = cache.texture(ui.ctx(), &SearchMap { pod: vec![1.0, 1.0], ..map() }, 2);
+        });
+        let up3 = first.is_some_and(|f| out3.textures_delta.set.contains_key(&f));
+        out3.textures_delta.clear();
+
         assert!(first.is_some());
         assert_eq!(first, again);
         // a changed map updates the same texture in place
         assert_eq!(first, changed);
-        assert_eq!(cache.texture(&ctx, &SearchMap { post: Vec::new(), ..map() }), None);
+        // one upload for the first version, none for the repeat, one for the second
+        assert_eq!((up1, up2, up3), (true, false, true));
+        assert_eq!(cache.texture(&ctx, &SearchMap { post: Vec::new(), ..map() }, 3), None);
     }
 
     #[test]
@@ -581,9 +535,10 @@ mod tests {
         for _ in 0..2 {
             ctx.run_ui(Default::default(), |ui| {
                 let p = ui.painter();
-                draw_search_2d(p, &m, |x, y| Pos2::new(x * 2.0, y * 2.0));
-                draw_search_3d(p, &m, |x, y| (x > 0.0).then(|| Pos2::new(x, y)));
-                draw_search(p, &m, |x, y| Some(Pos2::new(x, y)));
+                SearchTexture::default().draw_shading(ui.ctx(), p, &m, 1, |x, y| Pos2::new(x * 2.0, y * 2.0));
+                draw_search_rings_only(p, &m, |x, y| Some(Pos2::new(x * 2.0, y * 2.0)));
+                let coarse = coarse_colors(&m, COARSE_SIDE);
+                draw_coarse(p, &m, &coarse, |x, y| (x > 0.0).then(|| Pos2::new(x, y)));
                 draw_search_rings_only(p, &grid(3, 3, 4), |_, _| None);
             }).textures_delta.clear();
         }
