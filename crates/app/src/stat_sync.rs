@@ -3,7 +3,7 @@
 
 use crate::net::Remote;
 use crate::store::{
-    atomic_write, delete_stat_local, ingest_import_dir, list_stats_local, load_stat_local, save_stat_local, wall_ms,
+    atomic_write, delete_stat_local, ingest_import_dir, list_stats_local, load_stat_local, save_stat_local, sort_stats, wall_ms,
     ImportReport, Paths,
 };
 use parking_lot::{Mutex, RwLock};
@@ -80,6 +80,10 @@ pub struct StatSync {
 
 impl StatSync {
     pub fn start(remote: Arc<RwLock<Remote>>, paths: Paths, repaint: impl Fn() + Send + 'static) -> StatSync {
+        Self::with_api(move || remote.read().clone(), paths, repaint)
+    }
+
+    fn with_api<A: StatApi>(api: impl Fn() -> A + Send + 'static, paths: Paths, repaint: impl Fn() + Send + 'static) -> StatSync {
         // Seed any dropped spreadsheets on startup before loading local cache.
         let imported = ingest_import_dir(&paths);
         let mut q = StatQueue::load(&paths);
@@ -106,18 +110,22 @@ impl StatSync {
                 loop {
                     let pending_now = q_bg.lock().len();
                     if pending_now == 0 && pulled_once {
-                        let _ = rx.recv();
+                        match rx.recv() {
+                            Ok(()) => {}
+                            Err(_) => return,
+                        }
                         std::thread::sleep(Duration::from_millis(250));
                         while rx.try_recv().is_ok() {}
                         continue;
                     }
                     st_bg.lock().busy = true;
-                    let r = remote.read().clone();
+                    let r = api();
                     let res = sync_once(&r, &p_bg, &q_bg, &e_bg);
+                    let pending_after = q_bg.lock().len();
                     {
                         let mut st = st_bg.lock();
                         st.busy = false;
-                        st.pending = q_bg.lock().len();
+                        st.pending = pending_after;
                         match &res {
                             Ok(()) => {
                                 st.error = None;
@@ -131,7 +139,10 @@ impl StatSync {
                     }
                     repaint();
                     if res.is_err() {
-                        let _ = rx.recv_timeout(backoff);
+                        match rx.recv_timeout(backoff) {
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                            _ => {}
+                        }
                         backoff = (backoff * 2).min(Duration::from_secs(30));
                     } else {
                         backoff = Duration::from_secs(2);
@@ -156,50 +167,61 @@ impl StatSync {
     pub fn save_entry(&self, mut entry: StatEntry) -> Result<(), String> {
         entry.ensure_id();
         entry.updated_ms = wall_ms();
-        if let Some(prev) = load_stat_local(&self.paths, &entry.id) {
-            entry.revision = prev.revision.max(entry.revision) + 1;
-        } else {
-            entry.revision = entry.revision.max(1);
-        }
-        save_stat_local(&self.paths, &entry).map_err(|e| e.to_string())?;
-        {
+        let pending = {
             let mut q = self.queue.lock();
+            if let Some(prev) = load_stat_local(&self.paths, &entry.id) {
+                entry.revision = prev.revision.max(entry.revision) + 1;
+            } else {
+                entry.revision = entry.revision.max(1);
+            }
+            save_stat_local(&self.paths, &entry).map_err(|e| e.to_string())?;
             q.deletes.remove(&entry.id);
             q.uploads.insert(entry.id.clone(), entry.revision);
             q.save(&self.paths);
-            self.status.lock().pending = q.len();
-        }
-        *self.entries.write() = list_stats_local(&self.paths);
+            let mut e = self.entries.write();
+            if let Some(existing) = e.iter_mut().find(|x| x.id == entry.id) {
+                *existing = entry;
+            } else {
+                e.push(entry);
+            }
+            sort_stats(&mut e);
+            q.len()
+        };
+        self.status.lock().pending = pending;
         let _ = self.wake.send(());
         Ok(())
     }
 
     pub fn delete_entry(&self, id: &str) {
-        delete_stat_local(&self.paths, id);
-        {
+        let pending = {
             let mut q = self.queue.lock();
+            delete_stat_local(&self.paths, id);
             q.uploads.remove(id);
             q.deletes.insert(id.to_string());
             q.save(&self.paths);
-            self.status.lock().pending = q.len();
-        }
-        *self.entries.write() = list_stats_local(&self.paths);
+            self.entries.write().retain(|e| e.id != id);
+            q.len()
+        };
+        self.status.lock().pending = pending;
         let _ = self.wake.send(());
     }
 
     pub fn import_folder(&self) -> ImportReport {
-        let report = ingest_import_dir(&self.paths);
-        if !report.added.is_empty() {
-            {
-                let mut q = self.queue.lock();
+        let (report, pending) = {
+            let mut q = self.queue.lock();
+            let report = ingest_import_dir(&self.paths);
+            if !report.added.is_empty() {
                 for s in &report.added {
                     q.deletes.remove(&s.id);
                     q.uploads.insert(s.id.clone(), s.revision.max(1));
                 }
                 q.save(&self.paths);
-                self.status.lock().pending = q.len();
+                *self.entries.write() = list_stats_local(&self.paths);
             }
-            *self.entries.write() = list_stats_local(&self.paths);
+            (report, q.len())
+        };
+        self.status.lock().pending = pending;
+        if !report.added.is_empty() {
             let _ = self.wake.send(());
         }
         report
@@ -213,35 +235,38 @@ impl StatSync {
 fn sync_once(api: &dyn StatApi, paths: &Paths, queue: &Mutex<StatQueue>, entries: &RwLock<Vec<StatEntry>>) -> Result<(), String> {
     let snap = queue.lock().clone();
     if !snap.uploads.is_empty() {
-        let mut batch = Vec::new();
-        for id in snap.uploads.keys() {
-            if let Some(s) = load_stat_local(paths, id) {
-                batch.push(s);
-            }
-        }
+        let batch: Vec<StatEntry> = {
+            let _q = queue.lock();
+            snap.uploads.keys().filter_map(|id| load_stat_local(paths, id)).collect()
+        };
         api.put_batch(&batch)?;
         let mut q = queue.lock();
+        let mut dirty = false;
         for (id, rev) in &snap.uploads {
             if q.uploads.get(id).copied() == Some(*rev) {
                 q.uploads.remove(id);
+                dirty = true;
             }
         }
-        q.save(paths);
+        if dirty {
+            q.save(paths);
+        }
     }
 
     for id in &snap.deletes {
         api.delete(id)?;
         let mut q = queue.lock();
-        q.deletes.remove(id);
-        q.save(paths);
+        if q.deletes.remove(id) {
+            q.save(paths);
+        }
     }
 
-    // Pull remote entries and merge newer revisions into local cache.
+    // Pull remote entries and merge newer revisions into local cache without resurrecting pending deletes.
     let remote_list = api.list()?;
-    let pending_deletes = queue.lock().deletes.clone();
+    let q = queue.lock();
     let mut changed = false;
     for r in remote_list {
-        if pending_deletes.contains(&r.id) {
+        if q.deletes.contains(&r.id) || snap.deletes.contains(&r.id) {
             continue;
         }
         let keep_local = load_stat_local(paths, &r.id).is_some_and(|l| l.revision >= r.revision);
@@ -332,6 +357,84 @@ mod tests {
         assert_eq!(api.rows.lock().len(), 2);
         assert_eq!(entries.read().len(), 2);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rapid_deletes_do_not_deadlock_or_resurrect_during_sync() {
+        let dir = std::env::temp_dir().join(format!("squadprob_stat_rapid_del_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths { root: dir.clone() };
+        std::fs::create_dir_all(paths.stats()).unwrap();
+        std::fs::create_dir_all(paths.stats_import()).unwrap();
+
+        #[derive(Clone, Default)]
+        struct HangingApi {
+            rows: Arc<Mutex<BTreeMap<String, StatEntry>>>,
+            gate: Arc<Mutex<()>>,
+        }
+        impl StatApi for HangingApi {
+            fn list(&self) -> Result<Vec<StatEntry>, String> {
+                let _g = self.gate.lock();
+                Ok(self.rows.lock().values().cloned().collect())
+            }
+            fn put(&self, s: &StatEntry) -> Result<(), String> {
+                let _g = self.gate.lock();
+                self.rows.lock().insert(s.id.clone(), s.clone());
+                Ok(())
+            }
+            fn put_batch(&self, list: &[StatEntry]) -> Result<(), String> {
+                let _g = self.gate.lock();
+                let mut m = self.rows.lock();
+                for s in list {
+                    m.insert(s.id.clone(), s.clone());
+                }
+                Ok(())
+            }
+            fn delete(&self, id: &str) -> Result<(), String> {
+                let _g = self.gate.lock();
+                self.rows.lock().remove(id);
+                Ok(())
+            }
+        }
+
+        let api = HangingApi::default();
+        let mut ids = Vec::new();
+        for i in 0..30 {
+            let mut e = StatEntry {
+                played_at: "2026-12-24".into(),
+                ext_match_id: format!("#{i:03}"),
+                kills: i,
+                ..Default::default()
+            };
+            e.ensure_id();
+            save_stat_local(&paths, &e).unwrap();
+            api.rows.lock().insert(e.id.clone(), e.clone());
+            ids.push(e.id);
+        }
+
+        let hold = api.gate.lock();
+        let sync = StatSync::with_api({
+            let api = api.clone();
+            move || api.clone()
+        }, paths.clone(), || {});
+
+        // Rapidly delete all 30 entries while background sync is blocked on network I/O.
+        for id in &ids {
+            sync.delete_entry(id);
+        }
+        assert!(sync.snapshot().is_empty());
+        drop(hold);
+
+        let t0 = std::time::Instant::now();
+        while sync.status.lock().pending > 0 || sync.status.lock().busy {
+            assert!(t0.elapsed().as_secs() < 10, "timed out waiting for stat-sync");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sync.snapshot().is_empty());
+        assert!(api.rows.lock().is_empty());
+
+        drop(sync);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
