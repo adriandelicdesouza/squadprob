@@ -513,6 +513,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "not found"}, 404)
 
     def _upsert_stat(self, body: dict) -> dict:
+        if (
+            not body.get("layer")
+            and not body.get("matchup")
+            and not body.get("kills")
+            and not body.get("deaths")
+            and not body.get("total_score")
+        ):
+            return {"ok": True, "skipped": "blank"}
         sid = body.get("id", "")
         f = self.v2_dir("stats", f"{sid}.json")
         try:
