@@ -624,8 +624,13 @@ pub fn parse_delimited_stats(text: &str, now_ms: i64) -> Result<Vec<StatEntry>, 
         let row = split_delimited_row(line, delim);
         let kit_raw = get_str(&row, c_kit);
         let ext_id = get_str(&row, c_match_id);
+        let played_at = get_str(&row, c_date);
+        let server = get_str(&row, c_server);
         let map_raw = get_str(&row, c_layer);
         let gamemode = get_str(&row, c_gamemode);
+        let friendly = get_str(&row, c_friendly);
+        let enemy = get_str(&row, c_enemy);
+        let mut matchup = get_str(&row, c_matchup);
         let kills = parse_u32(&row, c_kills);
         let deaths = parse_u32(&row, c_deaths);
         let revives = parse_u32(&row, c_revives);
@@ -638,14 +643,23 @@ pub fn parse_delimited_stats(text: &str, now_ms: i64) -> Result<Vec<StatEntry>, 
             total_score = teamwork_score + combat_score + objective_score;
         }
 
-        // Skip blank/placeholder rows (like ",,,,0,,,,").
-        if kit_raw.is_empty() && ext_id.is_empty() && map_raw.is_empty() && kills == 0 && deaths == 0 && total_score == 0 {
+        // Skip blank/template rows (including pre-numbered rows like ",,#037,,,,0,,,,").
+        if played_at.is_empty()
+            && server.is_empty()
+            && map_raw.is_empty()
+            && friendly.is_empty()
+            && enemy.is_empty()
+            && matchup.is_empty()
+            && kit_raw.is_empty()
+            && kills == 0
+            && downs == 0
+            && deaths == 0
+            && revives == 0
+            && total_score == 0
+        {
             continue;
         }
 
-        let friendly = get_str(&row, c_friendly);
-        let enemy = get_str(&row, c_enemy);
-        let mut matchup = get_str(&row, c_matchup);
         if !friendly.is_empty() || !enemy.is_empty() {
             matchup = match (friendly.is_empty(), enemy.is_empty()) {
                 (false, false) => format!("{friendly} vs {enemy}"),
@@ -674,10 +688,10 @@ pub fn parse_delimited_stats(text: &str, now_ms: i64) -> Result<Vec<StatEntry>, 
             id: String::new(),
             revision: 1,
             updated_ms: now_ms,
-            played_at: get_str(&row, c_date),
+            played_at,
             ext_match_id: ext_id,
             rating: parse_i32_opt(&row, c_rtg).and_then(|v| u8::try_from(v).ok()),
-            server: get_str(&row, c_server),
+            server,
             layer,
             gamemode,
             friendly_faction: friendly,
@@ -816,5 +830,18 @@ RTG,Date,Match ID,Server,Maps,Gamemode,Friendly Faction,,Tickets,,,,Enemy Factio
         assert_eq!(rows[1].win, Some(true));
         assert_eq!(rows[1].mbt, 1);
         assert_eq!(rows[1].other_vehicles, 2);
+    }
+
+    #[test]
+    fn skips_blank_template_rows_with_match_id() {
+        let csv = "\
+RTG,Date,Match ID,Server,Maps,Gamemode,Friendly Faction,,Tickets,,,,Enemy Faction,R,I,K,D,MBT,IFV,O,OBJ,TEAM,ATT,TIX,Pt.,W/L,Ticket Diff,Kit,SQ#,Mode,,R/I
+2,5/29/2025,#030,BAJA:SD,Fool's Road,Invasion,Western PMC,,0,vs.,386,,United States Army,0,13,9,9,0,0,1,300,40,340,5,1st,L,-386,Gunner,2,Armor,,0
+,,#031,,,,,,,,,,,,,,,,,,,,0,,,,,,,,,,0
+,,#032,,,,,,,,,,,,,0,0,0,0,0,0,0,0,0,0,,,,,,,0
+";
+        let rows = parse_delimited_stats(csv, 1000).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ext_match_id, "#030");
     }
 }
