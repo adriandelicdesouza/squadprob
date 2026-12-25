@@ -48,6 +48,21 @@ impl Default for StatsState {
     }
 }
 
+impl StatsState {
+    pub fn open_screenshot_prompt(&mut self) {
+        self.review = Some(ReviewModal {
+            draft: StatEntry {
+                source: StatSource::Screenshot,
+                ..Default::default()
+            },
+            custom_kit: String::new(),
+            preview: None,
+            glyph_hint: "Drop a scoreboard PNG/JPG onto this window or click Paste Screenshot below.".into(),
+            note: "Waiting for scoreboard screenshot (or fill in fields manually).".into(),
+        });
+    }
+}
+
 pub enum StatsAction {
     BackToWelcome,
 }
@@ -233,17 +248,27 @@ pub fn ui(
         }
         StatsTab::Log => {
             let mut to_delete: Option<String> = None;
-            egui::Grid::new("stat_log_grid").striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
-                for h in ["Date", "Layer", "Matchup", "Kit", "K/D/R", "Score", "Source", ""] {
+            egui::Grid::new("stat_log_grid").striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                for h in ["ID", "Date", "Server", "Layer", "Matchup", "W/L", "Kit", "Mode", "R/I/K/D", "Veh", "Score", "Source", ""] {
                     ui.label(RichText::new(h).strong().color(style::ACCENT));
                 }
                 ui.end_row();
                 for e in &entries {
+                    ui.label(&e.ext_match_id);
                     ui.label(&e.played_at);
+                    ui.label(&e.server);
                     ui.label(&e.layer);
                     ui.label(&e.matchup);
+                    let wl = match e.win {
+                        Some(true) => "W",
+                        Some(false) => "L",
+                        None => "-",
+                    };
+                    ui.label(wl);
                     ui.label(e.kit.label());
-                    ui.label(format!("{}/{}/{}", e.kills, e.deaths, e.revives));
+                    ui.label(&e.play_mode);
+                    ui.label(format!("{}/{}/{}/{}", e.revives, e.downs, e.kills, e.deaths));
+                    ui.label(format!("{}/{}/{}", e.mbt, e.ifv, e.other_vehicles));
                     ui.label(e.total_score.to_string());
                     ui.label(e.source.label());
                     if ui.small_button("Delete").clicked() {
@@ -283,12 +308,20 @@ pub fn ui(
                             ui.text_edit_singleline(&mut modal.draft.played_at);
                             ui.end_row();
 
+                            ui.label("Server:");
+                            ui.text_edit_singleline(&mut modal.draft.server);
+                            ui.end_row();
+
                             ui.label("Layer / Map:");
                             ui.text_edit_singleline(&mut modal.draft.layer);
                             ui.end_row();
 
                             ui.label("Matchup:");
                             ui.text_edit_singleline(&mut modal.draft.matchup);
+                            ui.end_row();
+
+                            ui.label("Play Mode:");
+                            ui.text_edit_singleline(&mut modal.draft.play_mode);
                             ui.end_row();
 
                             ui.label("Role / Kit:");
@@ -301,13 +334,16 @@ pub fn ui(
                                 });
                             ui.end_row();
 
-                            num_row(ui, "Kills:", &mut modal.draft.kills);
-                            num_row(ui, "Downs:", &mut modal.draft.downs);
-                            num_row(ui, "Deaths:", &mut modal.draft.deaths);
-                            num_row(ui, "Revives:", &mut modal.draft.revives);
-                            num_row(ui, "Combat Score:", &mut modal.draft.combat_score);
-                            num_row(ui, "Teamwork Score:", &mut modal.draft.teamwork_score);
-                            num_row(ui, "Objective Score:", &mut modal.draft.objective_score);
+                            num_row(ui, "Revives (R):", &mut modal.draft.revives);
+                            num_row(ui, "Incaps (I):", &mut modal.draft.downs);
+                            num_row(ui, "Kills (K):", &mut modal.draft.kills);
+                            num_row(ui, "Deaths (D):", &mut modal.draft.deaths);
+                            num_row(ui, "MBT / IFV / Other:", &mut modal.draft.mbt);
+                            num_row(ui, "IFV:", &mut modal.draft.ifv);
+                            num_row(ui, "Other Vehicles:", &mut modal.draft.other_vehicles);
+                            num_row(ui, "Combat (ATT):", &mut modal.draft.combat_score);
+                            num_row(ui, "Teamwork (TEAM):", &mut modal.draft.teamwork_score);
+                            num_row(ui, "Objective (OBJ):", &mut modal.draft.objective_score);
                             num_row(ui, "Total Score:", &mut modal.draft.total_score);
 
                             ui.label("Notes:");
@@ -317,14 +353,32 @@ pub fn ui(
                     });
                 });
                 ui.separator();
+                let mut paste_now = false;
                 ui.horizontal(|ui| {
                     if ui.button("Submit Stat").clicked() {
                         submit = true;
+                    }
+                    if ui.button("Paste Screenshot").clicked() {
+                        paste_now = true;
                     }
                     if ui.button("Cancel").clicked() {
                         close = true;
                     }
                 });
+                if paste_now {
+                    match parse_screenshot_clipboard() {
+                        Ok(parsed) => {
+                            let (w, h, bytes) = parsed.preview_rgba;
+                            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &bytes);
+                            let tex = ctx.load_texture("stat_screenshot_preview", img, egui::TextureOptions::LINEAR);
+                            modal.draft = parsed.draft;
+                            modal.preview = Some(tex);
+                            modal.glyph_hint = parsed.glyph_hint;
+                            modal.note = parsed.ocr_note;
+                        }
+                        Err(e) => state.status_msg = Some(e),
+                    }
+                }
             });
 
         if submit {
