@@ -274,6 +274,42 @@ pub struct Contours {
     pub major: Vec<[f32; 4]>,
 }
 
+/// Largest height-grid side used for marching-squares contour tracing (#432). Downsampling 1 m
+/// scenery grounds (1009–2017 px) to at most 512 cells per side avoids 4x–16x redundant tiny
+/// segments and keeps 2D contours smooth and fast.
+const MAX_CONTOUR_GRID: usize = 512;
+
+fn downsample_heights(h: &[f32], w: usize, ht: usize, max_side: usize) -> (Vec<f32>, usize, usize) {
+    let long = w.max(ht);
+    if long <= max_side {
+        return (h[..w * ht].to_vec(), w, ht);
+    }
+    let scale = max_side as f32 / long as f32;
+    let nw = ((w as f32 * scale).round() as usize).clamp(2, max_side);
+    let nh = ((ht as f32 * scale).round() as usize).clamp(2, max_side);
+    let mut out = vec![0.0; nw * nh];
+    for j in 0..nh {
+        let fy = j as f32 * (ht - 1) as f32 / (nh - 1) as f32;
+        let y0 = (fy.floor() as usize).min(ht - 1);
+        let y1 = (y0 + 1).min(ht - 1);
+        let ty = fy - y0 as f32;
+        for i in 0..nw {
+            let fx = i as f32 * (w - 1) as f32 / (nw - 1) as f32;
+            let x0 = (fx.floor() as usize).min(w - 1);
+            let x1 = (x0 + 1).min(w - 1);
+            let tx = fx - x0 as f32;
+            let a = h[y0 * w + x0];
+            let b = h[y0 * w + x1];
+            let c = h[y1 * w + x0];
+            let d = h[y1 * w + x1];
+            let top = a + (b - a) * tx;
+            let bot = c + (d - c) * tx;
+            out[j * nw + i] = top + (bot - top) * ty;
+        }
+    }
+    (out, nw, nh)
+}
+
 /// Trace the contour lines of the scene's heights by marching squares, on despiked and slightly
 /// smoothed ground so a bad sample, a kerb or a crater rim doesn't fray them. The step comes from the
 /// span of most of the heights, so one wild sample doesn't thin them out. Water, level ground and the
@@ -283,10 +319,11 @@ pub fn contour_lines(scene: &Scene) -> Contours {
     if w < 2 || ht < 2 || h.len() < w * ht {
         return Contours::default();
     }
-    let (lo, hi) = height_span(h[..w * ht].iter().step_by(7).copied());
+    let (ds, w, ht) = downsample_heights(h, w, ht, MAX_CONTOUR_GRID);
+    let (lo, hi) = height_span(ds.iter().step_by(7).copied());
     let step = contour_step(hi - lo);
     // more blurring would spread the wall where the data ends into slopes that get lines
-    let g = calm(h, w, ht, 1, 2);
+    let g = calm(&ds, w, ht, 1, 2);
     let (dx, dy) = (scene.width / (w - 1) as f32, scene.height / (ht - 1) as f32);
     let wet = |x: f32, y: f32| {
         scene.water.is_some_and(|(m, n)| {
@@ -1330,5 +1367,23 @@ mod tests {
         let img = render(&s, 1024, &DAY);
         let blue = |x: usize| { let c = px(&img, x, 500); c[2] as i32 - c[0] as i32 > 40 };
         assert!(blue(300) && blue(433) && !blue(442) && !blue(700));
+    }
+
+    #[test]
+    fn high_res_heightmaps_downsample_for_contours() {
+        // 1024x1024 hill should downsample to <=512x512 so segment count stays bounded (#432)
+        let n = 1024usize;
+        let mut h = vec![0.0f32; n * n];
+        for j in 0..n {
+            for i in 0..n {
+                let (dx, dy) = (i as f32 / n as f32 - 0.5, j as f32 / n as f32 - 0.5);
+                h[j * n + i] = (1.0 - (dx * dx + dy * dy).sqrt() * 2.0).max(0.0) * 60.0;
+            }
+        }
+        let s = Scene { width: 4000.0, height: 4000.0, heights: Some((&h, n, n)), ..Scene::default() };
+        let c = contour_lines(&s);
+        assert!(!c.major.is_empty() && !c.minor.is_empty());
+        // On a 512x512 grid, a single hill produces far fewer segments than on 1024x1024.
+        assert!(c.major.len() + c.minor.len() < 40_000, "too many segments: {}", c.major.len() + c.minor.len());
     }
 }
