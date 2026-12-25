@@ -526,6 +526,17 @@ impl eframe::App for App {
                     self.save_live(true);
                     self.live = None;
                 }
+                LiveEvent::LogToStats(draft) => {
+                    // leaving the match ends it: learn from match outcomes (never personal stats),
+                    // then open Stat Tracker pre-filled from the match (#421)
+                    self.refit_weights(&ctx, &mut live);
+                    self.live = Some(live);
+                    self.save_live(true);
+                    self.live = None;
+                    self.screen = Screen::Stats;
+                    let existing = self.stat_sync.snapshot();
+                    self.stats_ui.open_prefilled(draft, &existing);
+                }
                 LiveEvent::UndoWeights => {
                     let layer = live.session.layer.clone();
                     self.undo_weights(&ctx, &layer);
