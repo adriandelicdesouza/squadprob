@@ -422,7 +422,7 @@ pub fn ui(
                             num_row(ui, "Incaps (I):", &mut modal.draft.downs);
                             num_row(ui, "Kills (K):", &mut modal.draft.kills);
                             num_row(ui, "Deaths (D):", &mut modal.draft.deaths);
-                            num_row(ui, "MBT / IFV / Other:", &mut modal.draft.mbt);
+                            num_row(ui, "MBT:", &mut modal.draft.mbt);
                             num_row(ui, "IFV:", &mut modal.draft.ifv);
                             num_row(ui, "Other Vehicles:", &mut modal.draft.other_vehicles);
                             let mut score_changed = false;
