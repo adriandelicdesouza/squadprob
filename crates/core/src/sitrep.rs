@@ -265,61 +265,95 @@ fn sentence(s: String) -> String {
     }
 }
 
+/// What the words of a callout said, before any of it is checked against the map.
+struct Scan {
+    found: Option<Thing>,
+    /// The word that named `found`, as typed (lower case).
+    thing_word: Option<String>,
+    grid: Option<(f32, f32, GridDepth)>,
+    count: Option<u32>,
+    /// Compass degrees.
+    deg: Option<f32>,
+    /// The last word, and whether it meant nothing.
+    last: Option<String>,
+    last_unknown: bool,
+}
+
+fn scan(input: &str) -> Scan {
+    let lower = input.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|w| !w.is_empty()).collect();
+    let mut s = Scan { found: None, thing_word: None, grid: None, count: None, deg: None, last: None, last_unknown: false };
+    let mut after_heading = false;
+    for w in words {
+        let w = w.trim_matches(|c: char| c == '.' || c == '!' || c == '?' || c == ':');
+        let was_heading = std::mem::replace(&mut after_heading, false);
+        let mut unknown = false;
+        if let Some(t) = thing(w) {
+            if s.found.is_none_or(|f| priority(t.kind) > priority(f.kind)) {
+                s.found = Some(t);
+                s.thing_word = Some(w.to_string());
+            }
+        } else if let Some(d) = compass(w) {
+            s.deg = Some(d);
+        } else if matches!(w, "heading" | "bearing" | "moving" | "going" | "towards" | "toward") {
+            after_heading = true;
+        } else if was_heading && w.parse::<f32>().is_ok_and(|d| (0.0..=360.0).contains(&d)) {
+            s.deg = w.parse::<f32>().ok();
+        } else if let Some(n) = count_of(w) {
+            s.count.get_or_insert(n);
+        } else if s.grid.is_none() {
+            s.grid = parse_grid(w);
+            unknown = s.grid.is_none();
+        } else {
+            unknown = true;
+        }
+        s.last = Some(w.to_string());
+        s.last_unknown = unknown;
+    }
+    s
+}
+
+/// What a callout names, as a phrase: "4 enemy infantry", "enemy BTR at C4-5", "cleared F4".
+fn describe(t: &Thing, count: u32, at: Option<&str>) -> String {
+    let what = match t.kind {
+        MarkKind::Seen if count > 1 => format!("{count} enemy infantry"),
+        MarkKind::Seen => "enemy infantry".to_string(),
+        MarkKind::Sound if count > 1 => format!("{count} enemy heard"),
+        MarkKind::Sound => "enemy heard".to_string(),
+        MarkKind::Vehicle if count > 1 => format!("{count} enemy {}s", t.hint.unwrap_or("vehicle")),
+        MarkKind::Vehicle => format!("enemy {}", t.hint.unwrap_or("vehicle")),
+        MarkKind::Hab => "enemy HAB".to_string(),
+        MarkKind::Fob => "enemy FOB".to_string(),
+        MarkKind::Rally => "enemy rally".to_string(),
+        MarkKind::Cleared => return at.map_or_else(|| "cleared area".to_string(), |l| format!("cleared {l}")),
+        MarkKind::Weapon => format!("enemy {}", t.hint.unwrap_or("weapon")),
+        k => k.label().to_string(),
+    };
+    match at {
+        Some(l) => format!("{what} at {l}"),
+        None => what,
+    }
+}
+
+const SEEN: Thing = Thing { kind: MarkKind::Seen, hint: None, vclass: None, deployable: None };
+
 /// Read a quick callout as players type it in Squad comms: a kind ("inf", "btr", "hab", "fob", "rally",
 /// "cleared", "mortar"), a grid ("C4", "C4-5", "C4-5-7"), and for things that move a count ("4",
 /// "x4") and a direction ("nw", "heading 300"). Words it doesn't know are skipped, so "enemy btr
 /// spotted at C4-5 heading nw" reads too. With no kind, the call is infantry seen. `map_w` and `map_h`
 /// are the map's size in metres.
 pub fn parse_callout(input: &str, map_w: f32, map_h: f32) -> Result<ParsedCallout, CalloutError> {
-    let lower = input.to_lowercase();
-    let words: Vec<&str> = lower.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|w| !w.is_empty()).collect();
-    let mut found: Option<Thing> = None;
-    let mut grid: Option<(f32, f32, GridDepth)> = None;
-    let mut count: Option<u32> = None;
-    let mut deg: Option<f32> = None;
-    let mut after_heading = false;
-    for w in words {
-        let w = w.trim_matches(|c: char| c == '.' || c == '!' || c == '?' || c == ':');
-        let was_heading = std::mem::replace(&mut after_heading, false);
-        if let Some(t) = thing(w) {
-            if found.is_none_or(|f| priority(t.kind) > priority(f.kind)) {
-                found = Some(t);
-            }
-        } else if let Some(d) = compass(w) {
-            deg = Some(d);
-        } else if matches!(w, "heading" | "bearing" | "moving" | "going" | "towards" | "toward") {
-            after_heading = true;
-        } else if was_heading && w.parse::<f32>().is_ok_and(|d| (0.0..=360.0).contains(&d)) {
-            deg = w.parse::<f32>().ok();
-        } else if let Some(n) = count_of(w) {
-            count.get_or_insert(n);
-        } else if grid.is_none() {
-            grid = parse_grid(w);
-        }
-    }
-    let (x, y, depth) = grid.ok_or(CalloutError::NoGrid)?;
+    let s = scan(input);
+    let (x, y, depth) = s.grid.ok_or(CalloutError::NoGrid)?;
     if x >= map_w || y >= map_h {
         return Err(CalloutError::OffMap);
     }
-    let t = found.unwrap_or(Thing { kind: MarkKind::Seen, hint: None, vclass: None, deployable: None });
+    let t = s.found.unwrap_or(SEEN);
     // marks that don't move take no heading; only enemy contacts carry a count
-    let heading_rad = deg.filter(|_| t.kind.takes_heading()).map(heading_from_compass);
-    let count = if t.kind.is_contact() { count.unwrap_or(1) } else { 1 };
+    let heading_rad = s.deg.filter(|_| t.kind.takes_heading()).map(heading_from_compass);
+    let count = if t.kind.is_contact() { s.count.unwrap_or(1) } else { 1 };
     let label = grid_label(x, y, depth);
-    let what = match t.kind {
-        MarkKind::Seen if count > 1 => format!("{count} enemy infantry at {label}"),
-        MarkKind::Seen => format!("enemy infantry at {label}"),
-        MarkKind::Sound if count > 1 => format!("{count} enemy heard at {label}"),
-        MarkKind::Sound => format!("enemy heard at {label}"),
-        MarkKind::Vehicle if count > 1 => format!("{count} enemy {}s at {label}", t.hint.unwrap_or("vehicle")),
-        MarkKind::Vehicle => format!("enemy {} at {label}", t.hint.unwrap_or("vehicle")),
-        MarkKind::Hab => format!("enemy HAB at {label}"),
-        MarkKind::Fob => format!("enemy FOB at {label}"),
-        MarkKind::Rally => format!("enemy rally at {label}"),
-        MarkKind::Cleared => format!("cleared {label}"),
-        MarkKind::Weapon => format!("enemy {} at {label}", t.hint.unwrap_or("weapon")),
-        k => format!("{} at {label}", k.label()),
-    };
+    let what = describe(&t, count, Some(&label));
     let summary = sentence(match heading_rad {
         Some(h) => format!("{what}, heading {}", compass_name(h)),
         None => what,
@@ -337,6 +371,142 @@ pub fn parse_callout(input: &str, map_w: f32, map_h: f32) -> Result<ParsedCallou
         grid_label: label,
         summary,
     })
+}
+
+/// A syntax guide for a callout being typed in the Ctrl+K box (#431).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalloutHint {
+    /// What has been read so far: "Enemy BTR at C4-5, heading north-west". Empty when nothing yet.
+    pub recognized: String,
+    /// What to type next: "grid (C4-5), then count (x2) and heading (nw)", or "Enter to place".
+    pub next_tokens: String,
+    /// A whole callout of the same kind, using the grid typed when there is one.
+    pub example: String,
+    /// Whether Enter would place a mark now.
+    pub ready: bool,
+    /// Why the callout can't be placed as typed, when that is the case.
+    pub error: Option<String>,
+}
+
+/// Words offered to finish a kind that is half typed, in the order they are tried.
+const KIND_WORDS: [&str; 21] = [
+    "infantry", "heard", "hab", "fob", "rally", "cleared", "tank", "ifv", "bmp", "apc", "btr", "mrap", "technical", "truck", "logi", "heli", "mortar", "hmg", "tow", "spg", "rockets",
+];
+
+/// Whether a word looks like the start of a grid reference: one or two letters, then digits and dashes.
+fn partial_grid(w: &str) -> bool {
+    let letters = w.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+    (1..=2).contains(&letters) && w.len() > letters && w[letters..].chars().all(|c| c.is_ascii_digit() || c == '-')
+}
+
+/// "a", "a and b", "a, b and c".
+fn and_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Short compass word for compass degrees, as a callout takes it.
+fn compass_abbr(deg: f32) -> &'static str {
+    const ABBR: [&str; 8] = ["n", "ne", "e", "se", "s", "sw", "w", "nw"];
+    ABBR[((deg.rem_euclid(360.0) + 22.5) / 45.0) as usize % 8]
+}
+
+/// A guide to the callout typed so far: what it reads as, what is still missing, and a whole example of
+/// the same kind. Only marks that move (infantry, sounds, vehicles) are offered a count and a heading;
+/// HABs, FOBs, rallies, weapons and cleared areas get neither. None for an empty box. `map_w` and
+/// `map_h` are the map's size in metres.
+pub fn callout_hint(input: &str, map_w: f32, map_h: f32) -> Option<CalloutHint> {
+    if input.trim().is_empty() {
+        return None;
+    }
+    let s = scan(input);
+    let last = s.last.clone().unwrap_or_default();
+    // a half-typed kind as the last word, before any grid: offer the word it starts
+    let suggested = if s.found.is_none() && s.grid.is_none() && s.last_unknown && last.len() >= 2 && !partial_grid(&last) {
+        KIND_WORDS.iter().copied().find(|k| k.starts_with(last.as_str()) && *k != last)
+    } else {
+        None
+    };
+    let t = s.found.or_else(|| suggested.and_then(thing)).unwrap_or(SEEN);
+    let word = s.thing_word.clone().or(suggested.map(str::to_string)).unwrap_or_else(|| "inf".to_string());
+    let moving = t.kind.takes_heading();
+    let counts = t.kind.is_contact();
+    let label = s.grid.map(|(x, y, d)| grid_label(x, y, d));
+    let off_map = s.grid.is_some_and(|(x, y, _)| x >= map_w || y >= map_h);
+    let ready = parse_callout(input, map_w, map_h).is_ok();
+    let last_square = grid_label((map_w - 1.0).max(0.0), (map_h - 1.0).max(0.0), 0);
+    let error = if off_map { Some(format!("{} is off the map, the last square is {last_square}", label.as_deref().unwrap_or(""))) } else { None };
+
+    let nothing = s.found.is_none() && s.grid.is_none() && s.count.is_none() && s.deg.is_none();
+    let recognized = if nothing {
+        String::new()
+    } else {
+        let count = if counts { s.count.unwrap_or(1) } else { 1 };
+        let what = sentence(describe(&t, count, label.as_deref()));
+        match s.deg.filter(|_| moving) {
+            Some(d) => format!("{what}, heading {}", compass_name(heading_from_compass(d))),
+            None => what,
+        }
+    };
+
+    // what is still optional for this kind
+    let mut more: Vec<&str> = Vec::new();
+    if s.found.is_none() && suggested.is_none() && s.grid.is_some() {
+        more.push("kind (btr)");
+    }
+    if counts && s.count.is_none() {
+        more.push(if t.kind == MarkKind::Vehicle { "count (x2)" } else { "count (4)" });
+    }
+    if moving && s.deg.is_none() {
+        more.push("heading (nw)");
+    }
+    // things typed that this kind drops
+    let mut dropped: Vec<&str> = Vec::new();
+    if s.deg.is_some() && !moving {
+        dropped.push("direction");
+    }
+    if s.count.is_some_and(|n| n > 1) && !counts {
+        dropped.push("count");
+    }
+    let then_more = if more.is_empty() { String::new() } else { format!(", then {}", and_list(&more)) };
+    let next_tokens = if off_map {
+        format!("a grid on the map, up to {last_square}")
+    } else if ready {
+        let mut n = if more.is_empty() { "Enter to place".to_string() } else { format!("Enter to place, or add {}", and_list(&more)) };
+        if !dropped.is_empty() {
+            n += &format!(" ({} dropped)", and_list(&dropped));
+        }
+        n
+    } else if nothing && suggested.is_none() {
+        if s.last_unknown && partial_grid(&last) {
+            "finish the grid (C4-5), and a kind (inf, btr, hab, fob, rally, mortar)".to_string()
+        } else {
+            "a kind (inf, btr, hab, fob, rally, mortar) and a grid (C4-5)".to_string()
+        }
+    } else if s.last_unknown && partial_grid(&last) {
+        format!("finish the grid (C4-5){then_more}")
+    } else if let Some(k) = suggested {
+        format!("{k}, grid (C4-5){then_more}")
+    } else {
+        format!("grid (C4-5){then_more}")
+    };
+
+    let mut parts: Vec<String> = vec![word];
+    if counts {
+        match s.count {
+            Some(n) if n > 1 => parts.push(n.to_string()),
+            None if t.kind == MarkKind::Seen => parts.push("4".to_string()),
+            _ => {}
+        }
+    }
+    parts.push(label.filter(|_| !off_map).unwrap_or_else(|| "C4-5".to_string()));
+    if moving {
+        parts.push(format!("heading {}", s.deg.map_or("nw", compass_abbr)));
+    }
+    Some(CalloutHint { recognized, next_tokens, example: parts.join(" "), ready, error })
 }
 
 /// What the sitrep is written from: all of it already worked out elsewhere.
@@ -601,6 +771,105 @@ mod tests {
         // K1 starts at 3000 m: past a 3 km map
         assert_eq!(parse_callout("inf K1", W, W), Err(CalloutError::OffMap));
         assert_eq!(CalloutError::NoGrid.to_string(), "no grid in the callout, try C4-5");
+    }
+
+    fn hint(s: &str) -> CalloutHint {
+        callout_hint(s, W, W).unwrap_or_else(|| panic!("{s}: no hint"))
+    }
+
+    #[test]
+    fn hints_guide_a_half_typed_moving_contact() {
+        assert_eq!(callout_hint("", W, W), None);
+        assert_eq!(callout_hint("   ", W, W), None);
+        let h = hint("btr");
+        assert_eq!(h.recognized, "Enemy BTR");
+        assert_eq!(h.next_tokens, "grid (C4-5), then count (x2) and heading (nw)");
+        assert_eq!(h.example, "btr C4-5 heading nw");
+        assert_eq!((h.ready, h.error), (false, None));
+        let h = hint("inf");
+        assert_eq!(h.recognized, "Enemy infantry");
+        assert_eq!(h.next_tokens, "grid (C4-5), then count (4) and heading (nw)");
+        assert_eq!(h.example, "inf 4 C4-5 heading nw");
+        // the count is read, so only the heading is still offered
+        let h = hint("inf 4");
+        assert_eq!(h.recognized, "4 enemy infantry");
+        assert_eq!(h.next_tokens, "grid (C4-5), then heading (nw)");
+        assert!(!h.ready);
+        let h = hint("tank");
+        assert_eq!((h.recognized.as_str(), h.example.as_str()), ("Enemy tank", "tank C4-5 heading nw"));
+        assert!(h.next_tokens.contains("heading"));
+    }
+
+    #[test]
+    fn hints_never_offer_a_heading_to_marks_that_dont_move() {
+        for (typed, recognized, example) in [
+            ("hab", "Enemy HAB", "hab C4-5"),
+            ("fob", "Enemy FOB", "fob C4-5"),
+            ("rally", "Enemy rally", "rally C4-5"),
+            ("mortar", "Enemy mortar", "mortar C4-5"),
+            ("cleared", "Cleared area", "cleared C4-5"),
+        ] {
+            let h = hint(typed);
+            assert_eq!((h.recognized.as_str(), h.example.as_str()), (recognized, example), "{typed}");
+            assert_eq!(h.next_tokens, "grid (C4-5)", "{typed}");
+            assert!(!h.ready && h.error.is_none(), "{typed}");
+        }
+        // with a grid the mark is ready, and a typed direction is said to be dropped, not asked for
+        let h = hint("hab D6-2");
+        assert_eq!((h.recognized.as_str(), h.next_tokens.as_str(), h.example.as_str()), ("Enemy HAB at D6-2", "Enter to place", "hab D6-2"));
+        assert!(h.ready);
+        let h = hint("rally B2-9 nw");
+        assert_eq!(h.recognized, "Enemy rally at B2-9");
+        assert_eq!(h.next_tokens, "Enter to place (direction dropped)");
+        assert!(!h.next_tokens.contains("heading") && !h.example.contains("heading"));
+        let h = hint("fob 3 G3");
+        assert_eq!(h.next_tokens, "Enter to place (count dropped)");
+    }
+
+    #[test]
+    fn hints_for_a_complete_callout_match_what_it_places() {
+        let h = hint("btr C4-5");
+        assert!(h.ready);
+        assert_eq!(h.recognized, "Enemy BTR at C4-5");
+        assert_eq!(h.next_tokens, "Enter to place, or add count (x2) and heading (nw)");
+        assert_eq!(h.example, "btr C4-5 heading nw");
+        // fully typed: the guide reads the same as the summary the mark gets
+        let h = hint("btr C4-5 heading nw");
+        assert_eq!(h.recognized, parse("btr C4-5 heading nw").summary);
+        assert_eq!(h.next_tokens, "Enter to place, or add count (x2)");
+        let h = hint("two tanks F4-2-5 heading 180");
+        assert_eq!(h.recognized, "2 enemy tanks at F4-2-5, heading south");
+        assert_eq!((h.next_tokens.as_str(), h.example.as_str()), ("Enter to place", "tanks 2 F4-2-5 heading s"));
+        // a grid alone is infantry seen; the kind is offered as optional
+        let h = hint("C4");
+        assert!(h.ready);
+        assert_eq!(h.recognized, "Enemy infantry at C4");
+        assert_eq!(h.next_tokens, "Enter to place, or add kind (btr), count (4) and heading (nw)");
+    }
+
+    #[test]
+    fn hints_catch_grids_off_the_map_and_half_typed_words() {
+        // K1 starts at 3000 m: past a 3 km map, whose last square is J10
+        let h = hint("inf K1");
+        assert!(!h.ready);
+        assert_eq!(h.error.as_deref(), Some("K1 is off the map, the last square is J10"));
+        assert_eq!(h.next_tokens, "a grid on the map, up to J10");
+        assert_eq!(h.example, "inf 4 C4-5 heading nw");
+        assert_eq!(hint("hab A11").error.as_deref(), Some("A11 is off the map, the last square is J10"));
+        // a grid still being typed
+        let h = hint("btr C4-");
+        assert_eq!(h.recognized, "Enemy BTR");
+        assert_eq!(h.next_tokens, "finish the grid (C4-5), then count (x2) and heading (nw)");
+        assert!(!h.ready && h.error.is_none());
+        // a kind still being typed
+        let h = hint("mor");
+        assert_eq!((h.recognized.as_str(), h.next_tokens.as_str(), h.example.as_str()), ("", "mortar, grid (C4-5)", "mortar C4-5"));
+        let h = hint("ta");
+        assert_eq!(h.next_tokens, "tank, grid (C4-5), then count (x2) and heading (nw)");
+        // nothing read yet
+        let h = hint("hello");
+        assert_eq!((h.recognized.as_str(), h.next_tokens.as_str()), ("", "a kind (inf, btr, hab, fob, rally, mortar) and a grid (C4-5)"));
+        assert!(!h.ready);
     }
 
     fn slot(id: &str, team: Option<u8>, x: f32, pts: &[(&str, f32)]) -> Slot {

@@ -965,6 +965,9 @@ pub struct Session {
     /// Bumped on every change; the sync queue uses it to drop stale uploads.
     #[serde(default)]
     pub revision: u64,
+    /// Marked by the user as a test match (#427): kept, but never counted as played.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub excluded: bool,
 }
 
 impl Session {
@@ -987,6 +990,7 @@ impl Session {
             created: wall_ms,
             updated: wall_ms,
             revision: 0,
+            excluded: false,
         }
     }
     /// Fork a plan from the marks at match time `t`. In a scenario the marks after that are waves set to
@@ -1001,10 +1005,13 @@ impl Session {
         id
     }
 
-    /// Whether this was played, so its marks say something about real enemies. A scenario run never
-    /// was, and a Planning Tool match only once its clock was started (#237).
-    /// server.py's `is_real` follows the same rules.
+    /// Whether this was played, so its marks say something about real enemies. A match marked as a test
+    /// never counts (#427), nor does a scenario run, and a Planning Tool match only once its clock was
+    /// started (#237). server.py's `is_real` follows the same rules.
     pub fn is_real(&self) -> bool {
+        if self.excluded {
+            return false;
+        }
         match self.origin {
             Origin::Scenario => false,
             Origin::Planning => self.clock.started(),
@@ -1251,6 +1258,46 @@ mod tests {
         let j = serde_json::to_string(&s).unwrap();
         let back: Session = serde_json::from_str(&j).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn an_excluded_match_is_never_real() {
+        let played = |origin: Origin, started: bool| {
+            let mut s = Session::new("x".into(), "L", "V", 1, [None, None], 5);
+            s.origin = origin;
+            if started {
+                s.clock.sync(10, 0.0);
+            }
+            s
+        };
+        // every kind of session that would otherwise count
+        for mut s in [played(Origin::Match, false), played(Origin::Planning, true)] {
+            assert!(s.is_real());
+            s.excluded = true;
+            assert!(!s.is_real());
+        }
+        let mut s = played(Origin::Scenario, true);
+        s.excluded = true;
+        assert!(!s.is_real());
+    }
+
+    #[test]
+    fn excluded_round_trips_and_old_sessions_are_not_excluded() {
+        let mut s = Session::new("x".into(), "L", "V", 1, [None, None], 5);
+        let j = serde_json::to_string(&s).unwrap();
+        assert!(!j.contains("excluded"), "an unset flag is not written: {j}");
+        assert!(!serde_json::from_str::<Session>(&j).unwrap().excluded);
+        s.excluded = true;
+        let j = serde_json::to_string(&s).unwrap();
+        assert!(j.contains("\"excluded\":true"), "{j}");
+        let back: Session = serde_json::from_str(&j).unwrap();
+        assert!(back.excluded && !back.is_real());
+        assert_eq!(back, s);
+        // a save from before the flag existed
+        let old = r#"{"id":"old","layer":"L","variant":"V","my_team":2,"team1":{"unit":null},"team2":{"unit":null},
+            "marks":[],"flag_events":[],"outcomes":[],"created":1,"updated":2}"#;
+        let back: Session = serde_json::from_str(old).unwrap();
+        assert!(!back.excluded && back.is_real());
     }
 }
 

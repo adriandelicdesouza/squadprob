@@ -7,7 +7,8 @@ retired; it is preserved in the v1.0.0 release. Its saved data was archived on t
   GET  /data/...                       built map data (--data)
   GET  /api/v2/health
   GET  /api/v2/matches                 list of matches (newest first)
-  GET|PUT /api/v2/matches/<id>         one match session; an older revision never overwrites a newer one
+  GET|PUT|DELETE /api/v2/matches/<id>  one match session; an older revision never overwrites a newer one.
+                                       A match with "excluded": true is a test: listed, never counted as played
   GET  /api/v2/scenarios               list of scenarios (newest first)
   GET|PUT|DELETE /api/v2/scenarios/<id> one scenario; an older revision never overwrites a newer one
   GET  /api/v2/outcomes?layer=<raw>    logged outcomes with their match context
@@ -70,8 +71,11 @@ def prev_path(path: Path) -> Path:
 
 
 def is_real(m: dict) -> bool:
-    """Whether a saved match was played. Runs from the Scenario Builder are made up, and a Planning Tool
-    match counts once its clock was started (#237). Same rules as Session::is_real in the app."""
+    """Whether a saved match was played. A match the user marked as a test never counts (#427), runs from
+    the Scenario Builder are made up, and a Planning Tool match counts once its clock was started (#237).
+    Same rules as Session::is_real in the app."""
+    if m.get("excluded") is True:
+        return False
     origin = m.get("origin") or "match"
     if origin == "planning":
         clock = m.get("clock") or {}
@@ -209,7 +213,8 @@ class Handler(BaseHTTPRequestHandler):
                                    "scenery": "3D buildings and trees from SquadCalc's 3D mode (sh4rkman/SquadCalc); geometry from the Squad SDK, (c) Offworld Industries"})
         if p == ["matches"]:
             out = [{"id": m.get("id"), "name": m.get("name", ""), "layer": m.get("layer", ""), "updated": m.get("updated", 0),
-                    "revision": m.get("revision", 0), "marks": len(m.get("marks", [])), "outcomes": len(m.get("outcomes", []))}
+                    "revision": m.get("revision", 0), "marks": len(m.get("marks", [])), "outcomes": len(m.get("outcomes", [])),
+                    "excluded": m.get("excluded") is True}
                    for m in self.v2_matches()]
             out.sort(key=lambda m: -(m["updated"] or 0))
             return self.send_json(out)
@@ -553,6 +558,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         p = self.route()
+        if len(p) == 4 and p[:3] == ["api", "v2", "matches"] and SAFE.match(p[3]):
+            # a test match the user threw away (#427); history and the list read the files, so it is gone
+            # from them at once
+            f = self.v2_dir("matches", f"{p[3]}.json")
+            try:
+                f.unlink()
+            except FileNotFoundError:
+                return self.send_json({"error": "not found"}, 404)
+            return self.send_json({"deleted": p[3]})
         if len(p) == 4 and p[:3] == ["api", "v2", "scenarios"] and SAFE.match(p[3]):
             f = self.v2_dir("scenarios", f"{p[3]}.json")
             if f.exists():

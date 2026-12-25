@@ -274,25 +274,19 @@ pub struct Contours {
     pub major: Vec<[f32; 4]>,
 }
 
-/// Trace the contour lines of the scene's heights by marching squares, on slightly smoothed ground so
-/// a kerb or a crater rim doesn't fray them. Water, level ground and the wall where the ground data
-/// ends get none. Drawing them is up to the caller, at screen resolution.
+/// Trace the contour lines of the scene's heights by marching squares, on despiked and slightly
+/// smoothed ground so a bad sample, a kerb or a crater rim doesn't fray them. The step comes from the
+/// span of most of the heights, so one wild sample doesn't thin them out. Water, level ground and the
+/// wall where the ground data ends get none. Drawing them is up to the caller, at screen resolution.
 pub fn contour_lines(scene: &Scene) -> Contours {
     let Some((h, w, ht)) = scene.heights else { return Contours::default() };
     if w < 2 || ht < 2 || h.len() < w * ht {
         return Contours::default();
     }
-    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-    for v in h.iter().step_by(7) {
-        lo = lo.min(*v);
-        hi = hi.max(*v);
-    }
-    let step = contour_step((hi - lo).max(1.0));
-    let mut g = h[..w * ht].to_vec();
-    let mut tmp = Vec::new();
-    for _ in 0..2 {
-        box_blur(&mut g, w, ht, 1, &mut tmp);
-    }
+    let (lo, hi) = height_span(h[..w * ht].iter().step_by(7).copied());
+    let step = contour_step(hi - lo);
+    // more blurring would spread the wall where the data ends into slopes that get lines
+    let g = calm(h, w, ht, 1, 2);
     let (dx, dy) = (scene.width / (w - 1) as f32, scene.height / (ht - 1) as f32);
     let wet = |x: f32, y: f32| {
         scene.water.is_some_and(|(m, n)| {
@@ -398,6 +392,107 @@ pub(crate) fn box_blur(v: &mut [f32], w: usize, h: usize, r: usize, tmp: &mut Ve
             s[x] += tmp[add + x] - tmp[sub + x];
         }
     }
+}
+
+/// Heights with lone spikes and pits taken out: each sample is held between the lowest and highest of
+/// its eight neighbours (inside the edge), and a sample that isn't a number takes their middle. A ridge or a valley has
+/// neighbours along it at its own height, so it stays; a single bad sample standing out of its
+/// surroundings goes. Catmull-Rom would ring round such a sample, and the slopes either side of it
+/// would shade as a cliff.
+pub(crate) fn despike(h: &[f32], w: usize, ht: usize) -> Vec<f32> {
+    let mut out = h[..w * ht].to_vec();
+    for y in 0..ht {
+        for x in 0..w {
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for j in y.saturating_sub(1)..=(y + 1).min(ht - 1) {
+                for i in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let v = h[j * w + i];
+                    if (i, j) != (x, y) && v.is_finite() {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+            }
+            let v = &mut out[y * w + x];
+            if lo > hi {
+                continue; // no usable neighbours
+            }
+            if !v.is_finite() {
+                *v = (lo + hi) * 0.5;
+            } else if x > 0 && y > 0 && x < w - 1 && y < ht - 1 {
+                // on the edge the ground may go on rising past the last sample
+                *v = v.max(lo).min(hi);
+            }
+        }
+    }
+    out
+}
+
+/// Heights made fit to shade: despiked, then `passes` box blurs of radius `r` samples.
+fn calm(h: &[f32], w: usize, ht: usize, r: usize, passes: usize) -> Vec<f32> {
+    let mut g = despike(h, w, ht);
+    let mut tmp = Vec::new();
+    for _ in 0..passes {
+        box_blur(&mut g, w, ht, r, &mut tmp);
+    }
+    g
+}
+
+/// The span of most of some heights: from the 1st to the 99th percentile, so one wild sample (a hole
+/// where the data ends, a spike) doesn't stretch it. At least 1 m.
+fn height_span(v: impl Iterator<Item = f32>) -> (f32, f32) {
+    let mut v: Vec<f32> = v.filter(|v| v.is_finite()).collect();
+    if v.is_empty() {
+        return (0.0, 1.0);
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let (lo, hi) = (v[(v.len() - 1) / 100], v[(v.len() - 1) * 99 / 100]);
+    (lo, hi.max(lo + 1.0))
+}
+
+/// The usual steepness of the ground, metres per metre: the 90th percentile of the slopes between
+/// samples, leaving out the walls where the ground data ends. 0 for level ground.
+fn typical_slope((h, w, ht): (&[f32], usize, usize), (mw, mh): (f32, f32)) -> f32 {
+    if w < 3 || ht < 3 {
+        return 0.0;
+    }
+    let (dx, dy) = (mw / (w - 1) as f32, mh / (ht - 1) as f32);
+    let step = ((w * ht / 250_000) as f32).sqrt().ceil().max(1.0) as usize;
+    let mut s = Vec::new();
+    for y in (1..ht - 1).step_by(step) {
+        for x in (1..w - 1).step_by(step) {
+            let gx = (h[y * w + x + 1] - h[y * w + x - 1]) / (2.0 * dx);
+            let gy = (h[(y + 1) * w + x] - h[(y - 1) * w + x]) / (2.0 * dy);
+            let g = gx.hypot(gy);
+            if g.is_finite() && g < WALL {
+                s.push(g);
+            }
+        }
+    }
+    if s.is_empty() {
+        return 0.0;
+    }
+    s.sort_by(|a, b| a.total_cmp(b));
+    s[(s.len() - 1) * 9 / 10]
+}
+
+/// Slope (metres per metre) from which ground is taken for the wall where the data ends.
+const WALL: f32 = 7.0;
+/// Steepening a flat map stops where its usual slope (`typical_slope`) reaches this, about 31 degrees:
+/// past it the shading of rough ground is mostly noise, and mountains would shade to their limits.
+const TYPICAL: f32 = 0.6;
+/// How far shading may darken and lighten the ground.
+const DARKEST: f32 = 0.5;
+const LIGHTEST: f32 = 1.13;
+
+/// How much to darken or lighten the ground for a `lit` value (1 = flat). Gentle slopes move it by
+/// `relief` per unit of `lit`, as before; steeper ones ease into the limits instead of being cut off at
+/// them, so steep or rough ground doesn't break up into flat black and white patches.
+fn shade(lit: f32, relief: f32) -> f32 {
+    let x = (lit - 1.0) * relief;
+    let lim = if x < 0.0 { DARKEST - 1.0 } else { LIGHTEST - 1.0 };
+    // lim * (1 - e^(-x/lim)): slope 1 at 0, and never past lim
+    1.0 + lim * (1.0 - (-x / lim).exp())
 }
 
 /// Catmull-Rom through the four samples around a point: smooth slopes that still pass through every
@@ -643,15 +738,28 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
         box_blur(&mut woods, cw, ch, 3, &mut tmp);
         box_blur(&mut woods, cw, ch, 2, &mut tmp);
     }
-    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-    for v in scene.heights.iter().flat_map(|h| h.0.iter().step_by(7)) {
-        lo = lo.min(*v);
-        hi = hi.max(*v);
+    // the ground, calmed once for the whole map: lone spikes out, then smoothed over about a picture
+    // pixel, so detail finer than the picture doesn't alias into speckle when sampled once a pixel
+    let calmed = scene.heights.filter(|(v, w, ht)| *w >= 2 && *ht >= 2 && v.len() >= w * ht).map(|(v, w, ht)| {
+        // two box blurs of radius r spread a sample over about r samples either way (one standard
+        // deviation): about a pixel
+        let per_px = (w as f32 / pw as f32).max(ht as f32 / ph as f32);
+        let r = (per_px.round() as usize).max(1);
+        (calm(v, w, ht, r, 2), w, ht)
+    });
+    let heights = calmed.as_ref().map(|(v, w, ht)| (v.as_slice(), *w, *ht));
+    let (lo, hi) = height_span(heights.iter().flat_map(|h| h.0.iter().step_by(7).copied()));
+    let range = hi - lo;
+    let ramp_span = theme.ramp.zip(heights).map(|(_, h)| ramp_range(h, scene.water, scene.playable, (scene.width, scene.height)));
+    // flat maps get their slopes steepened, so the lie of the land still shows; but not past a usual
+    // slope of `TYPICAL`, where rough ground would show its noise and steep ground shade to its limits
+    let mut steep = (220.0 / range).clamp(1.3, 3.5);
+    if let Some(h) = heights {
+        let t = typical_slope(h, (scene.width, scene.height));
+        if t > 0.0 {
+            steep = steep.min(TYPICAL / t).max(0.5);
+        }
     }
-    let range = (hi - lo).max(1.0);
-    let ramp_span = theme.ramp.zip(scene.heights).map(|(_, h)| ramp_range(h, scene.water, scene.playable, (scene.width, scene.height)));
-    // flat maps get their slopes steepened, so the lie of the land still shows
-    let steep = (220.0 / range).clamp(1.3, 3.5);
     let tone = scene.picture.map(|p| tone(p, scene.water));
     let shore = scene.picture.zip(scene.water).and_then(|(p, m)| Shore::new(m, p));
 
@@ -788,7 +896,7 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                 }
             }
 
-            if let Some(hs) = scene.heights {
+            if let Some(hs) = heights {
                 let mut h: Vec<f32> = (0..n * n).map(|i| { let (u, v) = uv(i); height_at(hs, u, v) }).collect();
                 box_blur(&mut h, n, n, 1, &mut tmp);
                 let slope = |h: &[f32], i: usize| {
@@ -808,8 +916,8 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                     // light from the north-west at 45 degrees; flat ground keeps its colour
                     let lit = ((gx + gy) * 0.5 + 0.7071) / (gx * gx + gy * gy + 1.0).sqrt() / 0.7071;
                     // where the ground data ends it drops like a wall, which is no hillside
-                    let wall = smoothstep(7.0, 10.0, gx.hypot(gy) / steep);
-                    let f = (1.0 + (lit - 1.0) * theme.relief * (1.0 - wall)).clamp(0.5, 1.13);
+                    let wall = smoothstep(WALL, 10.0, gx.hypot(gy) / steep);
+                    let f = 1.0 + (shade(lit, theme.relief) - 1.0) * (1.0 - wall);
                     px[i] = px[i].map(|c| c * (f + (1.0 - f) * wet[i]));
                 }
             }
@@ -1054,6 +1162,162 @@ mod tests {
         assert!(px(&img, 500, 500)[0] > 230 && px(&img, 500, 500)[2] < 130);
         // Paved lot at (250, 750) differs from open ground at (50, 750).
         assert_ne!(px(&img, 250, 750), px(&img, 50, 750));
+    }
+
+    /// Repeatable noise in -1..1 for sample `i` (a 32-bit integer hash).
+    fn noise(i: usize) -> f32 {
+        let mut x = (i as u32).wrapping_mul(2_654_435_761) ^ 0x9e37_79b9;
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x85eb_ca6b);
+        x ^= x >> 13;
+        (x & 0xffff) as f32 / 65535.0 * 2.0 - 1.0
+    }
+
+    /// Luma of every pixel in the square from `a` to `b` (exclusive), 0..255.
+    fn lumas(img: &(Vec<u8>, usize, usize), a: usize, b: usize) -> Vec<f32> {
+        (a..b).flat_map(|y| (a..b).map(move |x| (x, y))).map(|(x, y)| { let c = px(img, x, y); luma(c.map(|v| v as f32)) }).collect()
+    }
+
+    fn spread(v: &[f32]) -> f32 {
+        let m = v.iter().sum::<f32>() / v.len() as f32;
+        (v.iter().map(|x| (x - m).powi(2)).sum::<f32>() / v.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn rough_ground_does_not_blow_out_the_relief() {
+        // a 20 m rise over 1000 m, sampled every metre, with up to 2 m of noise on every sample: drawn 4 m
+        // to a pixel, the noise is far finer than the picture and must not speckle the shading. 2 m on
+        // gentle ground is the sort of jitter a rough heightmap carries.
+        let n = 1001;
+        let clean: Vec<f32> = (0..n * n).map(|i| (i % n) as f32 * 0.02).collect();
+        let rough: Vec<f32> = clean.iter().enumerate().map(|(i, h)| h + 2.0 * noise(i)).collect();
+        let draw = |h: &[f32], theme: &Theme| render(&Scene { width: 1000.0, height: 1000.0, heights: Some((h, n, n)), ..Default::default() }, 250, theme);
+        for theme in [&DAY, &NIGHT, &HEIGHT] {
+            let (c, r) = (draw(&clean, theme), draw(&rough, theme));
+            let (lc, lr) = (lumas(&c, 20, 230), lumas(&r, 20, 230));
+            // the noise may move the clean picture by a few levels in 255, no more
+            let d: Vec<f32> = lc.iter().zip(&lr).map(|(a, b)| b - a).collect();
+            assert!(spread(&d) < 5.0, "spread {}", spread(&d));
+            let worst = d.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(worst < 25.0, "a pixel moved by {worst}");
+        }
+    }
+
+    #[test]
+    fn spikes_do_not_blow_out_the_height_colours() {
+        // a plane rising 100 m over 1000 m, sampled every 5 m, with 80 single samples shot 300 m up or
+        // down: bad samples, not ground. The picture should be the plane's, bar a pixel here and there.
+        let n = 201;
+        let clean: Vec<f32> = (0..n * n).map(|i| (i % n) as f32 * 0.5).collect();
+        let mut spiked = clean.clone();
+        for k in 0..80 {
+            let (x, y) = (10 + (k * 37) % 180, 10 + (k * 53) % 180);
+            spiked[y * n + x] += if k % 2 == 0 { 300.0 } else { -300.0 };
+        }
+        let draw = |h: &[f32], theme: &Theme| render(&Scene { width: 1000.0, height: 1000.0, heights: Some((h, n, n)), ..Default::default() }, 250, theme);
+        for theme in [&HEIGHT, &DAY] {
+            let (c, s) = (draw(&clean, theme), draw(&spiked, theme));
+            let changed = (0..250 * 250)
+                .filter(|i| {
+                    let (a, b) = (px(&c, i % 250, i / 250), px(&s, i % 250, i / 250));
+                    (0..3).any(|k| (a[k] as i32 - b[k] as i32).abs() > 30)
+                })
+                .count();
+            assert!(changed < 250 * 250 / 300, "{changed} pixels blown out");
+        }
+    }
+
+    #[test]
+    fn stray_spikes_do_not_set_the_contour_step() {
+        // the plane of `contours_follow_the_height` with two wild samples: the lines stay 5 m apart and
+        // straight, with no rings round the bad samples (what is left of them bends a line by a few
+        // centimetres)
+        let mut h: Vec<f32> = (0..101 * 101).map(|i| (i % 101) as f32).collect();
+        // both on samples the range is read from (every 7th)
+        h[40 * 101 + 62] = 10_000.0;
+        h[60 * 101 + 23] = -10_000.0;
+        assert!((40 * 101 + 62) % 7 == 0 && (60 * 101 + 23) % 7 == 0);
+        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&h, 101, 101)), ..Default::default() };
+        let c = contour_lines(&s);
+        assert!(c.major.iter().any(|l| (l[0] - 250.0).abs() < 1.0));
+        assert!(c.minor.iter().any(|l| (l[0] - 300.0).abs() < 1.0));
+        for l in c.minor.iter().chain(&c.major) {
+            for x in [l[0], l[2]] {
+                assert!((x - (x / 50.0).round() * 50.0).abs() < 1.0, "off a 5 m level: {l:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn despiking_keeps_ridges_and_valleys() {
+        // 7 x 5: a ridge 10 m high along row 1, a valley 10 m deep along column 5, a lone spike at
+        // (2, 3) and a sample that is not a number at (4, 3)
+        let (w, ht) = (7, 5);
+        let mut h = vec![0.0f32; w * ht];
+        for x in 0..w {
+            h[w + x] = 10.0;
+        }
+        for y in 0..ht {
+            h[y * w + 5] = -10.0;
+        }
+        h[3 * w + 2] = 500.0;
+        h[3 * w + 4] = f32::NAN;
+        let d = despike(&h, w, ht);
+        // the ridge stops at the valley
+        for x in 0..5 {
+            assert_eq!(d[w + x], 10.0, "ridge at {x}");
+        }
+        for y in 0..ht {
+            assert_eq!(d[y * w + 5], -10.0, "valley at {y}");
+        }
+        // the spike's neighbours are all level ground; the gap takes the middle of 0 and -10
+        assert_eq!(d[3 * w + 2], 0.0);
+        assert_eq!(d[3 * w + 4], -5.0);
+        // a plane is left alone
+        let plane: Vec<f32> = (0..w * ht).map(|i| (i % w) as f32 * 2.0 + (i / w) as f32).collect();
+        assert_eq!(despike(&plane, w, ht), plane);
+    }
+
+    #[test]
+    fn the_height_span_ignores_wild_samples() {
+        // 0..=999 m in steps of 1 m, and five samples off by a kilometre or more
+        let mut v: Vec<f32> = (0..1000).map(|i| i as f32).collect();
+        v.extend([-5000.0, -2000.0, 9000.0, 20_000.0, f32::NAN]);
+        let (lo, hi) = height_span(v.into_iter());
+        assert!((0.0..=20.0).contains(&lo) && (980.0..=999.0).contains(&hi), "{lo} {hi}");
+        assert_eq!(height_span([3.0; 10].into_iter()), (3.0, 4.0));
+        assert_eq!(height_span(std::iter::empty()), (0.0, 1.0));
+    }
+
+    #[test]
+    fn shading_eases_into_its_limits() {
+        for relief in [DAY.relief, NIGHT.relief, HEIGHT.relief] {
+            assert_eq!(shade(1.0, relief), 1.0);
+            // gentle slopes shade as they always did: relief per unit of lit
+            for d in [-0.01, 0.01] {
+                assert!(((shade(1.0 + d, relief) - 1.0) / d - relief).abs() < relief * 0.05);
+            }
+            // steeper ones never reach the limits, and steeper is never lighter
+            let mut last = 0.0;
+            for k in 0..=200 {
+                let f = shade(k as f32 / 100.0, relief);
+                assert!(f > DARKEST && f < LIGHTEST && f >= last, "{relief} {k} {f}");
+                last = f;
+            }
+        }
+    }
+
+    #[test]
+    fn mountains_are_not_shaded_to_their_limits() {
+        // ridges 150 m high every 200 m, sloping up to about 2.4 m/m: steep ground, but every pixel
+        // should keep some of its colour rather than going to the darkest or lightest shade
+        let n = 201;
+        let h: Vec<f32> = (0..n * n).map(|i| 75.0 * ((i % n) as f32 * 5.0 / 200.0 * std::f32::consts::TAU).sin()).collect();
+        let img = render(&Scene { width: 1000.0, height: 1000.0, heights: Some((&h, n, n)), ..Default::default() }, 250, &DAY);
+        let ground = DAY.ground * 255.0;
+        for l in lumas(&img, 10, 240) {
+            assert!(l > ground * DARKEST + 4.0 && l < (ground * LIGHTEST).min(255.0) - 1.0, "{l}");
+        }
     }
 
     #[test]

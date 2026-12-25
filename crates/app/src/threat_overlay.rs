@@ -1,12 +1,18 @@
-//! Drawing for `squadprob_core::fob_advisor`: dashed threat rings round marked enemies (red), HAB
-//! overrun rings, and the FOB advisor's spots for our next radio (blue), plus the advisor's panel.
+//! Drawing for `squadprob_core::fob_advisor`: dashed weapon-reach (WEZ) rings round marked enemies
+//! (red), hazard-striped HAB overrun rings, and the FOB advisor's spots for our next radio (cyan
+//! double rings with a radio-tower badge), plus the advisor's panel.
+//!
+//! Each kind of circle has its own shape, stroke and labelled prefix, so none reads as another
+//! (#424): WEZ rings are long red dashes tagged "WEZ · TOW 1500 m", overrun rings are concentric
+//! amber and crimson rings with diagonal ticks and a "Proxy 65%" badge, advisor spots are solid cyan
+//! double rings labelled "FOB #1 · 82%".
 //!
 //! Every helper takes a world-to-screen closure, `at(x, y)` in map metres to a screen point or None
 //! where the point can't be shown (behind the 3D camera, say), so the same drawing serves the 2D map
 //! and the 3D view.
 
 use crate::style;
-use egui::{Align2, Color32, Pos2, RichText, Shape, Stroke, Vec2};
+use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Shape, Stroke, Vec2};
 use squadprob_core::emplacement::FOB_RADIUS;
 use squadprob_core::fob_advisor::{
     Advice, HabProxyRisk, ThreatKind, ThreatRing, MAIN_CLEARANCE_M, OVERRUN_FAR_M, OVERRUN_NEAR_M, OVERRUN_RECOVERY_S, REACH_BEST,
@@ -14,8 +20,16 @@ use squadprob_core::fob_advisor::{
 
 /// Our advisor's spots: cyan, apart from the darker blue of our marks.
 pub const ADVISOR: Color32 = Color32::from_rgb(64, 200, 235);
+/// The outer (80 m) overrun ring.
+pub const HAZARD_AMBER: Color32 = Color32::from_rgb(255, 170, 30);
+/// The inner (20 m) overrun ring.
+pub const HAZARD_CRIMSON: Color32 = Color32::from_rgb(205, 28, 64);
 /// Points round a ring: enough to look round on a big one.
 const RING_SEGMENTS: usize = 96;
+/// The advisor's inner ring, as a share of the 150 m build ring.
+const ADVISOR_INNER: f32 = 0.88;
+/// Diagonal ticks round the outer overrun ring.
+const HAZARD_TICKS: usize = 12;
 
 /// A circle in map metres as the screen runs `at` can show. Several runs where parts are hidden, one
 /// closed run when all of it shows.
@@ -65,26 +79,92 @@ fn with_alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
+/// The top of a ring: its north edge when that shows, else the highest point on show.
+fn top_of(runs: &[Vec<Pos2>], north: Option<Pos2>) -> Option<Pos2> {
+    north.or_else(|| runs.iter().flatten().copied().min_by(|a, b| a.y.total_cmp(&b.y)))
+}
+
+/// Dashed runs with a dark halo.
+fn dashed_runs(painter: &egui::Painter, runs: &[Vec<Pos2>], col: Color32, width: f32, dash: f32, gap: f32) {
+    for run in runs {
+        painter.extend(Shape::dashed_line(run, Stroke::new(width + 2.0, Color32::from_black_alpha(140)), dash, gap));
+        painter.extend(Shape::dashed_line(run, Stroke::new(width, col), dash, gap));
+    }
+}
+
+/// Solid runs with a dark halo.
+fn solid_runs(painter: &egui::Painter, runs: Vec<Vec<Pos2>>, col: Color32, width: f32) {
+    for run in runs {
+        painter.add(Shape::line(run.clone(), Stroke::new(width + 2.0, Color32::from_black_alpha(160))));
+        painter.add(Shape::line(run, Stroke::new(width, col)));
+    }
+}
+
 /// One ATAK-style dashed ring with a dark halo, and its label on the ring's north edge (or the highest
 /// point on show when north is hidden).
 fn dashed(painter: &egui::Painter, runs: &[Vec<Pos2>], north: Option<Pos2>, col: Color32, width: f32, label: Option<&str>) {
-    for run in runs {
-        painter.extend(Shape::dashed_line(run, Stroke::new(width + 2.0, Color32::from_black_alpha(140)), 9.0, 6.0));
-        painter.extend(Shape::dashed_line(run, Stroke::new(width, col), 9.0, 6.0));
-    }
+    dashed_runs(painter, runs, col, width, 9.0, 6.0);
     let Some(text) = label else { return };
-    let top = north.or_else(|| runs.iter().flatten().copied().min_by(|a, b| a.y.total_cmp(&b.y)));
-    if let Some(p) = top {
+    if let Some(p) = top_of(runs, north) {
         style::label(painter, p - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, text, 11.5, col);
     }
 }
 
-/// Red rings round marked enemies: weapon reach (TOW, mortar, tank and IFV fire) solid red, the reach
-/// of a spawn's rule (HAB radio, rally burn, FOB spacing) fainter. A tank or IFV ring follows what it
-/// can see once the 3D surface has loaded.
+/// A rounded text badge anchored at `p`: white text on `fill`, framed in `stroke`. Returns its frame.
+pub fn text_badge(painter: &egui::Painter, p: Pos2, anchor: Align2, text: &str, fill: Color32, stroke: Color32) -> Rect {
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::proportional(11.0), Color32::WHITE);
+    let pad = Vec2::new(5.0, 2.0);
+    let rect = anchor.anchor_size(p, galley.size() + pad * 2.0);
+    painter.rect_filled(rect, 3.0, fill);
+    painter.rect_stroke(rect, 3.0, Stroke::new(1.2, stroke), egui::StrokeKind::Inside);
+    painter.galley(rect.min + pad, galley, Color32::WHITE);
+    rect
+}
+
+/// A square badge with a radio mast in it: our FOB radio. `s` is the half-size in points.
+pub fn tower_badge(painter: &egui::Painter, p: Pos2, s: f32, col: Color32) {
+    let r = Rect::from_center_size(p, Vec2::splat(s * 2.0));
+    painter.rect_filled(r, 2.0, with_alpha(style::FRIEND_DARK, 230));
+    painter.rect_stroke(r, 2.0, Stroke::new(1.6, col), egui::StrokeKind::Outside);
+    let v = |x: f32, y: f32| p + Vec2::new(x * s, y * s);
+    let mast = Stroke::new(1.4, Color32::WHITE);
+    painter.line_segment([v(0.0, 0.7), v(0.0, -0.5)], mast);
+    painter.line_segment([v(0.0, -0.1), v(-0.45, 0.7)], mast);
+    painter.line_segment([v(0.0, -0.1), v(0.45, 0.7)], mast);
+    painter.circle_filled(v(0.0, -0.6), s * 0.17, Color32::WHITE);
+    // short radio waves either side of the top
+    painter.line_segment([v(-0.35, -0.85), v(-0.55, -0.55)], Stroke::new(1.0, col));
+    painter.line_segment([v(0.35, -0.85), v(0.55, -0.55)], Stroke::new(1.0, col));
+}
+
+/// An upward triangle: an enemy FOB estimate. `s` is the half-size in points.
+pub fn triangle_badge(painter: &egui::Painter, p: Pos2, s: f32, col: Color32) {
+    let pts = vec![p + Vec2::new(0.0, -s * 1.1), p + Vec2::new(s, s * 0.8), p + Vec2::new(-s, s * 0.8)];
+    painter.add(Shape::convex_polygon(pts, col, Stroke::new(1.5, Color32::from_black_alpha(220))));
+    painter.circle_filled(p + Vec2::new(0.0, s * 0.2), s * 0.22, Color32::from_black_alpha(200));
+}
+
+/// A weapon ring's tag, "WEZ · TOW 1500 m"; the rule rings (HAB radio, rally burn, FOB spacing) keep
+/// their own words, as they are not weapon reach.
+pub fn wez_label(r: &ThreatRing) -> String {
+    if r.kind.is_weapon() { format!("WEZ · {}", r.label) } else { r.label.clone() }
+}
+
+/// A HAB's overrun badge, "Proxy 65%".
+pub fn proxy_label(p: f32) -> String {
+    format!("Proxy {}%", pct(p))
+}
+
+/// An advisor spot's label, "FOB #1 · 82%", never a bare number.
+pub fn fob_spot_label(n: usize, score: f32) -> String {
+    format!("FOB #{} · {}%", n + 1, pct(score))
+}
+
+/// Weapon reach (TOW, mortar, tank and IFV fire) as long red dashes tagged "WEZ" with the weapon and
+/// range; the reach of a spawn's rule (HAB radio, rally burn, FOB spacing) as fainter red dots. A tank
+/// or IFV ring follows what it can see once the 3D surface has loaded.
 pub fn draw_threat_rings(painter: &egui::Painter, rings: &[ThreatRing], at: impl Fn(f32, f32) -> Option<Pos2>) {
     for r in rings {
-        let (col, width) = if r.kind.is_weapon() { (style::ENEMY, 2.0) } else { (with_alpha(style::ENEMY, 170), 1.5) };
         let runs = match &r.outline {
             Some(o) => outline_runs(o, &at),
             None => ring_runs((r.x, r.y), r.radius, &at),
@@ -94,43 +174,81 @@ pub fn draw_threat_rings(painter: &egui::Painter, rings: &[ThreatRing], at: impl
         }
         // a sight-clipped outline has no fixed north edge: label its highest point
         let north = if r.outline.is_some() { None } else { at(r.x, r.y - r.radius) };
-        dashed(painter, &runs, north, col, width, Some(&r.label));
-        if r.kind == ThreatKind::DirectFire && r.outline.is_some() {
-            // the full reach, faint, so the clipped part still reads as in range on open ground
-            dashed(painter, &ring_runs((r.x, r.y), r.radius, &at), None, with_alpha(style::ENEMY, 60), 1.0, None);
+        if r.kind.is_weapon() {
+            dashed_runs(painter, &runs, style::ENEMY, 2.5, 14.0, 6.0);
+            if r.kind == ThreatKind::DirectFire && r.outline.is_some() {
+                // the full reach, faint, so the clipped part still reads as in range on open ground
+                dashed_runs(painter, &ring_runs((r.x, r.y), r.radius, &at), with_alpha(style::ENEMY, 60), 1.0, 14.0, 6.0);
+            }
+            if let Some(p) = top_of(&runs, north) {
+                text_badge(painter, p - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, &wez_label(r), with_alpha(style::ENEMY_DARK, 225), style::ENEMY);
+            }
+        } else {
+            let col = with_alpha(style::ENEMY, 170);
+            for run in &runs {
+                painter.extend(Shape::dotted_line(run, Color32::from_black_alpha(120), 6.0, 2.0));
+                painter.extend(Shape::dotted_line(run, col, 6.0, 1.2));
+            }
+            if let Some(p) = top_of(&runs, north) {
+                style::label(painter, p - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, &wez_label(r), 11.0, style::ENEMY_TEXT);
+            }
         }
     }
 }
 
-/// The overrun rule's 20 m and 80 m rings round each HAB, ours blue and theirs red, labelled with the
-/// estimated chance it is overrun.
-pub fn draw_hab_proxy_rings(painter: &egui::Painter, risks: &[HabProxyRisk], at: impl Fn(f32, f32) -> Option<Pos2>) {
-    for h in risks {
-        let col = if h.friendly { style::FRIEND_TEXT } else { style::ENEMY_TEXT };
-        // the more likely the overrun, the bolder the rings
-        let a = (90.0 + 165.0 * h.proxy_probability.clamp(0.0, 1.0)) as u8;
-        dashed(painter, &ring_runs((h.x, h.y), OVERRUN_NEAR_M, &at), None, with_alpha(col, a), 1.5, None);
-        let far = ring_runs((h.x, h.y), OVERRUN_FAR_M, &at);
-        let label = format!("Overrun {:.0}%", h.proxy_probability * 100.0);
-        dashed(painter, &far, at(h.x, h.y - OVERRUN_FAR_M), with_alpha(col, a), 1.5, Some(&label));
+/// Short slashes across a ring, 45 degrees off the radius, like hazard tape.
+fn hazard_ticks(painter: &egui::Painter, c: (f32, f32), r: f32, col: Color32, at: &impl Fn(f32, f32) -> Option<Pos2>) {
+    let half = r * 0.12;
+    for k in 0..HAZARD_TICKS {
+        let a = k as f32 / HAZARD_TICKS as f32 * std::f32::consts::TAU;
+        let (ux, uy) = (a.cos(), a.sin());
+        // the radius turned by 45 degrees
+        let (dx, dy) = ((ux - uy) * std::f32::consts::FRAC_1_SQRT_2, (uy + ux) * std::f32::consts::FRAC_1_SQRT_2);
+        let (px, py) = (c.0 + ux * r, c.1 + uy * r);
+        if let (Some(p), Some(q)) = (at(px - dx * half, py - dy * half), at(px + dx * half, py + dy * half)) {
+            painter.line_segment([p, q], Stroke::new(3.5, Color32::from_black_alpha(150)));
+            painter.line_segment([p, q], Stroke::new(2.0, col));
+        }
     }
 }
 
-/// The advisor's spots for our next radio, numbered best first, with the radio's 150 m build ring
-/// round each and our FOBs' exclusion circles. `selected` is drawn bolder.
+/// The overrun rule's 20 m (crimson) and 80 m (amber, hazard-ticked) rings round each HAB, with a
+/// "Proxy 65%" badge on the north edge. The badge is filled in the HAB's side, ours blue and theirs
+/// red; the bolder the rings, the likelier the overrun.
+pub fn draw_hab_proxy_rings(painter: &egui::Painter, risks: &[HabProxyRisk], at: impl Fn(f32, f32) -> Option<Pos2>) {
+    for h in risks {
+        let p = h.proxy_probability.clamp(0.0, 1.0);
+        let a = (90.0 + 165.0 * p) as u8;
+        let (amber, crimson) = (with_alpha(HAZARD_AMBER, a), with_alpha(HAZARD_CRIMSON, a));
+        solid_runs(painter, ring_runs((h.x, h.y), OVERRUN_NEAR_M, &at), crimson, 2.0);
+        let far = ring_runs((h.x, h.y), OVERRUN_FAR_M, &at);
+        let top = top_of(&far, at(h.x, h.y - OVERRUN_FAR_M));
+        solid_runs(painter, far, amber, 1.6);
+        hazard_ticks(painter, (h.x, h.y), OVERRUN_FAR_M, amber, &at);
+        if let Some(t) = top {
+            let fill = if h.friendly { style::FRIEND_DARK } else { style::ENEMY_DARK };
+            let edge = if p >= 0.5 { HAZARD_CRIMSON } else { HAZARD_AMBER };
+            text_badge(painter, t - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, &proxy_label(p), with_alpha(fill, 230), edge);
+        }
+    }
+}
+
+/// The advisor's spots for our next radio, numbered best first: a solid cyan double ring at the
+/// radio's 150 m build reach, a radio-tower badge in the middle and "FOB #1 · 82%" under it. Our FOBs'
+/// exclusion circles are dashed blue. `selected` is drawn bolder.
 pub fn draw_fob_advisor_spots(painter: &egui::Painter, advice: &Advice, selected: Option<usize>, at: impl Fn(f32, f32) -> Option<Pos2>) {
     for &(x, y, r) in &advice.exclusions {
         dashed(painter, &ring_runs((x, y), r, &at), at(x, y - r), with_alpha(style::FRIEND_TEXT, 120), 1.0, Some(&format!("No radio {r:.0} m")));
     }
     for (n, s) in advice.spots.iter().enumerate() {
         let on = selected == Some(n);
-        let col = if on { ADVISOR } else { with_alpha(ADVISOR, 200) };
-        dashed(painter, &ring_runs((s.x, s.y), FOB_RADIUS, &at), None, with_alpha(col, if on { 200 } else { 110 }), if on { 2.0 } else { 1.0 }, None);
+        let col = if on { ADVISOR } else { with_alpha(ADVISOR, 210) };
+        solid_runs(painter, ring_runs((s.x, s.y), FOB_RADIUS, &at), with_alpha(ADVISOR, if on { 230 } else { 160 }), if on { 2.2 } else { 1.6 });
+        solid_runs(painter, ring_runs((s.x, s.y), FOB_RADIUS * ADVISOR_INNER, &at), with_alpha(style::FRIEND_TEXT, if on { 190 } else { 120 }), 1.0);
         let Some(p) = at(s.x, s.y) else { continue };
-        let rad = if on { 9.0 } else { 7.0 };
-        painter.circle(p, rad, with_alpha(style::FRIEND_DARK, 220), Stroke::new(if on { 2.5 } else { 1.5 }, col));
-        painter.text(p, Align2::CENTER_CENTER, format!("{}", n + 1), egui::FontId::proportional(if on { 12.0 } else { 10.5 }), Color32::WHITE);
-        style::label(painter, p + Vec2::new(0.0, rad + 2.0), Align2::CENTER_TOP, &format!("{:.0}%", s.score * 100.0), 11.0, col);
+        let half = if on { 9.0 } else { 7.5 };
+        tower_badge(painter, p, half, col);
+        style::label(painter, p + Vec2::new(0.0, half + 3.0), Align2::CENTER_TOP, &fob_spot_label(n, s.score), 11.5, col);
     }
 }
 
@@ -160,7 +278,7 @@ pub fn fob_advisor_section(ui: &mut egui::Ui, advice: Option<&Advice>, risks: &[
         }
         Some(a) => {
             for (n, s) in a.spots.iter().enumerate() {
-                let t = format!("{}. {}  {}%", n + 1, style::grid_ref(s.x, s.y), pct(s.score));
+                let t = format!("FOB #{}  {}  {}%", n + 1, style::grid_ref(s.x, s.y), pct(s.score));
                 if ui.add(egui::Button::new(RichText::new(t).strong().color(ADVISOR)).frame(false)).on_hover_text("Go to this spot").clicked() {
                     go = Some((s.x, s.y));
                 }
@@ -183,7 +301,7 @@ pub fn fob_advisor_section(ui: &mut egui::Ui, advice: Option<&Advice>, risks: &[
         ui.label(RichText::new("HAB overrun").strong());
         for h in risks {
             let (whose, col) = if h.friendly { ("Our HAB", style::FRIEND_TEXT) } else { ("Enemy HAB", style::ENEMY_TEXT) };
-            let t = format!("{whose} {}  {}%", style::grid_ref(h.x, h.y), pct(h.proxy_probability));
+            let t = format!("{whose} {}  {}", style::grid_ref(h.x, h.y), proxy_label(h.proxy_probability));
             if ui.add(egui::Button::new(RichText::new(t).strong().color(col)).frame(false)).on_hover_text("Go to this HAB").clicked() {
                 go = Some((h.x, h.y));
             }
@@ -203,6 +321,7 @@ pub fn fob_advisor_section(ui: &mut egui::Ui, advice: Option<&Advice>, risks: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use squadprob_core::fob_advisor::FriendlyFobCandidate;
 
     #[test]
     fn a_ring_in_full_view_is_one_closed_run() {
@@ -228,5 +347,98 @@ mod tests {
         let runs = ring_runs((100.0, 100.0), 50.0, &at);
         assert_eq!(runs.len(), 2);
         assert!(ring_runs((100.0, 100.0), 50.0, &|_, _| None).is_empty());
+    }
+
+    fn ring(kind: ThreatKind, label: &str) -> ThreatRing {
+        ThreatRing { mark_id: 1, kind, x: 500.0, y: 500.0, radius: 300.0, label: label.into(), outline: None }
+    }
+
+    fn hab(friendly: bool, p: f32) -> HabProxyRisk {
+        HabProxyRisk {
+            hab_id: 2,
+            friendly,
+            x: 300.0,
+            y: 300.0,
+            expected_enemies_20m: 1.0,
+            expected_enemies_50m: 2.0,
+            expected_enemies_80m: 3.0,
+            proxy_probability: p,
+            status_label: "At risk".into(),
+        }
+    }
+
+    fn advice() -> Advice {
+        let spot = FriendlyFobCandidate {
+            x: 800.0,
+            y: 700.0,
+            score: 0.82,
+            concealment: 0.5,
+            road: 0.5,
+            reach: 0.5,
+            low_enemy: 0.5,
+            objective: "B".into(),
+            objective_m: 450.0,
+            road_m: None,
+            enemies: None,
+            summary: "Good cover".into(),
+        };
+        Advice { spots: vec![spot.clone(), FriendlyFobCandidate { score: 0.6, ..spot }], exclusions: vec![(200.0, 200.0, 400.0)], tried: 10, allowed: 4 }
+    }
+
+    #[test]
+    fn every_circle_says_what_it_is() {
+        // weapon reach carries the WEZ tag and the core's weapon and range
+        assert_eq!(wez_label(&ring(ThreatKind::Tow, "TOW 1500 m")), "WEZ · TOW 1500 m");
+        assert_eq!(wez_label(&ring(ThreatKind::DirectFire, "MBT 1200 m")), "WEZ · MBT 1200 m");
+        // a spawn's rule is not weapon reach
+        assert_eq!(wez_label(&ring(ThreatKind::RallyBurn, "Burn 30 m")), "Burn 30 m");
+        assert_eq!(proxy_label(0.654), "Proxy 65%");
+        assert_eq!(proxy_label(1.7), "Proxy 100%");
+        assert_eq!(fob_spot_label(0, 0.82), "FOB #1 · 82%");
+        assert_eq!(fob_spot_label(2, 0.4), "FOB #3 · 40%");
+    }
+
+    #[test]
+    fn the_hazard_and_advisor_colours_stay_apart_from_the_sides() {
+        // advisor cyan is not our marks' blue, the hazard rings are neither side's colour
+        for c in [ADVISOR, HAZARD_AMBER, HAZARD_CRIMSON] {
+            assert!(c != style::FRIEND && c != style::ENEMY && c != style::FRIEND_TEXT, "{c:?}");
+        }
+        assert!(HAZARD_AMBER.g() > HAZARD_CRIMSON.g() + 100);
+    }
+
+    #[test]
+    fn drawing_every_kind_in_2d_and_3d_does_not_panic() {
+        let ctx = egui::Context::default();
+        let mut clipped = ring(ThreatKind::DirectFire, "IFV 800 m");
+        clipped.outline = Some(vec![(500.0, 300.0), (700.0, 500.0), (500.0, 700.0), (300.0, 500.0)]);
+        let rings = vec![ring(ThreatKind::Tow, "TOW 1500 m"), ring(ThreatKind::HabRadio, "Radio within 150 m"), clipped];
+        let risks = vec![hab(true, 0.2), hab(false, 0.8)];
+        let adv = advice();
+        ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            let flat = |x: f32, y: f32| Some(Pos2::new(x * 0.5, y * 0.5));
+            let half = |x: f32, y: f32| (x > 400.0).then(|| Pos2::new(x * 0.5, y * 0.5));
+            let views: [&dyn Fn(f32, f32) -> Option<Pos2>; 2] = [&flat, &half];
+            for at in views {
+                draw_threat_rings(p, &rings, at);
+                draw_hab_proxy_rings(p, &risks, at);
+                draw_fob_advisor_spots(p, &adv, Some(0), at);
+            }
+            let r = text_badge(p, Pos2::new(100.0, 100.0), Align2::CENTER_BOTTOM, "Proxy 65%", style::ENEMY_DARK, HAZARD_CRIMSON);
+            assert!(r.width() > 20.0 && (r.bottom() - 100.0).abs() < 1e-3 && (r.center().x - 100.0).abs() < 1e-3, "{r:?}");
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn the_panel_goes_to_a_spot_only_when_clicked() {
+        let ctx = egui::Context::default();
+        let adv = advice();
+        let risks = vec![hab(true, 0.4)];
+        let mut got = Some((0.0, 0.0));
+        ctx.run_ui(Default::default(), |ui| {
+            got = fob_advisor_section(ui, Some(&adv), &risks, false);
+        }).textures_delta.clear();
+        assert_eq!(got, None);
     }
 }

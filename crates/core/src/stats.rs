@@ -268,6 +268,66 @@ impl StatEntry {
     pub fn vehicle_kills(&self) -> u32 {
         self.mbt + self.ifv + self.other_vehicles
     }
+
+    /// A Manual entry pre-filled from a match that just ended in Live mode, for the Stat Tracker
+    /// review modal. Blank sides are left out of the matchup the way the spreadsheet importer does
+    /// it. The date, match ID, kit and scoreboard numbers are left for the player to fill in.
+    pub fn from_live_match(
+        server: &str,
+        layer: &str,
+        gamemode: &str,
+        friendly_faction: &str,
+        enemy_faction: &str,
+        won: Option<bool>,
+    ) -> StatEntry {
+        let (friendly, enemy) = (friendly_faction.trim(), enemy_faction.trim());
+        let matchup = match (friendly.is_empty(), enemy.is_empty()) {
+            (false, false) => format!("{friendly} vs {enemy}"),
+            (false, true) => friendly.to_string(),
+            (true, false) => format!("vs {enemy}"),
+            (true, true) => String::new(),
+        };
+        StatEntry {
+            server: server.trim().to_string(),
+            layer: layer.trim().to_string(),
+            gamemode: gamemode.trim().to_string(),
+            friendly_faction: friendly.to_string(),
+            enemy_faction: enemy.to_string(),
+            matchup,
+            win: won,
+            source: StatSource::Manual,
+            ..Default::default()
+        }
+    }
+}
+
+// Estimated ticket values. These are the commonly quoted Squad ticket costs: an infantry respawn
+// costs its team 1 ticket, and a destroyed vehicle costs its team the vehicle's ticket value,
+// about 15 for a main battle tank, 10 for an IFV and 5 for lighter vehicles. Real values vary by
+// vehicle and layer, and these were not checked against a source here, so treat them as a guess
+// and the result as an estimate.
+/// Estimated enemy tickets lost per infantry kill.
+pub const TICKETS_PER_KILL: f32 = 1.0;
+/// Estimated friendly tickets lost per death.
+pub const TICKETS_PER_DEATH: f32 = 1.0;
+/// Estimated friendly tickets saved per revive (the downed player didn't respawn).
+pub const TICKETS_PER_REVIVE: f32 = 1.0;
+/// Estimated enemy tickets lost per main battle tank destroyed.
+pub const TICKETS_PER_MBT: f32 = 15.0;
+/// Estimated enemy tickets lost per IFV destroyed.
+pub const TICKETS_PER_IFV: f32 = 10.0;
+/// Estimated enemy tickets lost per other vehicle destroyed.
+pub const TICKETS_PER_OTHER_VEHICLE: f32 = 5.0;
+
+/// Estimated net tickets one match swung toward our side: enemy tickets from kills and vehicle
+/// kills, plus friendly tickets saved by revives, minus friendly tickets lost to our deaths. An
+/// estimate only: not every kill costs a ticket, and vehicle values vary (see the constants above).
+pub fn estimate_ticket_impact(e: &StatEntry) -> f32 {
+    e.kills as f32 * TICKETS_PER_KILL - e.deaths as f32 * TICKETS_PER_DEATH
+        + e.revives as f32 * TICKETS_PER_REVIVE
+        + e.mbt as f32 * TICKETS_PER_MBT
+        + e.ifv as f32 * TICKETS_PER_IFV
+        + e.other_vehicles as f32 * TICKETS_PER_OTHER_VEHICLE
 }
 
 /// Mastery tier for a kit, requiring both cumulative kills and minimum rounds played
@@ -325,6 +385,8 @@ pub struct KitSummary {
     pub avg_kills: f32,
     pub avg_revives: f32,
     pub avg_score: f32,
+    /// Average estimated ticket impact per match (see `estimate_ticket_impact`).
+    pub avg_ticket_impact: f32,
     pub tier: MasteryTier,
 }
 
@@ -389,9 +451,11 @@ pub fn compute_kit_summaries(entries: &[StatEntry]) -> Vec<KitSummary> {
             let deaths: u32 = list.iter().map(|e| e.deaths).sum();
             let revives: u32 = list.iter().map(|e| e.revives).sum();
             let total_score: u64 = list.iter().map(|e| e.total_score as u64).sum();
+            let impact: f32 = list.iter().map(|e| estimate_ticket_impact(e)).sum();
             let m = matches.max(1) as f32;
             let kd = if deaths == 0 { kills as f32 } else { kills as f32 / deaths as f32 };
             KitSummary {
+                avg_ticket_impact: impact / m,
                 tier: MasteryTier::for_kit(matches, kills, revives),
                 kit,
                 matches,
@@ -943,7 +1007,7 @@ pub fn rolling_impact_series(entries: &[StatEntry]) -> Vec<ImpactPoint> {
         .collect()
 }
 
-/// Results for one map or faction.
+/// Results for one map, faction, game mode, matchup or play mode.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Breakdown {
     pub name: String,
@@ -957,6 +1021,25 @@ pub struct Breakdown {
     /// Kills over deaths across these matches.
     pub avg_kd: f32,
     pub avg_score: f32,
+    /// Average ticket difference over the matches that have one (see `ticket_diff_of`); `None`
+    /// when none does.
+    pub avg_ticket_diff: Option<f32>,
+    /// Average objective (OBJ) score per match.
+    pub avg_obj_score: f32,
+    /// Average teamwork (TEAM) score per match.
+    pub avg_team_score: f32,
+    /// Average combat (ATT) score per match.
+    pub avg_attack_score: f32,
+    /// Average estimated ticket impact per match (see `estimate_ticket_impact`).
+    pub avg_ticket_impact: f32,
+}
+
+/// A match's ticket difference: the logged one, else our tickets minus theirs when both are known.
+pub fn ticket_diff_of(e: &StatEntry) -> Option<i32> {
+    e.ticket_diff.or(match (e.friendly_tickets, e.enemy_tickets) {
+        (Some(f), Some(t)) => Some(f - t),
+        _ => None,
+    })
 }
 
 fn breakdown_by(entries: &[StatEntry], key: impl Fn(&StatEntry) -> String) -> Vec<Breakdown> {
@@ -974,6 +1057,10 @@ fn breakdown_by(entries: &[StatEntry], key: impl Fn(&StatEntry) -> String) -> Ve
             let kills: u32 = list.iter().map(|e| e.kills).sum();
             let deaths: u32 = list.iter().map(|e| e.deaths).sum();
             let score: u64 = list.iter().map(|e| e.total_score as u64).sum();
+            let m = matches.max(1) as f32;
+            let avg_of = |f: fn(&StatEntry) -> u32| list.iter().map(|e| f(e) as f64).sum::<f64>() as f32 / m;
+            let diffs: Vec<i32> = list.iter().filter_map(|e| ticket_diff_of(e)).collect();
+            let impact: f32 = list.iter().map(|e| estimate_ticket_impact(e)).sum();
             Breakdown {
                 name,
                 matches,
@@ -983,7 +1070,13 @@ fn breakdown_by(entries: &[StatEntry], key: impl Fn(&StatEntry) -> String) -> Ve
                 kills,
                 deaths,
                 avg_kd: ratio(kills, deaths),
-                avg_score: score as f32 / matches.max(1) as f32,
+                avg_score: score as f32 / m,
+                avg_ticket_diff: (!diffs.is_empty())
+                    .then(|| diffs.iter().map(|&d| d as f64).sum::<f64>() as f32 / diffs.len() as f32),
+                avg_obj_score: avg_of(|e| e.objective_score),
+                avg_team_score: avg_of(|e| e.teamwork_score),
+                avg_attack_score: avg_of(|e| e.combat_score),
+                avg_ticket_impact: impact / m,
             }
         })
         .collect();
@@ -999,6 +1092,170 @@ pub fn breakdown_by_map(entries: &[StatEntry]) -> Vec<Breakdown> {
 /// Results per faction we played (see `friendly_side`), most played first.
 pub fn breakdown_by_faction(entries: &[StatEntry]) -> Vec<Breakdown> {
     breakdown_by(entries, friendly_side)
+}
+
+/// Results per game mode (see `game_mode_name`), most played first.
+pub fn breakdown_by_gamemode(entries: &[StatEntry]) -> Vec<Breakdown> {
+    breakdown_by(entries, game_mode_name)
+}
+
+/// Results per faction matchup (see `matchup_name`), most played first.
+pub fn breakdown_by_matchup(entries: &[StatEntry]) -> Vec<Breakdown> {
+    breakdown_by(entries, matchup_name)
+}
+
+/// Results per play mode ("Attack", "Defense", "Armor" and so on), most played first. Matches
+/// without one are "Unknown".
+pub fn breakdown_by_play_mode(entries: &[StatEntry]) -> Vec<Breakdown> {
+    breakdown_by(entries, |e| {
+        let m = e.play_mode.trim();
+        if m.is_empty() { "Unknown".into() } else { m.to_string() }
+    })
+}
+
+/// The usual name of a game mode word or abbreviation, e.g. "raas" is "RAAS" and "inv" is
+/// "Invasion". `None` when the word isn't a game mode.
+fn canonical_game_mode(word: &str) -> Option<&'static str> {
+    Some(match word.trim().to_ascii_lowercase().as_str() {
+        "aas" => "AAS",
+        "raas" => "RAAS",
+        "fraas" => "FRAAS",
+        "invasion" | "inv" => "Invasion",
+        "tc" | "territory" | "territory control" => "Territory Control",
+        "skirmish" => "Skirmish",
+        "destruction" => "Destruction",
+        "insurgency" | "ins" => "Insurgency",
+        "seed" | "seeding" => "Seed",
+        "training" => "Training",
+        "track" | "ta" | "track attack" => "Track Attack",
+        "conquest" => "Conquest",
+        _ => return None,
+    })
+}
+
+/// A match's game mode: the logged `gamemode` (with common names tidied, so "raas" and "RAAS"
+/// group), else the mode word in the layer name ("Gorodok_RAAS_v1", "Fool's Road (Invasion)"),
+/// else "Unknown".
+pub fn game_mode_name(e: &StatEntry) -> String {
+    let logged = e.gamemode.trim();
+    if !logged.is_empty() {
+        return canonical_game_mode(logged).map_or_else(|| logged.to_string(), str::to_string);
+    }
+    e.layer
+        .split(|c: char| c == '_' || c == '(' || c == ')' || c.is_whitespace())
+        .find_map(canonical_game_mode)
+        .unwrap_or("Unknown")
+        .to_string()
+}
+
+/// The enemy faction in a match: `enemy_faction`, else the right side of the matchup, else
+/// "Unknown".
+pub fn enemy_side(e: &StatEntry) -> String {
+    let f = e.enemy_faction.trim();
+    if !f.is_empty() {
+        return f.to_string();
+    }
+    let m = e.matchup.trim();
+    let lower = m.to_ascii_lowercase();
+    let rest = if lower.starts_with("vs") {
+        &m[2..]
+    } else if let Some(i) = lower.find(" vs") {
+        &m[i + 3..]
+    } else {
+        ""
+    };
+    let side = rest.trim_start_matches('.').trim();
+    if side.is_empty() {
+        "Unknown".into()
+    } else {
+        side.to_string()
+    }
+}
+
+/// "USA vs RGF" from the factions or the matchup, with "Unknown" for a missing side, or just
+/// "Unknown" when neither side is known.
+pub fn matchup_name(e: &StatEntry) -> String {
+    let (ours, theirs) = (friendly_side(e), enemy_side(e));
+    if ours == "Unknown" && theirs == "Unknown" {
+        "Unknown".into()
+    } else {
+        format!("{ours} vs {theirs}")
+    }
+}
+
+/// A match result on the form strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormOutcome {
+    Win,
+    Loss,
+    Unknown,
+}
+
+impl FormOutcome {
+    pub fn of(win: Option<bool>) -> Self {
+        match win {
+            Some(true) => FormOutcome::Win,
+            Some(false) => FormOutcome::Loss,
+            None => FormOutcome::Unknown,
+        }
+    }
+
+    /// "W", "L" or "-".
+    pub fn letter(self) -> &'static str {
+        match self {
+            FormOutcome::Win => "W",
+            FormOutcome::Loss => "L",
+            FormOutcome::Unknown => "-",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FormOutcome::Win => "Win",
+            FormOutcome::Loss => "Loss",
+            FormOutcome::Unknown => "No result",
+        }
+    }
+}
+
+/// One match on the recent form strip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormPoint {
+    pub id: String,
+    pub played_at: String,
+    pub ext_match_id: String,
+    pub outcome: FormOutcome,
+    /// The map (see `map_name`).
+    pub map: String,
+    pub layer: String,
+    pub kit: String,
+    pub kills: u32,
+    pub deaths: u32,
+    pub ticket_diff: Option<i32>,
+    /// Estimated ticket impact (see `estimate_ticket_impact`).
+    pub ticket_impact: f32,
+}
+
+/// The latest `n` matches, oldest first, for the form strip (fewer when fewer are logged).
+pub fn last_n_form(entries: &[StatEntry], n: usize) -> Vec<FormPoint> {
+    let list = chronological(entries);
+    let start = list.len().saturating_sub(n);
+    list[start..]
+        .iter()
+        .map(|e| FormPoint {
+            id: e.id.clone(),
+            played_at: e.played_at.clone(),
+            ext_match_id: e.ext_match_id.clone(),
+            outcome: FormOutcome::of(e.win),
+            map: map_name(&e.layer),
+            layer: e.layer.clone(),
+            kit: e.kit.label().to_string(),
+            kills: e.kills,
+            deaths: e.deaths,
+            ticket_diff: ticket_diff_of(e),
+            ticket_impact: estimate_ticket_impact(e),
+        })
+        .collect()
 }
 
 /// The match that holds a personal record.
@@ -1663,6 +1920,220 @@ Date,Kit,K,Tickets,,,Enemy Faction
 ";
         let rows = parse_delimited_stats(csv, 0).unwrap();
         assert_eq!((rows[0].friendly_tickets, rows[0].enemy_tickets), (Some(150), Some(40)));
+    }
+
+    #[test]
+    fn ticket_impact_adds_kills_revives_and_vehicles_and_takes_deaths() {
+        // 7 kills - 3 deaths + 4 revives + 2 MBT (30) + 1 IFV (10) + 3 others (15) = 63.
+        let e = StatEntry { kills: 7, deaths: 3, revives: 4, mbt: 2, ifv: 1, other_vehicles: 3, ..Default::default() };
+        assert!(close(estimate_ticket_impact(&e), 63.0));
+        // Downs and scores don't count; a bad match goes negative.
+        let e = StatEntry { kills: 1, deaths: 9, downs: 12, total_score: 900, ..Default::default() };
+        assert!(close(estimate_ticket_impact(&e), -8.0));
+        assert!(close(estimate_ticket_impact(&StatEntry::default()), 0.0));
+        // Each vehicle class on its own.
+        assert!(close(estimate_ticket_impact(&StatEntry { mbt: 1, ..Default::default() }), 15.0));
+        assert!(close(estimate_ticket_impact(&StatEntry { ifv: 1, ..Default::default() }), 10.0));
+        assert!(close(estimate_ticket_impact(&StatEntry { other_vehicles: 1, ..Default::default() }), 5.0));
+
+        // Fixture, worked by hand: #001 2-4+10 = 8, #002 8-2+15+10 = 31, #003 6-3+1 = 4,
+        // #004 4-0+2 = 6, #005 3-3+10+10 = 20, #006 5-5 = 0.
+        let rows = fixture();
+        let by_id = |id: &str| estimate_ticket_impact(rows.iter().find(|e| e.ext_match_id == id).unwrap());
+        for (id, want) in [("#001", 8.0), ("#002", 31.0), ("#003", 4.0), ("#004", 6.0), ("#005", 20.0), ("#006", 0.0)] {
+            assert!(close(by_id(id), want), "{id}");
+        }
+
+        // Kit average: Rifleman is #003, #004 and #006, (4 + 6 + 0) / 3.
+        let kits = compute_kit_summaries(&rows);
+        let rif = kits.iter().find(|k| k.kit == KitRole::Rifleman).unwrap();
+        assert!(close(rif.avg_ticket_impact, 10.0 / 3.0));
+        let hat = kits.iter().find(|k| k.kit == KitRole::HeavyAntiTank).unwrap();
+        assert!(close(hat.avg_ticket_impact, 31.0));
+
+        // Map average: Gorodok is #001, #003 and #006, (8 + 4 + 0) / 3.
+        let maps = breakdown_by_map(&rows);
+        assert!(close(maps[0].avg_ticket_impact, 4.0));
+    }
+
+    #[test]
+    fn game_mode_comes_from_the_log_or_the_layer() {
+        let gm = |gamemode: &str, layer: &str| {
+            game_mode_name(&StatEntry { gamemode: gamemode.into(), layer: layer.into(), ..Default::default() })
+        };
+        assert_eq!(gm("raas", "Gorodok_AAS_v1"), "RAAS");
+        assert_eq!(gm(" Invasion ", ""), "Invasion");
+        assert_eq!(gm("TC", ""), "Territory Control");
+        assert_eq!(gm("Gun Game", ""), "Gun Game");
+        assert_eq!(gm("", "Gorodok_RAAS_v1"), "RAAS");
+        assert_eq!(gm("", "Fool's Road (Invasion)"), "Invasion");
+        assert_eq!(gm("", "Al Basrah_Insurgency_v1"), "Insurgency");
+        assert_eq!(gm("", "Sumari Seed v1"), "Seed");
+        assert_eq!(gm("", "Manicouagan"), "Unknown");
+        assert_eq!(gm("", ""), "Unknown");
+    }
+
+    #[test]
+    fn breakdown_by_gamemode_groups_layers_and_averages_scores() {
+        let mut rows = fixture();
+        // Ticket diffs on two RAAS matches: one logged, one from the two ticket counts.
+        let i1 = rows.iter().position(|e| e.ext_match_id == "#001").unwrap();
+        rows[i1].ticket_diff = Some(120);
+        let i3 = rows.iter().position(|e| e.ext_match_id == "#003").unwrap();
+        rows[i3].friendly_tickets = Some(0);
+        rows[i3].enemy_tickets = Some(150);
+
+        let b = breakdown_by_gamemode(&rows);
+        let names: Vec<&str> = b.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["RAAS", "AAS", "Invasion"]);
+
+        // RAAS: #001 W (1200), #003 L (900), #006 no result (800). OBJ and TEAM are a quarter of
+        // each score (300 + 225 + 200), ATT half (600 + 450 + 400).
+        let r = &b[0];
+        assert_eq!((r.matches, r.wins, r.losses, r.kills, r.deaths), (3, 1, 1, 13, 12));
+        assert!(close(r.win_rate.unwrap(), 0.5));
+        assert!(close(r.avg_kd, 13.0 / 12.0));
+        assert!(close(r.avg_obj_score, 725.0 / 3.0));
+        assert!(close(r.avg_team_score, 725.0 / 3.0));
+        assert!(close(r.avg_attack_score, 1450.0 / 3.0));
+        assert!(close(r.avg_ticket_diff.unwrap(), (120.0 - 150.0) / 2.0));
+        assert!(close(r.avg_ticket_impact, 4.0));
+
+        // AAS: #004 L, #005 W; impact (6 + 20) / 2; no ticket diffs.
+        let a = &b[1];
+        assert_eq!((a.matches, a.wins, a.losses), (2, 1, 1));
+        assert!(close(a.avg_ticket_impact, 13.0));
+        assert_eq!(a.avg_ticket_diff, None);
+        assert!(close(a.avg_attack_score, (350.0 + 300.0) / 2.0));
+
+        let inv = &b[2];
+        assert_eq!((inv.matches, inv.wins), (1, 1));
+        assert!(close(inv.avg_ticket_impact, 31.0));
+        assert!(breakdown_by_gamemode(&[]).is_empty());
+    }
+
+    #[test]
+    fn enemy_side_and_matchup_names() {
+        let mut e = StatEntry { matchup: "USMC vs. INS".into(), ..Default::default() };
+        assert_eq!(enemy_side(&e), "INS");
+        assert_eq!(matchup_name(&e), "USMC vs INS");
+        e.matchup = "vs RGF".into();
+        assert_eq!(enemy_side(&e), "RGF");
+        assert_eq!(matchup_name(&e), "Unknown vs RGF");
+        e.matchup = "CAF".into();
+        assert_eq!(enemy_side(&e), "Unknown");
+        assert_eq!(matchup_name(&e), "CAF vs Unknown");
+        e.enemy_faction = "PLA".into();
+        assert_eq!(matchup_name(&e), "CAF vs PLA");
+        assert_eq!(matchup_name(&StatEntry::default()), "Unknown");
+    }
+
+    #[test]
+    fn breakdown_by_matchup_keeps_sides_apart() {
+        let b = breakdown_by_matchup(&fixture());
+        let names: Vec<&str> = b.iter().map(|x| x.name.as_str()).collect();
+        // #005 has only the matchup text, and joins the #004 group.
+        assert_eq!(names, ["USA vs RGF", "USA vs MEA", "RGF vs USA"]);
+        let rgf = &b[0];
+        assert_eq!((rgf.matches, rgf.wins, rgf.losses, rgf.kills, rgf.deaths), (3, 1, 1, 13, 12));
+        let mea = &b[1];
+        assert_eq!((mea.matches, mea.wins, mea.losses, mea.kills, mea.deaths), (2, 1, 1, 7, 3));
+        assert!(close(mea.avg_kd, 7.0 / 3.0));
+        assert!(close(mea.avg_ticket_impact, 13.0));
+        let rev = &b[2];
+        assert_eq!((rev.matches, rev.wins), (1, 1));
+        assert!(close(rev.avg_score, 1400.0));
+    }
+
+    #[test]
+    fn breakdown_by_play_mode_ignores_case_and_names_blanks() {
+        let pm = |mode: &str, kills: u32, deaths: u32, win: Option<bool>, ticket_diff: Option<i32>| StatEntry {
+            play_mode: mode.into(),
+            kills,
+            deaths,
+            win,
+            ticket_diff,
+            objective_score: 100 * kills,
+            ..Default::default()
+        };
+        let rows = vec![
+            pm("Attack", 6, 2, Some(true), Some(80)),
+            pm(" attack ", 2, 2, Some(false), Some(-40)),
+            pm("Armor", 1, 0, None, None),
+            pm("", 3, 1, Some(true), Some(10)),
+            pm("Attack", 4, 4, Some(true), None),
+        ];
+        let b = breakdown_by_play_mode(&rows);
+        let names: Vec<&str> = b.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["Attack", "Armor", "Unknown"]);
+        // Attack: 3 matches, 2 W 1 L, kills 12, deaths 8, diffs 80 and -40, OBJ 600 + 200 + 400.
+        let a = &b[0];
+        assert_eq!((a.matches, a.wins, a.losses, a.kills, a.deaths), (3, 2, 1, 12, 8));
+        assert!(close(a.win_rate.unwrap(), 2.0 / 3.0));
+        assert!(close(a.avg_ticket_diff.unwrap(), 20.0));
+        assert!(close(a.avg_obj_score, 400.0));
+        // Attack impact: (6-2) + (2-2) + (4-4) over 3 matches.
+        assert!(close(a.avg_ticket_impact, 4.0 / 3.0));
+        let armor = &b[1];
+        assert_eq!(armor.win_rate, None);
+        assert_eq!(armor.avg_ticket_diff, None);
+        assert!(close(armor.avg_kd, 1.0));
+        assert_eq!(b[2].matches, 1);
+    }
+
+    #[test]
+    fn last_n_form_is_the_latest_matches_oldest_first() {
+        let rows = fixture();
+        let f = last_n_form(&rows, 3);
+        let ids: Vec<&str> = f.iter().map(|p| p.ext_match_id.as_str()).collect();
+        assert_eq!(ids, ["#004", "#005", "#006"]);
+        let outcomes: Vec<FormOutcome> = f.iter().map(|p| p.outcome).collect();
+        assert_eq!(outcomes, [FormOutcome::Loss, FormOutcome::Win, FormOutcome::Unknown]);
+        assert_eq!(f.iter().map(|p| p.map.as_str()).collect::<Vec<_>>(), ["Narva", "Narva", "Gorodok"]);
+        assert_eq!(f[1].kit, "Light Anti-Tank");
+        assert_eq!(f[2].layer, "Gorodok_RAAS_v1");
+        for (got, want) in f.iter().map(|p| p.ticket_impact).zip([6.0, 20.0, 0.0]) {
+            assert!(close(got, want));
+        }
+        assert_eq!((f[0].kills, f[0].deaths, f[0].ticket_diff), (4, 0, None));
+
+        // Fewer matches than asked for gives them all, in play order; none asked gives none.
+        let all = last_n_form(&rows, 10);
+        assert_eq!(all.len(), 6);
+        assert_eq!(all[0].ext_match_id, "#001");
+        assert_eq!(all.iter().map(|p| p.outcome.letter()).collect::<String>(), "WWLLW-");
+        assert!(last_n_form(&rows, 0).is_empty());
+        assert!(last_n_form(&[], 10).is_empty());
+        assert_eq!(FormOutcome::of(Some(false)).label(), "Loss");
+        assert_eq!(FormOutcome::Unknown.label(), "No result");
+    }
+
+    #[test]
+    fn from_live_match_pre_fills_a_manual_entry() {
+        let e = StatEntry::from_live_match(" NPF1 ", "Gorodok_RAAS_v1", "RAAS", " USA ", "RGF", Some(true));
+        assert_eq!(e.server, "NPF1");
+        assert_eq!(e.layer, "Gorodok_RAAS_v1");
+        assert_eq!(e.gamemode, "RAAS");
+        assert_eq!((e.friendly_faction.as_str(), e.enemy_faction.as_str()), ("USA", "RGF"));
+        assert_eq!(e.matchup, "USA vs RGF");
+        assert_eq!(e.win, Some(true));
+        assert_eq!(e.source, StatSource::Manual);
+        // The rest is left for the player: no ID, date, numbers or tickets yet.
+        assert!(e.id.is_empty() && e.played_at.is_empty() && e.ext_match_id.is_empty());
+        assert_eq!((e.kills, e.deaths, e.revives, e.total_score), (0, 0, 0, 0));
+        assert_eq!((e.ticket_diff, e.friendly_tickets), (None, None));
+        assert_eq!((e.schema_version, e.revision), (STAT_SCHEMA_VERSION, 1));
+        // It reads back the same way the analytics read logged matches.
+        assert_eq!(matchup_name(&e), "USA vs RGF");
+        assert_eq!(game_mode_name(&e), "RAAS");
+
+        // Missing sides and an unknown result.
+        let e = StatEntry::from_live_match("", "Narva_AAS_v1", "", "", "MEA", None);
+        assert_eq!(e.matchup, "vs MEA");
+        assert_eq!(e.win, None);
+        assert_eq!(game_mode_name(&e), "AAS");
+        assert_eq!(StatEntry::from_live_match("", "", "", "BAF", "", Some(false)).matchup, "BAF");
+        assert_eq!(StatEntry::from_live_match("", "", "", "", "", None).matchup, "");
     }
 
     #[test]

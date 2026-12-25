@@ -44,6 +44,15 @@ fn plural(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
+/// A spot's label on the map, with whose FOB it is: "Enemy FOB #1 · 40%" or "Our usual #1 · 40%".
+fn spot_label(show: Show, n: usize, share: f32) -> String {
+    let whose = match show {
+        Show::Enemy => "Enemy FOB",
+        Show::Ours => "Our usual",
+    };
+    format!("{whose} #{} · {:.0}%", n + 1, share * 100.0)
+}
+
 /// Why a spot is likely, in a few words.
 fn reasons(s: &Spot, show: Show) -> String {
     let mut out = Vec::new();
@@ -191,16 +200,29 @@ impl Live {
                 }
             }
         }
+        let enemy = show == Show::Enemy;
         for (n, s) in f.spots.iter().enumerate() {
             // the label sits on top of the ring, clear of the marks inside
             let mut top: Option<Pos2> = None;
             for run in ring((s.x, s.y), SPOT_R) {
                 top = run.iter().copied().chain(top).min_by(|a, b| a.y.total_cmp(&b.y));
-                painter.add(Shape::line(run.clone(), Stroke::new(3.5, Color32::BLACK)));
-                painter.add(Shape::line(run, Stroke::new(2.0, col)));
+                if enemy {
+                    // dashed red, apart from the advisor's solid cyan rings and the gold recon reticles (#424)
+                    painter.extend(Shape::dashed_line(&run, Stroke::new(4.0, Color32::from_black_alpha(170)), 11.0, 6.0));
+                    painter.extend(Shape::dashed_line(&run, Stroke::new(2.2, style::ENEMY), 11.0, 6.0));
+                } else {
+                    painter.add(Shape::line(run.clone(), Stroke::new(3.5, Color32::BLACK)));
+                    painter.add(Shape::line(run, Stroke::new(2.0, col)));
+                }
+            }
+            if enemy {
+                if let Some(p) = at(s.x, s.y) {
+                    crate::threat_overlay::triangle_badge(painter, p, 7.0, style::ENEMY);
+                }
             }
             if let Some(p) = top {
-                style::label(painter, p - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, &format!("{} · {:.0}%", n + 1, s.share * 100.0), 12.5, Color32::WHITE);
+                let text = if enemy { style::ENEMY_TEXT } else { Color32::WHITE };
+                style::label(painter, p - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, &spot_label(show, n, s.share), 12.5, text);
             }
         }
     }
@@ -298,6 +320,13 @@ impl Live {
 mod tests {
     use super::super::testlive;
     use super::*;
+
+    #[test]
+    fn spot_labels_say_whose_fob_it_is() {
+        // never a bare number, so an enemy FOB guess can't be read as a recon check or our advisor's spot
+        assert_eq!(spot_label(Show::Enemy, 0, 0.4), "Enemy FOB #1 · 40%");
+        assert_eq!(spot_label(Show::Ours, 2, 0.16), "Our usual #3 · 16%");
+    }
 
     #[test]
     fn looking_at_a_side_does_not_change_the_enemy_estimates() {
