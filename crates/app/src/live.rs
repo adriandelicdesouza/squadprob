@@ -321,6 +321,8 @@ pub enum LiveEvent {
     Export,
     /// Take back the last learned weight update for this layer and globally (#342).
     UndoWeights,
+    /// The match is over: leave it and open the Stat Tracker's review with this entry (#421).
+    LogToStats(squadprob_core::stats::StatEntry),
 }
 
 pub struct Live {
@@ -378,6 +380,8 @@ pub struct Live {
     outcomes_open: bool,
     /// Set by the Outcomes panel's undo button; `ui` turns it into `LiveEvent::UndoWeights`.
     undo_weights: bool,
+    /// Set by the Outcomes panel's "Log to Stat Tracker" button; `ui` turns it into `LiveEvent::LogToStats` (#421).
+    log_to_stats: bool,
     /// An outcome waiting for the map click that says where it happened.
     pending_outcome: Option<OutcomeKind>,
     /// The enemy contact waiting for a click that says where it went (#370).
@@ -537,6 +541,7 @@ impl Live {
             dirty_save: None,
             outcomes_open: false,
             undo_weights: false,
+            log_to_stats: false,
             pending_outcome: None,
             bearings: Default::default(),
             pending_move: None,
@@ -1071,6 +1076,9 @@ impl Live {
         }
         if std::mem::take(&mut self.undo_weights) {
             ev = LiveEvent::UndoWeights;
+        }
+        if std::mem::take(&mut self.log_to_stats) {
+            ev = LiveEvent::LogToStats(self.stat_draft(settings));
         }
         self.picker_ui(&ctx, settings);
         self.own_hab_ui(&ctx);
@@ -1618,6 +1626,7 @@ impl Live {
             }
         }
         ui.label(RichText::new(format!("Logged at {} (the {}).", fmt_clock(t), if self.follow { "match clock" } else { "scrub cursor" })).size(10.5).color(style::TEXT_DIM));
+        self.log_to_stats_button(ui);
         ui.separator();
         ui.label(RichText::new(format!("When you leave the match, new outcomes that say where the enemy was adjust the rule weights a little, for this layer and globally, if there are at least {} of them. Match results, enemy vehicles, outcomes without a place, scenario runs and unstarted plans don't count. The new weights are used from the next match.", squadprob_core::refine::MIN_OUTCOMES)).size(10.5).color(style::TEXT_DIM));
         if ui.button("Undo last weight update").on_hover_text("Takes back the weights from the last refit, for this layer and globally.").clicked() {
@@ -1669,6 +1678,40 @@ impl Live {
                 }
                 st.sync_outcome_loss(id, loss);
             });
+        }
+    }
+
+    /// A Stat Tracker entry pre-filled from this match (#421): server, layer, mode, both factions,
+    /// and the latest logged match result. Scoreboard numbers are left for the player.
+    pub(super) fn stat_draft(&self, settings: &Settings) -> squadprob_core::stats::StatEntry {
+        let faction = |t: u8| self.session.unit_of(t).and_then(|id| self.units.get(id)).and_then(|u| u.faction.clone()).unwrap_or_default();
+        let server = self.intel.server.as_ref().map(|s| s.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| settings.game_server.clone());
+        squadprob_core::stats::StatEntry::from_live_match(&server, &self.session.layer, &self.data.layer.gamemode, &faction(self.session.my_team), &faction(self.session.enemy_team()), self.match_won())
+    }
+
+    /// Whether we won, from the latest logged match result (`None` when none logged).
+    pub(super) fn match_won(&self) -> Option<bool> {
+        self.session
+            .state
+            .outcomes
+            .iter()
+            .filter_map(|o| match o.kind {
+                OutcomeKind::MatchResult { winner, .. } => Some((o.t, winner == Side::Mine)),
+                _ => None,
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|w| w.1)
+    }
+
+    fn log_to_stats_button(&mut self, ui: &mut egui::Ui) {
+        let result = match self.match_won() {
+            Some(true) => "a win",
+            Some(false) => "a loss",
+            None => "no result yet",
+        };
+        let tip = format!("Leave the match and open Stat Tracker with its server, layer, mode, factions, and result ({result}) pre-filled. Personal stats never feed into FOB/rule weights.");
+        if ui.button("Log to Stat Tracker").on_hover_text(tip).clicked() {
+            self.log_to_stats = true;
         }
     }
 
@@ -4528,5 +4571,20 @@ mod mortar_drag_tests {
 
         l.set_mortar_point(false, (400.0, 200.0));
         assert!((l.mortar_dh - 20.0).abs() < 0.2, "dh={}", l.mortar_dh);
+    }
+
+    #[test]
+    fn stat_draft_carries_layer_mode_server_and_latest_result() {
+        let (mut l, _ctx) = testlive::live();
+        let set = Settings { game_server: "1.2.3.4:27165".into(), ..Settings::default() };
+        let empty = l.stat_draft(&set);
+        assert_eq!(empty.server, "1.2.3.4:27165");
+        assert_eq!(empty.layer, "T");
+        assert_eq!(empty.gamemode, "AAS");
+        assert_eq!(empty.win, None);
+
+        l.add_outcome(OutcomeKind::MatchResult { winner: Side::Enemy, tickets_left: None }, 120.0, None, Vec::new());
+        l.add_outcome(OutcomeKind::MatchResult { winner: Side::Mine, tickets_left: Some(45) }, 300.0, None, Vec::new());
+        assert_eq!(l.stat_draft(&set).win, Some(true));
     }
 }

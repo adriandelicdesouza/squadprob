@@ -2,15 +2,33 @@
 //! - Career totals, medal showcase, and per-kit comparison dashboard (mastery tiers + K/D).
 //! - Drop-in spreadsheet folder loader (`stats-import/`) + clipboard/file screenshot ingestion.
 //! - Pre-submit review modal so parsed screenshot fields can be verified or corrected before saving.
+//! - Breakdowns: last 10 matches form strip, and results by map, game mode, faction matchup, and
+//!   play mode, with estimated ticket impact.
+//! - `StatsState::open_prefilled` opens the review modal pre-filled from a finished Live match.
 
 use crate::stat_sync::StatSync;
 use crate::stats_parse::{parse_screenshot_clipboard, parse_screenshot_file, ParsedScreenshot};
 use crate::store::Paths;
 use crate::style;
-use egui::{Color32, RichText, TextureHandle};
+use egui::{vec2, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle};
 use squadprob_core::stats::{
-    compute_career_summary, compute_kit_summaries, compute_medals, KitRole, MasteryTier, StatEntry, StatSource,
+    breakdown_by_gamemode, breakdown_by_map, breakdown_by_matchup, breakdown_by_play_mode,
+    compute_career_summary, compute_kit_summaries, compute_medals, estimate_ticket_impact,
+    last_n_form, utc_date_from_ms, Breakdown, FormOutcome, FormPoint, KitRole, MasteryTier,
+    StatEntry, StatSource,
 };
+
+const FORM_LEN: usize = 10;
+const TICKET_IMPACT_HINT: &str = "An estimate: +1 per kill and revive, -1 per death, +15 per MBT, +10 per IFV, and +5 per other vehicle. Real ticket values vary by vehicle and layer.";
+
+struct BreakdownsCache {
+    key: u64,
+    form: Vec<FormPoint>,
+    maps: Vec<Breakdown>,
+    modes: Vec<Breakdown>,
+    matchups: Vec<Breakdown>,
+    play_modes: Vec<Breakdown>,
+}
 
 pub struct StatsState {
     pub filter_kit: Option<String>,
@@ -18,12 +36,14 @@ pub struct StatsState {
     pub review: Option<ReviewModal>,
     pub screenshot_path_input: String,
     pub status_msg: Option<String>,
+    breakdowns: Option<BreakdownsCache>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StatsTab {
     #[default]
     Kits,
+    Breakdowns,
     Medals,
     Log,
 }
@@ -44,6 +64,7 @@ impl Default for StatsState {
             review: None,
             screenshot_path_input: String::new(),
             status_msg: None,
+            breakdowns: None,
         }
     }
 }
@@ -59,6 +80,24 @@ impl StatsState {
             preview: None,
             glyph_hint: "Drop a scoreboard PNG/JPG onto this window or click Paste Screenshot below.".into(),
             note: "Waiting for scoreboard screenshot (or fill in fields manually).".into(),
+        });
+    }
+
+    /// Opens the review modal pre-filled from a finished Live match (`StatEntry::from_live_match`),
+    /// assigning the next match ID and today's UTC date when blank.
+    pub fn open_prefilled(&mut self, mut draft: StatEntry, existing: &[StatEntry]) {
+        if draft.ext_match_id.trim().is_empty() {
+            draft.ext_match_id = next_match_id(existing);
+        }
+        if draft.played_at.trim().is_empty() {
+            draft.played_at = utc_date_from_ms(crate::store::wall_ms());
+        }
+        self.review = Some(ReviewModal {
+            draft,
+            custom_kit: String::new(),
+            preview: None,
+            glyph_hint: "Pre-filled from Live mode".into(),
+            note: "Check the match details, add your scoreboard numbers, then submit.".into(),
         });
     }
 }
@@ -201,6 +240,7 @@ pub fn ui(
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.selectable_value(&mut state.tab, StatsTab::Kits, "Kit Breakdown");
+        ui.selectable_value(&mut state.tab, StatsTab::Breakdowns, "Breakdowns");
         ui.selectable_value(&mut state.tab, StatsTab::Medals, "Medals & Ranks");
         ui.selectable_value(&mut state.tab, StatsTab::Log, format!("Match Log ({})", entries.len()));
     });
@@ -218,6 +258,8 @@ pub fn ui(
                     for h in ["Kit", "Rank", "Matches", "Kills", "Deaths", "K/D", "Avg Kills", "Avg Revives", "Avg Score"] {
                         ui.label(RichText::new(h).strong().color(style::ACCENT));
                     }
+                    ui.label(RichText::new("Avg Est. Impact").strong().color(style::ACCENT))
+                        .on_hover_text(TICKET_IMPACT_HINT);
                     ui.end_row();
                     for k in &kits {
                         ui.label(k.kit.label());
@@ -229,11 +271,13 @@ pub fn ui(
                         ui.label(format!("{:.1}", k.avg_kills));
                         ui.label(format!("{:.1}", k.avg_revives));
                         ui.label(format!("{:.0}", k.avg_score));
+                        impact_label(ui, k.avg_ticket_impact, 1).on_hover_text(TICKET_IMPACT_HINT);
                         ui.end_row();
                     }
                 });
             }
         }
+        StatsTab::Breakdowns => breakdowns_ui(ui, state, &entries),
         StatsTab::Medals => {
             for m in &medals {
                 ui.horizontal(|ui| {
@@ -250,7 +294,12 @@ pub fn ui(
         StatsTab::Log => {
             let mut to_delete: Option<String> = None;
             egui::Grid::new("stat_log_grid").striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
-                for h in ["ID", "Date", "Server", "Layer", "Matchup", "W/L", "Kit", "Mode", "R/I/K/D", "Veh", "Score", "Source", ""] {
+                for h in ["ID", "Date", "Server", "Layer", "Matchup", "W/L", "Kit", "Mode", "R/I/K/D", "Veh", "Score"] {
+                    ui.label(RichText::new(h).strong().color(style::ACCENT));
+                }
+                ui.label(RichText::new("Est. Impact").strong().color(style::ACCENT))
+                    .on_hover_text(TICKET_IMPACT_HINT);
+                for h in ["Source", ""] {
                     ui.label(RichText::new(h).strong().color(style::ACCENT));
                 }
                 ui.end_row();
@@ -271,6 +320,7 @@ pub fn ui(
                     ui.label(format!("{}/{}/{}/{}", e.revives, e.downs, e.kills, e.deaths));
                     ui.label(format!("{}/{}/{}", e.mbt, e.ifv, e.other_vehicles));
                     ui.label(e.total_score.to_string());
+                    impact_label(ui, estimate_ticket_impact(e), 0).on_hover_text(TICKET_IMPACT_HINT);
                     ui.label(e.source.label());
                     if ui.push_id(&e.id, |ui| ui.small_button("Delete").clicked()).inner {
                         to_delete = Some(e.id.clone());
@@ -343,6 +393,23 @@ pub fn ui(
                                 ],
                             );
                             combo_or_custom(ui, "review_layer_combo", &mut modal.draft.layer, &layers);
+                            ui.end_row();
+
+                            ui.label("Game Mode:");
+                            let game_modes = collect_options(
+                                &entries,
+                                |e| &e.gamemode,
+                                &["RAAS", "AAS", "Invasion", "Territory Control", "Skirmish", "Destruction", "Insurgency", "Seed"],
+                            );
+                            combo_or_custom(ui, "review_gamemode_combo", &mut modal.draft.gamemode, &game_modes);
+                            ui.end_row();
+
+                            ui.label("Result:");
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut modal.draft.win, Some(true), "Win");
+                                ui.selectable_value(&mut modal.draft.win, Some(false), "Loss");
+                                ui.selectable_value(&mut modal.draft.win, None, "No result");
+                            });
                             ui.end_row();
 
                             ui.label("Matchup (Friendly vs Enemy):");
@@ -435,6 +502,10 @@ pub fn ui(
                             }
                             ui.label("Total Score (auto):");
                             ui.label(RichText::new(modal.draft.total_score.to_string()).strong().color(style::ACCENT));
+                            ui.end_row();
+
+                            ui.label("Est. ticket impact:");
+                            impact_label(ui, estimate_ticket_impact(&modal.draft), 0).on_hover_text(TICKET_IMPACT_HINT);
                             ui.end_row();
 
                             ui.label("Notes:");
@@ -572,5 +643,293 @@ fn tier_color(t: MasteryTier) -> Color32 {
         MasteryTier::Gold => Color32::from_rgb(240, 200, 75),
         MasteryTier::Veteran => Color32::from_rgb(120, 200, 255),
         MasteryTier::Ace => style::ACCENT,
+    }
+}
+
+fn breakdowns_key(entries: &[StatEntry]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    entries.len().hash(&mut h);
+    for e in entries {
+        e.id.hash(&mut h);
+        e.revision.hash(&mut h);
+        e.updated_ms.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn section_title(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(10.0);
+    ui.label(RichText::new(text).size(14.0).strong().color(style::TEXT));
+    ui.add_space(4.0);
+}
+
+fn tickets_text(v: f32, decimals: usize) -> String {
+    format!("{:+.*}", decimals, v)
+}
+
+fn impact_color(v: f32) -> Color32 {
+    if v > 0.0 {
+        style::FRIEND_TEXT
+    } else if v < 0.0 {
+        style::ENEMY_TEXT
+    } else {
+        style::TEXT_DIM
+    }
+}
+
+fn impact_label(ui: &mut egui::Ui, v: f32, decimals: usize) -> egui::Response {
+    ui.label(RichText::new(tickets_text(v, decimals)).color(impact_color(v)))
+}
+
+fn outcome_color(o: FormOutcome) -> Color32 {
+    match o {
+        FormOutcome::Win => style::FRIEND_TEXT,
+        FormOutcome::Loss => style::ENEMY_TEXT,
+        FormOutcome::Unknown => style::TEXT_DIM,
+    }
+}
+
+fn form_summary(form: &[FormPoint]) -> String {
+    let count = |o: FormOutcome| form.iter().filter(|f| f.outcome == o).count();
+    let parts: Vec<String> = [
+        (count(FormOutcome::Win), "W"),
+        (count(FormOutcome::Loss), "L"),
+        (count(FormOutcome::Unknown), "no result"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, s)| format!("{n} {s}"))
+    .collect();
+    parts.join(", ")
+}
+
+fn match_label(i: usize, ext_id: &str, date: &str) -> String {
+    let parts: Vec<&str> = [ext_id.trim(), date.trim()].into_iter().filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        format!("Match {}", i + 1)
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn win_rate_cell(ui: &mut egui::Ui, rate: Option<f32>) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(56.0, 12.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(r, 2.0, Color32::from_white_alpha(20));
+        if let Some(rate) = rate {
+            let col = if rate >= 0.5 { style::FRIEND_TEXT } else { style::ENEMY_TEXT };
+            let fill = Rect::from_min_size(r.min, vec2(r.width() * rate.clamp(0.0, 1.0), r.height()));
+            p.rect_filled(fill, 2.0, col);
+            ui.label(format!("{:.0}%", rate * 100.0));
+        } else {
+            ui.label(RichText::new("-").color(style::TEXT_DIM));
+        }
+    });
+}
+
+fn form_strip(ui: &mut egui::Ui, form: &[FormPoint]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (i, f) in form.iter().enumerate() {
+            let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 22.0), Sense::hover());
+            let col = outcome_color(f.outcome);
+            let p = ui.painter();
+            p.rect_filled(rect, 11.0, col.gamma_multiply(if resp.hovered() { 0.6 } else { 0.35 }));
+            p.rect_stroke(rect, 11.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+            p.text(rect.center(), Align2::CENTER_CENTER, f.outcome.letter(), FontId::proportional(13.0), style::TEXT);
+            resp.on_hover_ui(|ui| {
+                ui.label(RichText::new(match_label(i, &f.ext_match_id, &f.played_at)).strong());
+                ui.label(if f.layer.trim().is_empty() { f.map.as_str() } else { f.layer.as_str() });
+                ui.horizontal(|ui| {
+                    ui.label(&f.kit);
+                    ui.label(RichText::new(f.outcome.label()).color(col));
+                });
+                let kd = if f.deaths == 0 { f.kills as f32 } else { f.kills as f32 / f.deaths as f32 };
+                ui.label(format!("K/D {kd:.2} ({} kills, {} deaths)", f.kills, f.deaths));
+                if let Some(d) = f.ticket_diff {
+                    ui.label(format!("Ticket diff {d:+}"));
+                }
+                ui.label(
+                    RichText::new(format!("Est. ticket impact {}", tickets_text(f.ticket_impact, 0)))
+                        .color(impact_color(f.ticket_impact)),
+                );
+            });
+        }
+    });
+}
+
+fn full_breakdown_table(ui: &mut egui::Ui, id: &str, first: &str, rows: &[Breakdown]) {
+    egui::Grid::new(id).striped(true).spacing([14.0, 5.0]).show(ui, |ui| {
+        for h in [first, "Matches", "W-L", "Win rate", "Avg ticket diff", "K/D", "Avg OBJ", "Avg TEAM", "Avg ATT"] {
+            ui.label(RichText::new(h).strong().color(style::ACCENT));
+        }
+        ui.label(RichText::new("Est. ticket impact").strong().color(style::ACCENT)).on_hover_text(TICKET_IMPACT_HINT);
+        ui.end_row();
+        for b in rows {
+            ui.label(&b.name);
+            ui.label(b.matches.to_string());
+            ui.label(format!("{}-{}", b.wins, b.losses));
+            win_rate_cell(ui, b.win_rate);
+            match b.avg_ticket_diff {
+                Some(d) => ui.label(RichText::new(format!("{d:+.0}")).color(impact_color(d))),
+                None => ui.label(RichText::new("-").color(style::TEXT_DIM)),
+            };
+            let kd_col = if b.avg_kd >= 1.0 { style::FRIEND_TEXT } else { style::ENEMY_TEXT };
+            ui.label(RichText::new(format!("{:.2}", b.avg_kd)).color(kd_col));
+            ui.label(format!("{:.0}", b.avg_obj_score));
+            ui.label(format!("{:.0}", b.avg_team_score));
+            ui.label(format!("{:.0}", b.avg_attack_score));
+            impact_label(ui, b.avg_ticket_impact, 1);
+            ui.end_row();
+        }
+    });
+}
+
+fn breakdowns_ui(ui: &mut egui::Ui, state: &mut StatsState, entries: &[StatEntry]) {
+    if entries.is_empty() {
+        ui.label(RichText::new("Breakdowns appear once you log a match.").color(style::TEXT_DIM));
+        return;
+    }
+    let key = breakdowns_key(entries);
+    if state.breakdowns.as_ref().is_none_or(|b| b.key != key) {
+        state.breakdowns = Some(BreakdownsCache {
+            key,
+            form: last_n_form(entries, FORM_LEN),
+            maps: breakdown_by_map(entries),
+            modes: breakdown_by_gamemode(entries),
+            matchups: breakdown_by_matchup(entries),
+            play_modes: breakdown_by_play_mode(entries),
+        });
+    }
+    let Some(b) = state.breakdowns.as_ref() else { return };
+
+    section_title(ui, &format!("Last {} matches", b.form.len()));
+    let total: f32 = b.form.iter().map(|f| f.ticket_impact).sum();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(form_summary(&b.form)).size(12.0).color(style::TEXT_DIM));
+        ui.label(RichText::new("·").size(12.0).color(style::TEXT_DIM));
+        ui.label(
+            RichText::new(format!("Est. ticket impact {} in total", tickets_text(total, 0)))
+                .size(12.0)
+                .color(impact_color(total)),
+        )
+        .on_hover_text(TICKET_IMPACT_HINT);
+    });
+    form_strip(ui, &b.form);
+    ui.label(RichText::new("Oldest on the left. Hover a match for details.").size(11.0).color(style::TEXT_DIM));
+
+    section_title(ui, "By map");
+    full_breakdown_table(ui, "breakdown_map_grid", "Map", &b.maps);
+    section_title(ui, "By game mode");
+    full_breakdown_table(ui, "breakdown_mode_grid", "Game mode", &b.modes);
+    section_title(ui, "By faction matchup");
+    full_breakdown_table(ui, "breakdown_matchup_grid", "Matchup", &b.matchups);
+    section_title(ui, "By play mode");
+    full_breakdown_table(ui, "breakdown_play_mode_grid", "Play mode", &b.play_modes);
+    ui.add_space(8.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(date: &str, id: &str, layer: &str, kit: KitRole, kills: u32, deaths: u32, revives: u32) -> StatEntry {
+        let mut e = StatEntry {
+            played_at: date.into(),
+            ext_match_id: id.into(),
+            layer: layer.into(),
+            matchup: "USA vs RGF".into(),
+            kit,
+            kills,
+            deaths,
+            revives,
+            total_score: kills * 100 + revives * 50,
+            win: Some(kills > deaths),
+            ..Default::default()
+        };
+        e.ensure_id();
+        e
+    }
+
+    fn log() -> Vec<StatEntry> {
+        vec![
+            entry("2026-12-02", "#2", "Narva_AAS_v1", KitRole::Medic, 3, 4, 12),
+            entry("12/1/2026", "#1", "Gorodok_RAAS_v1", KitRole::Rifleman, 9, 2, 1),
+            entry("2026-12-03", "#3", "Gorodok RAAS v1", KitRole::HeavyAntiTank, 5, 0, 0),
+        ]
+    }
+
+    #[test]
+    fn ticket_text_and_form_summary() {
+        assert_eq!(tickets_text(12.0, 0), "+12");
+        assert_eq!(tickets_text(-3.5, 1), "-3.5");
+        let mut entries = log();
+        entries[0].win = None;
+        assert_eq!(form_summary(&last_n_form(&entries, 10)), "2 W, 1 no result");
+        assert_eq!(form_summary(&[]), "");
+    }
+
+    #[test]
+    fn open_prefilled_fills_match_id_and_date_and_keeps_live_fields() {
+        let mut state = StatsState::default();
+        let mut existing = log();
+        existing[0].ext_match_id = "#120".into();
+        let draft = StatEntry::from_live_match("NPF1", "Gorodok_RAAS_v1", "RAAS", "USA", "RGF", Some(false));
+        state.open_prefilled(draft, &existing);
+        let m = state.review.as_ref().unwrap();
+        assert_eq!(m.draft.ext_match_id, "#121");
+        assert!(squadprob_core::stats::parse_played_date(&m.draft.played_at).is_some(), "{}", m.draft.played_at);
+        assert_eq!(m.draft.played_at.len(), 10);
+        assert_eq!(m.draft.matchup, "USA vs RGF");
+        assert_eq!(m.draft.win, Some(false));
+        assert_eq!(m.draft.source, StatSource::Manual);
+        assert!(m.preview.is_none());
+
+        let mut draft = StatEntry::from_live_match("", "Narva_AAS_v1", "", "", "", None);
+        draft.ext_match_id = "#7".into();
+        draft.played_at = "2026-12-24".into();
+        state.open_prefilled(draft, &[]);
+        let m = state.review.as_ref().unwrap();
+        assert_eq!((m.draft.ext_match_id.as_str(), m.draft.played_at.as_str()), ("#7", "2026-12-24"));
+    }
+
+    fn draw_breakdowns(entries: &[StatEntry]) -> StatsState {
+        let ctx = egui::Context::default();
+        let mut state = StatsState::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 1000.0));
+        for step in 0..40 {
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let at = if step < 12 {
+                egui::pos2(15.0 + step as f32 * 34.0, 50.0)
+            } else {
+                egui::pos2(20.0 + step as f32 * 30.0, step as f32 * 24.0)
+            };
+            input.events.push(egui::Event::PointerMoved(at));
+            ctx.run_ui(input, |ui| { breakdowns_ui(ui, &mut state, entries); }).textures_delta.clear();
+        }
+        state
+    }
+
+    #[test]
+    fn breakdowns_tab_draws_for_empty_one_and_many_matches() {
+        assert!(draw_breakdowns(&[]).breakdowns.is_none());
+        let one = draw_breakdowns(&log()[..1]);
+        assert_eq!(one.breakdowns.as_ref().unwrap().form.len(), 1);
+
+        let many: Vec<StatEntry> = (0..25)
+            .map(|i| {
+                let mut e = entry(&format!("2026-11-{:02}", i % 28 + 1), &format!("#{i}"), "Narva_AAS_v1", KitRole::Rifleman, i % 9, i % 4, i % 3);
+                e.play_mode = if i % 2 == 0 { "Attack".into() } else { "Defense".into() };
+                e.ticket_diff = Some(i as i32 * 10 - 100);
+                e.mbt = i % 2;
+                e
+            })
+            .collect();
+        let many_state = draw_breakdowns(&many);
+        let cache = many_state.breakdowns.as_ref().unwrap();
+        assert_eq!(cache.form.len(), FORM_LEN);
+        assert_eq!(cache.play_modes.len(), 2);
     }
 }
