@@ -9,6 +9,7 @@ pub enum WelcomeOutcome {
     Live,
     Scenario,
     Planning,
+    Stats,
     Tutorial,
     Settings,
 }
@@ -29,6 +30,9 @@ pub fn ui(ui: &mut egui::Ui) -> Option<WelcomeOutcome> {
             }
             if ui.button("Tutorial").on_hover_text("Quick-start guide for running a match in squadprob").clicked() {
                 out = Some(WelcomeOutcome::Tutorial);
+            }
+            if ui.button("Stat Tracker").on_hover_text("Standalone kit stats, scoreboard screenshot parser, medals, and ranks").clicked() {
+                out = Some(WelcomeOutcome::Stats);
             }
         });
     });
@@ -63,6 +67,13 @@ pub fn ui(ui: &mut egui::Ui) -> Option<WelcomeOutcome> {
                 }
             }
         });
+        ui.add_space(18.0);
+        if ui
+            .button(RichText::new("Open Stat Tracker (v6.0) — Kits, Scoreboard Parser & Medals").size(14.0).color(style::ACCENT))
+            .clicked()
+        {
+            out = Some(WelcomeOutcome::Stats);
+        }
     });
     out
 }
