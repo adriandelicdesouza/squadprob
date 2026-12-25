@@ -114,6 +114,17 @@ impl Remote {
             .map_err(|e| describe(&e))
     }
 
+    pub fn api_post(&self, path: &str, body: &[u8]) -> Result<(), String> {
+        if self.base.is_empty() {
+            return Err("no server configured".into());
+        }
+        self.auth(self.agent.post(&self.url(&format!("api/v2/{path}"))))
+            .content_type("application/json")
+            .send(body)
+            .map(|_| ())
+            .map_err(|e| describe(&e))
+    }
+
     /// Delete something on the homeserver. Something that is already gone counts as deleted.
     pub fn api_delete(&self, path: &str) -> Result<(), String> {
         if self.base.is_empty() {

@@ -230,6 +230,20 @@ class Handler(BaseHTTPRequestHandler):
         if len(p) == 2 and p[0] == "scenarios" and SAFE.match(p[1]):
             f = self.v2_dir("scenarios", f"{p[1]}.json")
             return self.send_file(f, "no-store") if f.exists() else self.send_json({"error": "not found"}, 404)
+        if p == ["stats"]:
+            out = []
+            sdir = self.v2_dir("stats")
+            if sdir.exists():
+                for f in sdir.glob("*.json"):
+                    try:
+                        out.append(json.loads(f.read_text()))
+                    except (OSError, ValueError):
+                        continue
+            out.sort(key=lambda s: (s.get("played_at") or "", s.get("updated_ms") or 0), reverse=True)
+            return self.send_json(out)
+        if len(p) == 2 and p[0] == "stats" and SAFE.match(p[1]):
+            f = self.v2_dir("stats", f"{p[1]}.json")
+            return self.send_file(f, "no-store") if f.exists() else self.send_json({"error": "not found"}, 404)
         if p == ["outcomes"]:
             out = []
             for m in self.played_matches():
@@ -451,6 +465,10 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             atomic_write(f, json.dumps(body).encode())
             return self.send_json({"ok": True})
+        if len(p) == 2 and p[0] == "stats" and SAFE.match(p[1]):
+            if not isinstance(body, dict) or body.get("id") != p[1]:
+                return self.send_json({"error": "id mismatch"}, 400)
+            return self.send_json(self._upsert_stat(body))
         if p == ["weights", "global"] and isinstance(body, dict):
             self.put_weights(self.v2_dir("weights", "global.json"), body)
             return self.send_json({"ok": True})
@@ -494,10 +512,47 @@ class Handler(BaseHTTPRequestHandler):
             return self.v2_put(p[2:], body)
         self.send_json({"error": "not found"}, 404)
 
+    def _upsert_stat(self, body: dict) -> dict:
+        sid = body.get("id", "")
+        f = self.v2_dir("stats", f"{sid}.json")
+        try:
+            cur = json.loads(f.read_text())
+            if int(cur.get("revision", 0)) > int(body.get("revision", 0)):
+                return {"ok": True, "kept": "newer"}
+        except (OSError, ValueError, TypeError):
+            pass
+        atomic_write(f, json.dumps(body).encode())
+        return {"ok": True}
+
+    def do_POST(self):
+        p = self.route()
+        try:
+            body = self.read_json()
+        except ValueError as e:
+            return self.send_json({"error": str(e)}, 400)
+        if p == ["api", "v2", "stats", "batch"] and isinstance(body, list):
+            upserted, kept = 0, 0
+            for item in body:
+                if not isinstance(item, dict) or not SAFE.match(str(item.get("id", ""))):
+                    return self.send_json({"error": "invalid stat entry in batch"}, 400)
+                res = self._upsert_stat(item)
+                if res.get("kept") == "newer":
+                    kept += 1
+                else:
+                    upserted += 1
+            return self.send_json({"ok": True, "upserted": upserted, "kept": kept})
+        self.send_json({"error": "not found"}, 404)
+
     def do_DELETE(self):
         p = self.route()
         if len(p) == 4 and p[:3] == ["api", "v2", "scenarios"] and SAFE.match(p[3]):
             f = self.v2_dir("scenarios", f"{p[3]}.json")
+            if f.exists():
+                f.unlink()
+                return self.send_json({"ok": True})
+            return self.send_json({"error": "not found"}, 404)
+        if len(p) == 4 and p[:3] == ["api", "v2", "stats"] and SAFE.match(p[3]):
+            f = self.v2_dir("stats", f"{p[3]}.json")
             if f.exists():
                 f.unlink()
                 return self.send_json({"ok": True})
@@ -518,6 +573,7 @@ def main():
                           steam_key=os.environ.get("STEAM_API_KEY") or None)
     (Handler.store / "v2" / "matches").mkdir(parents=True, exist_ok=True)
     (Handler.store / "v2" / "scenarios").mkdir(parents=True, exist_ok=True)
+    (Handler.store / "v2" / "stats").mkdir(parents=True, exist_ok=True)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print(f"squadprob on http://{a.host}:{a.port}", flush=True)
     srv.serve_forever()
