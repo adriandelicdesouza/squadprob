@@ -75,14 +75,22 @@ impl Paths {
     }
 }
 
-/// Write via a temp file and rename, so a crash never leaves a half-written file.
+static ATOMIC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write via a unique temp file and rename, so a crash never leaves a half-written file.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let tmp = path.with_extension("tmp");
+    let seq = ATOMIC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -421,6 +429,10 @@ pub fn delete_stat_local(p: &Paths, id: &str) {
     let _ = std::fs::remove_file(p.stat(id));
 }
 
+pub fn sort_stats(out: &mut [StatEntry]) {
+    out.sort_by(|a, b| b.played_at.cmp(&a.played_at).then_with(|| b.updated_ms.cmp(&a.updated_ms)).then_with(|| b.id.cmp(&a.id)));
+}
+
 /// Local stat entries, newest played_at / updated_ms first.
 pub fn list_stats_local(p: &Paths) -> Vec<StatEntry> {
     let mut out: Vec<StatEntry> = std::fs::read_dir(p.stats())
@@ -431,7 +443,7 @@ pub fn list_stats_local(p: &Paths) -> Vec<StatEntry> {
         .filter_map(|e| std::fs::read(e.path()).ok())
         .filter_map(|b| serde_json::from_slice(&b).ok())
         .collect();
-    out.sort_by(|a, b| b.played_at.cmp(&a.played_at).then_with(|| b.updated_ms.cmp(&a.updated_ms)));
+    sort_stats(&mut out);
     out
 }
 

@@ -272,7 +272,7 @@ pub fn ui(
                     ui.label(format!("{}/{}/{}", e.mbt, e.ifv, e.other_vehicles));
                     ui.label(e.total_score.to_string());
                     ui.label(e.source.label());
-                    if ui.small_button("Delete").clicked() {
+                    if ui.push_id(&e.id, |ui| ui.small_button("Delete").clicked()).inner {
                         to_delete = Some(e.id.clone());
                     }
                     ui.end_row();
