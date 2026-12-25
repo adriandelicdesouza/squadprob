@@ -67,20 +67,26 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 /// Remove local home directory paths and obvious token strings before writing or uploading a crash.
 pub fn scrub(text: &str) -> String {
+    let prefixes: Vec<String> = ["SQUADPROB_HOME", "USERPROFILE", "LOCALAPPDATA", "HOME"]
+        .into_iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .collect();
+    scrub_with(text, &prefixes)
+}
+
+fn scrub_with(text: &str, prefixes: &[String]) -> String {
     let mut out = text.to_string();
-    for var in ["SQUADPROB_HOME", "USERPROFILE", "LOCALAPPDATA", "HOME"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim_end_matches(['/', '\\']);
-            if trimmed.len() >= 3 {
-                out = out.replace(trimmed, "<HOME>");
-                let alt = trimmed.replace('\\', "/");
-                if alt != trimmed {
-                    out = out.replace(&alt, "<HOME>");
-                }
+    for val in prefixes {
+        let trimmed = val.trim_end_matches(['/', '\\']);
+        if trimmed.len() >= 3 {
+            out = out.replace(trimmed, "<HOME>");
+            let alt = trimmed.replace('\\', "/");
+            if alt != trimmed {
+                out = out.replace(&alt, "<HOME>");
             }
         }
     }
-    // Redact Cloudflare Access client IDs (*.access) and header-like secret fields if present.
+    // Redact Cloudflare Access client secrets and Authorization headers if present.
     let mut cleaned = String::with_capacity(out.len());
     for line in out.split_inclusive('\n') {
         let low = line.to_ascii_lowercase();
@@ -247,14 +253,25 @@ mod tests {
 
     #[test]
     fn scrub_strips_home_paths_and_secret_lines() {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/tester".into());
-        let raw = format!("panic at {home}/squadprob/foo.rs\nCF-Access-Client-Secret: supersecret\nok line\n");
-        let clean = scrub(&raw);
-        assert!(!clean.contains(&home), "home path leaked: {clean}");
-        assert!(clean.contains("<HOME>/squadprob/foo.rs"), "{clean}");
+        let prefixes = vec![r"C:\Users\Tester".to_string(), "/home/tester".to_string()];
+        let raw = "panic at C:\\Users\\Tester\\squadprob\\foo.rs and /home/tester/squadprob/bar.rs\nCF-Access-Client-Secret: supersecret\nok line\n";
+        let clean = scrub_with(raw, &prefixes);
+        assert!(!clean.contains("Tester"), "windows home path leaked: {clean}");
+        assert!(!clean.contains("/home/tester"), "unix home path leaked: {clean}");
+        assert!(clean.contains(r"<HOME>\squadprob\foo.rs"), "{clean}");
+        assert!(clean.contains("<HOME>/squadprob/bar.rs"), "{clean}");
         assert!(!clean.contains("supersecret"), "secret leaked: {clean}");
         assert!(clean.contains("<REDACTED>"), "{clean}");
         assert!(clean.contains("ok line"), "{clean}");
+
+        if let Some(env_home) = ["HOME", "USERPROFILE"].into_iter().find_map(|v| std::env::var(v).ok()) {
+            let trimmed = env_home.trim_end_matches(['/', '\\']);
+            if trimmed.len() >= 3 {
+                let env_clean = scrub(&format!("path={trimmed}/file.rs"));
+                assert!(!env_clean.contains(trimmed), "env home leaked: {env_clean}");
+                assert!(env_clean.contains("<HOME>/file.rs"), "{env_clean}");
+            }
+        }
     }
 
     #[test]
