@@ -4,7 +4,8 @@
 use serde::{Deserialize, Serialize};
 use squadprob_core::scenario::Scenario;
 use squadprob_core::session::Session;
-use std::collections::HashMap;
+use squadprob_core::stats::{parse_delimited_stats, StatEntry};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::keys::Keymap;
@@ -28,7 +29,7 @@ impl Paths {
             .or_else(|| directories::ProjectDirs::from("com", "delicsouza", "squadprob").map(|p| p.data_local_dir().to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("squadprob-data"));
         let p = Paths { root };
-        for d in [p.sessions(), p.scenarios(), p.cache(), p.exports()] {
+        for d in [p.sessions(), p.scenarios(), p.stats(), p.stats_import(), p.cache(), p.exports()] {
             let _ = std::fs::create_dir_all(d);
         }
         p
@@ -50,6 +51,18 @@ impl Paths {
     }
     pub fn scenario_queue(&self) -> PathBuf {
         self.root.join("scenario-queue.json")
+    }
+    pub fn stats(&self) -> PathBuf {
+        self.root.join("stats")
+    }
+    pub fn stat(&self, id: &str) -> PathBuf {
+        self.stats().join(format!("{id}.json"))
+    }
+    pub fn stat_queue(&self) -> PathBuf {
+        self.root.join("stat-queue.json")
+    }
+    pub fn stats_import(&self) -> PathBuf {
+        self.root.join("stats-import")
     }
     pub fn sync_state(&self) -> PathBuf {
         self.root.join("sync.json")
@@ -391,6 +404,93 @@ pub fn list_scenarios_local(p: &Paths) -> Vec<Scenario> {
         .collect();
     out.sort_by_key(|s: &Scenario| -s.updated);
     out
+}
+
+// ---- Standalone Stat Tracker local store & drop-in directory loader ----
+
+pub fn save_stat_local(p: &Paths, s: &StatEntry) -> std::io::Result<()> {
+    let b = serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?;
+    atomic_write(&p.stat(&s.id), &b)
+}
+
+pub fn load_stat_local(p: &Paths, id: &str) -> Option<StatEntry> {
+    std::fs::read(p.stat(id)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+pub fn delete_stat_local(p: &Paths, id: &str) {
+    let _ = std::fs::remove_file(p.stat(id));
+}
+
+/// Local stat entries, newest played_at / updated_ms first.
+pub fn list_stats_local(p: &Paths) -> Vec<StatEntry> {
+    let mut out: Vec<StatEntry> = std::fs::read_dir(p.stats())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| std::fs::read(e.path()).ok())
+        .filter_map(|b| serde_json::from_slice(&b).ok())
+        .collect();
+    out.sort_by(|a, b| b.played_at.cmp(&a.played_at).then_with(|| b.updated_ms.cmp(&a.updated_ms)));
+    out
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ImportReport {
+    pub files_scanned: usize,
+    pub added: Vec<StatEntry>,
+    pub skipped_duplicates: usize,
+    pub errors: Vec<String>,
+}
+
+/// Scan `p.stats_import()` for `.csv` / `.tsv` spreadsheets, deduplicate by content-hashed ID,
+/// and persist any new entries locally.
+pub fn ingest_import_dir(p: &Paths) -> ImportReport {
+    let mut report = ImportReport::default();
+    let _ = std::fs::create_dir_all(p.stats_import());
+    let mut existing: HashSet<String> = list_stats_local(p).into_iter().map(|s| s.id).collect();
+    let now = wall_ms();
+
+    let Ok(rd) = std::fs::read_dir(p.stats_import()) else {
+        return report;
+    };
+    for ent in rd.flatten() {
+        let path = ent.path();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "csv" && ext != "tsv" {
+            continue;
+        }
+        report.files_scanned += 1;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                report.errors.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        match parse_delimited_stats(&text, now) {
+            Ok(rows) => {
+                for row in rows {
+                    if existing.contains(&row.id) {
+                        report.skipped_duplicates += 1;
+                        continue;
+                    }
+                    if let Err(e) = save_stat_local(p, &row) {
+                        report.errors.push(format!("{}: {e}", row.id));
+                        continue;
+                    }
+                    existing.insert(row.id.clone());
+                    report.added.push(row);
+                }
+            }
+            Err(e) => report.errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    report
 }
 
 // ---- Cloudflare Access service token ----

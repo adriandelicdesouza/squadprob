@@ -24,6 +24,9 @@ mod scenario_sync;
 mod scenario_ui;
 mod scenery;
 mod scshapes;
+mod stat_sync;
+mod stats_parse;
+mod stats_ui;
 mod store;
 mod style;
 mod terrain3d;
@@ -73,6 +76,7 @@ enum Screen {
     Tutorial,
     Settings,
     Picker,
+    Stats,
 }
 
 /// What a match started from the picker is for.
@@ -91,6 +95,8 @@ struct App {
     remote: Arc<RwLock<Remote>>,
     sync: Sync,
     scenarios: scenario_sync::Scenarios,
+    stat_sync: stat_sync::StatSync,
+    stats_ui: stats_ui::StatsState,
     catalog: Option<Job<Catalog>>,
     thumbs: Thumbs,
     picker: Picker,
@@ -133,8 +139,12 @@ impl App {
         let sync = Sync::start(remote.clone(), paths.clone(), move || ctx.request_repaint());
         let ctx = cc.egui_ctx.clone();
         let scenarios = scenario_sync::Scenarios::start(remote.clone(), paths.clone(), move || ctx.request_repaint());
+        let ctx = cc.egui_ctx.clone();
+        let stat_sync = stat_sync::StatSync::start(remote.clone(), paths.clone(), move || ctx.request_repaint());
         let mut app = App {
             scenarios,
+            stat_sync,
+            stats_ui: stats_ui::StatsState::default(),
             screen: Screen::Welcome,
             mode: Mode::Live,
             thumbs: Thumbs::new(remote.clone()),
@@ -169,6 +179,7 @@ impl App {
     fn rebuild_remote(&mut self, ctx: &egui::Context) {
         *self.remote.write() = make_remote(&self.settings, &self.paths);
         self.sync.kick();
+        self.stat_sync.kick();
         self.reload_catalog(ctx);
     }
 
@@ -567,6 +578,7 @@ impl eframe::App for App {
                                 self.scenario_builder = Some(scenario_ui::ScenarioBuilder::new(&self.scenarios));
                                 self.screen = Screen::Picker;
                             }
+                            Some(WelcomeOutcome::Stats) => self.screen = Screen::Stats,
                             Some(WelcomeOutcome::Tutorial) => self.screen = Screen::Tutorial,
                             Some(WelcomeOutcome::Settings) => self.screen = Screen::Settings,
                             None => {}
@@ -587,6 +599,14 @@ impl eframe::App for App {
                         }
                         ui.separator();
                         egui::ScrollArea::vertical().id_salt("settings-screen").auto_shrink(false).show(ui, |ui| self.settings_ui(ui));
+                        return;
+                    }
+                    Screen::Stats => {
+                        if let Some(stats_ui::StatsAction::BackToWelcome) =
+                            stats_ui::ui(ui, &ctx, &mut self.stats_ui, &self.stat_sync, &self.paths)
+                        {
+                            self.screen = Screen::Welcome;
+                        }
                         return;
                     }
                     Screen::Picker => {}
