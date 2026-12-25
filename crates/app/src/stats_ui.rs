@@ -1262,7 +1262,7 @@ mod tests {
             let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             let at = egui::pos2(20.0 + step as f32 * 39.0, 10.0 + step as f32 * 33.0);
             input.events.push(egui::Event::PointerMoved(at));
-            let _ = ctx.run_ui(input, |ui| trends_ui(ui, &mut state, entries));
+            ctx.run_ui(input, |ui| { trends_ui(ui, &mut state, entries); }).textures_delta.clear();
         }
         state
     }

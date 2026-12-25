@@ -370,7 +370,9 @@ mod tests {
         let end = p.samples.last().unwrap();
         assert!((end.hidden_below - 21.05).abs() < 0.5, "{}", end.hidden_below);
         assert_eq!(p.blocked.len(), 1);
-        assert!((p.blocked[0].from - 200.0).abs() < 3.0, "{:?} {:?}", p.blocked, p.samples.iter().filter(|q| q.d > 195.0 && q.d < 212.0).map(|q| (q.d, q.top, q.visible)).collect::<Vec<_>>());
+        // the roof's first cells (200 and 202 m) are in sight themselves; the shadow begins just past
+        // them, at the midpoint to the first hidden sample (about 203 m)
+        assert!(p.blocked[0].from > 200.0 && p.blocked[0].from < 205.0, "{:?} {:?}", p.blocked,p.samples.iter().filter(|q| q.d > 195.0 && q.d < 212.0).map(|q| (q.d, q.top, q.visible)).collect::<Vec<_>>());
         assert!((p.blocked_share() - 0.6).abs() < 0.01, "{}", p.blocked_share());
     }
 

@@ -101,21 +101,53 @@ pub fn mark_text(k: MarkKind) -> Color32 {
     }
 }
 
-/// Heat ramp: transparent -> amber -> orange -> red -> crimson. `v` in 0..1.
+/// Heat ramp using the classic palette: transparent -> amber -> orange -> red -> crimson. `v` in 0..1.
 pub fn heat(v: f32, opacity: f32) -> [u8; 4] {
+    heat_with_palette(v, opacity, crate::store::HeatPalette::Classic)
+}
+
+/// Heat ramp with selectable colour palette (Classic, Inferno, Viridis, NVG). `v` in 0..1.
+pub fn heat_with_palette(v: f32, opacity: f32, palette: crate::store::HeatPalette) -> [u8; 4] {
     let v = v.clamp(0.0, 1.0);
     if v < 0.2 {
         return [0, 0, 0, 0];
     }
-    const STOPS: [(f32, [f32; 3]); 5] = [
+    const CLASSIC: [(f32, [f32; 3]); 5] = [
         (0.0, [255.0, 236.0, 120.0]),
         (0.3, [255.0, 190.0, 50.0]),
         (0.55, [245.0, 110.0, 30.0]),
         (0.8, [215.0, 30.0, 30.0]),
         (1.0, [175.0, 15.0, 45.0]),
     ];
-    let mut c = STOPS[4].1;
-    for w in STOPS.windows(2) {
+    const INFERNO: [(f32, [f32; 3]); 5] = [
+        (0.0, [52.0, 14.0, 96.0]),
+        (0.3, [147.0, 38.0, 103.0]),
+        (0.55, [221.0, 81.0, 58.0]),
+        (0.8, [252.0, 165.0, 10.0]),
+        (1.0, [252.0, 255.0, 164.0]),
+    ];
+    const VIRIDIS: [(f32, [f32; 3]); 5] = [
+        (0.0, [68.0, 1.0, 84.0]),
+        (0.3, [49.0, 104.0, 142.0]),
+        (0.55, [53.0, 183.0, 121.0]),
+        (0.8, [180.0, 222.0, 44.0]),
+        (1.0, [253.0, 231.0, 37.0]),
+    ];
+    const NVG: [(f32, [f32; 3]); 5] = [
+        (0.0, [8.0, 62.0, 36.0]),
+        (0.3, [22.0, 130.0, 62.0]),
+        (0.55, [64.0, 200.0, 96.0]),
+        (0.8, [145.0, 240.0, 145.0]),
+        (1.0, [226.0, 255.0, 215.0]),
+    ];
+    let stops = match palette {
+        crate::store::HeatPalette::Classic => &CLASSIC,
+        crate::store::HeatPalette::Inferno => &INFERNO,
+        crate::store::HeatPalette::Viridis => &VIRIDIS,
+        crate::store::HeatPalette::Nvg => &NVG,
+    };
+    let mut c = stops[4].1;
+    for w in stops.windows(2) {
         if v <= w[1].0 {
             let a = (v - w[0].0) / (w[1].0 - w[0].0);
             c = [0, 1, 2].map(|i| w[0].1[i] + (w[1].1[i] - w[0].1[i]) * a);

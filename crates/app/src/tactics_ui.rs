@@ -132,7 +132,7 @@ pub fn commander_hud_card(ctx: &egui::Context, bounds: Rect, tracker: &Commander
     }
     let enemy_team = if my_team == 1 { 2 } else { 1 };
     let at = Pos2::new(bounds.right() - CARD_W - 8.0, bounds.top() + 8.0);
-    egui::Area::new(egui::Id::new("commander-card")).order(egui::Order::Middle).default_pos(at).constrain_to(bounds).movable(true).show(ctx, |ui| {
+    egui::Area::new(egui::Id::unique("commander-card")).order(egui::Order::Middle).default_pos(at).constrain_to(bounds).movable(true).show(ctx, |ui| {
         style::card().inner_margin(8.0).show(ui, |ui| {
             ui.set_width(CARD_W - 16.0);
             ui.horizontal(|ui| {

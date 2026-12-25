@@ -48,6 +48,8 @@ mod layout;
 pub(crate) mod topomap;
 #[path = "vehicleboard.rs"]
 mod vehicleboard;
+#[path = "exp_ui.rs"]
+mod exp_ui;
 #[cfg(test)]
 #[path = "testlive.rs"]
 mod testlive;
@@ -345,7 +347,7 @@ pub struct Live {
     /// Flag state and FOB weights the 2D map reads each frame, kept between frames (#341).
     frame_cache: flagframe::FrameCache,
     heat_tex: Option<egui::TextureHandle>,
-    heat_key: (u64, i64, HeatMode, u32, bool),
+    heat_key: (u64, i64, HeatMode, crate::store::HeatPalette, u32, bool),
     heat_peak: f32,
     exp_buf: Vec<f32>,
     veh_buf: Vec<f32>,
@@ -472,6 +474,8 @@ pub struct Live {
     find: Option<layout::Find>,
     /// What the enemy vehicle board has announced (#247).
     veh_watch: vehicleboard::Watch,
+    /// State and caches for v6.1 experimental intelligence & C2 HUD features.
+    exp: exp_ui::ExpState,
 }
 
 /// Whether a mark is still on the map at `t` as far as its end goes: an old position of ours goes at
@@ -508,7 +512,7 @@ impl Live {
             layer_on: [true; 6],
             topo: Default::default(),
             heat_tex: None,
-            heat_key: (u64::MAX, 0, HeatMode::Relative, 0, false),
+            heat_key: (u64::MAX, 0, HeatMode::Relative, crate::store::HeatPalette::Classic, 0, false),
             heat_peak: 0.0,
             exp_buf: Vec::new(),
             veh_buf: Vec::new(),
@@ -564,6 +568,7 @@ impl Live {
             tab: Some(layout::Tab::Contacts),
             find: None,
             veh_watch: Default::default(),
+            exp: Default::default(),
             mortar_show: (true, true, true),
             mortar_last3: false,
             mortar_real_range: false,
@@ -1048,6 +1053,7 @@ impl Live {
         self.update_fobs(&ctx);
         self.update_supply(&ctx, settings.supply_roads);
         self.update_plan_scores(&ctx);
+        self.update_exp_state(&ctx, settings);
         self.update_topo(&ctx, settings);
         self.watch_vehicles(settings.vehicle_sound);
 
@@ -1191,6 +1197,7 @@ impl Live {
             .on_disabled_hover_text("The map data has no camera position for this layer.");
         ui.checkbox(&mut settings.show_emplacement_reach, "Enemy emplacement reach")
             .on_hover_text("Shade the ground every active typed enemy emplacement can reach and see (selected one always shows)");
+        self.exp_view_section(ui, settings);
         ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
         ui.label(RichText::new(format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell,
             if self.data.has_heights { "" } else { " · no heightmap for this map" })).size(11.0).color(style::TEXT_DIM));
@@ -1299,6 +1306,9 @@ impl Live {
                         ui.selectable_value(&mut e.kit, Some(k.to_string()), k);
                     }
                 });
+                if m.kind == MarkKind::Sound {
+                    self.exp_sound_acoustics_ui(ui);
+                }
             }
             MarkKind::Cleared => {
                 if e.poly.len() < 3 {
@@ -1311,7 +1321,14 @@ impl Live {
                 }
             }
             MarkKind::Hab => self.hunt_ui(ui, &m),
-            MarkKind::Bearing => self.bearing_card(ui, &mut e),
+            MarkKind::Bearing => {
+                self.bearing_card(ui, &mut e);
+                if let Some(b) = e.bearing {
+                    let seg = squadprob_core::profile::bearing_segment((e.x, e.y), b.deg, 800.0);
+                    let key = e.id.wrapping_mul(1009).wrapping_add((b.deg * 10.0) as u64);
+                    self.exp_profile_widget(ui, &seg, key);
+                }
+            }
             _ => {}
         }
         if m.takes_heading() {
@@ -1517,6 +1534,7 @@ impl Live {
         if let Some((k, s)) = set {
             self.set_flag(k, s);
         }
+        self.exp_flags_raas_section(ui);
     }
 
     fn set_flag(&mut self, key: String, state: FlagState) {
@@ -1787,6 +1805,10 @@ impl Live {
                 });
                 if let Some((od, clear)) = self.shot_obstruction(a, b, self.settings_mortar_speed(), self.mortar_dh) {
                     ui.label(RichText::new(format!("Shot blocked by terrain {od:.0} m from the firing point ({:.0} m short of the target); the shell is {:.0} m below the ground there.", (d - od).max(0.0), -clear)).color(Color32::from_rgb(255, 90, 70)).strong());
+                }
+                let v = self.settings_mortar_speed();
+                if let Ok(m) = self.aim(v, d, self.mortar_dh) {
+                    self.exp_mortar_bracketing_ui(ui, &self.mortar_weapon_name, d, self.mortar_dh, v, m);
                 }
             }
             // damage radii of the standard mortar (SquadCalc's values, editable later with the other weapons)
@@ -2190,6 +2212,7 @@ impl Live {
             self.cache.version(),
             (self.view_t * 20.0) as i64,
             settings.heat_mode,
+            settings.heat_palette,
             (settings.heat_opacity * 100.0) as u32,
             settings.show_vehicles,
         );
@@ -2231,7 +2254,7 @@ impl Live {
         let inv = 1.0 / reference;
         self.rgba.resize(n * 4, 0);
         for c in 0..n {
-            let px = style::heat((self.exp_buf[c] * inv).sqrt(), settings.heat_opacity);
+            let px = style::heat_with_palette((self.exp_buf[c] * inv).sqrt(), settings.heat_opacity, settings.heat_palette);
             self.rgba[c * 4..c * 4 + 4].copy_from_slice(&px);
         }
         self.heat_dims = (a.w, a.h);
@@ -2365,6 +2388,7 @@ impl Live {
         self.draw_hunts(&painter, at, ring);
         self.draw_route(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);
         self.draw_plan_overlay(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);
+        self.draw_exp_overlays_2d(&painter, rect, settings);
         self.draw_bearings_2d(&painter, rect);
         self.draw_marks(&painter, rect);
         if let Some(cam) = self.data.layer.camera.filter(|_| settings.show_respawn_cam) {
@@ -2599,7 +2623,9 @@ impl Live {
         }
         if resp.clicked_by(PointerButton::Primary) {
             if let Some(pp) = resp.interact_pointer_pos() {
-                if self.own_fob_click(self.to_world(rect, pp)) {
+                if self.exp_strike_click(self.to_world(rect, pp)) {
+                    // Commander strike logged on map
+                } else if self.own_fob_click(self.to_world(rect, pp)) {
                     // our FOB for a HAB waiting on it (#157)
                 } else if let Some(is_from) = self.mortar_pick.take() {
                     // the mortar calculator takes the click as a point
@@ -4037,10 +4063,11 @@ impl Live {
         let lr = Rect::from_min_size(self.legend_at(rect, w), Vec2::new(w, 12.0));
         for k in 0..60 {
             let v = k as f32 / 59.0;
-            let [r, g, b, a] = style::heat(v, 1.0);
+            let [r, g, b, a] = style::heat_with_palette(v, 1.0, settings.heat_palette);
             let x0 = lr.left() + v * (w - 3.0);
             painter.rect_filled(Rect::from_min_size(Pos2::new(x0, lr.top()), Vec2::new(w / 60.0 + 1.0, 12.0)), 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
         }
+        self.draw_c2_telemetry_strip(painter, rect, settings);
         painter.rect_stroke(lr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(200)), StrokeKind::Outside);
         let (title, hi) = match settings.heat_mode {
             HeatMode::Relative => (

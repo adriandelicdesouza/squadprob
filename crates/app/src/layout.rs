@@ -3,7 +3,7 @@
 //! Right: the details of the selected mark, beside the tool column. Ctrl+K: find anything.
 
 use super::*;
-use crate::store::SupplyView;
+use crate::store::{HeatPalette, SupplyView};
 use crate::style::card;
 
 /// What the panel under the top bar shows.
@@ -60,7 +60,11 @@ enum Do {
     Place(MarkKind, Option<FriendlyKind>),
     Style(usize),
     Heat(HeatMode),
+    Palette(HeatPalette),
     Supply(SupplyView),
+    ToggleExp(&'static str),
+    Callout(squadprob_core::sitrep::ParsedCallout),
+    Zen,
     Act(Action),
     Tab(Tab),
     PinVehicles,
@@ -146,13 +150,18 @@ impl Live {
             self.tab = Some(Tab::Losses);
         }
         let mut ev = self.top_bar(ctx, keymap, sync);
-        self.tab_panel(ctx, settings, settings_ui);
-        self.mark_bar(ctx, keymap);
+        if !self.exp.zen_mode {
+            self.tab_panel(ctx, settings, settings_ui);
+            self.mark_bar(ctx, keymap);
+        }
         self.vehicles_card(ctx, settings);
-        if self.tool == Tool::Route {
-            self.route_card(ctx);
-        } else {
-            self.details_card(ctx);
+        crate::tactics_ui::commander_hud_card(ctx, self.map_rect, &self.session.state.commander, self.session.my_team, self.view_t, &mut settings.pin_commander_hud);
+        if !self.exp.zen_mode {
+            if self.tool == Tool::Route {
+                self.route_card(ctx);
+            } else {
+                self.details_card(ctx);
+            }
         }
         let e = self.find_box(ctx, settings, keymap);
         if !matches!(e, LiveEvent::None) {
@@ -211,8 +220,13 @@ impl Live {
                     ui.separator();
                     let key = keymap.text(Action::Command);
                     let txt = if narrow { "Find".to_string() } else { format!("Find   {key}") };
-                    if ui.add(egui::Button::new(RichText::new(txt).size(13.0).color(style::TEXT_DIM)).min_size(Vec2::new(0.0, 28.0))).on_hover_text(format!("Go to a flag, a mark or a grid square, or run any command ({key})")).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(txt).size(13.0).color(style::TEXT_DIM)).min_size(Vec2::new(0.0, 28.0))).on_hover_text(format!("Go to a flag, a mark or a grid square, place a quick callout, or run any command ({key})")).clicked() {
                         self.toggle_find();
+                    }
+                    let zen_txt = RichText::new("Zen").size(12.0).color(if self.exp.zen_mode { style::TEXT } else { style::TEXT_DIM });
+                    let zen_btn = egui::Button::new(zen_txt).fill(if self.exp.zen_mode { style::ACCENT } else { Color32::TRANSPARENT }).min_size(Vec2::new(0.0, 28.0));
+                    if ui.add(zen_btn).on_hover_text("Toggle Zen mode (hide floating panels and mark bar)").clicked() {
+                        self.exp.zen_mode = !self.exp.zen_mode;
                     }
                 });
             });
@@ -267,6 +281,7 @@ impl Live {
                         ui.separator();
                         ui.label(RichText::new("Supply roads").strong());
                         self.supply_section(ui, settings);
+                        self.exp_intel_sections(ui, settings);
                     }
                     Tab::View => self.view_section(ui, settings),
                     Tab::Settings => settings_ui(ui),
@@ -406,6 +421,10 @@ impl Live {
             card().inner_margin(10.0).show(ui, |ui| {
                 ui.set_width(DETAILS_W - 20.0);
                 self.route_controls(ui);
+                if self.session.state.route.pts.len() >= 2 {
+                    let pts = self.session.state.route.pts.clone();
+                    self.exp_profile_widget(ui, &pts, self.session.revision);
+                }
             });
         });
     }
@@ -497,6 +516,20 @@ impl Live {
             HeatMode::Relative => add("Heat: expected headcount".into(), keymap.text(Action::HeatMode), Do::Heat(HeatMode::Headcount)),
             HeatMode::Headcount => add("Heat: likelihood".into(), keymap.text(Action::HeatMode), Do::Heat(HeatMode::Relative)),
         }
+        for p in HeatPalette::ALL {
+            if settings.heat_palette != p {
+                add(format!("Heat palette: {}", p.label()), String::new(), Do::Palette(p));
+            }
+        }
+        add(if settings.show_recon_gaps { "Hide recon gaps & optimal search" } else { "Show recon gaps & optimal search" }.into(), String::new(), Do::ToggleExp("recon"));
+        add(if settings.show_threat_rings { "Hide hostile threat rings (WEZ)" } else { "Show hostile threat rings (WEZ)" }.into(), String::new(), Do::ToggleExp("threats"));
+        add(if settings.show_hab_proxy { "Hide HAB overrun rings" } else { "Show HAB overrun rings" }.into(), String::new(), Do::ToggleExp("hab_proxy"));
+        add(if settings.show_fob_advisor { "Hide friendly FOB advisor" } else { "Show friendly FOB advisor" }.into(), String::new(), Do::ToggleExp("fob_advisor"));
+        add(if settings.show_commander_strikes { "Hide Commander strike zones" } else { "Show Commander strike zones" }.into(), String::new(), Do::ToggleExp("strikes"));
+        add(if settings.pin_commander_hud { "Unpin Commander asset timers" } else { "Pin Commander asset timers" }.into(), String::new(), Do::ToggleExp("cmd_hud"));
+        add(if settings.show_raas_probs { "Hide RAAS next-flag probabilities" } else { "Show RAAS next-flag probabilities" }.into(), String::new(), Do::ToggleExp("raas_probs"));
+        add(if settings.show_telemetry_strip { "Hide C2 telemetry strip" } else { "Show C2 telemetry strip" }.into(), String::new(), Do::ToggleExp("telemetry"));
+        add(if self.exp.zen_mode { "Exit Zen mode" } else { "Enter Zen mode (hide panels)" }.into(), String::new(), Do::Zen);
         if self.no_supply_reason().is_none() {
             for (label, v) in [("Hide the supply roads", SupplyView::Off), ("Supply roads: enemy trucks", SupplyView::Enemy), ("Supply roads: our trucks", SupplyView::Ours)] {
                 if settings.supply_roads != v {
@@ -539,6 +572,8 @@ impl Live {
         hits.sort_by_key(|h| h.0);
         if let Some((x, y)) = parse_grid(&q).filter(|p| p.0 < self.data.meta.width && p.1 < self.data.meta.height) {
             hits.insert(0, (0, Entry { label: format!("Go to grid {}", q.to_uppercase()), hint: String::new(), act: Do::Goto(x, y) }));
+        } else if let Ok(c) = squadprob_core::sitrep::parse_callout(&q, self.data.meta.width, self.data.meta.height) {
+            hits.insert(0, (0, Entry { label: format!("Place: {}", c.summary), hint: c.grid_label.clone(), act: Do::Callout(c) }));
         }
         let (up, down, enter, esc) = ctx.input_mut(|i| {
             let mut k = |k| i.consume_key(egui::Modifiers::NONE, k);
@@ -617,7 +652,21 @@ impl Live {
             }
             Do::Style(i) => settings.map_look = i as u8,
             Do::Heat(m) => settings.heat_mode = m,
+            Do::Palette(p) => settings.heat_palette = p,
             Do::Supply(v) => settings.supply_roads = v,
+            Do::ToggleExp(k) => match k {
+                "recon" => settings.show_recon_gaps = !settings.show_recon_gaps,
+                "threats" => settings.show_threat_rings = !settings.show_threat_rings,
+                "hab_proxy" => settings.show_hab_proxy = !settings.show_hab_proxy,
+                "fob_advisor" => settings.show_fob_advisor = !settings.show_fob_advisor,
+                "strikes" => settings.show_commander_strikes = !settings.show_commander_strikes,
+                "cmd_hud" => settings.pin_commander_hud = !settings.pin_commander_hud,
+                "raas_probs" => settings.show_raas_probs = !settings.show_raas_probs,
+                "telemetry" => settings.show_telemetry_strip = !settings.show_telemetry_strip,
+                _ => {}
+            },
+            Do::Callout(c) => self.apply_callout(c),
+            Do::Zen => self.exp.zen_mode = !self.exp.zen_mode,
             Do::Act(a) => return self.handle_actions(&[a], settings),
             Do::Tab(t) => self.tab = Some(t),
             Do::PinVehicles => settings.pin_vehicles = !settings.pin_vehicles,

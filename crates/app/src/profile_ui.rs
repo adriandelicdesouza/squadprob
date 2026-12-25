@@ -270,12 +270,12 @@ mod tests {
         let ctx = egui::Context::default();
         let p = ridge_profile();
         let mut drawn = 0;
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_ui(Default::default(), |ui| {
             let out = profile_chart(ui, &p, Vec2::new(320.0, 110.0));
             assert!(out.hover.is_none(), "no pointer, no readout");
             profile_chart(ui, &Profile::default(), Vec2::new(320.0, 110.0));
             drawn += 1;
-        });
+        }).textures_delta.clear();
         assert_eq!(drawn, 1);
     }
 }

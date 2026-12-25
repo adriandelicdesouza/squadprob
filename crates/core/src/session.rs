@@ -653,6 +653,13 @@ pub struct EditState {
     /// The planned route (#121).
     #[serde(default, skip_serializing_if = "Route::is_empty")]
     pub route: Route,
+    /// Logged Commander fire-support and UAV calls.
+    #[serde(default, skip_serializing_if = "commander_empty")]
+    pub commander: crate::tactics::CommanderTracker,
+}
+
+fn commander_empty(c: &crate::tactics::CommanderTracker) -> bool {
+    c.strikes.is_empty()
 }
 
 impl EditState {

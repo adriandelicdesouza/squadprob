@@ -379,10 +379,10 @@ mod tests {
         let l = layer();
         for s in [Session::new("e".into(), "L", "v", 1, [None, None], 0), session()] {
             for (until, cursor) in [(None, None), (Some(250.0), Some(250.0))] {
-                let _ = ctx.run_ui(Default::default(), |ui| {
+                ctx.run_ui(Default::default(), |ui| {
                     let r = panel.ui(ui, &s, &l, until, cursor);
                     assert_eq!(r, AarResponse::default(), "nothing was clicked");
-                });
+                }).textures_delta.clear();
             }
         }
     }

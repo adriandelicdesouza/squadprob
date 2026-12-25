@@ -315,7 +315,7 @@ mod tests {
         let mut c = ArmorCard::default();
         for open in [None, Some(Open::Weapon), Some(Open::Target)] {
             c.open = open;
-            let _ = ctx.run_ui(Default::default(), |ui| c.ui(ui));
+            ctx.run_ui(Default::default(), |ui| { c.ui(ui); }).textures_delta.clear();
         }
         // nothing was pressed, so the list stays open
         assert_eq!(c.open, Some(Open::Target));

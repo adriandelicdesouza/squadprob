@@ -121,6 +121,32 @@ pub enum SupplyView {
     Ours,
 }
 
+/// Colour ramp for the enemy presence heatmap (2D and 3D).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum HeatPalette {
+    /// Classic warm ramp: amber -> orange -> red -> crimson.
+    #[default]
+    Classic,
+    /// Perceptually uniform thermal ramp: violet -> magenta -> orange -> bright yellow.
+    Inferno,
+    /// Colourblind-safe perceptually uniform ramp: indigo -> teal -> green -> yellow.
+    Viridis,
+    /// Night / NVG high-contrast phosphor ramp: deep emerald -> bright green -> white-green.
+    Nvg,
+}
+
+impl HeatPalette {
+    pub const ALL: [HeatPalette; 4] = [HeatPalette::Classic, HeatPalette::Inferno, HeatPalette::Viridis, HeatPalette::Nvg];
+    pub fn label(self) -> &'static str {
+        match self {
+            HeatPalette::Classic => "Classic",
+            HeatPalette::Inferno => "Inferno",
+            HeatPalette::Viridis => "Viridis",
+            HeatPalette::Nvg => "NVG",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -182,6 +208,33 @@ pub struct Settings {
     /// Colour the roads logistics trucks are likely to use (#364). Off by default.
     #[serde(default)]
     pub supply_roads: SupplyView,
+    /// Heatmap colour ramp (Classic, Inferno, Viridis, NVG).
+    #[serde(default)]
+    pub heat_palette: HeatPalette,
+    /// Bayesian search blind-spot shading and top-3 recon targets (2D and 3D).
+    #[serde(default)]
+    pub show_recon_gaps: bool,
+    /// ATAK-style hostile weapon engagement & rule rings (2D and 3D).
+    #[serde(default)]
+    pub show_threat_rings: bool,
+    /// HAB overrun / proxy risk rings around marked HABs (2D and 3D).
+    #[serde(default = "yes")]
+    pub show_hab_proxy: bool,
+    /// Ranked friendly FOB placement advisor spots around active objectives (2D and 3D).
+    #[serde(default)]
+    pub show_fob_advisor: bool,
+    /// Active Commander artillery / creeping barrage / CAS danger zones (2D and 3D).
+    #[serde(default = "yes")]
+    pub show_commander_strikes: bool,
+    /// Keep the Commander asset countdown HUD pinned over the map.
+    #[serde(default)]
+    pub pin_commander_hud: bool,
+    /// Show RAAS per-point probability percentages on unconfirmed capture flags.
+    #[serde(default = "yes")]
+    pub show_raas_probs: bool,
+    /// Compact C2 cursor telemetry strip (grid, elevation, slope, estimated presence).
+    #[serde(default = "yes")]
+    pub show_telemetry_strip: bool,
     /// Layer toggles (#283): all on by default; older config files lack them and get the default.
     pub show_flags: bool,
     pub show_mains: bool,
@@ -269,6 +322,15 @@ impl Default for Settings {
             show_respawn_cam: false,
             show_emplacement_reach: false,
             supply_roads: SupplyView::Off,
+            heat_palette: HeatPalette::Classic,
+            show_recon_gaps: false,
+            show_threat_rings: false,
+            show_hab_proxy: true,
+            show_fob_advisor: false,
+            show_commander_strikes: true,
+            pin_commander_hud: false,
+            show_raas_probs: true,
+            show_telemetry_strip: true,
             show_flags: true,
             show_mains: true,
             show_border: true,
@@ -601,6 +663,31 @@ mod settings_tests {
         assert_eq!(back.supply_roads, SupplyView::Ours);
     }
 
+    /// Settings files from before the v6.1 experimental toggles still load with their defaults.
+    #[test]
+    fn older_settings_load_without_v61_options() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        let obj = old.as_object_mut().unwrap();
+        for key in [
+            "heat_palette",
+            "show_recon_gaps",
+            "show_threat_rings",
+            "show_hab_proxy",
+            "show_fob_advisor",
+            "show_commander_strikes",
+            "pin_commander_hud",
+            "show_raas_probs",
+            "show_telemetry_strip",
+        ] {
+            assert!(obj.remove(key).is_some(), "missing {key}");
+        }
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert_eq!(s.heat_palette, HeatPalette::Classic);
+        assert!(!s.show_recon_gaps && !s.show_threat_rings && !s.show_fob_advisor && !s.pin_commander_hud);
+        assert!(s.show_hab_proxy && s.show_commander_strikes && s.show_raas_probs && s.show_telemetry_strip);
+        assert!(!s.show_grid);
+    }
+
     /// Flips each switch and moves each number in turn, so an option added later is covered too.
     #[test]
     fn no_option_is_left_behind() {
@@ -613,7 +700,7 @@ mod settings_tests {
                 Value::Bool(b) => Value::Bool(!b),
                 Value::Number(n) if n.is_f64() => Value::from(n.as_f64().unwrap() + 1.0),
                 Value::Number(n) => Value::from(n.as_u64().unwrap() + 1),
-                Value::String(x) if !["heat_mode", "supply_roads"].contains(&k.as_str()) => Value::from(format!("{x}!")),
+                Value::String(x) if !["heat_mode", "supply_roads", "heat_palette"].contains(&k.as_str()) => Value::from(format!("{x}!")),
                 _ => continue,
             };
             let view: Settings = serde_json::from_value(changed).unwrap();

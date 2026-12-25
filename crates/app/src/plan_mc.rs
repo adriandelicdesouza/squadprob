@@ -404,11 +404,11 @@ mod tests {
         finish(&mut r);
         let mut config = key(3).config;
         let mut changed = true;
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_ui(Default::default(), |ui| {
             changed = draw_mc_controls_and_results(ui, &mut config, &r);
             let painter = ui.painter().clone();
             draw_mc_confidence_bands(&painter, r.progress().unwrap(), |x, y| Some(Pos2::new(x, y)), |pts| vec![pts.iter().map(|p| Pos2::new(p.0, p.1)).collect()]);
-        });
+        }).textures_delta.clear();
         assert!(!changed, "drawing alone changes nothing");
         assert_ne!(next_seed(3), 3);
         assert_eq!(next_seed(3), next_seed(3));

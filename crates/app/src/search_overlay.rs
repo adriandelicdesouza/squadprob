@@ -215,13 +215,13 @@ mod tests {
         let ctx = egui::Context::default();
         let m = map();
         let mut got = Some((0.0, 0.0));
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_ui(Default::default(), |ui| {
             got = search_intel_section(ui, Some(&m));
-        });
+        }).textures_delta.clear();
         assert_eq!(got, None);
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_ui(Default::default(), |ui| {
             got = search_intel_section(ui, None);
-        });
+        }).textures_delta.clear();
         assert_eq!(got, None);
     }
 }

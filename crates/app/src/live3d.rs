@@ -80,6 +80,7 @@ impl Live {
         self.draw_hunts(&painter, at, ring);
         self.draw_route(&painter, at, |l| Self::draped(&v3, l, false, 1.5));
         self.draw_plan_overlay(&painter, at, |l| Self::draped(&v3, l, false, 1.5));
+        self.draw_exp_overlays_3d(&v3, &painter, settings);
         self.draw_bearings(&painter, settings.show3d_marks, at, |l| Self::draped(&v3, l, false, 1.5));
         if settings.show3d_marks {
             self.draw3d_marks(&v3, &painter);
@@ -157,7 +158,9 @@ impl Live {
                     ROut::Act(op) => self.apply_rop(op),
                 }
             } else if let (Some(w), Some(p)) = (hit, pp) {
-                if self.own_fob_click(w) {
+                if self.exp_strike_click(w) {
+                    // Commander strike logged on 3D map
+                } else if self.own_fob_click(w) {
                     // our FOB for a HAB waiting on it (#157)
                 } else if let Some(is_from) = self.mortar_pick.take() {
                     if is_from {
@@ -239,6 +242,7 @@ impl Live {
             }
         }
         self.hud3d(&v3, &painter, rect, settings, !settings.show_coord_tip);
+        self.draw_c2_telemetry_strip(&painter, rect, settings);
         // the data for the point under the cursor (#106)
         if let (Some(h), Some((x, y))) = (resp.hover_pos(), self.hover_world) {
             if !flying && self.coord_tip_allowed(ui, settings) {
