@@ -116,6 +116,7 @@ pub fn ui(
             if ui.button("+ Manual Entry").clicked() {
                 state.review = Some(ReviewModal {
                     draft: StatEntry {
+                        ext_match_id: next_match_id(&sync.snapshot()),
                         source: StatSource::Manual,
                         ..Default::default()
                     },
@@ -304,24 +305,107 @@ pub fn ui(
                     }
                     ui.vertical(|ui| {
                         egui::Grid::new("review_fields").spacing([10.0, 6.0]).show(ui, |ui| {
+                            if modal.draft.ext_match_id.trim().is_empty() {
+                                modal.draft.ext_match_id = next_match_id(&entries);
+                            }
+                            ui.label("Match ID:");
+                            ui.text_edit_singleline(&mut modal.draft.ext_match_id);
+                            ui.end_row();
+
                             ui.label("Date:");
                             ui.text_edit_singleline(&mut modal.draft.played_at);
                             ui.end_row();
 
                             ui.label("Server:");
-                            ui.text_edit_singleline(&mut modal.draft.server);
+                            let servers = collect_options(
+                                &entries,
+                                |e| &e.server,
+                                &["NPF1", "NPF2", "GE", "EP", "BAJA:SD", "[1stMD]"],
+                            );
+                            combo_or_custom(ui, "review_server_combo", &mut modal.draft.server, &servers);
                             ui.end_row();
 
                             ui.label("Layer / Map:");
-                            ui.text_edit_singleline(&mut modal.draft.layer);
+                            let layers = collect_options(
+                                &entries,
+                                |e| &e.layer,
+                                &[
+                                    "Yehorivka RAAS v1",
+                                    "Gorodok RAAS v1",
+                                    "Narva RAAS v1",
+                                    "Mutaha RAAS v1",
+                                    "Fallujah RAAS v1",
+                                    "Manicouagan RAAS v1",
+                                    "Goose Bay RAAS v1",
+                                    "Black Coast RAAS v1",
+                                    "Sanxian Islands RAAS v1",
+                                    "Mestia RAAS v1",
+                                ],
+                            );
+                            combo_or_custom(ui, "review_layer_combo", &mut modal.draft.layer, &layers);
                             ui.end_row();
 
-                            ui.label("Matchup:");
-                            ui.text_edit_singleline(&mut modal.draft.matchup);
+                            ui.label("Matchup (Friendly vs Enemy):");
+                            ui.horizontal(|ui| {
+                                let factions = [
+                                    "ADF", "BAF", "CAF", "IMF", "INS", "MEA", "PLA", "PLAAGF",
+                                    "PLANMC", "RGF", "TLF", "USA", "USMC", "VDV", "WPMC",
+                                ];
+                                if modal.draft.friendly_faction.is_empty() && modal.draft.matchup.contains(" vs ") {
+                                    if let Some((a, b)) = modal.draft.matchup.split_once(" vs ") {
+                                        modal.draft.friendly_faction = a.trim().to_string();
+                                        modal.draft.enemy_faction = b.trim().to_string();
+                                    }
+                                }
+                                let mut changed = false;
+                                egui::ComboBox::from_id_salt("review_friendly_combo")
+                                    .selected_text(if modal.draft.friendly_faction.is_empty() {
+                                        "Friendly"
+                                    } else {
+                                        modal.draft.friendly_faction.as_str()
+                                    })
+                                    .width(110.0)
+                                    .show_ui(ui, |ui| {
+                                        for f in factions {
+                                            if ui.selectable_value(&mut modal.draft.friendly_faction, f.to_string(), f).changed() {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                ui.label("vs");
+                                egui::ComboBox::from_id_salt("review_enemy_combo")
+                                    .selected_text(if modal.draft.enemy_faction.is_empty() {
+                                        "Enemy"
+                                    } else {
+                                        modal.draft.enemy_faction.as_str()
+                                    })
+                                    .width(110.0)
+                                    .show_ui(ui, |ui| {
+                                        for f in factions {
+                                            if ui.selectable_value(&mut modal.draft.enemy_faction, f.to_string(), f).changed() {
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                if changed
+                                    && !modal.draft.friendly_faction.is_empty()
+                                    && !modal.draft.enemy_faction.is_empty()
+                                {
+                                    modal.draft.matchup = format!(
+                                        "{} vs {}",
+                                        modal.draft.friendly_faction, modal.draft.enemy_faction
+                                    );
+                                }
+                            });
                             ui.end_row();
 
                             ui.label("Play Mode:");
-                            ui.text_edit_singleline(&mut modal.draft.play_mode);
+                            let modes = collect_options(
+                                &entries,
+                                |e| &e.play_mode,
+                                &["Attack", "Defense", "FLEX", "Armor", "Recon", "QRF"],
+                            );
+                            combo_or_custom(ui, "review_mode_combo", &mut modal.draft.play_mode, &modes);
                             ui.end_row();
 
                             ui.label("Role / Kit:");
@@ -341,10 +425,17 @@ pub fn ui(
                             num_row(ui, "MBT / IFV / Other:", &mut modal.draft.mbt);
                             num_row(ui, "IFV:", &mut modal.draft.ifv);
                             num_row(ui, "Other Vehicles:", &mut modal.draft.other_vehicles);
-                            num_row(ui, "Combat (ATT):", &mut modal.draft.combat_score);
-                            num_row(ui, "Teamwork (TEAM):", &mut modal.draft.teamwork_score);
-                            num_row(ui, "Objective (OBJ):", &mut modal.draft.objective_score);
-                            num_row(ui, "Total Score:", &mut modal.draft.total_score);
+                            let mut score_changed = false;
+                            score_changed |= num_row_changed(ui, "Combat (ATT):", &mut modal.draft.combat_score);
+                            score_changed |= num_row_changed(ui, "Teamwork (TEAM):", &mut modal.draft.teamwork_score);
+                            score_changed |= num_row_changed(ui, "Objective (OBJ):", &mut modal.draft.objective_score);
+                            if score_changed {
+                                modal.draft.total_score =
+                                    modal.draft.combat_score + modal.draft.teamwork_score + modal.draft.objective_score;
+                            }
+                            ui.label("Total Score (auto):");
+                            ui.label(RichText::new(modal.draft.total_score.to_string()).strong().color(style::ACCENT));
+                            ui.end_row();
 
                             ui.label("Notes:");
                             ui.text_edit_singleline(&mut modal.draft.notes);
@@ -415,10 +506,52 @@ fn open_review_modal(ctx: &egui::Context, state: &mut StatsState, parsed: Parsed
     });
 }
 
+fn next_match_id(entries: &[StatEntry]) -> String {
+    let max_num = entries
+        .iter()
+        .filter_map(|e| e.ext_match_id.trim().trim_start_matches('#').parse::<u32>().ok())
+        .max()
+        .unwrap_or(99);
+    format!("#{}", max_num.max(99) + 1)
+}
+
+fn collect_options(entries: &[StatEntry], get: impl Fn(&StatEntry) -> &str, defaults: &[&str]) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for d in defaults {
+        set.insert((*d).to_string());
+    }
+    for e in entries {
+        let v = get(e).trim();
+        if !v.is_empty() {
+            set.insert(v.to_string());
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn combo_or_custom(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[String]) {
+    let label = if value.trim().is_empty() { "(select)" } else { value.as_str() };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(label)
+        .width(240.0)
+        .show_ui(ui, |ui| {
+            for opt in options {
+                ui.selectable_value(value, opt.clone(), opt);
+            }
+        });
+}
+
 fn num_row(ui: &mut egui::Ui, label: &str, val: &mut u32) {
     ui.label(label);
     ui.add(egui::DragValue::new(val).range(0..=99999));
     ui.end_row();
+}
+
+fn num_row_changed(ui: &mut egui::Ui, label: &str, val: &mut u32) -> bool {
+    ui.label(label);
+    let changed = ui.add(egui::DragValue::new(val).range(0..=99999)).changed();
+    ui.end_row();
+    changed
 }
 
 fn stat_pill(ui: &mut egui::Ui, label: &str, value: &str) {
