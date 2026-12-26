@@ -67,6 +67,14 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.inactive.weak_bg_fill = PANEL_2;
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 55, 64);
     v.widgets.active.weak_bg_fill = Color32::from_rgb(70, 60, 40);
+    // one tactical chrome: small radii and thin cool-grey outlines on every panel, window and widget (#447)
+    let edge = Stroke::new(1.0, Color32::from_white_alpha(28));
+    v.window_stroke = edge;
+    v.window_corner_radius = 4.0.into();
+    v.menu_corner_radius = 4.0.into();
+    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+        w.corner_radius = 3.0.into();
+    }
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = Vec2::new(6.0, 5.0);
@@ -646,4 +654,10 @@ mod glyph_tests {
             }
         }
     }
+}
+
+/// A panel or screen title in the tactical chrome (#447): small, upper case, dim. The Live drawers, Plan,
+/// Saved matches and the Stat Tracker all head their sections with it.
+pub fn header(text: &str) -> egui::RichText {
+    egui::RichText::new(text.to_uppercase()).size(12.0).strong().color(TEXT_DIM)
 }

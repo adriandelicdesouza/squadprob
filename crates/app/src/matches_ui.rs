@@ -188,7 +188,7 @@ pub fn ui(ui: &mut egui::Ui, state: &mut MatchesState, paths: &Paths, sync: &Syn
         if ui.button("‹ Welcome").clicked() {
             out = Some(MatchesAction::Back);
         }
-        ui.label(RichText::new("Saved matches").size(18.0).strong());
+        ui.label(style::header("Saved matches").size(15.0).color(style::TEXT));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.add_enabled(state.loading.is_none(), egui::Button::new("Refresh")).clicked() {
                 state.reload(&ctx, paths);

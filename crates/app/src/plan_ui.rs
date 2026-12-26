@@ -313,7 +313,7 @@ impl Live {
 
         if !cards.is_empty() {
             egui::Grid::new("plan-scorecard-grid").striped(true).spacing(Vec2::new(8.0, 4.0)).show(ui, |ui| {
-                ui.label(RichText::new("Plan").size(11.0).color(style::TEXT_DIM));
+                ui.label(style::header("Plan"));
                 ui.label(RichText::new("To Obj").size(11.0).color(style::TEXT_DIM));
                 ui.label(RichText::new("Detect").size(11.0).color(style::TEXT_DIM));
                 ui.label(RichText::new("Losses").size(11.0).color(style::TEXT_DIM));

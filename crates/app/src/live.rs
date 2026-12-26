@@ -7,7 +7,7 @@ use crate::mapview::{self, MapView};
 use crate::marquee;
 use crate::picker::unit_label;
 use crate::radial::{self, Menu, Node, Outcome as ROut, Ring};
-use crate::store::{wall_ms, HeatMode, Settings};
+use crate::store::{wall_ms, HeatMode, Lens, Settings};
 use crate::style;
 use egui::{Align2, Color32, Key, PointerButton, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Vec2};
 use squadprob_core::data::{Units, Vehicle};
@@ -94,6 +94,10 @@ enum Picker {
     Route = 6,
     /// The enemy FOB menu (F): the FOB itself plus the enemy's deployables (#275, #320).
     Fob = 7,
+    /// The Tactical Lens switcher in the top bar (#447).
+    Lens = 8,
+    /// The drawer list in the top bar (#447).
+    Panels = 9,
 }
 
 /// What a row of the F or Friendly list does. The deployables open in a second list, so that no list is
@@ -412,7 +416,7 @@ pub struct Live {
     picker: Option<Picker>,
     /// The page of the F or Friendly list on show.
     place_page: PlacePage,
-    picker_anchor: [Rect; 9],
+    picker_anchor: [Rect; 10],
     /// The next map click sets the firing point (true) or the target (false).
     mortar_pick: Option<bool>,
     mortar_from: Option<(f32, f32)>,
@@ -458,6 +462,9 @@ pub struct Live {
     leaving_3d: bool,
     tilt_flat: bool,
     view_applied: bool,
+    /// The open drawer's dock side and fold, mirrored from Settings each frame (#447).
+    drawer_right: bool,
+    drawer_collapsed: bool,
     view3d: Option<crate::view3d::View3d>,
     /// Buildings and trees for the 3D view (#102): loading, or why they are missing.
     /// The scenery and the exposure tool's sight-blocking surface built from it (#120).
@@ -585,7 +592,7 @@ impl Live {
             mortar_was_open: false,
             picker: None,
             place_page: PlacePage::First,
-            picker_anchor: [Rect::NOTHING; 9],
+            picker_anchor: [Rect::NOTHING; 10],
             mortar_pick: None,
             mortar_missions: Vec::new(),
             mortar_from: None,
@@ -624,6 +631,8 @@ impl Live {
             leaving_3d: false,
             tilt_flat: false,
             view_applied: false,
+            drawer_right: false,
+            drawer_collapsed: false,
             view3d: None,
             scenery_job: None,
             scenery_note: None,
@@ -1114,6 +1123,8 @@ impl Live {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus, settings_ui: &mut dyn FnMut(&mut egui::Ui)) -> LiveEvent {
         self.no_deploy_on = settings.show_no_deploy;
+        self.drawer_right = settings.drawer_right;
+        self.drawer_collapsed = settings.drawer_collapsed;
         self.layer_on = [settings.show_flags, settings.show_mains, settings.show_border, settings.show_lanes, settings.show_distances, settings.show_next_chances];
         self.mortar_panel(ui.ctx(), settings);
         self.matchup_drawer(ui.ctx());
@@ -3891,6 +3902,13 @@ impl Live {
                     ],
                 )
             }
+            Picker::Lens => {
+                let mut o: Vec<(&str, Icon, bool, bool)> = Lens::ALL.iter().map(|l| (l.label(), Icon::None, settings.lens == Some(*l), true)).collect();
+                o.push(("Reset Lens", Icon::None, false, settings.lens.is_some()));
+                o.push(("No Lens", Icon::None, settings.lens.is_none(), true));
+                ("Tactical Lens", o)
+            }
+            Picker::Panels => ("Drawer", layout::Tab::ALL.iter().map(|t| (t.label(), Icon::None, self.tab == Some(*t), true)).collect()),
             Picker::Fobs => (
                 "Likely FOB spots",
                 fobspots::VIEWS.iter().map(|(n, v)| (*n, Icon::None, self.fobs.show == *v, true)).collect(),
@@ -3968,6 +3986,7 @@ impl Live {
             Picker::MapStyle | Picker::Heat | Picker::Exposure | Picker::Fobs | Picker::Route => {
                 (anchor.left_top() - Vec2::new(6.0, 0.0), Align2::RIGHT_TOP)
             }
+            Picker::Lens | Picker::Panels => (anchor.left_bottom() + Vec2::new(0.0, 6.0), Align2::LEFT_TOP),
             _ => (anchor.left_top() - Vec2::new(0.0, 10.0), Align2::LEFT_BOTTOM),
         };
         let mut pick: Option<usize> = None;
@@ -4045,7 +4064,7 @@ impl Live {
                             let resp = if *enabled {
                                 resp
                             } else {
-                                resp.on_hover_text(if p == Picker::Route { "No route drawn" } else { "No points placed" })
+                                resp.on_hover_text(match p { Picker::Route => "No route drawn", Picker::Lens => "No Lens is active", _ => "No points placed" })
                             };
                             if resp.clicked() {
                                 pick = Some(i);
@@ -4105,6 +4124,20 @@ impl Live {
                 Picker::Fob | Picker::Friendly => {
                     if self.pick_place(p == Picker::Friendly, i) {
                         return;
+                    }
+                }
+                Picker::Lens => match Lens::ALL.get(i) {
+                    Some(l) => self.apply_lens(*l, settings),
+                    None if i == Lens::ALL.len() => {
+                        if let Some(l) = settings.lens {
+                            self.apply_lens(l, settings);
+                        }
+                    }
+                    None => settings.lens = None,
+                },
+                Picker::Panels => {
+                    if let Some(t) = layout::Tab::ALL.get(i) {
+                        self.tab = if self.tab == Some(*t) { None } else { Some(*t) };
                     }
                 }
                 Picker::Route => match i {
