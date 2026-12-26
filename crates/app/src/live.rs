@@ -44,6 +44,8 @@ mod coordtip;
 mod flagframe;
 #[path = "layout.rs"]
 mod layout;
+#[path = "lenses.rs"]
+mod lenses;
 #[path = "topomap.rs"]
 pub(crate) mod topomap;
 #[path = "vehicleboard.rs"]
