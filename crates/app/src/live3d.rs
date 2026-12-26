@@ -248,7 +248,8 @@ impl Live {
             }
         }
         self.hud3d(&v3, &painter, rect, settings, !settings.show_coord_tip);
-        self.draw_c2_telemetry_strip(&painter, rect, settings);
+        let elev = self.hover_world.filter(|_| self.data.has_heights).map(|(x, y)| v3.ground.at(x, y) + v3.ground.base + self.hover_elev);
+        self.draw_c2_telemetry_strip(&painter, rect, settings, elev);
         // the data for the point under the cursor (#106)
         if let (Some(h), Some((x, y))) = (resp.hover_pos(), self.hover_world) {
             if !flying && self.coord_tip_allowed(ui, settings) {
