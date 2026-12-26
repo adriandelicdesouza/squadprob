@@ -29,7 +29,7 @@ impl Paths {
             .or_else(|| directories::ProjectDirs::from("com", "delicsouza", "squadprob").map(|p| p.data_local_dir().to_path_buf()))
             .unwrap_or_else(|| PathBuf::from("squadprob-data"));
         let p = Paths { root };
-        for d in [p.sessions(), p.scenarios(), p.stats(), p.stats_import(), p.cache(), p.exports()] {
+        for d in [p.sessions(), p.scenarios(), p.stats(), p.stats_import(), p.cache(), p.exports(), p.crashes()] {
             let _ = std::fs::create_dir_all(d);
         }
         p
@@ -72,6 +72,9 @@ impl Paths {
     }
     pub fn exports(&self) -> PathBuf {
         self.root.join("exports")
+    }
+    pub fn crashes(&self) -> PathBuf {
+        self.root.join("crashes")
     }
 }
 
@@ -119,6 +122,32 @@ pub enum SupplyView {
     Off,
     Enemy,
     Ours,
+}
+
+/// Colour ramp for the enemy presence heatmap (2D and 3D).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum HeatPalette {
+    /// Classic warm ramp: amber -> orange -> red -> crimson.
+    #[default]
+    Classic,
+    /// Perceptually uniform thermal ramp: violet -> magenta -> orange -> bright yellow.
+    Inferno,
+    /// Colourblind-safe perceptually uniform ramp: indigo -> teal -> green -> yellow.
+    Viridis,
+    /// Night / NVG high-contrast phosphor ramp: deep emerald -> bright green -> white-green.
+    Nvg,
+}
+
+impl HeatPalette {
+    pub const ALL: [HeatPalette; 4] = [HeatPalette::Classic, HeatPalette::Inferno, HeatPalette::Viridis, HeatPalette::Nvg];
+    pub fn label(self) -> &'static str {
+        match self {
+            HeatPalette::Classic => "Classic",
+            HeatPalette::Inferno => "Inferno",
+            HeatPalette::Viridis => "Viridis",
+            HeatPalette::Nvg => "NVG",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -182,6 +211,33 @@ pub struct Settings {
     /// Colour the roads logistics trucks are likely to use (#364). Off by default.
     #[serde(default)]
     pub supply_roads: SupplyView,
+    /// Heatmap colour ramp (Classic, Inferno, Viridis, NVG).
+    #[serde(default)]
+    pub heat_palette: HeatPalette,
+    /// Bayesian search blind-spot shading and top-3 recon targets (2D and 3D).
+    #[serde(default)]
+    pub show_recon_gaps: bool,
+    /// ATAK-style hostile weapon engagement & rule rings (2D and 3D).
+    #[serde(default)]
+    pub show_threat_rings: bool,
+    /// HAB overrun / proxy risk rings around marked HABs (2D and 3D).
+    #[serde(default = "yes")]
+    pub show_hab_proxy: bool,
+    /// Ranked friendly FOB placement advisor spots around active objectives (2D and 3D).
+    #[serde(default)]
+    pub show_fob_advisor: bool,
+    /// Active Commander artillery / creeping barrage / CAS danger zones (2D and 3D).
+    #[serde(default = "yes")]
+    pub show_commander_strikes: bool,
+    /// Keep the Commander asset countdown HUD pinned over the map.
+    #[serde(default)]
+    pub pin_commander_hud: bool,
+    /// Show RAAS per-point probability percentages on unconfirmed capture flags.
+    #[serde(default = "yes")]
+    pub show_raas_probs: bool,
+    /// Compact C2 cursor telemetry strip (grid, elevation, slope, estimated presence).
+    #[serde(default = "yes")]
+    pub show_telemetry_strip: bool,
     /// Layer toggles (#283): all on by default; older config files lack them and get the default.
     pub show_flags: bool,
     pub show_mains: bool,
@@ -211,12 +267,31 @@ pub struct Settings {
     /// Draw the max range ring for the target's height difference instead of flat ground.
     #[serde(default)]
     pub mortar_real_range: bool,
+    /// Draw the close and far range circles round the mortar's firing point and a selected mortar or
+    /// rocket mark (#429).
+    #[serde(default = "yes")]
+    pub mortar_show_ranges: bool,
+    /// Draw the spread of the shells along the flightpath and where it clips cover (#430).
+    #[serde(default = "yes")]
+    pub mortar_show_cone: bool,
+    /// The opening rollout map: who reaches each spot first from the mains (#419). Off by default.
+    #[serde(default)]
+    pub show_rollout: bool,
+    /// How both sides roll out for that map: 0 wheeled, 1 tracked, 2 on foot.
+    #[serde(default)]
+    pub rollout_mode: u8,
+    /// Hull-down defilade round one threat (#420). Off by default.
+    #[serde(default)]
+    pub show_defilade: bool,
     /// Seconds of future shown past "now" on the timeline.
     pub future_span: f32,
     /// Linked game server (ip:query port) for live layer and player counts. Empty = none.
     pub game_server: String,
     /// Take the enemy headcount from the linked server's player count.
     pub server_headcount: bool,
+    /// Upload scrubbed crash logs to the homeserver on the next launch (#435).
+    #[serde(default = "yes")]
+    pub upload_crashes: bool,
     /// A Cloudflare Access token was saved to the credential store. Credential Manager is only read
     /// when this is set, so a copy without a token never touches it (#135: reading stored
     /// credentials and then going online is a pattern Defender's behaviour model scores as hostile).
@@ -269,6 +344,15 @@ impl Default for Settings {
             show_respawn_cam: false,
             show_emplacement_reach: false,
             supply_roads: SupplyView::Off,
+            heat_palette: HeatPalette::Classic,
+            show_recon_gaps: false,
+            show_threat_rings: false,
+            show_hab_proxy: true,
+            show_fob_advisor: false,
+            show_commander_strikes: true,
+            pin_commander_hud: false,
+            show_raas_probs: true,
+            show_telemetry_strip: true,
             show_flags: true,
             show_mains: true,
             show_border: true,
@@ -284,9 +368,15 @@ impl Default for Settings {
             mortar_show_damage: true,
             mortar_last3: false,
             mortar_real_range: false,
+            mortar_show_ranges: true,
+            mortar_show_cone: true,
+            show_rollout: false,
+            rollout_mode: 0,
+            show_defilade: false,
             future_span: 600.0,
             game_server: String::new(),
             server_headcount: true,
+            upload_crashes: true,
             cf_token_saved: false,
             dev_token: None,
         }
@@ -601,6 +691,64 @@ mod settings_tests {
         assert_eq!(back.supply_roads, SupplyView::Ours);
     }
 
+    /// Settings files from before the v6.1 experimental toggles still load with their defaults.
+    #[test]
+    fn older_settings_load_without_v61_options() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        let obj = old.as_object_mut().unwrap();
+        for key in [
+            "heat_palette",
+            "show_recon_gaps",
+            "show_threat_rings",
+            "show_hab_proxy",
+            "show_fob_advisor",
+            "show_commander_strikes",
+            "pin_commander_hud",
+            "show_raas_probs",
+            "show_telemetry_strip",
+        ] {
+            assert!(obj.remove(key).is_some(), "missing {key}");
+        }
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert_eq!(s.heat_palette, HeatPalette::Classic);
+        assert!(!s.show_recon_gaps && !s.show_threat_rings && !s.show_fob_advisor && !s.pin_commander_hud);
+        assert!(s.show_hab_proxy && s.show_commander_strikes && s.show_raas_probs && s.show_telemetry_strip);
+        assert!(!s.show_grid);
+    }
+
+    /// Settings files from before the rollout, defilade and mortar circle options (#419, #420, #429,
+    /// #430) still load, with the maps off and the mortar circles and cone on.
+    #[test]
+    fn older_settings_load_without_rollout_defilade_or_mortar_circles() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, mortar_weapon: "UB-32".into(), ..Settings::default() }).unwrap();
+        let obj = old.as_object_mut().unwrap();
+        for key in ["show_rollout", "rollout_mode", "show_defilade", "mortar_show_ranges", "mortar_show_cone"] {
+            assert!(obj.remove(key).is_some(), "missing {key}");
+        }
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert!(!s.show_rollout && !s.show_defilade);
+        assert_eq!(s.rollout_mode, 0);
+        assert!(s.mortar_show_ranges && s.mortar_show_cone);
+        assert_eq!((s.show_grid, s.mortar_weapon.as_str()), (false, "UB-32"));
+        // and the new options survive a restart once changed
+        let on = Settings { show_rollout: true, rollout_mode: 2, show_defilade: true, mortar_show_ranges: false, mortar_show_cone: false, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
+        assert_eq!(back, on);
+    }
+
+    #[test]
+    fn older_settings_load_without_upload_crashes() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        let obj = old.as_object_mut().unwrap();
+        assert!(obj.remove("upload_crashes").is_some());
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert!(s.upload_crashes);
+        assert!(!s.show_grid);
+        let off = Settings { upload_crashes: false, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&off).unwrap()).unwrap();
+        assert_eq!(back, off);
+    }
+
     /// Flips each switch and moves each number in turn, so an option added later is covered too.
     #[test]
     fn no_option_is_left_behind() {
@@ -613,7 +761,7 @@ mod settings_tests {
                 Value::Bool(b) => Value::Bool(!b),
                 Value::Number(n) if n.is_f64() => Value::from(n.as_f64().unwrap() + 1.0),
                 Value::Number(n) => Value::from(n.as_u64().unwrap() + 1),
-                Value::String(x) if !["heat_mode", "supply_roads"].contains(&k.as_str()) => Value::from(format!("{x}!")),
+                Value::String(x) if !["heat_mode", "supply_roads", "heat_palette"].contains(&k.as_str()) => Value::from(format!("{x}!")),
                 _ => continue,
             };
             let view: Settings = serde_json::from_value(changed).unwrap();

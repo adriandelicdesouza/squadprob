@@ -4,7 +4,7 @@
 
 use crate::bearing::{areas, Area, ShapeCache};
 use crate::data::{is_air, vehicle_speed, Layer, Vehicle};
-use crate::flags::{flag_events, flags_at, invasion_attacker, situation, Route, Target};
+use crate::flags::{enemy_transits, flag_events, flags_at, invasion_attacker, situation, FrontlineTransit, Route, Target};
 use crate::grid::{Grid, Mobility};
 use crate::rules::{Config, Rules};
 use crate::session::{point_key, EditState, FlagState, FriendlyKind, Mark, MarkId, MarkKind};
@@ -180,12 +180,26 @@ fn compute_chains(marks: &[&Mark], cfg: &Config) -> HashMap<MarkId, ChainInfo> {
     out
 }
 
+/// Radius around an enemy frontline objective within which contacts and spawns split off an
+/// attacking share toward our adjacent objective (#436). Estimate covering typical cap zones.
+const TRANSIT_ORIGIN_R: f32 = 175.0;
+/// Sustained squad advance pace (m/s) when transiting from an enemy objective to ours: about half
+/// of Squad's ~4 m/s jog to account for cover and pauses (#436). Estimate.
+const TRANSIT_SPEED_MPS: f32 = 2.0;
+/// Seconds after an enemy flag capture during which a forward transit wave is emitted toward the
+/// adjacent objective (#436). Estimate.
+const TRANSIT_WAVE_HORIZON: f32 = 420.0;
+
 struct KernelOpts {
     ring: Option<(f32, f32)>,
     manual: bool,
     mode: Mobility,
     spread_speed: f32,
     max_speed: f32,
+    /// Forced transit destination, bypassing nearest-target selection (#436).
+    transit_goal: Option<(f32, f32)>,
+    /// Advance speed (m/s) along the geodesic toward `transit_goal` (#436).
+    transit_speed: f32,
 }
 
 struct Ctx<'a> {
@@ -194,6 +208,7 @@ struct Ctx<'a> {
     rules: &'a Rules,
     targets: &'a [Target],
     corridor: Option<&'a [f32]>,
+    transits: &'a [FrontlineTransit],
 }
 
 /// Terrain preference multiplier per cell: roads concentrate presence, cover holds it, and wide
@@ -348,29 +363,20 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
         }
     }
     let ahead = ahead.map(|(hx, hy)| Progress::new(g, o.mode, (x, y), (hx, hy)));
-    let ring = o.ring.or(if manual { Some((0.0, 0.0)) } else { None });
-    let ring_c = match o.ring {
-        Some((a, b)) => (a + b) * 0.5,
-        None => travel,
-    };
-    let s0 = match o.ring {
-        Some((a, b)) => (b - a) / 3.0,
-        None => sigma0,
-    };
-    let r = (s0 * s0 + spread * spread).sqrt().max(1.0);
-    let reach = ring_c + 3.0 * s0 + furthest.min(3.0 * r + spread);
-    let fade = (-age / 240.0).exp().max(0.35);
-    let kh = if sp > 0.05 {
-        fade * if manual {
-            2.5 * ctx.rules.heading * (travel / r + 0.3).min(1.0)
-        } else {
-            ctx.rules.heading * (sp / 1.5).min(1.0) * ((sp * age) / r).min(3.0)
-        }
-    } else {
-        0.0
-    };
     let (mut goal, mut ko) = (None, 0.0);
-    if !ctx.targets.is_empty() {
+    if let Some((gx, gy)) = o.transit_goal {
+        let d = (gx - x).hypot(gy - y);
+        if d > 30.0 {
+            let p = Progress::new(g, o.mode, (x, y), (gx, gy));
+            let goal_dist = p.left.as_ref().map_or(d, |(_, here)| *here);
+            if o.transit_speed > 0.0 && o.ring.is_none() && !manual {
+                travel = (o.transit_speed * age).min(furthest).min(goal_dist);
+            }
+            goal = Some(p);
+            let advance = (spread / d).min(1.0).max((travel / d.max(1.0)).min(1.0));
+            ko = (ctx.rules.objective.max(0.8) * 1.6).min(2.5) * advance.max((age / 180.0).min(0.65));
+        }
+    } else if !ctx.targets.is_empty() {
         let mut bd = f32::INFINITY;
         let mut bt = ctx.targets[0];
         for t in ctx.targets {
@@ -393,6 +399,27 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
             ko = bt.w.min(2.0) * (spread / d).min(1.0);
         }
     }
+    let ring = o.ring.or(if manual || travel > 0.0 { Some((0.0, 0.0)) } else { None });
+    let ring_c = match o.ring {
+        Some((a, b)) => (a + b) * 0.5,
+        None => travel,
+    };
+    let s0 = match o.ring {
+        Some((a, b)) => (b - a) / 3.0,
+        None => sigma0,
+    };
+    let r = (s0 * s0 + spread * spread).sqrt().max(1.0);
+    let reach = ring_c + 3.0 * s0 + furthest.min(3.0 * r + spread);
+    let fade = (-age / 240.0).exp().max(0.35);
+    let kh = if sp > 0.05 {
+        fade * if manual {
+            2.5 * ctx.rules.heading * (travel / r + 0.3).min(1.0)
+        } else {
+            ctx.rules.heading * (sp / 1.5).min(1.0) * ((sp * age) / r).min(3.0)
+        }
+    } else {
+        0.0
+    };
     // effective metres never fall short of real ones by more than the best speed factor
     let span = reach * if matches!(o.mode, Mobility::Vehicle | Mobility::Amphibious) { cfg.road_factor.max(1.0) } else { 1.0 };
     let i0 = ((x - span) / cell).floor().max(0.0) as usize;
@@ -444,6 +471,64 @@ fn add_kernel(ctx: &Ctx, acc: &mut [f32], x: f32, y: f32, age: f32, sigma0: f32,
     for (c, v) in tmp {
         acc[c] += v * k;
     }
+}
+
+/// Share of enemies on an enemy frontline objective expected to push toward our adjacent objective
+/// rather than hold in place (#436).
+fn attack_transit_share(rules: &Rules) -> f32 {
+    (rules.objective / (rules.objective + rules.defend).max(1e-4)).clamp(0.15, 0.85)
+}
+
+/// Like `add_kernel`, but when an unguided infantry source sits on/near an enemy frontline
+/// objective that has an adjacent forward objective, split its mass into defenders holding the
+/// objective and attackers transiting toward our adjacent objective (#436).
+#[allow(clippy::too_many_arguments)]
+fn add_infantry_kernel(
+    ctx: &Ctx,
+    acc: &mut [f32],
+    x: f32,
+    y: f32,
+    age: f32,
+    sigma0: f32,
+    mass: f32,
+    vx: f32,
+    vy: f32,
+    o: &KernelOpts,
+) {
+    if o.mode == Mobility::Infantry
+        && !o.manual
+        && o.ring.is_none()
+        && o.transit_goal.is_none()
+        && o.spread_speed > 0.0
+        && vx.hypot(vy) <= 0.05
+        && !ctx.transits.is_empty()
+        && ctx.rules.objective > 0.0
+    {
+        let origin = ctx
+            .transits
+            .iter()
+            .filter(|tr| (tr.from.0 - x).hypot(tr.from.1 - y) <= TRANSIT_ORIGIN_R)
+            .min_by(|a, b| (a.from.0 - x).hypot(a.from.1 - y).total_cmp(&(b.from.0 - x).hypot(b.from.1 - y)))
+            .map(|tr| tr.from_slot);
+        if let Some(slot) = origin {
+            let matching: Vec<&FrontlineTransit> = ctx.transits.iter().filter(|tr| tr.from_slot == slot).collect();
+            let wsum: f32 = matching.iter().map(|tr| tr.w).sum();
+            if wsum > 0.0 {
+                let share = attack_transit_share(ctx.rules);
+                add_kernel(ctx, acc, x, y, age, sigma0, mass * (1.0 - share), vx, vy, o);
+                for tr in matching {
+                    let to_opts = KernelOpts {
+                        transit_goal: Some(tr.to),
+                        transit_speed: TRANSIT_SPEED_MPS,
+                        ..*o
+                    };
+                    add_kernel(ctx, acc, x, y, age, sigma0, mass * share * (tr.w / wsum), 0.0, 0.0, &to_opts);
+                }
+                return;
+            }
+        }
+    }
+    add_kernel(ctx, acc, x, y, age, sigma0, mass, vx, vy, o);
 }
 
 fn route_corridor(g: &Grid, routes: &[Route], k: f32, sigma: f32) -> Option<Vec<f32>> {
@@ -635,6 +720,7 @@ fn evaluate_with(inp: &ModelInput, t: f32, areas: &[Area], eyes: bool) -> Field 
     let chains = compute_chains(&marks, cfg);
     let flags = flags_at(&inp.layer, &inp.state, t);
     let sit = situation(&inp.layer, &flags, inp.my_team, rules.objective, rules.defend);
+    let transits = enemy_transits(&inp.layer, &flags, inp.my_team);
     let corridor = route_corridor(g, &sit.routes, rules.lane, cfg.route_sigma.max(30.0));
 
     // our positions are contacts: nearby enemies get pulled toward the fight
@@ -659,8 +745,16 @@ fn evaluate_with(inp: &ModelInput, t: f32, areas: &[Area], eyes: bool) -> Field 
             targets.push(Target { x: m.x, y: m.y, w: wgt });
         }
     }
-    let ctx = Ctx { g, cfg, rules, targets: &targets, corridor: corridor.as_deref() };
-    let inf = |spread: f32| KernelOpts { ring: None, manual: false, mode: Mobility::Infantry, spread_speed: spread, max_speed: cfg.max_speed };
+    let ctx = Ctx { g, cfg, rules, targets: &targets, corridor: corridor.as_deref(), transits: &transits };
+    let inf = |spread: f32| KernelOpts {
+        ring: None,
+        manual: false,
+        mode: Mobility::Infantry,
+        spread_speed: spread,
+        max_speed: cfg.max_speed,
+        transit_goal: None,
+        transit_speed: 0.0,
+    };
     let mut mark_mass = 0f32;
 
     // how engaged a contact is with our squads (0..1)
@@ -692,7 +786,7 @@ fn evaluate_with(inp: &ModelInput, t: f32, areas: &[Area], eyes: bool) -> Field 
         if let Some(e) = m.friendly_destroyed_at().filter(|&e| e <= t) {
             let mass = rules.fob_spawn * (-(t - e) / cfg.info_seen).exp();
             mark_mass += mass;
-            add_kernel(&ctx, &mut acc, m.x, m.y, t - e, cfg.sigma_seen, mass, 0.0, 0.0, &inf(rules.spread_speed));
+            add_infantry_kernel(&ctx, &mut acc, m.x, m.y, t - e, cfg.sigma_seen, mass, 0.0, 0.0, &inf(rules.spread_speed));
             continue;
         }
         match m.kind {
@@ -715,7 +809,7 @@ fn evaluate_with(inp: &ModelInput, t: f32, areas: &[Area], eyes: bool) -> Field 
                         break;
                     }
                     let mass = weight / k as f32 * decay;
-                    add_kernel(&ctx, &mut acc, m.x, m.y, t - emit_t, 15.0, mass, 0.0, 0.0, &inf(rules.spread_speed));
+                    add_infantry_kernel(&ctx, &mut acc, m.x, m.y, t - emit_t, 15.0, mass, 0.0, 0.0, &inf(rules.spread_speed));
                     mark_mass += mass;
                 }
                 if m.kind == MarkKind::Fob && !destroyed && m.count > 1 {
@@ -731,7 +825,15 @@ fn evaluate_with(inp: &ModelInput, t: f32, areas: &[Area], eyes: bool) -> Field 
                 let vclass = m.vclass.as_deref().or(ros.map(|r| r.veh_type.as_str()));
                 let vsp = vehicle_speed(vclass.unwrap_or(""));
                 let mode = mobility_of(vclass, ros.is_some_and(|r| r.amphibious));
-                let vo = |manual| KernelOpts { ring: None, manual, mode, spread_speed: vsp * 0.45, max_speed: vsp * 1.6 };
+                let vo = |manual| KernelOpts {
+                    ring: None,
+                    manual,
+                    mode,
+                    spread_speed: vsp * 0.45,
+                    max_speed: vsp * 1.6,
+                    transit_goal: None,
+                    transit_speed: 0.0,
+                };
                 if m.end.is_none_or(|e| e > t) {
                     let mut vm = m.count as f32 * (-age / cfg.veh_info).exp();
                     if ch.superseded.is_some_and(|s| s <= t) {
@@ -767,7 +869,7 @@ fn evaluate_with(inp: &ModelInput, t: f32, areas: &[Area], eyes: bool) -> Field 
                     let sigma = if m.kind == MarkKind::Seen { cfg.sigma_seen } else { cfg.sigma_sound };
                     let spread = if m.speed == Some(0.0) { rules.spread_speed * 0.3 } else { rules.spread_speed };
                     let o = KernelOpts { manual: ch.manual, ..inf(spread) };
-                    add_kernel(&ctx, &mut acc, m.x, m.y, age, sigma, mass, ch.vx, ch.vy, &o);
+                    add_infantry_kernel(&ctx, &mut acc, m.x, m.y, age, sigma, mass, ch.vx, ch.vy, &o);
                 }
             }
         }
@@ -787,12 +889,43 @@ fn evaluate_with(inp: &ModelInput, t: f32, areas: &[Area], eyes: bool) -> Field 
             buf[c] += mass * still * w;
         }
         for &(x, y, w) in &a.shape.spots {
-            add_kernel(&ctx, &mut buf, x, y, age, cfg.sigma_seen, mass * (1.0 - still) * w, 0.0, 0.0, &inf(rules.spread_speed));
+            add_infantry_kernel(&ctx, &mut buf, x, y, age, cfg.sigma_seen, mass * (1.0 - still) * w, 0.0, 0.0, &inf(rules.spread_speed));
         }
         called.push((a.t, buf));
     }
 
     let mut intel = acc.clone();
+    // Recent enemy captures launch a forward transit wave toward our adjacent objective (#436).
+    if !transits.is_empty() && rules.objective > 0.0 {
+        let events = flag_events(&inp.layer, &inp.state);
+        let share = attack_transit_share(rules);
+        let base_wave = (cfg.enemy_count * 0.16 * share).min(8.0);
+        for tr in &transits {
+            let slot = &inp.layer.slots[tr.from_slot];
+            let latest_cap = events
+                .iter()
+                .filter(|e| {
+                    e.state == FlagState::Theirs
+                        && e.t <= t
+                        && slot.points.iter().any(|p| point_key(&slot.id, &p.name) == e.key)
+                })
+                .map(|e| e.t)
+                .fold(None, |acc: Option<f32>, et| Some(acc.map_or(et, |v| v.max(et))));
+            let Some(t_cap) = latest_cap else { continue };
+            let age = (t - t_cap).max(0.0);
+            if age > TRANSIT_WAVE_HORIZON {
+                continue;
+            }
+            let mass = base_wave * tr.w * (-age / 360.0).exp();
+            let o = KernelOpts {
+                transit_goal: Some(tr.to),
+                transit_speed: TRANSIT_SPEED_MPS,
+                ..inf(rules.spread_speed)
+            };
+            add_kernel(&ctx, &mut acc, tr.from.0, tr.from.1, age, 45.0, mass, 0.0, 0.0, &o);
+            mark_mass += mass;
+        }
+    }
     // the enemy main keeps emitting
     if let Some(main) = inp.layer.main_of(inp.enemy_team()) {
         if rules.main_spawn > 0.0 {
@@ -833,6 +966,15 @@ fn evaluate_with(inp: &ModelInput, t: f32, areas: &[Area], eyes: bool) -> Field 
                 let d2 = (tg.x - x).powi(2) + (tg.y - y).powi(2);
                 v += tg.w * (-d2 / (2.0 * 250.0 * 250.0)).exp();
                 near_obj = near_obj.max((-d2 / (2.0 * 400.0 * 400.0)).exp());
+            }
+            // Ongoing background transit bridge from enemy frontline objectives to our adjacent ones (#436).
+            for tr in &transits {
+                let (dx, dy) = (tr.to.0 - tr.from.0, tr.to.1 - tr.from.1);
+                let l2 = (dx * dx + dy * dy).max(1.0);
+                let u = (((x - tr.from.0) * dx + (y - tr.from.1) * dy) / l2).clamp(0.0, 1.0);
+                let ex = tr.from.0 + u * dx - x;
+                let ey = tr.from.1 + u * dy - y;
+                v += 0.45 * rules.objective * tr.w * (-(ex * ex + ey * ey) / (2.0 * 140.0 * 140.0)).exp();
             }
             if g.is_road(c) {
                 // the road bias only counts on roads that are part of the live corridor or near an
@@ -1344,5 +1486,99 @@ mod tests {
         let on_road = f.expected[inp.grid.cell_of(700.0, 1000.0)];
         let open_field = f.expected[inp.grid.cell_of(500.0, 1200.0)];
         assert!(on_road > open_field * 2.0, "road {on_road} should exceed open field {open_field}");
+    }
+
+    fn two_flag_input(marks: Vec<Mark>, gamemode: &str, flag_events: Vec<crate::session::FlagEvent>) -> ModelInput {
+        let mut inp = test_input(marks);
+        let slot = |id: &str, team: Option<u8>, x: f32, y: f32| crate::data::Slot {
+            id: id.into(),
+            order: 0,
+            team,
+            name: id.into(),
+            x,
+            y,
+            points: vec![crate::data::Point { name: id.into(), x, y, r: 50.0, shapes: vec![] }],
+        };
+        let mut layer = (*inp.layer).clone();
+        layer.gamemode = gamemode.into();
+        layer.slots = vec![
+            slot("M1", Some(1), 100.0, 1000.0),
+            slot("A", None, 700.0, 1000.0),
+            slot("B", None, 1300.0, 1000.0),
+            slot("M2", Some(2), 1900.0, 1000.0),
+        ];
+        layer.lanes = vec![crate::data::Lane {
+            name: "L".into(),
+            slots: vec!["M1".into(), "A".into(), "B".into(), "M2".into()],
+        }];
+        inp.layer = Arc::new(layer);
+        let st = Arc::make_mut(&mut inp.state);
+        st.flag_events = flag_events;
+        inp
+    }
+
+    #[test]
+    fn enemies_on_their_objective_transit_toward_our_adjacent_objective() {
+        let mut m = Mark::new(1, MarkKind::Seen, 1300.0, 1000.0, 100.0);
+        m.count = 8;
+        let evs = vec![
+            crate::session::FlagEvent { t: 0.0, key: point_key("A", "A"), state: FlagState::Ours },
+            crate::session::FlagEvent { t: 0.0, key: point_key("B", "B"), state: FlagState::Theirs },
+        ];
+        let mut inp = two_flag_input(vec![m], "AAS", evs);
+        inp.rules.main_spawn = 0.0;
+        let f = evaluate(&inp, 250.0);
+        let intel_near = |x: f32, y: f32, r: f32| -> f32 {
+            (0..f.w * f.h)
+                .filter(|&c| {
+                    let (cx, cy) = inp.grid.center(c);
+                    (cx - x).hypot(cy - y) <= r
+                })
+                .map(|c| f.intel[c])
+                .sum()
+        };
+        let toward_ours = intel_near(1000.0, 1000.0, 160.0);
+        let behind_theirs = intel_near(1600.0, 1000.0, 160.0);
+        let holding_theirs = intel_near(1300.0, 1000.0, 140.0);
+        assert!(
+            toward_ours > behind_theirs * 2.0,
+            "mass should transit toward our adjacent flag: toward {toward_ours} behind {behind_theirs}"
+        );
+        assert!(holding_theirs > 0.2, "a defending share should stay near their flag: {holding_theirs}");
+    }
+
+    #[test]
+    fn enemy_flag_capture_emits_advancing_transit_wave() {
+        let evs = vec![
+            crate::session::FlagEvent { t: 0.0, key: point_key("A", "A"), state: FlagState::Ours },
+            crate::session::FlagEvent { t: 600.0, key: point_key("B", "B"), state: FlagState::Theirs },
+        ];
+        let mut inp = two_flag_input(vec![], "AAS", evs);
+        inp.rules.main_spawn = 0.0;
+        // Mid-match capture (t = 600 s): the entire map is already reachable, isolating the wave.
+        let early = evaluate(&inp, 610.0);
+        let mid = evaluate(&inp, 760.0);
+        let mid_toward = mass_near(&mid, 980.0, 1000.0, 150.0);
+        let mid_behind = mass_near(&mid, 1620.0, 1000.0, 150.0);
+        let early_toward = mass_near(&early, 980.0, 1000.0, 150.0);
+        assert!(
+            mid_toward > mid_behind * 1.8,
+            "captured flag should push mass toward our adjacent flag: toward {mid_toward} behind {mid_behind}"
+        );
+        assert!(
+            mid_toward > early_toward * 1.15,
+            "wave should advance toward our flag over time: early {early_toward} mid {mid_toward}"
+        );
+    }
+
+    #[test]
+    fn invasion_defenders_do_not_transit_back_to_fallen_friendly_flag() {
+        let evs = vec![
+            crate::session::FlagEvent { t: 0.0, key: point_key("A", "A"), state: FlagState::Ours },
+            crate::session::FlagEvent { t: 0.0, key: point_key("B", "B"), state: FlagState::Theirs },
+        ];
+        let inp = two_flag_input(vec![], "Invasion", evs);
+        let flags = flags_at(&inp.layer, &inp.state, 100.0);
+        assert!(enemy_transits(&inp.layer, &flags, inp.my_team).is_empty());
     }
 }

@@ -1,0 +1,1140 @@
+//! Wiring for the v6.1 experimental tactical intelligence & C2 HUD features:
+//! - Monte Carlo deep run for Plans (#170 / #171)
+//! - Bayesian Search Theory (POC/POD/POS & optimal recon allocator)
+//! - Ticket & capture-race estimator + Commander asset cooldown tracker
+//! - HAB overrun/proxy risk, optimal friendly FOB advisor & ATAK threat rings
+//! - RAAS per-point probability badges & lane-narrowing hints
+//! - Mortar CEP dispersion & walking bracketing salvo table
+//! - Terrain elevation & LOS cross-section profile (Route & Bearing)
+//! - Squad Armor & AT penetration reference + Acoustic gunfire distance estimator
+//! - Automated Tactical Sitrep + Quick-Callout placement + After-Action Review (AAR)
+//! - ATAK/C2 bottom-right telemetry strip & Zen mode
+//! - Opening rollout meet-line (#419) and hull-down defilade (#420)
+//! - The key to the estimate circles when two or more kinds are on the map (#424)
+//!
+//! Speed (#423): the search map, the threat and HAB rings and the FOB advisor are worked out on other
+//! threads, each only when its inputs change, and the presence field they share is blended only then.
+//! The Intel panel's readouts are kept until the model's input, the match or the 5 s bucket moves.
+
+use super::*;
+use crate::assets::Job;
+use crate::defilade_overlay::{self, DefiladeKey, DefiladeOverlay, Threat};
+use crate::rollout_overlay::{self, RolloutKey, RolloutOverlay};
+use crate::search_overlay::{self, CircleLegendItem};
+use squadprob_core::acoustics::{self, SoundClass};
+use squadprob_core::field::Field;
+use squadprob_core::flags::{raas_narrowing_hint, raas_point_probabilities, ZoneProb};
+use squadprob_core::fob_advisor::{self, Advice, AdvisorInputs, HabProxyRisk, ThreatRing};
+use squadprob_core::montecarlo::{SimConfig, SimWorld};
+use squadprob_core::mortar;
+use squadprob_core::profile::{self, Profile, ProfileParams};
+use squadprob_core::rollout::{FlagRollout, RolloutMode};
+use squadprob_core::search::{self, SearchMap};
+use squadprob_core::sitrep::{self, ParsedCallout, Sitrep, SitrepInput};
+use squadprob_core::stats::StatEntry;
+use squadprob_core::tactics::{
+    self, bleeds_in, double_neutral, CaptureRace, CommanderAsset, Owner, RaceResult, Squad, TicketEstimate, TicketInputs,
+};
+
+/// A result worked out on another thread, and the inputs it was worked out for (#423).
+pub(super) struct Bg<K, T> {
+    key: Option<K>,
+    job: Option<(K, Job<T>)>,
+}
+
+impl<K, T> Default for Bg<K, T> {
+    fn default() -> Self {
+        Bg { key: None, job: None }
+    }
+}
+
+impl<K: Copy + PartialEq, T: Send + 'static> Bg<K, T> {
+    /// A result that just landed. Its inputs may have moved on meanwhile: `due` then starts the next.
+    fn landed(&mut self) -> Option<T> {
+        let (k, job) = self.job.as_mut()?;
+        let r = job.take()?;
+        let k = *k;
+        self.job = None;
+        self.key = Some(k);
+        r.ok()
+    }
+
+    /// Whether to start work for `want`: what we have is for other inputs, and nothing is running.
+    fn due(&self, want: K) -> bool {
+        self.key != Some(want) && self.job.is_none()
+    }
+
+    fn start(&mut self, want: K, name: &str, ctx: &egui::Context, f: impl FnOnce() -> Result<T, String> + Send + 'static) {
+        self.job = Some((want, Job::spawn(name, ctx, f)));
+    }
+
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
+/// Input revision, 5 s bucket, UAV or on foot, sight revision.
+type SearchKey = (u64, i64, bool, u64);
+/// Input revision, 5 s bucket, sight revision.
+type RingKey = (u64, i64, u64);
+/// Input revision, match revision (flags/marks), 5 s bucket, sight revision (#433).
+type FobKey = (u64, u64, i64, u64);
+/// Input revision, match revision, 5 s bucket.
+type IntelKey = (u64, u64, i64);
+
+/// The Intel panel's readouts, worked out once per `IntelKey` (#423).
+pub(super) struct IntelReadouts {
+    sitrep: Sitrep,
+    tickets: TicketEstimate,
+    races: Vec<(String, RaceResult)>,
+    double: Option<tactics::DoubleNeutral>,
+}
+
+/// Where the defilade map's threat comes from (#420).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum DefSource {
+    /// The enemy vehicle or TOW last selected.
+    #[default]
+    Selected,
+    /// A placed exposure point, with the threat kind picked by hand.
+    Exposure,
+}
+
+/// The threat a mark can stand for on the defilade map: an enemy vehicle is a tank, an enemy TOW an ATGM.
+pub(super) fn defilade_threat_of(m: &Mark) -> Option<Threat> {
+    match m.kind {
+        MarkKind::Vehicle => Some(Threat::Tank),
+        MarkKind::Weapon if m.deployable == Some(DeployableKind::Tow) => Some(Threat::Atgm),
+        _ => None,
+    }
+}
+
+pub(super) struct ExpState {
+    pub mc_config: SimConfig,
+    pub mc_runner: crate::plan_mc::McRunner,
+    pub search_map: Option<SearchMap>,
+    search: Bg<SearchKey, Option<SearchMap>>,
+    /// Moves whenever `search_map` does, for the textures made from it.
+    search_rev: u64,
+    search_tex: search_overlay::SearchTexture,
+    search_coarse: Option<(u64, search_overlay::Coarse)>,
+    pub search_uav: bool,
+    pub fob_advice: Option<Advice>,
+    fob: Bg<FobKey, Advice>,
+    pub hab_risks: Vec<HabProxyRisk>,
+    pub threat_rings: Vec<ThreatRing>,
+    threats: Bg<RingKey, (Vec<ThreatRing>, Vec<HabProxyRisk>)>,
+    pub raas_probs: Vec<ZoneProb>,
+    raas_key: Option<(u64, i64)>,
+    intel: Option<(IntelKey, IntelReadouts)>,
+    pub armor_card: crate::armor_ui::ArmorCard,
+    pub aar_panel: crate::aar_ui::AarPanel,
+    pub zen_mode: bool,
+    pub strike_asset: CommanderAsset,
+    pub strike_enemy: bool,
+    /// When set, the next map click places a Commander strike for (team, asset).
+    pub pending_strike: Option<(u8, CommanderAsset)>,
+    pub sound_class: SoundClass,
+    pub sound_use_gap: bool,
+    pub sound_gap_s: f32,
+    profile_cache: Option<(u64, Profile)>,
+    pub sitrep_copied: Option<std::time::Instant>,
+    /// The opening rollout map (#419) and its capture zone list.
+    pub rollout: RolloutOverlay,
+    rollout_flags: Option<((u64, u64, i64), Vec<FlagRollout>)>,
+    /// The hull-down defilade map (#420), and where its threat comes from.
+    pub defilade: DefiladeOverlay,
+    pub defilade_src: DefSource,
+    /// The enemy vehicle or TOW mark it was last pointed at.
+    pub defilade_mark: Option<MarkId>,
+    /// The exposure point it uses, and the threat kind there.
+    pub defilade_point: usize,
+    pub defilade_threat: Threat,
+    pub defilade_range: f32,
+    /// Why there is no defilade map, while it is switched on.
+    pub defilade_why: Option<&'static str>,
+    /// The mortar's flightpath spread (#430), kept until the shot or the sight surface changes.
+    pub cone: Option<(super::mortar_overlay::ConeKey, Option<mortar::FlightCone>)>,
+}
+
+impl Default for ExpState {
+    fn default() -> Self {
+        Self {
+            mc_config: SimConfig::default(),
+            mc_runner: crate::plan_mc::McRunner::default(),
+            search_map: None,
+            search: Bg::default(),
+            search_rev: 0,
+            search_tex: Default::default(),
+            search_coarse: None,
+            search_uav: false,
+            fob_advice: None,
+            fob: Bg::default(),
+            hab_risks: Vec::new(),
+            threat_rings: Vec::new(),
+            threats: Bg::default(),
+            raas_probs: Vec::new(),
+            raas_key: None,
+            intel: None,
+            armor_card: crate::armor_ui::ArmorCard::default(),
+            aar_panel: crate::aar_ui::AarPanel::default(),
+            zen_mode: false,
+            strike_asset: CommanderAsset::Artillery,
+            strike_enemy: true,
+            pending_strike: None,
+            sound_class: SoundClass::Rifle,
+            sound_use_gap: false,
+            sound_gap_s: 0.4,
+            profile_cache: None,
+            sitrep_copied: None,
+            rollout: RolloutOverlay::default(),
+            rollout_flags: None,
+            defilade: DefiladeOverlay::default(),
+            defilade_src: DefSource::default(),
+            defilade_mark: None,
+            defilade_point: 0,
+            defilade_threat: Threat::default(),
+            defilade_range: 1200.0,
+            defilade_why: None,
+            cone: None,
+        }
+    }
+}
+
+impl Live {
+    /// Handle a map click if waiting to place a Commander strike.
+    pub(super) fn exp_strike_click(&mut self, w: (f32, f32)) -> bool {
+        let Some((team, asset)) = self.exp.pending_strike.take() else { return false };
+        let t = self.stamp_t();
+        self.edit(|st, _| {
+            st.commander.call(team, asset, t, w.0, w.1, 0.0);
+        });
+        let who = if team == self.session.my_team { "Friendly" } else { "Enemy" };
+        self.notice = Some(format!("Logged {who} {} at {}.", asset.label(), style::grid_ref_sub(w.0, w.1)));
+        true
+    }
+
+    /// Build an interpolated `Field` from the cached frames around `t`. It allocates the whole grid
+    /// twice, so it is only called when a result that needs it is out of date (#423).
+    fn sampled_field(&self, t: f32) -> Option<Field> {
+        let (a, b, alpha) = self.cache.sample(t)?;
+        let n = a.w * a.h;
+        let mut expected = vec![0.0; n];
+        let mut vehicles = vec![0.0; n];
+        blend_into(&a, &b, alpha, &mut expected, &mut vehicles);
+        let total = expected.iter().sum();
+        Some(Field {
+            w: a.w,
+            h: a.h,
+            cell: self.data.grid.cell,
+            t,
+            intel: expected.clone(),
+            expected,
+            vehicles,
+            total,
+        })
+    }
+
+    /// Bring the v6.1 layers up to date: collect what the background threads finished, and start work
+    /// only for layers on show whose inputs changed. Cheap when nothing did: a few key compares.
+    pub(super) fn update_exp_state(&mut self, ctx: &egui::Context, settings: &Settings) {
+        let bucket = (self.view_t / 5.0).floor() as i64;
+        let intel_open = self.tab == Some(layout::Tab::Intel);
+        let flags_open = self.tab == Some(layout::Tab::Flags);
+
+        // Poll streaming Monte Carlo results when Plan mode is active.
+        if self.plan_view.is_some() || self.tab == Some(layout::Tab::Plan) {
+            if self.exp.mc_runner.poll() {
+                ctx.request_repaint();
+            }
+        }
+
+        // RAAS per-point probabilities.
+        if settings.show_raas_probs || flags_open || intel_open {
+            let rk = (self.session.revision, bucket);
+            if self.exp.raas_key != Some(rk) {
+                let flags = self.flags_at(self.view_t);
+                self.exp.raas_probs = raas_point_probabilities(&self.data.layer, &flags);
+                self.exp.raas_key = Some(rk);
+            }
+        }
+
+        // what the threads finished since the last frame
+        if let Some(m) = self.exp.search.landed() {
+            self.exp.search_map = m;
+            self.exp.search_rev += 1;
+        }
+        if let Some((rings, habs)) = self.exp.threats.landed() {
+            self.exp.threat_rings = rings;
+            self.exp.hab_risks = habs;
+        }
+        if let Some(a) = self.exp.fob.landed() {
+            self.exp.fob_advice = Some(a);
+        }
+
+        let want_search = (settings.show_recon_gaps || intel_open).then_some((self.input_rev, bucket, self.exp.search_uav, self.sight_rev));
+        let want_rings = (settings.show_hab_proxy || settings.show_threat_rings || intel_open).then_some((self.input_rev, bucket, self.sight_rev));
+        let want_fob = (settings.show_fob_advisor || intel_open).then_some((self.input_rev, self.session.revision, bucket, self.sight_rev));
+        let search_due = want_search.filter(|k| self.exp.search.due(*k));
+        let rings_due = want_rings.filter(|k| self.exp.threats.due(*k));
+        let fob_due = want_fob.filter(|k| self.exp.fob.due(*k));
+        if search_due.is_some() || rings_due.is_some() || fob_due.is_some() {
+            // the one blend of the presence field all three share
+            let field = self.sampled_field(self.view_t).map(Arc::new);
+            let t = self.view_t;
+            let marks = Arc::new(self.session.state.marks.clone());
+            let sight = self.sight.clone();
+            let spacing = self.data.meta.fob_exclusion;
+            if let (Some(k), Some(f)) = (search_due, field.clone()) {
+                // the search needs the field: without one it waits for the model's first frames
+                let (grid, cfg, hunts, marks, sight, uav) = (self.data.grid.clone(), self.cfg, self.hunts.clone(), marks.clone(), sight.clone(), self.exp.search_uav);
+                self.exp.search.start(k, "search-map", ctx, move || {
+                    let inp = search::Inputs {
+                        grid: &grid,
+                        cfg: &cfg,
+                        field: &f,
+                        fob: &hunts,
+                        fob_weight: if hunts.is_empty() { 0.0 } else { 0.35 },
+                        sight: sight.as_deref(),
+                        marks: &marks,
+                        t,
+                        uav,
+                    };
+                    Ok(search::run(&inp))
+                });
+            }
+            if let Some(k) = rings_due {
+                let (marks, sight, f) = (marks.clone(), sight.clone(), field.clone());
+                self.exp.threats.start(k, "threat-rings", ctx, move || {
+                    let rings = fob_advisor::threat_rings(&marks, t, spacing, sight.as_deref());
+                    let habs = f.map(|f| fob_advisor::hab_proxy_risks(&marks, t, &f)).unwrap_or_default();
+                    Ok((rings, habs))
+                });
+            }
+            if let Some(k) = fob_due {
+                let flags = self.flags_at(t);
+                let objs = fob_advisor::objectives(&self.data.layer, &flags, self.session.my_team);
+                let (layer, roads, grid, f) = (self.data.layer.clone(), self.data.roads.clone(), self.data.grid.clone(), field.clone());
+                let (width, height, my_team) = (self.data.meta.width, self.data.meta.height, self.session.my_team);
+                self.exp.fob.start(k, "fob-advisor", ctx, move || {
+                    let g = &*grid;
+                    let inp = AdvisorInputs {
+                        layer: &layer,
+                        width,
+                        height,
+                        my_team,
+                        t,
+                        marks: &marks,
+                        fob_spacing: spacing,
+                        objectives: &objs,
+                        field: f.as_deref(),
+                        roads: Some(&*roads),
+                        sight: sight.as_deref(),
+                        exposure: None,
+                        blocked: Some((&g.water, g.w, g.h, g.cell)),
+                        walk: Some((&g.speed_inf, g.w, g.h, g.cell)),
+                    };
+                    Ok(fob_advisor::advise(&inp))
+                });
+            }
+        }
+
+        // the opening rollout map (#419): its own background job, only when the mode or side changes
+        let want = settings.show_rollout.then(|| RolloutKey::new(self.session.my_team, rollout_overlay::mode_of(settings.rollout_mode), 0.0, 0.0, 0));
+        self.exp.rollout.sync(ctx, &self.data.grid, &self.data.layer, want);
+        self.update_defilade(ctx, settings);
+        self.update_mortar_cone(settings);
+    }
+
+    /// The defilade map (#420): pointed at the selected enemy vehicle or TOW, or at an exposure point,
+    /// and worked out over the 3D scene's sight surface in the background.
+    fn update_defilade(&mut self, ctx: &egui::Context, settings: &Settings) {
+        if let Some(m) = self.selected.and_then(|id| self.session.mark(id)).filter(|m| defilade_threat_of(m).is_some()) {
+            self.exp.defilade_mark = Some(m.id);
+        }
+        if !settings.show_defilade {
+            self.exp.defilade.clear();
+            self.exp.defilade_why = None;
+            return;
+        }
+        let target = match self.exp.defilade_src {
+            DefSource::Selected => self
+                .exp
+                .defilade_mark
+                .and_then(|id| self.session.mark(id))
+                .filter(|m| m.active_at(self.view_t))
+                .and_then(|m| defilade_threat_of(m).map(|t| ((m.x, m.y), t))),
+            DefSource::Exposure => {
+                let pts = &self.session.state.exposure_points;
+                pts.get(self.exp.defilade_point.min(pts.len().saturating_sub(1))).map(|p| (*p, self.exp.defilade_threat))
+            }
+        };
+        match (target, self.exposure.surface()) {
+            (None, _) => {
+                self.exp.defilade.clear();
+                self.exp.defilade_why = Some(match self.exp.defilade_src {
+                    DefSource::Selected => "Select an enemy vehicle or TOW mark, or use an exposure point",
+                    DefSource::Exposure => "Place an exposure point first",
+                });
+            }
+            (Some(_), None) => self.exp.defilade_why = Some("Waiting for the 3D scene's ground and buildings"),
+            (Some((at, threat)), Some((s, rev))) => {
+                self.exp.defilade.threat = threat;
+                self.exp.defilade.sync(ctx, &s, Some(DefiladeKey::new(at, threat, self.exp.defilade_range, rev)));
+                self.exp.defilade_why = None;
+            }
+        }
+    }
+
+    /// The rollout and defilade readouts for a map point, for the cursor tooltip: label, text, colour.
+    pub(super) fn exp_hover_rows(&self, x: f32, y: f32) -> Vec<(&'static str, String, Color32)> {
+        let mut out = Vec::new();
+        if let Some(s) = self.exp.rollout.sample_at(x, y) {
+            // "Rollout estimate · Meet-line · Ours: 2:14 · Enemy: 2:09 (-5 s)"
+            out.push(("", rollout_overlay::hover_line(&s), rollout_overlay::lead_color(s.lead)));
+        }
+        if let Some((k, d)) = self.exp.defilade.sample_at(x, y) {
+            out.push(("", defilade_overlay::hover_line(k, d, self.exp.defilade.threat), defilade_overlay::kind_color(k)));
+        }
+        out
+    }
+
+    /// Ground shading drawn under the flags and marks on the 2D map: the rollout and defilade pictures
+    /// and the search map's blind spots, each one texture uploaded only when it changed.
+    pub(super) fn draw_exp_ground_2d(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, settings: &Settings) {
+        let view = &self.view;
+        let to = |x: f32, y: f32| view.to_screen(rect, x, y);
+        self.exp.rollout.draw_2d(ctx, painter, to);
+        self.exp.defilade.draw_2d(ctx, painter, to);
+        if let (true, Some(m)) = (settings.show_recon_gaps, &self.exp.search_map) {
+            self.exp.search_tex.draw_shading(ctx, painter, m, self.exp.search_rev, to);
+        }
+    }
+
+    /// Start or restart the Monte Carlo deep run for the currently viewed plan.
+    pub(super) fn trigger_plan_mc(&mut self, ctx: &egui::Context) {
+        let Some(plan_id) = self.plan_view else { return };
+        let Some(plan) = self.session.plans.get(plan_id).cloned() else { return };
+        let key = crate::plan_mc::McKey {
+            plan: plan.clone(),
+            base_rev: self.base_rev,
+            config: self.exp.mc_config,
+        };
+        let base = self.model_input();
+        let roads = self.data.roads.clone();
+        self.exp.mc_runner.ensure(ctx, key, move || SimWorld::from_model(&plan, &base, roads));
+    }
+
+    /// Monte Carlo deep run controls & streaming confidence bands inside the Plan tab.
+    pub(super) fn exp_plan_mc_section(&mut self, ui: &mut egui::Ui) {
+        let Some(plan_id) = self.plan_view else { return };
+        let has_routed = self.session.plans.get(plan_id).is_some_and(|p| p.items.iter().any(|i| i.route.len() >= 2));
+        ui.separator();
+        ui.label(RichText::new("Monte Carlo deep run (estimate)").strong());
+        if !has_routed {
+            ui.label(RichText::new("Draw at least one unit route to run agent-based simulations.").size(11.0).color(style::TEXT_DIM));
+            return;
+        }
+        let changed = crate::plan_mc::draw_mc_controls_and_results(ui, &mut self.exp.mc_config, &self.exp.mc_runner);
+        ui.horizontal(|ui| {
+            let running = self.exp.mc_runner.is_running();
+            if ui.button(if running { "Restart deep run" } else { "Run Monte Carlo" }).clicked() || (changed && (running || self.exp.mc_runner.progress().is_some())) {
+                self.trigger_plan_mc(ui.ctx());
+            }
+            if running && ui.button("Stop").clicked() {
+                self.exp.mc_runner.stop();
+            }
+        });
+    }
+
+    /// The kinds of estimate circle on the map now, for the key (#424).
+    pub(super) fn circle_legend_items(&self, settings: &Settings) -> Vec<CircleLegendItem> {
+        let mut v = Vec::new();
+        if let (true, Some(m)) = (settings.show_recon_gaps, &self.exp.search_map) {
+            if !m.targets.is_empty() {
+                v.push(if m.uav { CircleLegendItem::Uav } else { CircleLegendItem::Recon });
+            }
+        }
+        if settings.show_fob_advisor && self.exp.fob_advice.as_ref().is_some_and(|a| !a.spots.is_empty()) {
+            v.push(CircleLegendItem::FriendlyFob);
+        }
+        if self.fobs.show == Some(fobspots::Show::Enemy) {
+            v.push(CircleLegendItem::EnemyFob);
+        }
+        if settings.show_hab_proxy && !self.exp.hab_risks.is_empty() {
+            v.push(CircleLegendItem::HabProxy);
+        }
+        if settings.show_threat_rings && !self.exp.threat_rings.is_empty() {
+            v.push(CircleLegendItem::Wez);
+        }
+        v
+    }
+
+    /// Where the key to the circles goes: the bottom-left corner, clear of the open panel, the mark
+    /// bar and the 3D view's controls.
+    fn legend_rect(&self, rect: Rect) -> Rect {
+        Rect::from_min_max(Pos2::new(self.chrome_left(rect), rect.top()), Pos2::new(rect.right(), self.corner_floor(rect)))
+    }
+
+    /// Draw all v6.1 experimental overlays on the 2D map.
+    pub(super) fn draw_exp_overlays_2d(&self, painter: &egui::Painter, rect: Rect, settings: &Settings) {
+        let to_screen = |x: f32, y: f32| self.to_screen(rect, x, y);
+        let at = |x: f32, y: f32| Some(to_screen(x, y));
+        let line = |pts: &[(f32, f32)]| vec![pts.iter().map(|p| to_screen(p.0, p.1)).collect()];
+
+        if settings.show_recon_gaps {
+            // the shading is drawn under the marks as one texture (draw_exp_ground_2d); the reticles here
+            if let Some(m) = &self.exp.search_map {
+                search_overlay::draw_search_rings_only(painter, m, at);
+            }
+        }
+        if settings.show_threat_rings && !self.exp.threat_rings.is_empty() {
+            crate::threat_overlay::draw_threat_rings(painter, &self.exp.threat_rings, at);
+        }
+        if settings.show_hab_proxy && !self.exp.hab_risks.is_empty() {
+            crate::threat_overlay::draw_hab_proxy_rings(painter, &self.exp.hab_risks, at);
+        }
+        if settings.show_fob_advisor {
+            if let Some(adv) = &self.exp.fob_advice {
+                crate::threat_overlay::draw_fob_advisor_spots(painter, adv, None, at);
+            }
+        }
+        if settings.show_commander_strikes {
+            let zones = self.session.state.commander.danger_zones(self.view_t);
+            if !zones.is_empty() {
+                crate::tactics_ui::draw_strikes_overlay(painter, &zones, self.session.my_team, self.view_t, at);
+            }
+        }
+        if self.plan_view.is_some() {
+            if let Some(prog) = self.exp.mc_runner.progress() {
+                crate::plan_mc::draw_mc_confidence_bands(painter, prog, at, line);
+            }
+        }
+        if settings.show_raas_probs && settings.show_flags && !self.exp.raas_probs.is_empty() {
+            self.draw_raas_badges(painter, at);
+        }
+        self.draw_selected_weapon_rings(painter, settings, at, line);
+        search_overlay::draw_circle_legend(painter, self.legend_rect(rect), &self.circle_legend_items(settings));
+    }
+
+    /// Draw all v6.1 experimental overlays in 3D view (2D/3D parity). The search shading is a coarse
+    /// grid whose colours are kept until the search map changes (#423).
+    pub(super) fn draw_exp_overlays_3d(&mut self, v3: &crate::view3d::View3d, painter: &egui::Painter, rect: Rect, settings: &Settings) {
+        if settings.show_recon_gaps {
+            if let Some(m) = &self.exp.search_map {
+                if self.exp.search_coarse.as_ref().is_none_or(|c| c.0 != self.exp.search_rev) {
+                    self.exp.search_coarse = Some((self.exp.search_rev, search_overlay::coarse_colors(m, search_overlay::COARSE_SIDE)));
+                }
+            }
+        }
+        let this = &*self;
+        let at = |x: f32, y: f32| v3.project(v3.on_ground(x, y, 1.8));
+        let line = |pts: &[(f32, f32)]| Self::draped(v3, pts, false, 1.8);
+
+        if settings.show_recon_gaps {
+            if let (Some(m), Some((_, c))) = (&this.exp.search_map, &this.exp.search_coarse) {
+                search_overlay::draw_coarse(painter, m, c, at);
+                search_overlay::draw_search_rings_only(painter, m, at);
+            }
+        }
+        if settings.show_threat_rings && !this.exp.threat_rings.is_empty() {
+            crate::threat_overlay::draw_threat_rings(painter, &this.exp.threat_rings, at);
+        }
+        if settings.show_hab_proxy && !this.exp.hab_risks.is_empty() {
+            crate::threat_overlay::draw_hab_proxy_rings(painter, &this.exp.hab_risks, at);
+        }
+        if settings.show_fob_advisor {
+            if let Some(adv) = &this.exp.fob_advice {
+                crate::threat_overlay::draw_fob_advisor_spots(painter, adv, None, at);
+            }
+        }
+        if settings.show_commander_strikes {
+            let zones = this.session.state.commander.danger_zones(this.view_t);
+            if !zones.is_empty() {
+                crate::tactics_ui::draw_strikes_overlay(painter, &zones, this.session.my_team, this.view_t, at);
+            }
+        }
+        if this.plan_view.is_some() {
+            if let Some(prog) = this.exp.mc_runner.progress() {
+                crate::plan_mc::draw_mc_confidence_bands(painter, prog, at, line);
+            }
+        }
+        if settings.show_raas_probs && settings.show_flags && !this.exp.raas_probs.is_empty() {
+            this.draw_raas_badges(painter, at);
+        }
+        this.draw_selected_weapon_rings(painter, settings, at, line);
+        search_overlay::draw_circle_legend(painter, this.legend_rect(rect), &this.circle_legend_items(settings));
+    }
+
+    fn draw_raas_badges(&self, painter: &egui::Painter, at: impl Fn(f32, f32) -> Option<Pos2>) {
+        for zp in &self.exp.raas_probs {
+            if zp.prob <= 0.01 || zp.prob >= 0.995 {
+                continue;
+            }
+            let Some(p) = at(zp.x, zp.y) else { continue };
+            let txt = format!("{:.0}%", zp.prob * 100.0);
+            let col = if zp.prob >= 0.5 { style::ACTIVE } else { style::TEXT_DIM };
+            style::label(painter, p + Vec2::new(0.0, 14.0), Align2::CENTER_TOP, &txt, 10.5, col);
+        }
+    }
+
+    /// Compact ATAK/C2 bottom-right cursor telemetry strip.
+    pub(super) fn draw_c2_telemetry_strip(&self, painter: &egui::Painter, rect: Rect, settings: &Settings) {
+        if !settings.show_telemetry_strip {
+            return;
+        }
+        let Some((x, y)) = self.hover_world else { return };
+        let grid = style::grid_ref_sub(x, y);
+        let elev = if self.data.has_heights {
+            format!(" · {:.0} m", self.hover_elev)
+        } else {
+            String::new()
+        };
+        let slope = if self.data.has_heights {
+            let g = &self.data.grid;
+            let ci = ((x / g.cell).floor() as usize).min(g.w.saturating_sub(1));
+            let cj = ((y / g.cell).floor() as usize).min(g.h.saturating_sub(1));
+            let deg = g.slope.get(cj * g.w + ci).copied().unwrap_or(0.0).atan().to_degrees();
+            format!(" · {deg:.0}°")
+        } else {
+            String::new()
+        };
+        let heat = self.exp_buf_at(x, y).map(|v| format!(" · est {v:.1}")).unwrap_or_default();
+        let text = format!("{grid}{elev}{slope}{heat}");
+        let font = egui::FontId::monospace(11.5);
+        let galley = painter.layout_no_wrap(text, font, style::TEXT);
+        let pad = Vec2::new(8.0, 4.0);
+        let size = galley.size() + pad * 2.0;
+        let bottom_offset = if self.show_3d { 24.0 } else { 12.0 };
+        let pos = Pos2::new(rect.right() - size.x - 12.0, rect.bottom() - size.y - bottom_offset);
+        let r = Rect::from_min_size(pos, size);
+        painter.rect(r, 4.0, Color32::from_rgba_unmultiplied(16, 18, 20, 220), Stroke::new(1.0, Color32::from_white_alpha(32)), StrokeKind::Inside);
+        painter.galley(pos + pad, galley, style::TEXT);
+    }
+
+    fn exp_buf_at(&self, x: f32, y: f32) -> Option<f32> {
+        let (w, h) = self.heat_dims;
+        if w == 0 || h == 0 || self.exp_buf.len() != w * h {
+            return None;
+        }
+        let cell = self.data.grid.cell;
+        let i = ((x / cell).floor() as usize).min(w - 1);
+        let j = ((y / cell).floor() as usize).min(h - 1);
+        let per_near = std::f32::consts::PI * coordtip::NEAR_R * coordtip::NEAR_R / (cell * cell);
+        Some(self.exp_buf[j * w + i] * per_near)
+    }
+
+    /// The Intel panel's sitrep, tickets and capture races, worked out only when the model's input,
+    /// the match or the 5 s bucket moved (#423), so an open Intel tab costs nothing per frame.
+    fn intel_readouts(&mut self) -> &IntelReadouts {
+        let key = (self.input_rev, self.session.revision, (self.view_t / 5.0).floor() as i64);
+        if self.exp.intel.as_ref().is_none_or(|(k, _)| *k != key) {
+            let flags = self.flags_at(self.view_t);
+            let field = self.sampled_field(self.view_t);
+            let fob_spots: Vec<squadprob_core::fobhunt::Spot> = self.hunts.iter().flat_map(|h| h.spots.iter().cloned()).collect();
+            let enemy_roster: Vec<Vehicle> = self.enemy_vehicles.values().cloned().collect();
+            let board_rows = if enemy_roster.is_empty() {
+                None
+            } else {
+                Some(squadprob_core::vehicles::board(&enemy_roster, self.session.enemy_team(), &self.session.state.losses, &self.session.state.marks, self.view_t, &self.cfg))
+            };
+            let sitrep = sitrep::generate_sitrep(&SitrepInput {
+                layer: &self.data.layer,
+                flags: &flags,
+                my_team: self.session.my_team,
+                t: self.view_t,
+                field: field.as_ref(),
+                fob_spots: &fob_spots,
+                armor: board_rows.as_deref(),
+            });
+            let rosters = if self.session.my_team == 1 { [self.my_vehicles.as_slice(), enemy_roster.as_slice()] } else { [enemy_roster.as_slice(), self.my_vehicles.as_slice()] };
+            let tickets = TicketEstimate::compute(
+                &TicketInputs { session: &self.session, layer: Some(&self.data.layer), rosters, start: [300.0, 300.0], bleeds: bleeds_in(&self.data.layer.gamemode) },
+                self.view_t,
+            );
+            let (races, double) = self.exp_capture_races();
+            self.exp.intel = Some((key, IntelReadouts { sitrep, tickets, races, double }));
+        }
+        &self.exp.intel.as_ref().expect("just set").1
+    }
+
+    /// A Stat Tracker entry from this match (#421): server, layer, mode, both factions and the last
+    /// logged result. The scoreboard numbers are left for the player.
+    pub(super) fn stat_draft(&self, settings: &Settings) -> StatEntry {
+        let faction = |t: u8| self.session.unit_of(t).and_then(|id| self.units.get(id)).and_then(|u| u.faction.clone()).unwrap_or_default();
+        let server = self.intel.server.as_ref().map(|s| s.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| settings.game_server.clone());
+        StatEntry::from_live_match(&server, &self.session.layer, &self.data.layer.gamemode, &faction(self.session.my_team), &faction(self.session.enemy_team()), self.match_won())
+    }
+
+    /// Whether we won, from the latest match result logged. None when none was.
+    pub(super) fn match_won(&self) -> Option<bool> {
+        self.session
+            .state
+            .outcomes
+            .iter()
+            .filter_map(|o| match o.kind {
+                OutcomeKind::MatchResult { winner, .. } => Some((o.t, winner == Side::Mine)),
+                _ => None,
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|w| w.1)
+    }
+
+    /// The button that ends the match here and hands it to the Stat Tracker (#421).
+    pub(super) fn log_to_stats_button(&mut self, ui: &mut egui::Ui) {
+        let result = match self.match_won() {
+            Some(true) => "a win",
+            Some(false) => "a loss",
+            None => "no result yet",
+        };
+        let tip = format!("Leave the match and open the Stat Tracker with its server, layer, mode, factions and result ({result}) filled in. You add the scoreboard.");
+        if ui.button("Log to Stat Tracker").on_hover_text(tip).clicked() {
+            self.log_to_stats = true;
+        }
+    }
+
+    /// The rollout part of the Intel panel (#419): the switch, the mode and the capture zone list.
+    fn exp_rollout_section(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        crate::widgets::toggle_row(ui, &mut settings.show_rollout, "Show on map", true, "Green where we get there first, amber on the meet-line, red where the enemy does", "");
+        let cur = rollout_overlay::mode_of(settings.rollout_mode);
+        ui.horizontal(|ui| {
+            for (i, m) in RolloutMode::ALL.into_iter().enumerate() {
+                if ui.selectable_label(cur == m, m.label()).on_hover_text(format!("Both sides roll out: {}", m.label().to_lowercase())).clicked() {
+                    settings.rollout_mode = i as u8;
+                }
+            }
+        });
+        if !settings.show_rollout {
+            ui.label(RichText::new("Switch it on to see who reaches each flag first from the mains.").size(11.0).color(style::TEXT_DIM));
+            return;
+        }
+        if let Some(e) = &self.exp.rollout.error {
+            ui.label(RichText::new(e).size(11.0).color(style::TEXT_DIM));
+            return;
+        }
+        let Some(g) = self.exp.rollout.grid.clone() else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Working out the rollout…").size(11.0).color(style::TEXT_DIM));
+            });
+            return;
+        };
+        let key = (self.exp.rollout.img.rev, self.session.revision, (self.view_t / 5.0).floor() as i64);
+        if self.exp.rollout_flags.as_ref().is_none_or(|(k, _)| *k != key) {
+            let flags = self.flags_at(self.view_t);
+            self.exp.rollout_flags = Some((key, g.flag_rollouts(&self.data.layer, &flags)));
+        }
+        if let Some((_, rows)) = &self.exp.rollout_flags {
+            rollout_overlay::intel_section(ui, g.mode, rows);
+        }
+    }
+
+    /// The defilade part of the Intel panel (#420): the switch, where the threat comes from, its kind
+    /// and range, the legend and the share of each kind of ground.
+    fn exp_defilade_section(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        crate::widgets::toggle_row(ui, &mut settings.show_defilade, "Show on map", true, "Where a tank can sit hull down, covered approaches and roof shots around one threat", "");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Threat").size(11.5).color(style::TEXT_DIM));
+            ui.selectable_value(&mut self.exp.defilade_src, DefSource::Selected, "Selected enemy").on_hover_text("The enemy vehicle or TOW mark selected last");
+            ui.selectable_value(&mut self.exp.defilade_src, DefSource::Exposure, "Exposure point").on_hover_text("A point placed with the exposure tool");
+        });
+        if self.exp.defilade_src == DefSource::Exposure {
+            ui.horizontal(|ui| {
+                for t in Threat::ALL {
+                    ui.selectable_value(&mut self.exp.defilade_threat, t, t.label());
+                }
+                let n = self.session.state.exposure_points.len();
+                if n > 1 {
+                    let mut k = self.exp.defilade_point.min(n - 1) + 1;
+                    ui.add(egui::DragValue::new(&mut k).range(1..=n).prefix("point "));
+                    self.exp.defilade_point = k - 1;
+                }
+            });
+        }
+        ui.add(egui::Slider::new(&mut self.exp.defilade_range, 300.0..=3000.0).step_by(100.0).text("Range").suffix(" m"));
+        if !settings.show_defilade {
+            return;
+        }
+        if let Some(why) = self.exp.defilade_why {
+            ui.label(RichText::new(why).size(11.0).color(style::TEXT_DIM));
+            return;
+        }
+        match self.exp.defilade.grid.clone() {
+            Some(g) if !self.exp.defilade.busy() => {
+                defilade_overlay::intel_section(ui, &g, self.exp.defilade.threat);
+                if ui.small_button("Go to the threat").clicked() {
+                    self.go_to(g.at.0, g.at.1);
+                }
+            }
+            _ => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Working out the defilade…").size(11.0).color(style::TEXT_DIM));
+                });
+                defilade_overlay::legend(ui);
+            }
+        }
+    }
+
+    /// Experimental Intel tab sections: Sitrep, Bayesian Search, FOB Advisor, Commander & Tickets, Armor Ref, AAR,
+    /// the opening rollout and hull-down defilade.
+    pub(super) fn exp_intel_sections(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
+        ui.separator();
+        self.log_to_stats_button(ui);
+
+        // 1. Tactical Sitrep
+        ui.separator();
+        egui::CollapsingHeader::new(RichText::new("Tactical sitrep").strong()).id_salt("exp-sitrep").default_open(true).show(ui, |ui| {
+            let text = {
+                let rep = &self.intel_readouts().sitrep;
+                for line in &rep.lines {
+                    ui.label(RichText::new(line).size(11.5));
+                }
+                rep.text()
+            };
+            ui.horizontal(|ui| {
+                if ui.button("Copy sitrep").clicked() {
+                    ui.ctx().copy_text(text);
+                    self.exp.sitrep_copied = Some(std::time::Instant::now());
+                }
+                if self.exp.sitrep_copied.is_some_and(|t| t.elapsed().as_secs_f32() < 2.5) {
+                    ui.label(RichText::new("Copied").size(11.0).color(style::CLEARED));
+                }
+            });
+        });
+
+        // 2. Bayesian Search Coverage (POC/POD)
+        ui.separator();
+        egui::CollapsingHeader::new(RichText::new("Bayesian search coverage").strong()).id_salt("exp-search").default_open(false).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut settings.show_recon_gaps, "Show on map");
+                ui.selectable_value(&mut self.exp.search_uav, false, "On foot");
+                ui.selectable_value(&mut self.exp.search_uav, true, "UAV");
+                if self.exp.search.busy() {
+                    ui.spinner();
+                }
+            });
+            if let Some((x, y)) = search_overlay::search_intel_section(ui, self.exp.search_map.as_ref()) {
+                self.go_to(x, y);
+            }
+        });
+
+        // 3. Friendly FOB Placement Advisor & HAB Overrun
+        ui.separator();
+        egui::CollapsingHeader::new(RichText::new("Friendly FOB advisor & HAB risk").strong()).id_salt("exp-fob-advisor").default_open(false).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut settings.show_fob_advisor, "Show spots");
+                ui.checkbox(&mut settings.show_hab_proxy, "HAB proxy");
+                ui.checkbox(&mut settings.show_threat_rings, "Threat rings");
+                if self.exp.fob.busy() || self.exp.threats.busy() {
+                    ui.spinner();
+                }
+            });
+            if let Some((x, y)) = crate::threat_overlay::fob_advisor_section(ui, self.exp.fob_advice.as_ref(), &self.exp.hab_risks, false) {
+                self.go_to(x, y);
+            }
+        });
+
+        // 4. Tickets, Capture Races & Commander Asset Tracker
+        ui.separator();
+        egui::CollapsingHeader::new(RichText::new("Tickets & Commander assets").strong()).id_salt("exp-tactics").default_open(false).show(ui, |ui| {
+            {
+                let r = self.intel_readouts();
+                crate::tactics_ui::tactics_intel_section(ui, &r.tickets, &r.races, r.double.as_ref());
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut settings.pin_commander_hud, "Pin HUD");
+                ui.checkbox(&mut settings.show_commander_strikes, "Danger zones");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.exp.strike_enemy, true, "Enemy");
+                ui.selectable_value(&mut self.exp.strike_enemy, false, "Friendly");
+                egui::ComboBox::from_id_salt("cmd-asset").width(120.0).selected_text(self.exp.strike_asset.label()).show_ui(ui, |ui| {
+                    for a in CommanderAsset::ALL {
+                        ui.selectable_value(&mut self.exp.strike_asset, a, a.label());
+                    }
+                });
+            });
+            let team = if self.exp.strike_enemy { self.session.enemy_team() } else { self.session.my_team };
+            ui.horizontal(|ui| {
+                let armed = self.exp.pending_strike.is_some();
+                if ui.selectable_label(armed, if armed { "Click map to place strike..." } else { "Log strike on map" }).clicked() {
+                    self.exp.pending_strike = if armed { None } else { Some((team, self.exp.strike_asset)) };
+                }
+                if ui.small_button("Log timer only").clicked() {
+                    let t = self.stamp_t();
+                    let asset = self.exp.strike_asset;
+                    self.edit(|st, _| {
+                        st.commander.call(team, asset, t, 0.0, 0.0, 0.0);
+                    });
+                }
+            });
+        });
+
+        // 5. Opening rollout meet-line (#419)
+        ui.separator();
+        egui::CollapsingHeader::new(RichText::new("Opening rollout").strong()).id_salt("exp-rollout").default_open(settings.show_rollout).show(ui, |ui| {
+            self.exp_rollout_section(ui, settings);
+        });
+
+        // 6. Hull-down defilade (#420)
+        ui.separator();
+        egui::CollapsingHeader::new(RichText::new("Hull-down defilade").strong()).id_salt("exp-defilade").default_open(settings.show_defilade).show(ui, |ui| {
+            self.exp_defilade_section(ui, settings);
+        });
+
+        // 7. Squad Armor & Anti-Tank Penetration Reference
+        ui.separator();
+        egui::CollapsingHeader::new(RichText::new("Armor & AT penetration").strong()).id_salt("exp-armor").default_open(false).show(ui, |ui| {
+            self.exp.armor_card.ui(ui);
+        });
+
+        // 8. After-Action Review (AAR) Timeline
+        ui.separator();
+        egui::CollapsingHeader::new(RichText::new("After-action review (AAR)").strong()).id_salt("exp-aar").default_open(false).show(ui, |ui| {
+            let resp = self.exp.aar_panel.ui(ui, &self.session, &self.data.layer, Some(self.view_t), Some(self.view_t));
+            if let Some(t) = resp.scrub {
+                self.view_t = t;
+                self.follow = false;
+                self.playing = false;
+            }
+            if let Some((x, y)) = resp.jump {
+                self.go_to(x, y);
+            }
+        });
+    }
+
+    fn exp_capture_races(&self) -> (Vec<(String, RaceResult)>, Option<tactics::DoubleNeutral>) {
+        let flags = self.flags_at(self.view_t);
+        let t = self.view_t;
+        let ours: Vec<Squad> = self.session.state.marks.iter()
+            .filter(|m| m.active_at(t) && m.kind == MarkKind::Friendly && m.friendly.is_some_and(|f| f.moves()))
+            .map(|m| Squad { x: m.x, y: m.y, speed: if m.friendly == Some(FriendlyKind::Vehicle) { self.cfg.drive_speed } else { self.cfg.foot_speed }, players: m.alive(t) })
+            .collect();
+        let theirs: Vec<Squad> = self.session.state.marks.iter()
+            .filter(|m| m.active_at(t) && matches!(m.kind, MarkKind::Seen | MarkKind::Vehicle | MarkKind::Sound))
+            .map(|m| Squad { x: m.x, y: m.y, speed: if m.kind == MarkKind::Vehicle { self.cfg.drive_speed } else { self.cfg.foot_speed }, players: m.alive(t) })
+            .collect();
+        let mut races = Vec::new();
+        let mut best_our_attack: Option<f32> = None;
+        let mut best_enemy_attack: Option<f32> = None;
+        for z in self.zones(&flags).into_iter().filter(|z| z.open && matches!(z.state, FlagState::Active | FlagState::Neutral | FlagState::ConfirmedNeutral)) {
+            let p = &self.data.layer.slots[z.slot].points[z.point];
+            let fe = tactics::side_eta(&ours, (p.x, p.y));
+            let ee = tactics::side_eta(&theirs, (p.x, p.y));
+            if fe.is_none() && ee.is_none() {
+                continue;
+            }
+            let race = CaptureRace {
+                owner: Owner::Neutral,
+                friendly_eta: fe.map(|v| v.0),
+                enemy_eta: ee.map(|v| v.0),
+                friendly_players: fe.map_or(0, |v| v.1),
+                enemy_players: ee.map_or(0, |v| v.1),
+            };
+            if let Some((e, _)) = fe {
+                best_our_attack = Some(best_our_attack.map_or(e, |b| b.min(e)));
+            }
+            if let Some((e, _)) = ee {
+                best_enemy_attack = Some(best_enemy_attack.map_or(e, |b| b.min(e)));
+            }
+            races.push((p.name.clone(), race.evaluate()));
+            if races.len() >= 3 {
+                break;
+            }
+        }
+        let dbl = if best_our_attack.is_some() && best_enemy_attack.is_some() {
+            Some(double_neutral(best_our_attack, best_enemy_attack))
+        } else {
+            None
+        };
+        (races, dbl)
+    }
+
+    /// RAAS per-point probabilities and narrowing hints in the Flags panel.
+    pub(super) fn exp_flags_raas_section(&self, ui: &mut egui::Ui) {
+        if self.exp.raas_probs.is_empty() {
+            return;
+        }
+        let flags = self.flags_at(self.view_t);
+        ui.separator();
+        ui.label(RichText::new("RAAS zone odds (estimate)").size(11.0).strong());
+        for zp in self.exp.raas_probs.iter().take(8) {
+            let hint = raas_narrowing_hint(&self.data.layer, &flags, &zp.key)
+                .map(|h| format!(" ({} -> {} lanes)", h.lanes_before, h.lanes_after))
+                .unwrap_or_default();
+            ui.label(RichText::new(format!("  {}  {:.0}%{hint}", zp.name, zp.prob * 100.0)).size(11.5).color(if zp.prob >= 0.5 { style::ACTIVE } else { style::TEXT_DIM }));
+        }
+    }
+
+    /// Terrain elevation & LOS cross-section profile chart for a polyline (Route or Bearing).
+    pub(super) fn exp_profile_widget(&mut self, ui: &mut egui::Ui, pts: &[(f32, f32)], cache_key: u64) {
+        if pts.len() < 2 {
+            return;
+        }
+        let Some((surf, srev)) = self.exposure.surface() else { return };
+        let key = cache_key.wrapping_mul(31).wrapping_add(srev);
+        if self.exp.profile_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            let prof = profile::sample_elevation_profile(&surf, pts, &ProfileParams::default());
+            self.exp.profile_cache = Some((key, prof));
+        }
+        if let Some((_, prof)) = &self.exp.profile_cache {
+            ui.separator();
+            ui.label(RichText::new("Elevation & line of sight").size(11.5).strong());
+            crate::profile_ui::profile_chart(ui, prof, Vec2::new(ui.available_width().max(180.0), 110.0));
+        }
+    }
+
+    /// Acoustic gunfire distance estimator inside Sound mark details card.
+    pub(super) fn exp_sound_acoustics_ui(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.label(RichText::new("Sound distance (estimate)").size(11.5).strong());
+        egui::ComboBox::from_id_salt("sound-class").selected_text(self.exp.sound_class.label()).show_ui(ui, |ui| {
+            for c in SoundClass::ALL {
+                ui.selectable_value(&mut self.exp.sound_class, c, c.label());
+            }
+        });
+        if self.exp.sound_class.speeds().is_some() {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.exp.sound_use_gap, "Crack-thump gap (s)");
+                if self.exp.sound_use_gap {
+                    ui.add(egui::DragValue::new(&mut self.exp.sound_gap_s).speed(0.05).range(0.05..=5.0).suffix(" s"));
+                }
+            });
+        }
+        let gap = (self.exp.sound_use_gap && self.exp.sound_class.speeds().is_some()).then_some(self.exp.sound_gap_s);
+        let est = acoustics::estimate(self.exp.sound_class, gap);
+        ui.label(RichText::new(format!("Likely ~{:.0} m ({:.0}–{:.0} m)", est.likely, est.min, est.max)).size(11.5).color(style::ACTIVE));
+    }
+
+    /// Mortar CEP dispersion, radii and 3-shot walking bracketing salvo table inside mortar panel.
+    pub(super) fn exp_mortar_bracketing_ui(&self, ui: &mut egui::Ui, weapon_name: &str, range: f32, dh: f32, v: f32, mils: f32) {
+        let wpn = mortar::weapon(weapon_name);
+        let theta = mils / mortar::MILS_PER_RAD;
+        if let Some(disp) = mortar::dispersion_ellipse(&wpn, v, theta, range, dh) {
+            let rad = mortar::radii(&wpn);
+            ui.label(RichText::new(format!(
+                "CEP50 {:.0} m · R95 {:.0} m · lethal {:.0} m / suppress {:.0} m",
+                disp.cep_50_m, disp.r95_m, rad.lethal_m, rad.suppression_m
+            )).size(11.0).color(style::TEXT_DIM));
+        }
+        let salvo = mortar::bracketing_salvo(&wpn, range, dh, 25.0);
+        if !salvo.three.is_empty() {
+            egui::CollapsingHeader::new(RichText::new("Bracketing salvo (±25 m)").size(11.5)).id_salt("mortar-salvo").default_open(false).show(ui, |ui| {
+                egui::Grid::new("mortar-salvo-grid").striped(true).spacing(Vec2::new(8.0, 2.0)).show(ui, |ui| {
+                    ui.label(RichText::new("Offset").size(10.5).color(style::TEXT_DIM));
+                    ui.label(RichText::new("Elev").size(10.5).color(style::TEXT_DIM));
+                    ui.label(RichText::new("ToF").size(10.5).color(style::TEXT_DIM));
+                    ui.end_row();
+                    let deg = wpn.unit == mortar::AimUnit::Degrees;
+                    for s in &salvo.three {
+                        ui.label(RichText::new(format!("{:+.0} m", s.offset_m)).size(11.0));
+                        let elev = if deg {
+                            s.degrees.map(|d| format!("{d:.1}°"))
+                        } else {
+                            s.mils.map(|m| format!("{m:.0} mil"))
+                        }.unwrap_or_else(|| "–".into());
+                        ui.label(RichText::new(elev).size(11.0).monospace());
+                        let tof = s.flight_s.map(|t| format!("{t:.1}s")).unwrap_or_else(|| "–".into());
+                        ui.label(RichText::new(tof).size(11.0));
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+    }
+
+    /// Place a mark immediately from a natural-language Ctrl+K callout (e.g. "btr C4-5 nw").
+    pub(super) fn apply_callout(&mut self, c: ParsedCallout) {
+        let radius = (c.kind == MarkKind::Cleared).then_some(c.radius_m);
+        let heading = c.heading_rad.map(|h| (h, 2.5));
+        let id = self.place(c.kind, c.x, c.y, heading, radius);
+        let count = c.count.max(1);
+        let vclass = c.vclass;
+        let deployable = c.deployable;
+        let label = c.vehicle_or_weapon_hint;
+        self.edit(|st, _| {
+            if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
+                m.count = count;
+                if vclass.is_some() {
+                    m.vclass = vclass;
+                }
+                if deployable.is_some() {
+                    m.deployable = deployable;
+                }
+                if let Some(hint) = label {
+                    m.label = hint;
+                }
+            }
+        });
+        self.selected = Some(id);
+        self.go_to(c.x, c.y);
+        self.notice = Some(c.summary);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Stat Tracker entry carries what the match knows (#421): the layer, the mode and the latest
+    /// result logged.
+    #[test]
+    fn a_stat_draft_has_the_layer_mode_and_latest_result() {
+        let (mut l, _ctx) = testlive::live();
+        let set = Settings { game_server: "1.2.3.4:27165".into(), ..Settings::default() };
+        let d = l.stat_draft(&set);
+        assert_eq!((d.layer.as_str(), d.gamemode.as_str(), d.server.as_str()), ("T", "AAS", "1.2.3.4:27165"));
+        assert_eq!(d.win, None);
+        l.add_outcome(OutcomeKind::MatchResult { winner: Side::Enemy, tickets_left: None }, 100.0, None, Vec::new());
+        l.add_outcome(OutcomeKind::MatchResult { winner: Side::Mine, tickets_left: Some(40) }, 200.0, None, Vec::new());
+        assert_eq!(l.match_won(), Some(true));
+        assert_eq!(l.stat_draft(&set).win, Some(true));
+    }
+
+    /// Marking a match as a test in Live keeps it from counting and saves it (#427).
+    #[test]
+    fn the_test_match_switch_excludes_the_match_and_marks_it_for_saving() {
+        let (mut l, _ctx) = testlive::live();
+        assert!(l.session.is_real());
+        let rev = l.session.revision;
+        l.dirty_save = None;
+        l.set_test_match(true);
+        assert!(l.session.excluded && !l.session.is_real());
+        assert!(l.session.revision > rev && l.dirty_save.is_some());
+        l.set_test_match(false);
+        assert!(l.session.is_real());
+    }
+
+    /// A finished background job is collected once, and a new one only starts when the inputs move (#423).
+    #[test]
+    fn background_results_start_only_when_inputs_change() {
+        let ctx = egui::Context::default();
+        let mut bg: Bg<u32, u32> = Bg::default();
+        assert!(bg.due(1));
+        bg.start(1, "t", &ctx, || Ok(41));
+        assert!(!bg.due(1) && !bg.due(2) && bg.busy());
+        let mut got = None;
+        testlive::wait("the job", || {
+            got = bg.landed();
+            got.is_some()
+        });
+        assert_eq!(got, Some(41));
+        assert!(!bg.due(1));
+        assert!(bg.due(2));
+    }
+
+    /// The legend lists only the circle layers that are on and have something to show (#424).
+    #[test]
+    fn the_circle_key_lists_only_layers_on_show() {
+        let (mut l, _ctx) = testlive::live();
+        let mut set = Settings { show_hab_proxy: false, show_threat_rings: true, show_fob_advisor: true, ..Settings::default() };
+        assert!(l.circle_legend_items(&set).is_empty());
+        l.exp.threat_rings = vec![ThreatRing { mark_id: 1, kind: fob_advisor::ThreatKind::Tow, x: 0.0, y: 0.0, radius: 100.0, label: String::new(), outline: None }];
+        l.exp.fob_advice = Some(Advice { spots: vec![], ..Advice::default() });
+        assert_eq!(l.circle_legend_items(&set), vec![CircleLegendItem::Wez]);
+        set.show_threat_rings = false;
+        assert!(l.circle_legend_items(&set).is_empty());
+    }
+}

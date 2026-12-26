@@ -72,6 +72,8 @@ pub struct Source {
     pub roads: Arc<squadprob_core::roads::Roads>,
     /// The playable area's box in metres, for the height colours.
     pub playable: Option<[f32; 4]>,
+    /// The playable border polygon in metres, used to cull out-of-bounds contours and features (#434).
+    pub border: Vec<(f32, f32)>,
 }
 
 /// The box round a playable border.
@@ -102,6 +104,7 @@ impl Source {
             roads: if detail >= 1 { &topo_roads } else { &[] },
             paved: if detail >= 1 { &self.roads.paved } else { &[] },
             playable: if look == HEIGHT_LOOK { self.playable } else { None },
+            border: &self.border,
         };
         let (px, pw, ph) = topo::render(&scene, SIDE, [&topo::DAY, &topo::NIGHT, &topo::HEIGHT][look]);
         (egui::ColorImage::from_rgba_unmultiplied([pw, ph], &px), topo::contour_lines(&scene))
@@ -146,6 +149,7 @@ impl Live {
             heights: if plan.as_ref().is_some_and(|p| p.ground.is_some()) { None } else { d.heights.clone() },
             roads: d.roads.clone(),
             playable: border_box(&d.layer.border),
+            border: d.layer.border.clone(),
         };
         let job = Job::spawn("topo", ctx, move || Ok(from.draw(plan.as_deref().unwrap_or(&Plan::default()), l, detail)));
         t.job = Some((l, t.rev, detail, job));
@@ -194,28 +198,312 @@ pub fn line_color(look: usize) -> egui::Color32 {
 }
 
 /// Screen points per metre below which the ordinary lines are left out: they would only be a haze.
-const MINOR_FROM_ZOOM: f32 = 0.12;
-/// More lines than this on screen and the ordinary ones are left out, whatever the zoom.
-const MAX_LINES: usize = 60_000;
+const MINOR_FROM_ZOOM: f32 = 0.16;
+/// Hard cap on contour segments emitted into one 2D frame mesh so zoomed-out hilly maps stay fast (#432).
+const MAX_SCREEN_SEGMENTS: usize = 16_000;
+/// Spatial tile grid dimension for fast viewport culling of contour segments (#432).
+const TILES: usize = 16;
+/// Segments shorter than this many screen points are invisible dust and skipped while zoomed out.
+const MIN_SEG_PX: f32 = 0.75;
 
-/// Draw contour lines over a map, anti-aliased at a constant width on the screen. `to_screen` maps
-/// metres to screen points, `zoom` is points per metre and `clip` the visible area.
-pub fn paint_contours(painter: &egui::Painter, lines: &topo::Contours, colour: egui::Color32, zoom: f32, clip: egui::Rect, to_screen: impl Fn(f32, f32) -> egui::Pos2) {
-    // Project each segment once, cull it against the clip with plain comparisons (same result as
-    // `Rect::intersects` on the segment's bounding box), and build the shape only if it is seen.
-    let project = |l: &[f32; 4]| -> Option<[egui::Pos2; 2]> {
-        let (a, b) = (to_screen(l[0], l[1]), to_screen(l[2], l[3]));
-        let out = a.x.max(b.x) < clip.min.x || a.x.min(b.x) > clip.max.x || a.y.max(b.y) < clip.min.y || a.y.min(b.y) > clip.max.y;
-        (!out).then_some([a, b])
-    };
-    let major_stroke = egui::Stroke::new(1.4, colour.gamma_multiply(0.9));
-    let minor_stroke = egui::Stroke::new(0.8, colour.gamma_multiply(0.6));
-    let major: Vec<egui::Shape> = lines.major.iter().filter_map(project).map(|p| egui::Shape::line_segment(p, major_stroke)).collect();
-    if zoom >= MINOR_FROM_ZOOM && major.len() < MAX_LINES {
-        let minor: Vec<egui::Shape> = lines.minor.iter().filter_map(project).take(MAX_LINES).map(|p| egui::Shape::line_segment(p, minor_stroke)).collect();
-        painter.extend(minor);
+#[derive(Clone, Copy)]
+struct Seg {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    /// Unit perpendicular normal in world (and screen, up to uniform scale) space.
+    nx: f32,
+    ny: f32,
+    /// Segment length in world metres.
+    len: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LinesKey {
+    major_ptr: usize,
+    major_len: usize,
+    minor_ptr: usize,
+    minor_len: usize,
+    sample: [u32; 4],
+}
+
+impl LinesKey {
+    fn of(lines: &topo::Contours) -> Self {
+        let s = lines.major.first().or_else(|| lines.minor.first()).copied().unwrap_or([0.0; 4]);
+        Self {
+            major_ptr: lines.major.as_ptr() as usize,
+            major_len: lines.major.len(),
+            minor_ptr: lines.minor.as_ptr() as usize,
+            minor_len: lines.minor.len(),
+            sample: s.map(f32::to_bits),
+        }
     }
-    painter.extend(major);
+}
+
+struct ContourIndex {
+    key: LinesKey,
+    min_x: f32,
+    min_y: f32,
+    inv_tx: f32,
+    inv_ty: f32,
+    major: Vec<Vec<Seg>>,
+    minor: Vec<Vec<Seg>>,
+}
+
+impl ContourIndex {
+    fn build(lines: &topo::Contours) -> Self {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for l in lines.major.iter().chain(&lines.minor) {
+            min_x = min_x.min(l[0]).min(l[2]);
+            min_y = min_y.min(l[1]).min(l[3]);
+            max_x = max_x.max(l[0]).max(l[2]);
+            max_y = max_y.max(l[1]).max(l[3]);
+        }
+        if !min_x.is_finite() {
+            min_x = 0.0;
+            min_y = 0.0;
+            max_x = 1.0;
+            max_y = 1.0;
+        }
+        let span_x = (max_x - min_x).max(1.0);
+        let span_y = (max_y - min_y).max(1.0);
+        let inv_tx = TILES as f32 / span_x;
+        let inv_ty = TILES as f32 / span_y;
+        let mut major = vec![Vec::new(); TILES * TILES];
+        let mut minor = vec![Vec::new(); TILES * TILES];
+        let insert = |src: &[[f32; 4]], dst: &mut [Vec<Seg>]| {
+            for l in src {
+                let dx = l[2] - l[0];
+                let dy = l[3] - l[1];
+                let len = dx.hypot(dy);
+                if len < 1e-4 {
+                    continue;
+                }
+                let seg = Seg { x0: l[0], y0: l[1], x1: l[2], y1: l[3], nx: -dy / len, ny: dx / len, len };
+                let cx = (l[0] + l[2]) * 0.5;
+                let cy = (l[1] + l[3]) * 0.5;
+                let tx = (((cx - min_x) * inv_tx).floor() as isize).clamp(0, (TILES - 1) as isize) as usize;
+                let ty = (((cy - min_y) * inv_ty).floor() as isize).clamp(0, (TILES - 1) as isize) as usize;
+                dst[ty * TILES + tx].push(seg);
+            }
+        };
+        insert(&lines.major, &mut major);
+        insert(&lines.minor, &mut minor);
+        Self { key: LinesKey::of(lines), min_x, min_y, inv_tx, inv_ty, major, minor }
+    }
+
+    fn tile_range(&self, wx0: f32, wy0: f32, wx1: f32, wy1: f32) -> (usize, usize, usize, usize) {
+        let tx0 = (((wx0 - self.min_x) * self.inv_tx).floor() as isize - 1).clamp(0, (TILES - 1) as isize) as usize;
+        let tx1 = (((wx1 - self.min_x) * self.inv_tx).ceil() as isize + 1).clamp(0, (TILES - 1) as isize) as usize;
+        let ty0 = (((wy0 - self.min_y) * self.inv_ty).floor() as isize - 1).clamp(0, (TILES - 1) as isize) as usize;
+        let ty1 = (((wy1 - self.min_y) * self.inv_ty).ceil() as isize + 1).clamp(0, (TILES - 1) as isize) as usize;
+        (tx0, tx1, ty0, ty1)
+    }
+}
+
+struct MeshCache {
+    index_key: LinesKey,
+    colour: egui::Color32,
+    zoom_bits: u32,
+    /// Origin `(ox, oy)` at which `mesh` vertices were built.
+    origin: (f32, f32),
+    /// Padded screen clip rect that `mesh` covers at `origin`.
+    built_clip: egui::Rect,
+    mesh: Arc<egui::Mesh>,
+}
+
+struct ContourCaches {
+    indices: Vec<Arc<ContourIndex>>,
+    mesh: Option<MeshCache>,
+}
+
+static CONTOUR_CACHE: std::sync::LazyLock<parking_lot::Mutex<ContourCaches>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(ContourCaches { indices: Vec::new(), mesh: None }));
+
+fn index_for(lines: &topo::Contours) -> Arc<ContourIndex> {
+    let key = LinesKey::of(lines);
+    let mut guard = CONTOUR_CACHE.lock();
+    if let Some(pos) = guard.indices.iter().position(|idx| idx.key == key) {
+        let found = guard.indices.remove(pos);
+        guard.indices.push(found.clone());
+        return found;
+    }
+    drop(guard);
+    let built = Arc::new(ContourIndex::build(lines));
+    let mut guard = CONTOUR_CACHE.lock();
+    if guard.indices.len() >= 4 {
+        guard.indices.remove(0);
+    }
+    guard.indices.push(built.clone());
+    built
+}
+
+fn push_quad(mesh: &mut egui::Mesh, ax: f32, ay: f32, bx: f32, by: f32, nx: f32, ny: f32, half_w: f32, col: egui::Color32) {
+    let (ox, oy) = (nx * half_w, ny * half_w);
+    let base = mesh.vertices.len() as u32;
+    let uv = egui::epaint::WHITE_UV;
+    mesh.vertices.push(egui::epaint::Vertex { pos: egui::Pos2::new(ax - ox, ay - oy), uv, color: col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: egui::Pos2::new(ax + ox, ay + oy), uv, color: col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: egui::Pos2::new(bx + ox, by + oy), uv, color: col });
+    mesh.vertices.push(egui::epaint::Vertex { pos: egui::Pos2::new(bx - ox, by - oy), uv, color: col });
+    mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+/// Build one `egui::Mesh` of visible contour quads for the given affine screen transform.
+fn build_contour_mesh(idx: &ContourIndex, colour: egui::Color32, zoom: f32, sx: f32, sy: f32, ox: f32, oy: f32, clip: egui::Rect) -> egui::Mesh {
+    let inv_sx = if sx.abs() > 1e-6 { 1.0 / sx } else { 0.0 };
+    let inv_sy = if sy.abs() > 1e-6 { 1.0 / sy } else { 0.0 };
+    let wx_a = (clip.min.x - ox) * inv_sx;
+    let wx_b = (clip.max.x - ox) * inv_sx;
+    let wy_a = (clip.min.y - oy) * inv_sy;
+    let wy_b = (clip.max.y - oy) * inv_sy;
+    let (wx0, wx1) = (wx_a.min(wx_b), wx_a.max(wx_b));
+    let (wy0, wy1) = (wy_a.min(wy_b), wy_a.max(wy_b));
+    let (tx0, tx1, ty0, ty1) = idx.tile_range(wx0, wy0, wx1, wy1);
+
+    // Count candidate segments in visible tiles first so we can apply an even stride if > budget.
+    let mut major_est = 0usize;
+    let mut minor_est = 0usize;
+    let want_minor = zoom >= MINOR_FROM_ZOOM;
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let t = ty * TILES + tx;
+            major_est += idx.major[t].len();
+            if want_minor {
+                minor_est += idx.minor[t].len();
+            }
+        }
+    }
+
+    let major_stride = (major_est / MAX_SCREEN_SEGMENTS).max(1);
+    let cap_verts = (major_est.min(MAX_SCREEN_SEGMENTS) + if want_minor { minor_est.min(MAX_SCREEN_SEGMENTS / 2) } else { 0 }) * 4;
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(cap_verts);
+    mesh.indices.reserve(cap_verts / 4 * 6);
+
+    let min_world_len = if zoom > 1e-5 { MIN_SEG_PX / zoom } else { 0.0 };
+    let major_col = colour.gamma_multiply(0.88);
+    let minor_col = colour.gamma_multiply(0.52);
+
+    let mut emitted = 0usize;
+    // Draw minor contours first so major lines sit crisply on top.
+    if want_minor && major_est < MAX_SCREEN_SEGMENTS {
+        let minor_budget = MAX_SCREEN_SEGMENTS.saturating_sub(major_est.min(MAX_SCREEN_SEGMENTS / 2));
+        let minor_stride = (minor_est / minor_budget.max(1)).max(1);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                for (k, seg) in idx.minor[ty * TILES + tx].iter().enumerate() {
+                    if k % minor_stride != 0 || seg.len < min_world_len {
+                        continue;
+                    }
+                    let (ax, ay) = (seg.x0 * sx + ox, seg.y0 * sy + oy);
+                    let (bx, by) = (seg.x1 * sx + ox, seg.y1 * sy + oy);
+                    if ax.max(bx) < clip.min.x || ax.min(bx) > clip.max.x || ay.max(by) < clip.min.y || ay.min(by) > clip.max.y {
+                        continue;
+                    }
+                    push_quad(&mut mesh, ax, ay, bx, by, seg.nx, seg.ny, 0.45, minor_col);
+                    emitted += 1;
+                    if emitted >= minor_budget {
+                        break;
+                    }
+                }
+                if emitted >= minor_budget {
+                    break;
+                }
+            }
+            if emitted >= minor_budget {
+                break;
+            }
+        }
+    }
+
+    let mut major_emitted = 0usize;
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            for (k, seg) in idx.major[ty * TILES + tx].iter().enumerate() {
+                if k % major_stride != 0 || seg.len < min_world_len * 0.7 {
+                    continue;
+                }
+                let (ax, ay) = (seg.x0 * sx + ox, seg.y0 * sy + oy);
+                let (bx, by) = (seg.x1 * sx + ox, seg.y1 * sy + oy);
+                if ax.max(bx) < clip.min.x || ax.min(bx) > clip.max.x || ay.max(by) < clip.min.y || ay.min(by) > clip.max.y {
+                    continue;
+                }
+                push_quad(&mut mesh, ax, ay, bx, by, seg.nx, seg.ny, 0.75, major_col);
+                major_emitted += 1;
+                if major_emitted >= MAX_SCREEN_SEGMENTS {
+                    return mesh;
+                }
+            }
+        }
+    }
+    mesh
+}
+
+/// Draw contour lines over a 2D map as one cached GPU mesh (#432). `to_screen` maps metres to
+/// screen points (affine scale + offset), `zoom` is points per metre and `clip` the visible area.
+pub fn paint_contours(painter: &egui::Painter, lines: &topo::Contours, colour: egui::Color32, zoom: f32, clip: egui::Rect, to_screen: impl Fn(f32, f32) -> egui::Pos2) {
+    if lines.major.is_empty() && lines.minor.is_empty() {
+        return;
+    }
+    let p0 = to_screen(0.0, 0.0);
+    let px = to_screen(1000.0, 0.0);
+    let py = to_screen(0.0, 1000.0);
+    let sx = (px.x - p0.x) * 0.001;
+    let sy = (py.y - p0.y) * 0.001;
+    let (ox, oy) = (p0.x, p0.y);
+    let idx = index_for(lines);
+    let zoom_bits = zoom.to_bits();
+
+    // Fast path: reuse cached mesh directly if stationary, or translate if panned inside the padded margin.
+    {
+        let guard = CONTOUR_CACHE.lock();
+        if let Some(c) = &guard.mesh {
+            if c.index_key == idx.key && c.colour == colour && c.zoom_bits == zoom_bits {
+                let dx = ox - c.origin.0;
+                let dy = oy - c.origin.1;
+                if dx.abs() < 1e-3 && dy.abs() < 1e-3 && c.built_clip.contains_rect(clip) {
+                    if !c.mesh.is_empty() {
+                        painter.add(egui::Shape::Mesh(c.mesh.clone()));
+                    }
+                    return;
+                }
+                // Shifted viewport in built-mesh coordinates: still inside the padded build rect?
+                let shifted = clip.translate(egui::Vec2::new(-dx, -dy));
+                if c.built_clip.contains_rect(shifted) {
+                    if !c.mesh.is_empty() {
+                        let mut moved = (*c.mesh).clone();
+                        let delta = egui::Vec2::new(dx, dy);
+                        for v in &mut moved.vertices {
+                            v.pos += delta;
+                        }
+                        painter.add(egui::Shape::Mesh(Arc::new(moved)));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // Build with a 25% viewport margin so short pans reuse the mesh without re-culling.
+    let pad = clip.size() * 0.25;
+    let padded = clip.expand2(pad);
+    let mesh = Arc::new(build_contour_mesh(&idx, colour, zoom, sx, sy, ox, oy, padded));
+    if !mesh.is_empty() {
+        painter.add(egui::Shape::Mesh(mesh.clone()));
+    }
+    CONTOUR_CACHE.lock().mesh = Some(MeshCache {
+        index_key: idx.key,
+        colour,
+        zoom_bits,
+        origin: (ox, oy),
+        built_clip: padded,
+        mesh,
+    });
 }
 
 /// The picture with the contour lines painted in, for the 3D ground.
@@ -301,5 +589,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn contour_mesh_culls_and_bounds_segments() {
+        let mut lines = squadprob_core::topo::Contours::default();
+        // 50,000 segments spread across 4000x4000 m
+        for k in 0..50_000usize {
+            let x = (k % 250) as f32 * 16.0;
+            let y = (k / 250) as f32 * 20.0;
+            lines.major.push([x, y, x + 10.0, y + 6.0]);
+        }
+        let idx = super::ContourIndex::build(&lines);
+        let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+        // Zoomed in: only a small corner fits in the viewport, so far fewer than 50,000 quads are emitted
+        let mesh_in = super::build_contour_mesh(&idx, egui::Color32::WHITE, 1.0, 1.0, 1.0, 0.0, 0.0, clip);
+        assert!(!mesh_in.is_empty());
+        assert!(mesh_in.vertices.len() / 4 < 4_000, "spatial cull missed: {} quads", mesh_in.vertices.len() / 4);
+        assert_eq!(mesh_in.indices.len(), mesh_in.vertices.len() / 4 * 6);
+        // Zoomed all the way out: capped at MAX_SCREEN_SEGMENTS
+        let mesh_out = super::build_contour_mesh(&idx, egui::Color32::WHITE, 0.2, 0.2, 0.2, 0.0, 0.0, clip);
+        assert!(mesh_out.vertices.len() / 4 <= super::MAX_SCREEN_SEGMENTS);
+    }
+
+    #[test]
+    fn paint_contours_reuses_cached_mesh_when_stationary_and_panning() {
+        use std::sync::Arc;
+        let ctx = egui::Context::default();
+        let lines = squadprob_core::topo::Contours {
+            major: vec![[100.0, 100.0, 200.0, 150.0], [300.0, 200.0, 400.0, 250.0]],
+            minor: vec![[120.0, 120.0, 180.0, 140.0]],
+        };
+        let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+        // Frame 1: builds cache
+        ctx.run_ui(Default::default(), |ui| {
+            super::paint_contours(ui.painter(), &lines, egui::Color32::WHITE, 0.5, clip, |x, y| egui::Pos2::new(x * 0.5, y * 0.5));
+        }).textures_delta.clear();
+        let first_ptr = super::CONTOUR_CACHE.lock().mesh.as_ref().map(|c| Arc::as_ptr(&c.mesh));
+        assert!(first_ptr.is_some());
+        // Frame 2: identical transform reuses exact cached Arc<Mesh>
+        ctx.run_ui(Default::default(), |ui| {
+            super::paint_contours(ui.painter(), &lines, egui::Color32::WHITE, 0.5, clip, |x, y| egui::Pos2::new(x * 0.5, y * 0.5));
+        }).textures_delta.clear();
+        let second_ptr = super::CONTOUR_CACHE.lock().mesh.as_ref().map(|c| Arc::as_ptr(&c.mesh));
+        assert_eq!(first_ptr, second_ptr);
+        // Frame 3: small pan within 25% margin translates without replacing cache entry
+        ctx.run_ui(Default::default(), |ui| {
+            super::paint_contours(ui.painter(), &lines, egui::Color32::WHITE, 0.5, clip, |x, y| egui::Pos2::new(x * 0.5 + 30.0, y * 0.5 + 20.0));
+        }).textures_delta.clear();
+        let third_ptr = super::CONTOUR_CACHE.lock().mesh.as_ref().map(|c| Arc::as_ptr(&c.mesh));
+        assert_eq!(first_ptr, third_ptr);
     }
 }

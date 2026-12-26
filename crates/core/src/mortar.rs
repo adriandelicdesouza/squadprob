@@ -455,6 +455,405 @@ pub fn weapon(name: &str) -> Weapon {
     WEAPONS.iter().copied().find(|w| w.name == name).unwrap_or(WEAPONS[0])
 }
 
+/// What kind of indirect fire a weapon is, for the radii that come from no data file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeaponClass {
+    /// Mortars and the M121 carrier.
+    Mortar,
+    /// Rocket artillery and the Hell Cannon.
+    Rocket,
+    /// Automatic grenade launchers.
+    Grenade,
+}
+
+/// The class of `w`, read from its name.
+pub fn class_of(w: &Weapon) -> WeaponClass {
+    let n = w.name;
+    if n.contains("Mortar") || n.starts_with("M1064") {
+        WeaponClass::Mortar
+    } else if n.contains("Mk19") || n.contains("AGS") {
+        WeaponClass::Grenade
+    } else {
+        WeaponClass::Rocket
+    }
+}
+
+/// Health of a soldier: 100 (Squad Wiki, Health). A hit of 100 or more kills outright.
+pub const SOLDIER_HP: f32 = 100.0;
+/// The damage SquadCalc draws its outer circle at (Deducing Damage Radius): 25 hp, enough to wound.
+pub const INJURY_HP: f32 = 25.0;
+
+/// The circles around an impact, in metres.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Radii {
+    /// Out to here a hit does at least 100 hp: a kill.
+    pub lethal_m: f32,
+    /// Out to here a hit does at least 25 hp.
+    pub injury_m: f32,
+    /// Beyond this the shell does no damage at all (the data's damage end).
+    pub damage_edge_m: f32,
+    /// How far the blast suppresses. A guess: no source gives Squad's explosive suppression radius.
+    pub suppression_m: f32,
+}
+
+/// The circles around a ground impact of `w`. Lethal and injury radii follow SquadCalc's Deducing
+/// Damage Radius page from the weapon's damage falloff (src/data/weapons.js); the suppression radius
+/// is a guess per class.
+pub fn radii(w: &Weapon) -> Radii {
+    // guesses, not from any source: about the distance players report being suppressed at
+    let suppression_m = match class_of(w) {
+        WeaponClass::Mortar => 50.0,
+        WeaponClass::Rocket => 40.0,
+        WeaponClass::Grenade => 20.0,
+    };
+    Radii {
+        lethal_m: w.damage.distance_for(SOLDIER_HP),
+        injury_m: w.damage.distance_for(INJURY_HP),
+        damage_edge_m: w.damage.end,
+        suppression_m,
+    }
+}
+
+/// Where the shells of one aim point come down: an ellipse on the ground, long in range, narrower
+/// across. All estimates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Dispersion {
+    /// Half the ellipse's size along the line of fire (m).
+    pub range_radius_m: f32,
+    /// Half its size across the line of fire (m).
+    pub cross_radius_m: f32,
+    /// Radius that half the shells fall inside (circular error probable, m).
+    pub cep_50_m: f32,
+    /// Radius that 95 in 100 shells fall inside (m).
+    pub r95_m: f32,
+    /// How steeply the shell comes down, degrees below the horizon.
+    pub descent_deg: f32,
+    /// Seconds in the air.
+    pub flight_s: f32,
+    pub radii: Radii,
+}
+
+/// The spread of shells fired by `w` at speed `v` and barrel angle `theta` (rad) at a target `range` m
+/// away and `dh` m higher. The weapon's spread (`moa`, the full cone) tilts the barrel by up to half
+/// of it either way. Along the line of fire that moves the landing point over the ranges the
+/// elevations inside the cone reach at the target's height: wide for steep mortar shots, smallest
+/// near 45° where range hardly changes with elevation. Across, it is the cone's half angle times the
+/// length of the path, as SquadCalc's Deducing Spread page works it. Assumption: shells land evenly
+/// over the ellipse, as a direction drawn evenly from a narrow cone does. None when the shell never
+/// reaches the target.
+pub fn dispersion_ellipse(w: &Weapon, v: f32, theta: f32, range: f32, dh: f32) -> Option<Dispersion> {
+    if v <= 0.0 || range <= 0.0 {
+        return None;
+    }
+    let (h_at, flight_s) = flight_at(w, v, theta, range)?;
+    let half = (w.moa / 60.0).to_radians() / 2.0;
+    // descent angle from the slope of the path just short of the target
+    let dd = (range * 1e-3).max(0.05);
+    let (h_before, _) = flight_at(w, v, theta, range - dd)?;
+    let descent = (-(h_at - h_before) / dd).atan();
+    // the ranges reached across the cone; sampled, since near 45° the edges land short of the middle
+    const K: usize = 20;
+    let reach: Vec<f32> = (0..=K)
+        .filter_map(|k| distance_for_elevation(w, v, (theta - half + 2.0 * half * k as f32 / K as f32) * MILS_PER_RAD, dh))
+        .collect();
+    if reach.len() < 2 {
+        return None;
+    }
+    let range_radius_m = (reach.iter().copied().fold(f32::NEG_INFINITY, f32::max) - reach.iter().copied().fold(f32::INFINITY, f32::min)) / 2.0;
+    // path length to the target, summed along the flight
+    const N: usize = 200;
+    let (mut len, mut prev) = (0.0f32, (0.0f32, 0.0f32));
+    for k in 1..=N {
+        let d = range * k as f32 / N as f32;
+        let Some((y, _)) = flight_at(w, v, theta, d) else { break };
+        len += (d - prev.0).hypot(y - prev.1);
+        prev = (d, y);
+    }
+    let cross_radius_m = half * len;
+    Some(Dispersion {
+        range_radius_m,
+        cross_radius_m,
+        cep_50_m: ellipse_radius_holding(range_radius_m, cross_radius_m, 0.5),
+        r95_m: ellipse_radius_holding(range_radius_m, cross_radius_m, 0.95),
+        descent_deg: descent.to_degrees(),
+        flight_s,
+        radii: radii(w),
+    })
+}
+
+/// Radius of the circle around the centre that holds share `q` of points spread evenly over an
+/// ellipse with half axes `a` and `b`. In polar form the ellipse's edge is at
+/// ρ(φ) = 1 / sqrt(cos²φ/a² + sin²φ/b²), so the share inside radius r is
+/// ∫ min(r, ρ(φ))² dφ / (2π·a·b), solved for r by bisection.
+fn ellipse_radius_holding(a: f32, b: f32, q: f32) -> f32 {
+    let (a, b) = (a.max(1e-6) as f64, b.max(1e-6) as f64);
+    const N: usize = 720;
+    let edge: Vec<f64> = (0..N)
+        .map(|k| {
+            let phi = (k as f64 + 0.5) / N as f64 * std::f64::consts::TAU;
+            1.0 / ((phi.cos() / a).powi(2) + (phi.sin() / b).powi(2)).sqrt()
+        })
+        .collect();
+    let share = |r: f64| edge.iter().map(|&e| r.min(e).powi(2)).sum::<f64>() * (std::f64::consts::TAU / N as f64) / (std::f64::consts::TAU * a * b);
+    let (mut lo, mut hi) = (0.0, a.max(b));
+    for _ in 0..60 {
+        let mid = (lo + hi) / 2.0;
+        if share(mid) < q as f64 {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    ((lo + hi) / 2.0) as f32
+}
+
+/// One round of a walking fire mission.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SalvoShot {
+    /// Metres beyond (+) or short of (-) the target.
+    pub offset_m: f32,
+    pub range_m: f32,
+    /// What the sight reads (mils, after any readout offset) and the same in degrees. None when the
+    /// weapon can't reach; `error` says why.
+    pub mils: Option<f32>,
+    pub degrees: Option<f32>,
+    pub flight_s: Option<f32>,
+    pub error: Option<AimError>,
+    /// Wait this long after the first round so every round lands at once (time on target).
+    pub fire_after_s: Option<f32>,
+}
+
+/// A bracketing fire mission: the same aim walked short and long of the target.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Salvo {
+    /// Three rounds: -step, on target, +step.
+    pub three: Vec<SalvoShot>,
+    /// Five rounds: -2 steps to +2 steps.
+    pub five: Vec<SalvoShot>,
+    /// Longest minus shortest flight of the five (s): how far apart the rounds land when fired
+    /// together, and how long the tubes must stagger to land at once.
+    pub tot_delta_s: f32,
+}
+
+/// A walking fire mission for `w` at a target `range` m away and `dh` m higher, stepping `step_m` m
+/// each round. Every round is solved on the weapon's own arc, and the time-on-target waits are worked
+/// out within each table, so each tube of a multi-tube mission knows when to fire.
+pub fn bracketing_salvo(w: &Weapon, range: f32, dh: f32, step_m: f32) -> Salvo {
+    let shot = |k: i32| {
+        let offset_m = k as f32 * step_m;
+        let range_m = range + offset_m;
+        let barrel = aim(w, w.velocity, range_m, dh);
+        let (mils, flight_s, error) = match barrel {
+            Ok(m) => (Some(readout_mils(w, m)), flight_time(w, w.velocity, m, range_m), None),
+            Err(e) => (None, None, Some(e)),
+        };
+        SalvoShot { offset_m, range_m, mils, degrees: mils.map(mils_to_degrees), flight_s, error, fire_after_s: None }
+    };
+    let table = |ks: &[i32]| {
+        let mut v: Vec<SalvoShot> = ks.iter().map(|&k| shot(k)).collect();
+        let longest = v.iter().filter_map(|s| s.flight_s).fold(f32::NEG_INFINITY, f32::max);
+        for s in &mut v {
+            s.fire_after_s = s.flight_s.map(|t| longest - t);
+        }
+        v
+    };
+    let five = table(&[-2, -1, 0, 1, 2]);
+    let times: Vec<f32> = five.iter().filter_map(|s| s.flight_s).collect();
+    let tot_delta_s = if times.is_empty() { 0.0 } else { times.iter().copied().fold(f32::NEG_INFINITY, f32::max) - times.iter().copied().fold(f32::INFINITY, f32::min) };
+    Salvo { three: table(&[-1, 0, 1]), five, tot_delta_s }
+}
+
+/// The close and far range circles of a weapon (#429), in ground metres from the weapon.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangeLimits {
+    /// Closer than this no shell lands: the dead zone.
+    pub min_m: f32,
+    /// Further than this no shell lands.
+    pub max_m: f32,
+}
+
+impl RangeLimits {
+    /// Whether a target `d` m away lies between the two circles.
+    pub fn contains(&self, d: f32) -> bool {
+        d >= self.min_m && d <= self.max_m
+    }
+    /// Whether anything at all can be hit: false when the far circle is inside the close one.
+    pub fn reachable(&self) -> bool {
+        self.max_m > self.min_m
+    }
+}
+
+/// Barrel degrees to mils.
+fn deg_mils(deg: f32) -> f32 {
+    deg * 6400.0 / 360.0
+}
+
+/// The close and far circles of `w` at speed `v` for a target `dh` m above (negative: below) the
+/// muzzle. Close: the weapon's minimum distance from the data, or where the barrel at its limit comes
+/// down, whichever is further. The limit is the steepest barrel for a high-angle weapon (a mortar
+/// can't land closer than its steepest shot) and the flattest for a low-angle one (the Grad's 14.2°
+/// floor keeps it from hitting anything nearer than about 970 m). Far: the height-aware reach
+/// (`max_range_at`) when `real_max` is on, else the flat-ground reach (`max_range`). With `real_max`
+/// off the height is ignored for both circles, so they stay a matching pair.
+pub fn range_limits(w: &Weapon, v: f32, dh: f32, real_max: bool) -> RangeLimits {
+    let dh = if real_max { dh } else { 0.0 };
+    let max_m = if real_max { max_range_at(w, v, dh) } else { max_range(w, v) };
+    let limit = match w.arc {
+        Arc::High => w.max_elev,
+        Arc::Low => w.min_elev,
+    };
+    // None at 90° straight up, or below the horizon on flat ground: the barrel limit adds no dead zone
+    let edge = distance_for_elevation(w, v, deg_mils(limit), dh).unwrap_or(0.0);
+    RangeLimits { min_m: w.min_distance.max(edge), max_m }
+}
+
+/// The `WEAPONS` entry an indirect-fire deployable fires, for its range circles. None for direct-fire
+/// emplacements (HMG, TOW, AA, SPG) and for everything that isn't a weapon.
+pub fn weapon_for_deployable(d: crate::session::DeployableKind) -> Option<&'static str> {
+    use crate::session::DeployableKind as D;
+    match d {
+        D::Mortar => Some("Mortar"),
+        // the same pairing as reach.rs uses for the rocket pod's ring
+        D::RocketPod => Some("UB-32"),
+        _ => None,
+    }
+}
+
+/// Whether the shells of a firing solution get past what lies along the line of fire (#430).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipStatus {
+    /// Every sampled ray of the spread gets through.
+    Clear,
+    /// The aimed ray gets through, but some of the spread hits an obstacle on the way.
+    PartialClip,
+    /// The aimed ray itself hits an obstacle.
+    Blocked,
+}
+
+/// One slice of the spread of shells along the path, `dist_m` from the weapon.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConeSample {
+    /// Ground distance along the line of fire (m).
+    pub dist_m: f32,
+    /// Height of the aimed ray relative to the muzzle (m).
+    pub nominal_z: f32,
+    /// Lowest and highest of the sampled rays here (m, relative to the muzzle). Plain flight heights:
+    /// past where a ray comes down it keeps falling, since the ground is not looked at.
+    pub low_z: f32,
+    pub high_z: f32,
+    /// Half the width of the spread across the line of fire here (m).
+    pub lateral_half_m: f32,
+}
+
+/// The spread of a firing solution checked against the ground along its path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlightCone {
+    pub status: ClipStatus,
+    /// Share of the 25 sampled rays that hit something, 0 to 1. An estimate of the share of shells
+    /// lost on the way, if shells spread evenly over the cone.
+    pub clip_fraction: f32,
+    /// `(dist_m, clearance_m)`: the nearest point at which any ray hits, and the deepest any ray goes
+    /// into an obstacle (m, negative). None when every ray is clear.
+    pub worst_clip: Option<(f32, f32)>,
+    /// The envelope of the spread along the path, from the weapon to the target.
+    pub samples: Vec<ConeSample>,
+}
+
+/// Envelope slices in `FlightCone::samples`, not counting the one at the weapon.
+const CONE_SLICES: usize = 32;
+
+/// The spread of shells fired by `w` at speed `v` and barrel angle `theta` (rad) at a target `range` m
+/// away and `dh` m higher, checked against `ground_at(along_m, lateral_m)`: the height of whatever
+/// stands there (terrain, a wall, a tree) relative to the muzzle, `along_m` down the line of fire and
+/// `lateral_m` to its right. The weapon's spread (`moa`, the full cone) is taken as two standard
+/// deviations either way, an assumption, and sampled by a fixed 5 x 5 grid of rays at -2, -1, 0, +1
+/// and +2 sigma in elevation and in azimuth, the corners pulled in onto the edge of the cone. Each ray
+/// is followed up to the target or to where it comes down at the target's height, whichever is
+/// nearer, and stops one step short of that, as `path_obstruction` does, so the target's own ground
+/// doesn't count as a hit. All of it is an estimate.
+pub fn flightpath_cone(w: &Weapon, v: f32, theta: f32, range: f32, dh: f32, ground_at: impl Fn(f32, f32) -> f32) -> FlightCone {
+    let empty = FlightCone { status: ClipStatus::Clear, clip_fraction: 0.0, worst_clip: None, samples: Vec::new() };
+    if v <= 0.0 || range <= 0.0 || !theta.is_finite() {
+        return empty;
+    }
+    let half = (w.moa / 60.0).to_radians() / 2.0;
+    let sigma = half / 2.0;
+    // (elevation offset, azimuth offset) of each ray, the aimed one first
+    let mut rays: Vec<(f32, f32)> = vec![(0.0, 0.0)];
+    for i in -2i32..=2 {
+        for j in -2i32..=2 {
+            if (i, j) == (0, 0) {
+                continue;
+            }
+            let (mut de, mut da) = (i as f32 * sigma, j as f32 * sigma);
+            let r = de.hypot(da);
+            if r > half {
+                (de, da) = (de * half / r, da * half / r);
+            }
+            rays.push((de, da));
+        }
+    }
+    // about 600 steps over the path, never coarser than 2 m so a wall near the weapon is not stepped over
+    let step = (range / 600.0).clamp(0.25, 2.0);
+    let mut hits = 0usize;
+    let mut first_hit = f32::INFINITY;
+    let mut deepest = 0.0f32;
+    let mut center_hit = false;
+    for (k, &(de, da)) in rays.iter().enumerate() {
+        let (el, ca) = (theta + de, da.cos());
+        // where this ray comes down at the target's height, measured down the line of fire
+        let lands = distance_for_elevation(w, v, el * MILS_PER_RAD, dh).map_or(range, |s| s * ca);
+        let limit = range.min(lands);
+        let n = (limit / step).floor() as u32;
+        let mut hit: Option<f32> = None;
+        let mut low = 0.0f32;
+        for i in 1..n {
+            let d = i as f32 * step;
+            let Some((h, _)) = flight_at(w, v, el, d / ca) else { break };
+            let clearance = h - ground_at(d, d * da.tan());
+            if clearance <= 0.0 {
+                hit.get_or_insert(d);
+                low = low.min(clearance);
+            }
+        }
+        if let Some(d) = hit {
+            hits += 1;
+            first_hit = first_hit.min(d);
+            deepest = deepest.min(low);
+            if k == 0 {
+                center_hit = true;
+            }
+        }
+    }
+    let status = if center_hit {
+        ClipStatus::Blocked
+    } else if hits > 0 {
+        ClipStatus::PartialClip
+    } else {
+        ClipStatus::Clear
+    };
+    let samples = (0..=CONE_SLICES)
+        .filter_map(|k| {
+            let d = range * k as f32 / CONE_SLICES as f32;
+            let (nominal_z, _) = flight_at(w, v, theta, d)?;
+            let (mut low_z, mut high_z) = (nominal_z, nominal_z);
+            for &(de, da) in &rays {
+                if let Some((h, _)) = flight_at(w, v, theta + de, d / da.cos()) {
+                    low_z = low_z.min(h);
+                    high_z = high_z.max(h);
+                }
+            }
+            Some(ConeSample { dist_m: d, nominal_z, low_z, high_z, lateral_half_m: d * half.tan() })
+        })
+        .collect();
+    FlightCone {
+        status,
+        clip_fraction: hits as f32 / rays.len() as f32,
+        worst_clip: if hits > 0 { Some((first_hit, deepest)) } else { None },
+        samples,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +1033,317 @@ mod tests {
         let b = elevation_mils_g(200.0, 800.0, 0.0, 2.0).unwrap();
         assert!((b - a).abs() > 1.0);
         assert!((elevation_mils(110.0, 632.0, 0.0).unwrap() - elevation_mils_g(110.0, 632.0, 0.0, 1.0).unwrap()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn circle_shares_of_an_even_ellipse() {
+        // even disc of radius R: share inside r is (r/R)², so CEP = R/√2 and R95 = R·√0.95
+        assert!((ellipse_radius_holding(10.0, 10.0, 0.5) - 7.0711).abs() < 0.01);
+        assert!((ellipse_radius_holding(10.0, 10.0, 0.95) - 9.7468).abs() < 0.01);
+        // a 10 x 5 ellipse, checked by counting a fine grid of points inside it
+        let (a, b) = (10.0f64, 5.0f64);
+        let n = 800;
+        let mut inside: Vec<f64> = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                let x = -a + (i as f64 + 0.5) * 2.0 * a / n as f64;
+                let y = -b + (j as f64 + 0.5) * 2.0 * b / n as f64;
+                if (x / a).powi(2) + (y / b).powi(2) <= 1.0 {
+                    inside.push(x.hypot(y));
+                }
+            }
+        }
+        inside.sort_by(f64::total_cmp);
+        for q in [0.5, 0.95] {
+            let want = inside[(q * inside.len() as f64) as usize] as f32;
+            let got = ellipse_radius_holding(a as f32, b as f32, q as f32);
+            assert!((got - want).abs() < 0.03, "{q}: {got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn dispersion_matches_the_wiki_worked_example() {
+        // SquadCalc's Deducing Spread example: standard mortar, 1327 mil (1.305 rad), 110 m/s, about
+        // 31 m deep and 19.9 m wide, so half axes of about 15.5 m and 10 m
+        let w = weapon("Mortar");
+        let range = distance_for_elevation(&w, 110.0, 1.305 * MILS_PER_RAD, 0.0).unwrap();
+        let d = dispersion_ellipse(&w, 110.0, 1.305, range, 0.0).unwrap();
+        assert!((d.range_radius_m - 15.5).abs() < 1.0, "range {}", d.range_radius_m);
+        assert!((d.cross_radius_m - 9.95).abs() < 0.5, "cross {}", d.cross_radius_m);
+        assert!(d.cep_50_m > d.cross_radius_m / 2.0f32.sqrt() && d.cep_50_m < d.range_radius_m / 2.0f32.sqrt());
+        assert!(d.r95_m > d.cep_50_m && d.r95_m < d.range_radius_m);
+        // no drag on flat ground: it comes down as steeply as it went up (74.8°), in 2·v·sinθ/g s
+        assert!((d.descent_deg - 1.305f32.to_degrees()).abs() < 0.2, "{}", d.descent_deg);
+        assert!((d.flight_s - 2.0 * 110.0 * 1.305f32.sin() / GRAVITY).abs() < 0.05);
+        // lethal and wound circles from the same wiki
+        assert!((d.radii.lethal_m - 6.55).abs() < 0.1 && (d.radii.injury_m - 12.6).abs() < 0.1);
+    }
+
+    #[test]
+    fn dispersion_is_tightest_in_range_near_forty_five_degrees() {
+        // dR/dθ = 2v²·cos 2θ / g is zero at 45°, so the range spread there is far smaller than for a
+        // steep shot, while the cross spread grows with the longer path
+        let w = weapon("Mortar");
+        let flat = |deg: f32| {
+            let t = deg.to_radians();
+            let r = distance_for_elevation(&w, 110.0, t * MILS_PER_RAD, 0.0).unwrap();
+            dispersion_ellipse(&w, 110.0, t, r, 0.0).unwrap()
+        };
+        let (mid, steep) = (flat(46.0), flat(80.0));
+        assert!(mid.range_radius_m < steep.range_radius_m / 4.0, "{} vs {}", mid.range_radius_m, steep.range_radius_m);
+        // a target below the gun is reached further out, with a longer path across
+        let t = 1.2;
+        let up = dispersion_ellipse(&w, 110.0, t, distance_for_elevation(&w, 110.0, t * MILS_PER_RAD, 30.0).unwrap(), 30.0).unwrap();
+        let down = dispersion_ellipse(&w, 110.0, t, distance_for_elevation(&w, 110.0, t * MILS_PER_RAD, -30.0).unwrap(), -30.0).unwrap();
+        assert!(down.cross_radius_m > up.cross_radius_m);
+        assert!(dispersion_ellipse(&w, 0.0, t, 500.0, 0.0).is_none());
+        assert!(dispersion_ellipse(&w, 110.0, t, 0.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn radii_per_class() {
+        assert_eq!(class_of(&weapon("Mortar")), WeaponClass::Mortar);
+        assert_eq!(class_of(&weapon("M1064 M121 (impact)")), WeaponClass::Mortar);
+        assert_eq!(class_of(&weapon("BM-21 Grad")), WeaponClass::Rocket);
+        assert_eq!(class_of(&weapon("Hell Cannon")), WeaponClass::Rocket);
+        assert_eq!(class_of(&weapon("AGS-17")), WeaponClass::Grenade);
+        assert_eq!(class_of(&weapon("Mk19 (tripod)")), WeaponClass::Grenade);
+        // Grad falls off linearly (falloff 1): 35 − (hp/140)·(35 − 1)
+        let r = radii(&weapon("BM-21 Grad"));
+        assert!((r.lethal_m - (35.0 - 100.0 / 140.0 * 34.0)).abs() < 1e-3, "{}", r.lethal_m);
+        assert!((r.injury_m - (35.0 - 25.0 / 140.0 * 34.0)).abs() < 1e-3);
+        assert_eq!(r.damage_edge_m, 35.0);
+        for w in WEAPONS {
+            let r = radii(&w);
+            assert!(r.lethal_m <= r.injury_m && r.injury_m <= r.damage_edge_m, "{}", w.name);
+        }
+    }
+
+    #[test]
+    fn bracketing_salvo_walks_the_rounds() {
+        // worked example, standard mortar at 600 m on flat ground: tan θ = (d + √(d² − 4a²)) / 2a with
+        // a = g·d²/2v² = 145.49, so θ = 75.50° (1342 mil), and the flight is d / (v·cos θ) = 21.8 s
+        let w = weapon("Mortar");
+        let s = bracketing_salvo(&w, 600.0, 0.0, 50.0);
+        assert_eq!(s.three.iter().map(|r| r.offset_m).collect::<Vec<_>>(), [-50.0, 0.0, 50.0]);
+        assert_eq!(s.five.iter().map(|r| r.range_m).collect::<Vec<_>>(), [500.0, 550.0, 600.0, 650.0, 700.0]);
+        let mid = &s.three[1];
+        assert!((mid.mils.unwrap() - 1342.1).abs() < 0.5, "{:?}", mid.mils);
+        assert!((mid.degrees.unwrap() - 75.50).abs() < 0.02);
+        assert!((mid.flight_s.unwrap() - 21.78).abs() < 0.03, "{:?}", mid.flight_s);
+        // the high arc climbs less for a longer shot, so the long round flies shortest
+        let m: Vec<f32> = s.five.iter().map(|r| r.mils.unwrap()).collect();
+        assert!(m.windows(2).all(|p| p[0] > p[1]));
+        let tof = |d: f32| {
+            let t = elevation_mils(110.0, d, 0.0).unwrap() / MILS_PER_RAD;
+            d / (110.0 * t.cos())
+        };
+        assert!((s.tot_delta_s - (tof(500.0) - tof(700.0))).abs() < 0.05, "{}", s.tot_delta_s);
+        // time on target: the short round goes first, the long one waits out the difference
+        assert_eq!(s.three[0].fire_after_s, Some(0.0));
+        let wait = s.three[2].fire_after_s.unwrap();
+        assert!((wait - (tof(550.0) - tof(650.0))).abs() < 0.05, "{wait}");
+        for r in &s.five {
+            assert!((r.fire_after_s.unwrap() + r.flight_s.unwrap() - tof(500.0)).abs() < 0.05);
+        }
+    }
+
+    #[test]
+    fn bracketing_salvo_reads_the_sight_and_flags_rounds_out_of_reach() {
+        // the technical mortar's sight reads 5° under the barrel
+        let s = bracketing_salvo(&weapon("Tech.Mortar"), 600.0, 0.0, 50.0);
+        let plain = bracketing_salvo(&weapon("Mortar"), 600.0, 0.0, 50.0);
+        assert!((plain.three[1].degrees.unwrap() - s.three[1].degrees.unwrap() - 5.0).abs() < 0.01);
+        // the standard mortar reaches about 1237 m: the last two rounds of a walk from 1200 m can't go
+        let far = bracketing_salvo(&weapon("Mortar"), 1200.0, 0.0, 25.0);
+        assert!(far.five[2].mils.is_some() && far.five[4].mils.is_none());
+        assert_eq!(far.five[4].error, Some(AimError::OutOfRange));
+        assert_eq!(far.five[4].fire_after_s, None);
+        // and too close is too steep
+        let near = bracketing_salvo(&weapon("Mortar"), 60.0, 0.0, 20.0);
+        assert_eq!(near.five[0].error, Some(AimError::TooHigh));
+        // a target 40 m up needs a different aim than one on the flat
+        let up = bracketing_salvo(&weapon("Mortar"), 600.0, 40.0, 50.0);
+        assert!(up.three[1].mils.unwrap() < plain.three[1].mils.unwrap());
+    }
+
+    /// Flat-ground range without drag, R = v²·sin 2θ / (g·scale): a separate worked formula.
+    fn flat_range(v: f32, deg: f32, gscale: f32) -> f32 {
+        v * v * (2.0 * deg.to_radians()).sin() / (GRAVITY * gscale)
+    }
+
+    #[test]
+    fn range_limits_give_the_dead_zone_and_the_reach() {
+        // standard mortar: the steepest barrel (88.875°) comes down 48.6 m out, inside the data's 51 m
+        let m = weapon("Mortar");
+        assert!((flat_range(110.0, 88.875, 1.0) - 48.57).abs() < 0.05);
+        let r = range_limits(&m, m.velocity, 0.0, false);
+        assert_eq!(r.min_m, 51.0);
+        // 45° is inside its limits, so the reach is v²/g
+        assert!((r.max_m - 110.0 * 110.0 / GRAVITY).abs() < 1.0, "{}", r.max_m);
+        // M121: its 85° limit comes down at 358 m, past the data's 340 m; its 50° floor caps the reach
+        let c = weapon("M1064 M121 (impact)");
+        let r = range_limits(&c, c.velocity, 0.0, false);
+        assert!((r.min_m - flat_range(142.0, 85.0, 1.0)).abs() < 0.5, "{}", r.min_m);
+        assert!((r.min_m - 358.0).abs() < 0.5);
+        assert!((r.max_m - flat_range(142.0, 50.0, 1.0)).abs() < 1.0, "{}", r.max_m);
+        assert!(r.contains(1000.0) && !r.contains(300.0) && !r.contains(2100.0) && r.reachable());
+        // Grad, low arc: its 14.2° floor keeps it off anything nearer than about 972 m
+        let g = weapon("BM-21 Grad");
+        let r = range_limits(&g, g.velocity, 0.0, false);
+        assert!((r.min_m - flat_range(200.0, 14.2, 2.0)).abs() < 0.5, "{}", r.min_m);
+        assert!((r.min_m - 972.6).abs() < 1.0);
+        assert!((r.max_m - 200.0 * 200.0 / (GRAVITY * 2.0)).abs() < 3.0, "{}", r.max_m);
+        // and the aim agrees on both sides of the close circle
+        assert_eq!(aim(&g, g.velocity, r.min_m - 20.0, 0.0), Err(AimError::TooLow));
+        assert!(aim(&g, g.velocity, r.min_m + 20.0, 0.0).is_ok());
+        // Hell Cannon goes up to 90°: no dead zone from its barrel
+        let h = weapon("Hell Cannon");
+        let r = range_limits(&h, h.velocity, 0.0, false);
+        assert_eq!(r.min_m, 0.0);
+        assert!((r.max_m - 95.0 * 95.0 / GRAVITY).abs() < 1.0);
+        // low-angle weapons that can point level or below: only the data's minimum distance
+        assert_eq!(range_limits(&weapon("Mk19"), 230.0, 0.0, false).min_m, 10.0);
+        assert_eq!(range_limits(&weapon("Mk19 (tripod)"), 230.0, 0.0, false).min_m, 10.0);
+        let u = weapon("UB-32");
+        let r = range_limits(&u, u.velocity, 0.0, false);
+        assert_eq!(r.min_m, 0.0);
+        assert!((r.max_m - 2082.0).abs() < 8.0, "{}", r.max_m);
+    }
+
+    #[test]
+    fn range_limits_follow_the_target_height_when_asked() {
+        let m = weapon("Mortar");
+        let flat = range_limits(&m, m.velocity, 0.0, false);
+        // off: the height is ignored for both circles
+        assert_eq!(range_limits(&m, m.velocity, 30.0, false), flat);
+        assert_eq!(range_limits(&m, m.velocity, -50.0, false), flat);
+        // on: a target below is reached further out, one above less far
+        assert!(range_limits(&m, m.velocity, -50.0, true).max_m > flat.max_m + 20.0);
+        assert!(range_limits(&m, m.velocity, 50.0, true).max_m < flat.max_m - 20.0);
+        // M121 at 85° onto a point 30 m up: z(t) = v·sinθ·t − g·t²/2 = 30 on the way down, so
+        // t = (v·sinθ + √(v²·sin²θ − 2·g·30)) / g, and the ground distance is v·cosθ·t (about 355 m)
+        let c = weapon("M1064 M121 (impact)");
+        let th = 85.0f32.to_radians();
+        let vs = 142.0 * th.sin();
+        let t = (vs + (vs * vs - 2.0 * GRAVITY * 30.0).sqrt()) / GRAVITY;
+        let want = 142.0 * th.cos() * t;
+        let r = range_limits(&c, c.velocity, 30.0, true);
+        assert!((r.min_m - want).abs() < 0.5, "{} vs {want}", r.min_m);
+        assert!(r.min_m > 340.0 && r.min_m < 358.0);
+        // a target far above anything the shell reaches: nothing between the circles
+        let r = range_limits(&m, m.velocity, 5000.0, true);
+        assert!(!r.reachable() && !r.contains(500.0));
+    }
+
+    #[test]
+    fn indirect_fire_deployables_name_their_weapon() {
+        use crate::session::DeployableKind;
+        assert_eq!(weapon_for_deployable(DeployableKind::Mortar), Some("Mortar"));
+        assert_eq!(weapon_for_deployable(DeployableKind::RocketPod), Some("UB-32"));
+        for d in [DeployableKind::Hmg, DeployableKind::Tow, DeployableKind::AntiAir, DeployableKind::Spg, DeployableKind::AmmoCrate, DeployableKind::Hesco] {
+            assert_eq!(weapon_for_deployable(d), None, "{d:?}");
+        }
+        // every name it gives is a real table entry, not the mortar fallback
+        for d in DeployableKind::ALL {
+            if let Some(n) = weapon_for_deployable(d) {
+                assert!(WEAPONS.iter().any(|w| w.name == n), "{d:?} -> {n}");
+            }
+        }
+    }
+
+    /// Height of a no-drag shell at ground distance `d`: z = d·tanθ − g·d² / (2·v²·cos²θ).
+    fn z_of(v: f32, theta: f32, d: f32) -> f32 {
+        d * theta.tan() - GRAVITY * d * d / (2.0 * v * v * theta.cos().powi(2))
+    }
+
+    fn mortar_600() -> (Weapon, f32) {
+        let w = weapon("Mortar");
+        let theta = aim_rad(&w, 110.0, 600.0, 0.0, Arc::High).unwrap();
+        (w, theta)
+    }
+
+    #[test]
+    fn cone_over_open_ground_is_clear() {
+        let (w, theta) = mortar_600();
+        let c = flightpath_cone(&w, 110.0, theta, 600.0, 0.0, |_, _| 0.0);
+        assert_eq!((c.status, c.clip_fraction, c.worst_clip), (ClipStatus::Clear, 0.0, None));
+        assert_eq!(c.samples.len(), 33);
+        assert_eq!((c.samples[0].dist_m, c.samples[32].dist_m), (0.0, 600.0));
+        // the aimed ray lands on the target
+        assert!(c.samples[32].nominal_z.abs() < 0.1, "{}", c.samples[32].nominal_z);
+        for s in &c.samples {
+            assert!((s.nominal_z - z_of(110.0, theta, s.dist_m)).abs() < 0.05, "{s:?}");
+            assert!(s.low_z <= s.nominal_z && s.nominal_z <= s.high_z);
+        }
+        // across: half of the 50 MOA cone (25 arc minutes) either side, 4.36 m wide at 600 m
+        assert!((c.samples[32].lateral_half_m - 600.0 * (25.0f32 / 60.0).to_radians().tan()).abs() < 1e-3);
+        assert!((c.samples[32].lateral_half_m - 4.363).abs() < 0.01);
+        // mid-flight the spread is a few metres tall: the steepest ray against the flattest
+        let mid = &c.samples[16];
+        let half = (25.0f32 / 60.0).to_radians();
+        assert!((mid.high_z - z_of(110.0, theta + half, 300.0)).abs() < 0.1, "{mid:?}");
+        assert!((mid.low_z - z_of(110.0, theta - half, 300.0)).abs() < 0.1, "{mid:?}");
+        // a low-arc rocket over open ground: clear too, though some rays come down short
+        let u = weapon("UB-32");
+        let t = aim_rad(&u, 300.0, 1000.0, 0.0, Arc::Low).unwrap();
+        assert_eq!(flightpath_cone(&u, 300.0, t, 1000.0, 0.0, |_, _| 0.0).status, ClipStatus::Clear);
+        // nothing to check
+        assert_eq!(flightpath_cone(&w, 110.0, theta, 0.0, 0.0, |_, _| 0.0).samples.len(), 0);
+        assert_eq!(flightpath_cone(&w, 0.0, theta, 600.0, 0.0, |_, _| 0.0).status, ClipStatus::Clear);
+    }
+
+    #[test]
+    fn a_wall_near_the_tube_clips_the_low_side_of_the_cone() {
+        let (w, theta) = mortar_600();
+        let half = (25.0f32 / 60.0).to_radians();
+        // a wall 10 to 16 m out, three quarters of the way from the aimed ray down to the flattest ray
+        let (zc, zl) = (z_of(110.0, theta, 10.0), z_of(110.0, theta - half, 10.0));
+        assert!(zc - zl > 0.5, "{zc} {zl}");
+        let top = zc + 0.75 * (zl - zc);
+        let wall = |along: f32, _: f32| if (10.0..16.0).contains(&along) { top } else { 0.0 };
+        let c = flightpath_cone(&w, 110.0, theta, 600.0, 0.0, wall);
+        assert_eq!(c.status, ClipStatus::PartialClip);
+        // the rays more than 3/4 of the half angle low: straight down (-2 sigma, 0) and the two beside
+        // it pulled onto the cone's edge (-2, ±1 sigma at 0.89 of the half angle)
+        assert!((c.clip_fraction - 3.0 / 25.0).abs() < 1e-6, "{}", c.clip_fraction);
+        let (d, clear) = c.worst_clip.unwrap();
+        assert!((d - 10.0).abs() < 1e-3, "{d}");
+        assert!(clear < 0.0 && clear >= zl - top - 0.01, "{clear}");
+        // raise the wall past the aimed ray and the shot is blocked
+        let high = zc + 0.2;
+        let c = flightpath_cone(&w, 110.0, theta, 600.0, 0.0, |a, _| if (10.0..16.0).contains(&a) { high } else { 0.0 });
+        assert_eq!(c.status, ClipStatus::Blocked);
+        assert!(c.clip_fraction > 0.5 && c.clip_fraction < 1.0, "{}", c.clip_fraction);
+    }
+
+    #[test]
+    fn a_building_beside_the_line_of_fire_clips_one_side() {
+        let (w, theta) = mortar_600();
+        // a tall building from 8 to 14 m out, starting 1 cm right of the line of fire
+        let right = |along: f32, lat: f32| if (8.0..14.0).contains(&along) && lat > 0.01 { 1000.0 } else { 0.0 };
+        let c = flightpath_cone(&w, 110.0, theta, 600.0, 0.0, right);
+        assert_eq!(c.status, ClipStatus::PartialClip);
+        // the two columns of rays aimed right: 10 of 25
+        assert!((c.clip_fraction - 0.4).abs() < 1e-6, "{}", c.clip_fraction);
+        assert!((c.worst_clip.unwrap().0 - 8.0).abs() < 1e-3);
+        let left = |along: f32, lat: f32| if (8.0..14.0).contains(&along) && lat < -0.01 { 1000.0 } else { 0.0 };
+        assert!((flightpath_cone(&w, 110.0, theta, 600.0, 0.0, left).clip_fraction - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_obstacle_on_the_aimed_ray_blocks() {
+        let (w, theta) = mortar_600();
+        // a tall hill mid-path stops every ray
+        let hill = |along: f32, _: f32| if (280.0..320.0).contains(&along) { 5000.0 } else { 0.0 };
+        let c = flightpath_cone(&w, 110.0, theta, 600.0, 0.0, hill);
+        assert_eq!((c.status, c.clip_fraction), (ClipStatus::Blocked, 1.0));
+        let (d, clear) = c.worst_clip.unwrap();
+        assert!((280.0..320.0).contains(&d) && clear < -1000.0, "{d} {clear}");
+        // a thin pole right on the line of fire: only the middle column, but the aimed ray is in it
+        let pole = |along: f32, lat: f32| if (10.0..13.0).contains(&along) && lat.abs() < 1e-3 { 1000.0 } else { 0.0 };
+        let c = flightpath_cone(&w, 110.0, theta, 600.0, 0.0, pole);
+        assert_eq!(c.status, ClipStatus::Blocked);
+        assert!((c.clip_fraction - 5.0 / 25.0).abs() < 1e-6, "{}", c.clip_fraction);
     }
 }

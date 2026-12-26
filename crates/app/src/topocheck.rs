@@ -89,7 +89,7 @@ fn draw_every_map() {
         let (w, h, corners) = (m.width, m.height, m.world_corners.unwrap());
         // a map without 3D data is drawn from its picture and its coarse heightmap, as the app does
         let b = match m.squadcalc3d.clone() {
-            Some(f) => scenery::load(&remote, &m.map_id, w, h, corners, None, Some(f)).map(|b| (b.plan, b.note)),
+            Some(f) => scenery::load(&remote, &m.map_id, w, h, corners, None, Some(f), &[]).map(|b| (b.plan, b.note)),
             None => Ok((std::sync::Arc::new(scenery::Plan { ground: heights(&dir, &m), ..Default::default() }), None)),
         };
         let (plan, note) = match b {
@@ -122,6 +122,7 @@ fn draw_every_map() {
             roads: &roads,
             paved: &[],
             playable: None,
+            border: &[],
         };
         if std::env::var("TOPO_TREES").is_ok() {
             let flat: Vec<u8> = plan.trees.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();

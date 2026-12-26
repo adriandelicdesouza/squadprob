@@ -3,9 +3,13 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod aar_ui;
+mod armor_ui;
 mod assets;
 mod changelog;
 mod chime;
+mod crash;
+mod defilade_overlay;
 mod feeds;
 // icon key registry (#274); the drawn icons in style.rs don't use it yet
 #[allow(dead_code)]
@@ -13,23 +17,30 @@ mod icons;
 mod keys;
 mod live;
 mod mapview;
+mod matches_ui;
 mod mortargrid;
 mod marquee;
 mod net;
 mod picker;
+mod plan_mc;
+mod profile_ui;
 mod radial;
 mod reach;
+mod rollout_overlay;
 mod scenario_map;
 mod scenario_sync;
 mod scenario_ui;
 mod scenery;
 mod scshapes;
+mod search_overlay;
 mod stat_sync;
 mod stats_parse;
 mod stats_ui;
 mod store;
 mod style;
+mod tactics_ui;
 mod terrain3d;
+mod threat_overlay;
 mod tutorial;
 mod tone;
 #[cfg(test)]
@@ -77,6 +88,8 @@ enum Screen {
     Settings,
     Picker,
     Stats,
+    /// The saved matches (#427).
+    Matches,
 }
 
 /// What a match started from the picker is for.
@@ -97,6 +110,7 @@ struct App {
     scenarios: scenario_sync::Scenarios,
     stat_sync: stat_sync::StatSync,
     stats_ui: stats_ui::StatsState,
+    matches_ui: matches_ui::MatchesState,
     catalog: Option<Job<Catalog>>,
     thumbs: Thumbs,
     picker: Picker,
@@ -141,10 +155,12 @@ impl App {
         let scenarios = scenario_sync::Scenarios::start(remote.clone(), paths.clone(), move || ctx.request_repaint());
         let ctx = cc.egui_ctx.clone();
         let stat_sync = stat_sync::StatSync::start(remote.clone(), paths.clone(), move || ctx.request_repaint());
+        crash::upload_pending(paths.clone(), remote.read().clone(), settings.upload_crashes);
         let mut app = App {
             scenarios,
             stat_sync,
             stats_ui: stats_ui::StatsState::default(),
+            matches_ui: matches_ui::MatchesState::default(),
             screen: Screen::Welcome,
             mode: Mode::Live,
             thumbs: Thumbs::new(remote.clone()),
@@ -330,7 +346,27 @@ impl App {
             if ui.button("Open data folder").on_hover_text(self.paths.root.display().to_string()).clicked() {
                 let _ = open_folder(&self.paths.root);
             }
+            if ui.button("Open crashes folder").on_hover_text(self.paths.crashes().display().to_string()).clicked() {
+                let _ = open_folder(&self.paths.crashes());
+            }
         });
+        if ui
+            .checkbox(&mut self.settings.upload_crashes, "Upload crash logs to homeserver")
+            .on_hover_text("Sends scrubbed panic reports (version, OS, stack trace, active screen and layer) on next launch. No saved matches or tokens.")
+            .changed()
+        {
+            self.settings_dirty = true;
+        }
+        let total_crashes = crash::total_count(&self.paths);
+        if total_crashes > 0 {
+            let pending = crash::pending_count(&self.paths);
+            let msg = if pending > 0 {
+                format!("{total_crashes} local crash log(s) saved, {pending} pending upload.")
+            } else {
+                format!("{total_crashes} local crash log(s) saved.")
+            };
+            ui.label(egui::RichText::new(msg).size(11.0).color(style::TEXT_DIM));
+        }
         ui.label(egui::RichText::new("Import: drop a match .json file onto the window.").size(11.0).color(style::TEXT_DIM));
         ui.separator();
         egui::CollapsingHeader::new("Hotkeys").id_salt("hotkeys").show(ui, |ui| {
@@ -500,6 +536,7 @@ impl eframe::App for App {
         }
 
         if let Some(mut live) = self.live.take() {
+            crash::set_context("Live", Some(&live.session.layer), live.is_3d());
             live.gpu = frame.wgpu_render_state().cloned();
             let keymap = self.settings.keymap.clone();
             let status = self.sync.status.lock().clone();
@@ -527,8 +564,8 @@ impl eframe::App for App {
                     self.live = None;
                 }
                 LiveEvent::LogToStats(draft) => {
-                    // leaving the match ends it: learn from match outcomes (never personal stats),
-                    // then open Stat Tracker pre-filled from the match (#421)
+                    // the match is over: leave it as Back does (learning from it if it was played),
+                    // then open the Stat Tracker's review with what the match already knows (#421)
                     self.refit_weights(&ctx, &mut live);
                     self.live = Some(live);
                     self.save_live(true);
@@ -565,6 +602,21 @@ impl eframe::App for App {
             }
             self.save_live(false);
         } else {
+            let scr = if self.pending.is_some() {
+                "LoadingMatch"
+            } else if self.scenario_builder.is_some() {
+                "ScenarioBuilder"
+            } else {
+                match self.screen {
+                    Screen::Welcome => "Welcome",
+                    Screen::Tutorial => "Tutorial",
+                    Screen::Settings => "Settings",
+                    Screen::Picker => "Picker",
+                    Screen::Stats => "Stats",
+                    Screen::Matches => "Matches",
+                }
+            };
+            crash::set_context(scr, None, false);
             egui::CentralPanel::default().show(ui, |ui| {
                 if self.pending.is_some() {
                     ui.vertical_centered(|ui| {
@@ -594,6 +646,10 @@ impl eframe::App for App {
                                 self.stats_ui.open_screenshot_prompt();
                                 self.screen = Screen::Stats;
                             }
+                            Some(WelcomeOutcome::Matches) => {
+                                self.matches_ui.reload(&ctx, &self.paths);
+                                self.screen = Screen::Matches;
+                            }
                             Some(WelcomeOutcome::Tutorial) => self.screen = Screen::Tutorial,
                             Some(WelcomeOutcome::Settings) => self.screen = Screen::Settings,
                             None => {}
@@ -621,6 +677,21 @@ impl eframe::App for App {
                             stats_ui::ui(ui, &ctx, &mut self.stats_ui, &self.stat_sync, &self.paths)
                         {
                             self.screen = Screen::Welcome;
+                        }
+                        return;
+                    }
+                    Screen::Matches => {
+                        match matches_ui::ui(ui, &mut self.matches_ui, &self.paths, &self.sync, &self.remote) {
+                            Some(matches_ui::MatchesAction::Back) => self.screen = Screen::Welcome,
+                            Some(matches_ui::MatchesAction::Open(id)) => match store::load_session_local(&self.paths, &id) {
+                                Some(s) => {
+                                    self.mode = Mode::Live;
+                                    self.screen = Screen::Picker;
+                                    self.start_match(&ctx, s, Open::Live);
+                                }
+                                None => self.toast("That match is gone from this PC."),
+                            },
+                            None => {}
                         }
                         return;
                     }
@@ -744,6 +815,7 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    crash::install(Paths::detect());
     let mut local_data = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {

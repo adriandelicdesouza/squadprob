@@ -3,7 +3,7 @@
 //! Right: the details of the selected mark, beside the tool column. Ctrl+K: find anything.
 
 use super::*;
-use crate::store::SupplyView;
+use crate::store::{HeatPalette, SupplyView};
 use crate::style::card;
 
 /// What the panel under the top bar shows.
@@ -50,6 +50,21 @@ pub(super) struct Find {
     sel: usize,
     /// Drawn at least once, so the key that opened it isn't read again.
     shown: bool,
+    /// Where the box was drawn last frame.
+    rect: Option<Rect>,
+}
+
+/// Height of one row in the find box's list, with the gap under it.
+const FIND_ROW: f32 = 27.0;
+
+/// Height of the find box's list for `hits` rows: every row up to `max_h`, at least a few rows' worth
+/// while there are any, and nothing when there are none. It depends only on the count, so the box
+/// grows straight back once a query that matched nothing is cleared (#425).
+fn find_list_height(hits: usize, max_h: f32) -> f32 {
+    if hits == 0 {
+        return 0.0;
+    }
+    (hits as f32 * FIND_ROW).clamp((3.0 * FIND_ROW).min(max_h), max_h)
 }
 
 /// What a find result does.
@@ -60,7 +75,15 @@ enum Do {
     Place(MarkKind, Option<FriendlyKind>),
     Style(usize),
     Heat(HeatMode),
+    Palette(HeatPalette),
     Supply(SupplyView),
+    ToggleExp(&'static str),
+    /// How both sides roll out on the rollout map (#419): 0 wheeled, 1 tracked, 2 on foot.
+    RolloutMode(u8),
+    /// Mark this match as a test, or count it again (#427).
+    TestMatch,
+    Callout(squadprob_core::sitrep::ParsedCallout),
+    Zen,
     Act(Action),
     Tab(Tab),
     PinVehicles,
@@ -126,6 +149,29 @@ fn parse_grid(s: &str) -> Option<(f32, f32)> {
     Some((col as f32 * 300.0 + dx, row as f32 * 300.0 + dy))
 }
 
+/// The callout syntax guide under the find box's input (#431): what the typed callout reads as so far,
+/// what to type next, a whole example, and why it can't be placed when it can't. A short tip when the
+/// box is empty.
+fn callout_guide(ui: &mut egui::Ui, hint: Option<&squadprob_core::sitrep::CalloutHint>) {
+    ui.spacing_mut().item_spacing.y = 1.0;
+    let small = |t: String, c: Color32| RichText::new(t).size(11.0).color(c);
+    let Some(h) = hint else {
+        ui.label(small("Tip: type a callout such as \"btr C4-5 x2 nw\" and press Enter to place it".into(), style::TEXT_DIM));
+        return;
+    };
+    ui.horizontal_wrapped(|ui| {
+        if !h.recognized.is_empty() {
+            ui.label(small(h.recognized.clone(), if h.ready { style::CLEARED } else { style::TEXT }));
+            ui.label(small("·".into(), style::TEXT_DIM));
+        }
+        ui.label(small(format!("Next: {}", h.next_tokens), style::TEXT_DIM));
+    });
+    ui.label(RichText::new(format!("e.g. {}", h.example)).size(11.0).monospace().color(style::TEXT_DIM));
+    if let Some(e) = &h.error {
+        ui.label(small(e.clone(), style::ENEMY_TEXT));
+    }
+}
+
 impl Live {
     /// Where things drawn on the map start, clear of the top bar.
     pub(super) fn chrome_top(&self, rect: Rect) -> f32 {
@@ -146,13 +192,18 @@ impl Live {
             self.tab = Some(Tab::Losses);
         }
         let mut ev = self.top_bar(ctx, keymap, sync);
-        self.tab_panel(ctx, settings, settings_ui);
-        self.mark_bar(ctx, keymap);
+        if !self.exp.zen_mode {
+            self.tab_panel(ctx, settings, settings_ui);
+            self.mark_bar(ctx, keymap);
+        }
         self.vehicles_card(ctx, settings);
-        if self.tool == Tool::Route {
-            self.route_card(ctx);
-        } else {
-            self.details_card(ctx);
+        crate::tactics_ui::commander_hud_card(ctx, self.map_rect, &self.session.state.commander, self.session.my_team, self.view_t, &mut settings.pin_commander_hud);
+        if !self.exp.zen_mode {
+            if self.tool == Tool::Route {
+                self.route_card(ctx);
+            } else {
+                self.details_card(ctx);
+            }
         }
         let e = self.find_box(ctx, settings, keymap);
         if !matches!(e, LiveEvent::None) {
@@ -211,8 +262,20 @@ impl Live {
                     ui.separator();
                     let key = keymap.text(Action::Command);
                     let txt = if narrow { "Find".to_string() } else { format!("Find   {key}") };
-                    if ui.add(egui::Button::new(RichText::new(txt).size(13.0).color(style::TEXT_DIM)).min_size(Vec2::new(0.0, 28.0))).on_hover_text(format!("Go to a flag, a mark or a grid square, or run any command ({key})")).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(txt).size(13.0).color(style::TEXT_DIM)).min_size(Vec2::new(0.0, 28.0))).on_hover_text(format!("Go to a flag, a mark or a grid square, place a quick callout, or run any command ({key})")).clicked() {
                         self.toggle_find();
+                    }
+                    if self.session.excluded {
+                        // a quiet reminder that this match won't be learned from (#427)
+                        let badge = egui::Button::new(RichText::new("Test").size(11.5).color(style::ACTIVE)).fill(Color32::from_rgba_unmultiplied(250, 214, 80, 28)).min_size(Vec2::new(0.0, 22.0));
+                        if ui.add(badge).on_hover_text("Test match: it won't be learned from. Press to open Settings, where it can count again.").clicked() {
+                            self.tab = Some(Tab::Settings);
+                        }
+                    }
+                    let zen_txt = RichText::new("Zen").size(12.0).color(if self.exp.zen_mode { style::TEXT } else { style::TEXT_DIM });
+                    let zen_btn = egui::Button::new(zen_txt).fill(if self.exp.zen_mode { style::ACCENT } else { Color32::TRANSPARENT }).min_size(Vec2::new(0.0, 28.0));
+                    if ui.add(zen_btn).on_hover_text("Toggle Zen mode (hide floating panels and mark bar)").clicked() {
+                        self.exp.zen_mode = !self.exp.zen_mode;
                     }
                 });
             });
@@ -267,12 +330,44 @@ impl Live {
                         ui.separator();
                         ui.label(RichText::new("Supply roads").strong());
                         self.supply_section(ui, settings);
+                        self.exp_intel_sections(ui, settings);
                     }
                     Tab::View => self.view_section(ui, settings),
-                    Tab::Settings => settings_ui(ui),
+                    Tab::Settings => {
+                        self.test_match_toggle(ui);
+                        ui.separator();
+                        settings_ui(ui);
+                    }
                 });
             });
         });
+    }
+
+    /// The switch that marks this match as a test (#427): kept, but never learned from.
+    pub(super) fn test_match_toggle(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.session.excluded;
+        let tip = "Keep this match, but leave it out of the FOB model, the rule weights and the homeserver's history";
+        if crate::widgets::toggle_row(ui, &mut on, "Test match (exclude from learning)", true, tip, "").changed() {
+            self.set_test_match(on);
+        }
+    }
+
+    /// Mark this match as a test or count it again, and save it (#427).
+    pub(super) fn set_test_match(&mut self, on: bool) {
+        if self.session.excluded != on {
+            self.session.excluded = on;
+            self.after_change(None);
+        }
+    }
+
+    /// The bottom edge for keys drawn in the map's bottom-left corner: clear of the mark bar and the
+    /// 3D view's list of controls.
+    pub(super) fn corner_floor(&self, rect: Rect) -> f32 {
+        let mut foot = GAP + BAR_H + 8.0;
+        if self.show_3d {
+            foot = foot.max(HELP_H + 8.0);
+        }
+        rect.bottom() - foot
     }
 
     /// Width of one tool on the mark bar: words when they fit between the bottom corners, else icons.
@@ -406,6 +501,10 @@ impl Live {
             card().inner_margin(10.0).show(ui, |ui| {
                 ui.set_width(DETAILS_W - 20.0);
                 self.route_controls(ui);
+                if self.session.state.route.pts.len() >= 2 {
+                    let pts = self.session.state.route.pts.clone();
+                    self.exp_profile_widget(ui, &pts, self.session.revision);
+                }
             });
         });
     }
@@ -497,6 +596,30 @@ impl Live {
             HeatMode::Relative => add("Heat: expected headcount".into(), keymap.text(Action::HeatMode), Do::Heat(HeatMode::Headcount)),
             HeatMode::Headcount => add("Heat: likelihood".into(), keymap.text(Action::HeatMode), Do::Heat(HeatMode::Relative)),
         }
+        for p in HeatPalette::ALL {
+            if settings.heat_palette != p {
+                add(format!("Heat palette: {}", p.label()), String::new(), Do::Palette(p));
+            }
+        }
+        add(if settings.show_recon_gaps { "Hide recon gaps & optimal search" } else { "Show recon gaps & optimal search" }.into(), String::new(), Do::ToggleExp("recon"));
+        add(if settings.show_threat_rings { "Hide hostile threat rings (WEZ)" } else { "Show hostile threat rings (WEZ)" }.into(), String::new(), Do::ToggleExp("threats"));
+        add(if settings.show_hab_proxy { "Hide HAB overrun rings" } else { "Show HAB overrun rings" }.into(), String::new(), Do::ToggleExp("hab_proxy"));
+        add(if settings.show_fob_advisor { "Hide friendly FOB advisor" } else { "Show friendly FOB advisor" }.into(), String::new(), Do::ToggleExp("fob_advisor"));
+        add(if settings.show_commander_strikes { "Hide Commander strike zones" } else { "Show Commander strike zones" }.into(), String::new(), Do::ToggleExp("strikes"));
+        add(if settings.pin_commander_hud { "Unpin Commander asset timers" } else { "Pin Commander asset timers" }.into(), String::new(), Do::ToggleExp("cmd_hud"));
+        add(if settings.show_raas_probs { "Hide RAAS next-flag probabilities" } else { "Show RAAS next-flag probabilities" }.into(), String::new(), Do::ToggleExp("raas_probs"));
+        add(if settings.show_telemetry_strip { "Hide C2 telemetry strip" } else { "Show C2 telemetry strip" }.into(), String::new(), Do::ToggleExp("telemetry"));
+        add(if settings.show_rollout { "Hide the opening rollout" } else { "Show the opening rollout (meet-line)" }.into(), String::new(), Do::ToggleExp("rollout"));
+        for (i, m) in squadprob_core::rollout::RolloutMode::ALL.iter().enumerate() {
+            if !settings.show_rollout || settings.rollout_mode as usize != i {
+                add(format!("Rollout: {}", m.label().to_lowercase()), String::new(), Do::RolloutMode(i as u8));
+            }
+        }
+        add(if settings.show_defilade { "Hide hull-down defilade" } else { "Show hull-down defilade" }.into(), String::new(), Do::ToggleExp("defilade"));
+        add(if settings.mortar_show_ranges { "Hide mortar range circles" } else { "Show mortar range circles" }.into(), String::new(), Do::ToggleExp("mortar_ranges"));
+        add(if settings.mortar_show_cone { "Hide mortar flightpath cone" } else { "Show mortar flightpath cone" }.into(), String::new(), Do::ToggleExp("mortar_cone"));
+        add(if self.session.excluded { "Count this match again" } else { "Mark as test match (exclude from learning)" }.into(), String::new(), Do::TestMatch);
+        add(if self.exp.zen_mode { "Exit Zen mode" } else { "Enter Zen mode (hide panels)" }.into(), String::new(), Do::Zen);
         if self.no_supply_reason().is_none() {
             for (label, v) in [("Hide the supply roads", SupplyView::Off), ("Supply roads: enemy trucks", SupplyView::Enemy), ("Supply roads: our trucks", SupplyView::Ours)] {
                 if settings.supply_roads != v {
@@ -539,6 +662,8 @@ impl Live {
         hits.sort_by_key(|h| h.0);
         if let Some((x, y)) = parse_grid(&q).filter(|p| p.0 < self.data.meta.width && p.1 < self.data.meta.height) {
             hits.insert(0, (0, Entry { label: format!("Go to grid {}", q.to_uppercase()), hint: String::new(), act: Do::Goto(x, y) }));
+        } else if let Ok(c) = squadprob_core::sitrep::parse_callout(&q, self.data.meta.width, self.data.meta.height) {
+            hits.insert(0, (0, Entry { label: format!("Place: {}", c.summary), hint: c.grid_label.clone(), act: Do::Callout(c) }));
         }
         let (up, down, enter, esc) = ctx.input_mut(|i| {
             let mut k = |k| i.consume_key(egui::Modifiers::NONE, k);
@@ -553,6 +678,9 @@ impl Live {
         find.sel = find.sel.min(hits.len().saturating_sub(1));
         let mut pick = (enter && !hits.is_empty()).then_some(find.sel);
         let rect = self.map_rect;
+        let (mw, mh) = (self.data.meta.width, self.data.meta.height);
+        let hint = squadprob_core::sitrep::callout_hint(&find.query, mw, mh);
+        let list_h = find_list_height(hits.len(), (rect.height() - 260.0).clamp(120.0, 330.0));
         let area = egui::Area::new(egui::Id::unique("find")).order(egui::Order::Foreground).pivot(Align2::CENTER_TOP).fixed_pos(Pos2::new(rect.center().x, self.chrome_top(rect) + 20.0)).show(ctx, |ui| {
             card().inner_margin(8.0).show(ui, |ui| {
                 ui.set_width(440.0);
@@ -564,11 +692,13 @@ impl Live {
                 if find.query != before {
                     find.sel = 0;
                 }
+                callout_guide(ui, hint.as_ref());
                 ui.add_space(4.0);
                 if hits.is_empty() {
                     ui.label(RichText::new("Nothing matches.").color(style::TEXT_DIM));
                 }
-                egui::ScrollArea::vertical().max_height((rect.height() - 220.0).clamp(120.0, 330.0)).show(ui, |ui| {
+                // a fixed height from the number of rows, so the box never keeps an old, smaller size (#425)
+                egui::ScrollArea::vertical().id_salt("find-list").auto_shrink([false, false]).min_scrolled_height(list_h).max_height(list_h).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     for (i, (_, e)) in hits.iter().enumerate() {
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::click());
@@ -589,6 +719,7 @@ impl Live {
         });
         let outside = find.shown && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|q| !area.response.rect.contains(q)));
         find.shown = true;
+        find.rect = Some(area.response.rect);
         if let Some((_, e)) = pick.and_then(|i| hits.into_iter().nth(i)) {
             return self.run_find(e.act, settings);
         }
@@ -617,7 +748,35 @@ impl Live {
             }
             Do::Style(i) => settings.map_look = i as u8,
             Do::Heat(m) => settings.heat_mode = m,
+            Do::Palette(p) => settings.heat_palette = p,
             Do::Supply(v) => settings.supply_roads = v,
+            Do::ToggleExp(k) => match k {
+                "recon" => settings.show_recon_gaps = !settings.show_recon_gaps,
+                "threats" => settings.show_threat_rings = !settings.show_threat_rings,
+                "hab_proxy" => settings.show_hab_proxy = !settings.show_hab_proxy,
+                "fob_advisor" => settings.show_fob_advisor = !settings.show_fob_advisor,
+                "strikes" => settings.show_commander_strikes = !settings.show_commander_strikes,
+                "cmd_hud" => settings.pin_commander_hud = !settings.pin_commander_hud,
+                "raas_probs" => settings.show_raas_probs = !settings.show_raas_probs,
+                "telemetry" => settings.show_telemetry_strip = !settings.show_telemetry_strip,
+                "rollout" => settings.show_rollout = !settings.show_rollout,
+                "defilade" => {
+                    settings.show_defilade = !settings.show_defilade;
+                    if settings.show_defilade {
+                        self.tab = Some(Tab::Intel);
+                    }
+                }
+                "mortar_ranges" => settings.mortar_show_ranges = !settings.mortar_show_ranges,
+                "mortar_cone" => settings.mortar_show_cone = !settings.mortar_show_cone,
+                _ => {}
+            },
+            Do::RolloutMode(i) => {
+                settings.rollout_mode = i;
+                settings.show_rollout = true;
+            }
+            Do::TestMatch => self.set_test_match(!self.session.excluded),
+            Do::Callout(c) => self.apply_callout(c),
+            Do::Zen => self.exp.zen_mode = !self.exp.zen_mode,
             Do::Act(a) => return self.handle_actions(&[a], settings),
             Do::Tab(t) => self.tab = Some(t),
             Do::PinVehicles => settings.pin_vehicles = !settings.pin_vehicles,
@@ -650,6 +809,73 @@ mod tests {
         for bad in ["", "C", "7", "C0", "C2-0", "C2-4-0", "C2-4-1-1", "C2--1", "C2-", "3D", "flag 2", "ABC1"] {
             assert_eq!(parse_grid(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_list_height_depends_only_on_the_number_of_rows() {
+        assert_eq!(find_list_height(0, 330.0), 0.0);
+        // one row still gets a few rows' worth, so the box doesn't jump about
+        assert_eq!(find_list_height(1, 330.0), 3.0 * FIND_ROW);
+        assert_eq!(find_list_height(5, 330.0), 5.0 * FIND_ROW);
+        assert_eq!(find_list_height(500, 330.0), 330.0);
+        assert_eq!(find_list_height(2, 50.0), 50.0);
+    }
+
+    /// One frame of the find box on a 1400 x 900 screen; where it was drawn.
+    fn find_frame(l: &mut Live, ctx: &egui::Context, set: &mut Settings, keymap: &Keymap) -> Rect {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))), ..Default::default() };
+        ctx.run_ui(input, |ui| {
+            l.find_box(ui.ctx(), set, keymap);
+        })
+        .textures_delta
+        .clear();
+        l.find.as_ref().and_then(|f| f.rect).expect("the find box stays open")
+    }
+
+    /// Typing something that matches nothing and clearing it again gives the box its full size back
+    /// (#425).
+    #[test]
+    fn the_find_box_grows_back_after_a_query_that_matched_nothing() {
+        let (mut l, ctx) = testlive::live();
+        l.map_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        let (mut set, keymap) = (Settings::default(), Keymap::default());
+        l.toggle_find();
+        let mut settle = |l: &mut Live, set: &mut Settings| {
+            let mut r = Rect::NOTHING;
+            for _ in 0..4 {
+                r = find_frame(l, &ctx, set, &keymap);
+            }
+            r
+        };
+        let full = settle(&mut l, &mut set);
+        assert!(full.height() > 200.0, "{full:?}");
+        l.find.as_mut().unwrap().query = "zzqqzz".into();
+        let empty = settle(&mut l, &mut set);
+        assert!(empty.height() < full.height() - 100.0, "{empty:?} vs {full:?}");
+        l.find.as_mut().unwrap().query.clear();
+        let back = settle(&mut l, &mut set);
+        assert!((back.height() - full.height()).abs() < 0.5, "{back:?} vs {full:?}");
+        assert!((back.width() - full.width()).abs() < 0.5);
+    }
+
+    /// The guide under the input reads the callout as it is typed (#431).
+    #[test]
+    fn the_callout_guide_follows_what_is_typed() {
+        let hint = squadprob_core::sitrep::callout_hint("btr C4-5", 2000.0, 2000.0).unwrap();
+        assert!(hint.ready, "{hint:?}");
+        assert!(hint.next_tokens.starts_with("Enter to place"), "{hint:?}");
+        assert!(squadprob_core::sitrep::callout_hint("", 2000.0, 2000.0).is_none());
+        let off = squadprob_core::sitrep::callout_hint("btr Z9", 2000.0, 2000.0).unwrap();
+        assert!(off.error.is_some() && !off.ready, "{off:?}");
+        // drawing it, with and without a hint, doesn't panic
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |ui| {
+            callout_guide(ui, Some(&hint));
+            callout_guide(ui, Some(&off));
+            callout_guide(ui, None);
+        })
+        .textures_delta
+        .clear();
     }
 
     #[test]

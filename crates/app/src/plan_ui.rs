@@ -343,6 +343,7 @@ impl Live {
                 ui.label(RichText::new(format!("Quick estimate: {:.1} ms{busy}", last.elapsed_ms)).size(10.5).color(style::TEXT_DIM));
             }
         }
+        self.exp_plan_mc_section(ui);
     }
 }
 

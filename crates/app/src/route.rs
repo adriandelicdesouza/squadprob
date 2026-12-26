@@ -264,8 +264,12 @@ impl Live {
         }));
     }
 
-    /// Add a waypoint, or take out the one under the click.
+    /// Add a waypoint, or take out the one under the click. Only while drawing: after Esc paused it
+    /// (#422) a click does nothing until drawing is resumed.
     pub(super) fn route_click(&mut self, w: (f32, f32), hit: Option<usize>) {
+        if !self.route_drawing {
+            return;
+        }
         let mode = self.route.mode;
         self.edit(|st, _| match hit {
             Some(i) if i < st.route.pts.len() => {
@@ -391,7 +395,7 @@ impl Live {
             for j in [i.checked_sub(1), Some(i + 1).filter(|j| *j < pts.len())].into_iter().flatten() {
                 stroke(&[pts[j], to], 2.0, style::ACCENT);
             }
-        } else if let (true, Some(h), true) = (armed, self.hover_world, self.radial.is_none()) {
+        } else if let (true, Some(h), true) = (armed && self.route_drawing, self.hover_world, self.radial.is_none()) {
             stroke(&[pts[pts.len() - 1], h], 1.5, style::ACCENT.gamma_multiply(0.8));
         }
         for i in 0..pts.len() {
@@ -412,12 +416,24 @@ impl Live {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Done").clicked() {
                     self.tool = Tool::Select;
+                    self.route_drawing = false;
                 }
                 if ui.add_enabled(has_pts, egui::Button::new("Clear").small()).on_hover_text("Remove all route waypoints").clicked() {
                     self.edit(|st, _| st.route.pts.clear());
                 }
             });
         });
+
+        // drawing or paused (#422): Esc pauses, a second Esc closes this card
+        let (txt, tip) = if self.route_drawing {
+            ("Drawing…", "Clicks on the map add waypoints. Press to pause, or Esc.")
+        } else {
+            ("Resume drawing", "Paused: clicks on the map add nothing. Press to add waypoints again. Esc again closes the route.")
+        };
+        let b = egui::Button::new(RichText::new(txt).size(12.0).color(style::TEXT)).fill(if self.route_drawing { style::ACCENT } else { Color32::from_rgb(52, 52, 56) });
+        if ui.add(b).on_hover_text(tip).clicked() {
+            self.route_drawing = !self.route_drawing;
+        }
 
         // Travel mode
         let cur_mode = self.route_mode();
@@ -486,8 +502,10 @@ impl Live {
         let r = &self.session.state.route;
         let mode = mode_name(self.route_mode());
         let stealth = if r.stealth > 0.01 { format!(" · {:.0}% stealth", r.stealth * 100.0) } else { String::new() };
+        let paused = if self.route_drawing { "" } else { " · paused, Esc again closes" };
         let Some(way) = self.route.way() else {
             let hint = match r.pts.len() {
+                _ if !self.route_drawing => "paused, press Resume drawing or Esc again to close",
                 0 => "click where it starts",
                 1 => "click the next waypoint",
                 _ => "finding the way…",
@@ -508,7 +526,7 @@ impl Live {
             None if way.samples.is_empty() => "loading the 3D buildings and trees…".into(),
             None => "working out the risk…".into(),
         };
-        format!("Route {mode}{stealth} · {km}, about {} · {road:.0}% on roads{exp} · {risk}", fmt_clock(p.duration()))
+        format!("Route {mode}{stealth} · {km}, about {} · {road:.0}% on roads{exp} · {risk}{paused}", fmt_clock(p.duration()))
     }
 }
 
@@ -527,5 +545,60 @@ mod tests {
     fn risk_runs_green_to_red() {
         let (lo, hi) = (risk_color(0.0), risk_color(0.9));
         assert!(lo.g() > lo.r() && hi.r() > hi.g());
+    }
+
+    /// Esc in Live with the Route tool (#422): the first stops the drawing and keeps the Route card
+    /// open, the second closes it.
+    #[test]
+    fn esc_stops_route_drawing_before_closing_the_route() {
+        let (mut l, _ctx) = testlive::live();
+        let mut set = Settings::default();
+        l.handle_actions(&[Action::Route], &mut set);
+        assert_eq!(l.tool, Tool::Route);
+        assert!(l.route_drawing);
+        l.route_click((100.0, 100.0), None);
+        assert_eq!(l.session.state.route.pts.len(), 1);
+        // first Esc: drawing stops, the card stays
+        l.handle_actions(&[Action::Select], &mut set);
+        assert_eq!(l.tool, Tool::Route);
+        assert!(!l.route_drawing);
+        // a click while paused adds nothing
+        l.route_click((200.0, 200.0), None);
+        assert_eq!(l.session.state.route.pts.len(), 1);
+        // resumed, it adds again
+        l.route_drawing = true;
+        l.route_click((300.0, 300.0), None);
+        assert_eq!(l.session.state.route.pts.len(), 2);
+        l.handle_actions(&[Action::Select], &mut set);
+        // second Esc: the Route card closes
+        l.handle_actions(&[Action::Select], &mut set);
+        assert_eq!(l.tool, Tool::Select);
+        assert!(!l.route_drawing);
+        // the route itself is kept
+        assert_eq!(l.session.state.route.pts.len(), 2);
+    }
+
+    /// Esc in Plan mode (#422): it first cancels placing a unit or drawing its route, and only then
+    /// clears the selection.
+    #[test]
+    fn esc_in_plan_mode_cancels_placing_and_drawing_first() {
+        let (mut l, _ctx) = testlive::live();
+        let mut set = Settings::default();
+        l.fork_plan_now();
+        assert!(l.plan_view.is_some());
+        l.plan_placing = Some(squadprob_core::plan::PlanKind::Squad);
+        l.plan_selected_item = Some(7);
+        l.handle_actions(&[Action::Select], &mut set);
+        assert_eq!(l.plan_placing, None);
+        assert_eq!(l.plan_selected_item, Some(7));
+        l.plan_drawing_route = true;
+        l.handle_actions(&[Action::Select], &mut set);
+        assert!(!l.plan_drawing_route);
+        assert_eq!(l.plan_selected_item, Some(7));
+        assert!(l.plan_view.is_some());
+        // nothing left to cancel: now the selection goes
+        l.handle_actions(&[Action::Select], &mut set);
+        assert_eq!(l.plan_selected_item, None);
+        assert!(l.plan_view.is_some());
     }
 }
