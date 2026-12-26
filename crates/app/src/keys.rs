@@ -28,6 +28,7 @@ pub enum Action {
     StepForward,
     LogOutcome,
     View3d,
+    Tilt,
     Exposure,
     Route,
     Command,
@@ -35,7 +36,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 26] = [
+    pub const ALL: [Action; 27] = [
         Action::Seen,
         Action::Sound,
         Action::Bearing,
@@ -59,6 +60,7 @@ impl Action {
         Action::StepForward,
         Action::LogOutcome,
         Action::View3d,
+        Action::Tilt,
         Action::Exposure,
         Action::Route,
         Action::Command,
@@ -88,6 +90,7 @@ impl Action {
             Action::StepForward => "Scrub forward 10 s",
             Action::LogOutcome => "Log an outcome",
             Action::View3d => "Map: 2D / 3D",
+            Action::Tilt => "Map: snap top-down / angled",
             Action::Exposure => "Exposure tool on/off",
             Action::Route => "Route tool on/off",
             Action::Command => "Find a place or a command",
@@ -169,6 +172,7 @@ impl Default for Keymap {
             (StepForward, Chord::new(Key::ArrowRight)),
             (LogOutcome, Chord::new(Key::O)),
             (View3d, Chord::new(Key::T)),
+            (Tilt, Chord::new(Key::Y)),
             (Exposure, Chord::new(Key::X)),
             (Route, Chord::new(Key::U)),
             (Command, Chord::ctrl(Key::K)),

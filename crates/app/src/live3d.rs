@@ -25,6 +25,43 @@ impl Live {
                 v
             }
         };
+        if self.entering_3d {
+            self.entering_3d = false;
+            // straight down over what the flat map showed, at the same scale, then tilt up
+            let frame = self.view.fitted.then(|| (self.view.center, rect.height() / self.view.zoom));
+            v3.enter_from_top_down(frame, settings.tilt_pitch);
+        }
+        if self.tilt_flat {
+            self.tilt_flat = false;
+            if !v3.is_top_down() {
+                settings.tilt_pitch = v3.cam.pitch.clamp(0.2, 1.3);
+            }
+            v3.tilt_to_flat();
+        }
+        if self.tilt_snap {
+            self.tilt_snap = false;
+            if v3.is_top_down() {
+                v3.tilt_to(settings.tilt_pitch);
+            } else {
+                settings.tilt_pitch = v3.cam.pitch.clamp(0.2, 1.3);
+                v3.tilt_to(crate::view3d::TOP_DOWN_PITCH);
+            }
+        }
+        if v3.step_tilt(ctx.input(|i| i.stable_dt).min(0.1)) {
+            ctx.request_repaint();
+        }
+        if self.leaving_3d && !v3.tilting() {
+            // arrived straight down: the flat map continues from the same place and scale
+            // (a drag that took the view over cancels the switch instead)
+            self.leaving_3d = false;
+            if let Some((c, h)) = v3.flat_frame().filter(|_| v3.is_top_down()) {
+                self.view.center = c;
+                self.view.zoom = (rect.height() / h).clamp(0.01, 4.0);
+                self.view.fitted = true;
+                self.show_3d = false;
+                ctx.request_repaint();
+            }
+        }
         v3.exag = self.exag3d;
         v3.brightness = settings.ground_brightness;
         v3.contrast = settings.map_contrast;
@@ -526,6 +563,10 @@ impl Live {
         let mut best: Option<(f32, MarkId)> = None;
         for m in self.visible_marks3d() {
             if let Some((_, head)) = self.mark3d_pos(v3, m) {
+                let (x, y) = bearings::icon_spot(m);
+                if v3.occluded(v3.on_ground(x, y, 14.0)) {
+                    continue;
+                }
                 let d = head.distance(p);
                 if d < style::hit_px(16.0, self.marker_size) && best.is_none_or(|b| d < b.0) {
                     best = Some((d, m.id));
@@ -543,6 +584,9 @@ impl Live {
         for z in self.zones(&flags).iter().filter(|z| z.open) {
             let pt = &layer.slots[z.slot].points[z.point];
             let foot = v3.on_ground(pt.x, pt.y, 0.0);
+            if v3.occluded(foot + glam::Vec3::new(0.0, 40.0, 0.0)) {
+                continue;
+            }
             let (Some(a), Some(b)) = (v3.project(foot), v3.project(foot + glam::Vec3::new(0.0, 40.0, 0.0))) else { continue };
             // distance to the pole, or to the name above it
             let ab = b - a;
