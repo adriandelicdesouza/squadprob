@@ -775,6 +775,24 @@ impl Live {
         friendly: Option<FriendlyKind>,
         veh: Option<(String, String)>,
     ) -> MarkId {
+        self.place_with(kind, x, y, count, heading, speed, radius, friendly, veh, |_| {})
+    }
+
+    /// `place_spec`, then `extra` adjusts the new mark inside the same edit, so it is one undo step (#450).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn place_with(
+        &mut self,
+        kind: MarkKind,
+        x: f32,
+        y: f32,
+        count: Option<u32>,
+        heading: Option<f32>,
+        speed: Option<f32>,
+        radius: Option<f32>,
+        friendly: Option<FriendlyKind>,
+        veh: Option<(String, String)>,
+        extra: impl FnOnce(&mut Mark),
+    ) -> MarkId {
         let t = self.stamp_t();
         let fk = friendly.unwrap_or(self.friendly_kind);
         if kind == MarkKind::Friendly && fk == FriendlyKind::Hab && !self.own_hab_ok(x, y) {
@@ -818,6 +836,7 @@ impl Live {
                 m.vehicle = Some(raw);
                 m.vclass = Some(class);
             }
+            extra(&mut m);
             st.marks.push(m);
         });
         self.selected = Some(new_id);

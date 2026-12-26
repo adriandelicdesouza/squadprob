@@ -1045,23 +1045,21 @@ impl Live {
     pub(super) fn apply_callout(&mut self, c: ParsedCallout) {
         let radius = (c.kind == MarkKind::Cleared).then_some(c.radius_m);
         let heading = c.heading_rad.map(|h| (h, 2.5));
-        let id = self.place(c.kind, c.x, c.y, heading, radius);
         let count = c.count.max(1);
         let vclass = c.vclass;
         let deployable = c.deployable;
         let label = c.vehicle_or_weapon_hint;
-        self.edit(|st, _| {
-            if let Some(m) = st.marks.iter_mut().find(|m| m.id == id) {
-                m.count = count;
-                if vclass.is_some() {
-                    m.vclass = vclass;
-                }
-                if deployable.is_some() {
-                    m.deployable = deployable;
-                }
-                if let Some(hint) = label {
-                    m.label = hint;
-                }
+        // one edit, so one undo step (#450)
+        let id = self.place_with(c.kind, c.x, c.y, None, heading.map(|h| h.0), heading.map(|h| h.1), radius, None, None, |m| {
+            m.count = count;
+            if vclass.is_some() {
+                m.vclass = vclass;
+            }
+            if deployable.is_some() {
+                m.deployable = deployable;
+            }
+            if let Some(hint) = label {
+                m.label = hint;
             }
         });
         self.selected = Some(id);
@@ -1107,6 +1105,31 @@ mod tests {
     fn telemetry_text_uses_real_elevation_and_omits_unknowns() {
         assert_eq!(c2_text("A1", Some(123.6), Some(5.2), Some(1.25)), "A1 · 124 m · 5° · est 1.2");
         assert_eq!(c2_text("A1", None, None, None), "A1");
+    }
+
+    #[test]
+    fn a_callout_is_one_undo_step() {
+        let (mut l, _ctx) = testlive::live();
+        let c = ParsedCallout {
+            kind: MarkKind::Vehicle,
+            x: 500.0,
+            y: 600.0,
+            radius_m: 150.0,
+            count: 3,
+            heading_rad: Some(1.0),
+            vehicle_or_weapon_hint: Some("BTR".into()),
+            vclass: Some("APC".into()),
+            deployable: None,
+            grid_label: "C4-5".into(),
+            summary: "Enemy BTR at C4-5".into(),
+        };
+        l.apply_callout(c);
+        let m = l.session.state.marks.last().unwrap();
+        assert_eq!((m.count, m.vclass.as_deref(), m.label.as_str()), (3, Some("APC"), "BTR"));
+        assert_eq!(l.selected, Some(m.id));
+        l.undo();
+        assert!(l.session.state.marks.is_empty());
+        assert!(!l.history.can_undo());
     }
 
     #[test]
