@@ -99,30 +99,32 @@ fn write(queue: &wgpu::Queue, t: &wgpu::Texture, w: u32, h: u32, data: &[u8]) {
     );
 }
 
+fn bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+    let tex_entry = |b: u32, filterable: bool| wgpu::BindGroupLayoutEntry {
+        binding: b,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+        count: None,
+    };
+    [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+        tex_entry(2, true),
+        tex_entry(3, true),
+        tex_entry(4, false),
+    ]
+}
+
 impl Resources {
     fn new(dev: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Resources {
         let shader = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("map2d"), source: wgpu::ShaderSource::Wgsl(include_str!("map2d.wgsl").into()) });
-        let tex_entry = |b: u32, filterable: bool| wgpu::BindGroupLayoutEntry {
-            binding: b,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-            count: None,
-        };
-        let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("map2d"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-                tex_entry(2, true),
-                tex_entry(3, true),
-                tex_entry(4, false),
-            ],
-        });
+        let entries = bind_group_layout_entries();
+        let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("map2d"), entries: &entries });
         let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("map2d"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
         // premultiplied output over what egui has drawn
         let blend = wgpu::BlendState {
@@ -245,11 +247,32 @@ impl egui_wgpu::CallbackTrait for Map2d {
 
 #[cfg(test)]
 mod tests {
-    /// The 2D shader (heat palette lookup and contour lines, #444) parses and validates without a GPU.
+    use super::*;
+
+    /// The 2D shader (heat palette lookup and contour lines, #444) parses, validates, and matches
+    /// the Rust bind group layout without a GPU (#468).
     #[test]
-    fn map2d_wgsl_validates() {
+    fn map2d_wgsl_validates_and_matches_layout() {
         let module = naga::front::wgsl::parse_str(include_str!("map2d.wgsl")).expect("wgsl parses");
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("wgsl validates");
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("wgsl validates");
+        let entries = bind_group_layout_entries();
+        for (idx, ep) in module.entry_points.iter().enumerate() {
+            let need = match ep.stage {
+                naga::ShaderStage::Vertex => wgpu::ShaderStages::VERTEX,
+                naga::ShaderStage::Fragment => wgpu::ShaderStages::FRAGMENT,
+                _ => continue,
+            };
+            let ep_info = info.get_entry_point(idx);
+            for (handle, gv) in module.global_variables.iter() {
+                if ep_info[handle].is_empty() {
+                    continue;
+                }
+                let Some(rb) = &gv.binding else { continue };
+                assert_eq!(rb.group, 0);
+                let layout_entry = entries.iter().find(|e| e.binding == rb.binding).unwrap_or_else(|| panic!("{} uses binding {} missing from layout", ep.name, rb.binding));
+                assert!(layout_entry.visibility.contains(need), "{} uses binding {} without {:?}", ep.name, rb.binding, need);
+            }
+        }
     }
 
     #[test]
