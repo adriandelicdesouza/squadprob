@@ -141,6 +141,7 @@ impl Live {
             ui.add_enabled(on, egui::Slider::new(&mut self.exag3d, 1.0..=3.0).text("Height ×"));
             let off = "Switch to 3D first";
             toggle_row(ui, &mut settings.show_buildings, "Buildings", on, "Buildings in 3D", off);
+            toggle_row(ui, &mut settings.show3d_fx, "Sharper lighting", on, "Terrain shadows, ambient occlusion and building and tree outlines. Turn off for faster frames.", off);
             toggle_row(ui, &mut settings.show_trees, "Trees", on, "Trees in 3D", off);
             toggle_row(ui, &mut settings.cam_collide, "Ground collision", on, "Keep the free camera above the terrain. Off lets it fly through hills.", off);
             toggle_row(ui, &mut settings.show3d_zones, "Capture zones", on, "Capture zones as volumes", off);

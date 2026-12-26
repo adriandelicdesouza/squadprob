@@ -214,6 +214,9 @@ pub struct Settings {
     /// 3D view: draw buildings and trees (#102).
     pub show_buildings: bool,
     pub show_trees: bool,
+    /// 3D view: terrain shadows, ambient occlusion and silhouettes (#445).
+    #[serde(default = "yes")]
+    pub show3d_fx: bool,
     /// 3D view display toggles (#282). All on by default except the crosshair and FPS counter.
     #[serde(default = "yes")]
     pub show3d_zones: bool,
@@ -391,6 +394,7 @@ impl Default for Settings {
             show_no_deploy: false,
             show_buildings: true,
             show_trees: true,
+            show3d_fx: true,
             show3d_zones: true,
             show3d_minimap: true,
             show3d_flag_order: true,
@@ -738,6 +742,14 @@ mod settings_tests {
         let s2 = Settings { lens: Some(Lens::Armor), ..Settings::default() };
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s2).unwrap()).unwrap();
         assert_eq!(back.lens, Some(Lens::Armor));
+    }
+
+    #[test]
+    fn old_settings_without_fx_default_on() {
+        let s: Settings = serde_json::from_str(r#"{"heat_opacity":0.5}"#).unwrap();
+        assert!(s.show3d_fx);
+        let s: Settings = serde_json::from_str(r#"{"show3d_fx":false}"#).unwrap();
+        assert!(!s.show3d_fx);
     }
 
     #[test]
