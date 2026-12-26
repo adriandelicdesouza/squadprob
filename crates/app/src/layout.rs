@@ -541,6 +541,8 @@ impl Live {
     pub(super) fn draw_hint(&self, painter: &egui::Painter, rect: Rect, readout: Option<String>) {
         let mut hint = match self.tool {
             Tool::Select if self.show_3d && self.mortar_open => "Click: mortar target  ·  Ctrl+click: firing point  ·  Alt+click: place menu".to_string(),
+            Tool::Select if self.lens.open && self.lens.pinned => "Explain pinned  ·  Click: move pin  ·  Esc: unpin  ·  Right-click / Alt+click: map menu".to_string(),
+            Tool::Select if self.lens.open => "Click: pin Explain here  ·  Right-click / Alt+click: map menu".to_string(),
             Tool::Select => String::new(),
             Tool::Place(MarkKind::Friendly) if self.friendly_kind == FriendlyKind::Deployable => format!("Click to place: our {}", self.deploy_kind.label()),
             Tool::Place(MarkKind::Friendly) => format!("Click to place: Friendly {}", self.friendly_kind.label()),
@@ -867,7 +869,13 @@ impl Live {
                 "telemetry" => settings.show_telemetry_strip = !settings.show_telemetry_strip,
                 "rollout" => settings.show_rollout = !settings.show_rollout,
                 "lens" => settings.show_model_lens = !settings.show_model_lens,
-                "explain" => self.lens.open = !self.lens.open,
+                "explain" => {
+                    if self.lens.open {
+                        self.close_lens();
+                    } else {
+                        self.lens.open = true;
+                    }
+                }
                 "defilade" => {
                     settings.show_defilade = !settings.show_defilade;
                     if settings.show_defilade {
