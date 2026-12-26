@@ -6,7 +6,7 @@ use crate::bearing::{areas, Area, ShapeCache};
 use crate::data::{is_air, vehicle_speed, Layer, Vehicle};
 use crate::flags::{enemy_transits, flag_events, flags_at, invasion_attacker, situation, FrontlineTransit, Route, Target};
 use crate::grid::{Grid, Mobility};
-use crate::rules::{Config, Rules};
+use crate::rules::{Attribution, Config, Factor, Rules, Source};
 use crate::session::{point_key, EditState, FlagState, FriendlyKind, Mark, MarkId, MarkKind};
 use crate::sight::{Sight, CLOSE_M};
 use crate::stamina::{sprint_distance, sprint_time};
@@ -1085,6 +1085,79 @@ fn evaluate_with(inp: &ModelInput, t: f32, areas: &[Area], eyes: bool) -> Field 
     Field { w, h, cell, t, expected: acc, vehicles: vacc, intel, total }
 }
 
+/// The rule that carries a mark's effect on the field, and what to call it.
+fn mark_rule(m: &Mark) -> (&'static str, &'static str) {
+    match m.kind {
+        MarkKind::Rally => ("rally_spawn", "Enemy rally spawn"),
+        MarkKind::Hab => ("hab_spawn", "Enemy HAB spawn"),
+        MarkKind::Fob => ("fob_spawn", "Enemy FOB spawn"),
+        MarkKind::Friendly => ("engage_friendly", "Enemies drawn toward our position"),
+        MarkKind::Seen | MarkKind::Sound | MarkKind::Death | MarkKind::Vehicle => ("spread_speed", "Contact spreading from where it was seen"),
+        MarkKind::Cleared => ("cleared_area", "Area we cleared"),
+        MarkKind::Bearing => ("bearing", "Called direction"),
+        MarkKind::Impact | MarkKind::Weapon => ("mark", "Mark"),
+    }
+}
+
+/// Why the field holds what it does at the cell under (x, y) at `t` (#441). `prior` is the expected enemy
+/// infantry there without marks and spawns (`Field::expected - Field::intel`), `posterior` with them.
+/// Each factor's `raw_score` is the change in expected enemies at the cell when that one mark is left out
+/// (marks) or that one rule is switched off (rules), so it is computed by re-evaluating the field: on
+/// request only, and nothing on the normal path pays for it. Factors do not sum to the posterior, as they
+/// interact. Largest effect first. `None` when the point is off the grid.
+pub fn explain_cell(inp: &ModelInput, t: f32, x: f32, y: f32) -> Option<Attribution> {
+    let g = &*inp.grid;
+    if !(x >= 0.0 && y >= 0.0) {
+        return None;
+    }
+    let (i, j) = ((x / g.cell) as usize, (y / g.cell) as usize);
+    if i >= g.w || j >= g.h {
+        return None;
+    }
+    let c = j * g.w + i;
+    let base = evaluate(inp, t);
+    let here = base.expected[c];
+    let mut factors = Vec::new();
+    let factor = |rule_id: &str, label: String, weight: f32, off: &Field, source: Source| -> Option<Factor> {
+        let d = here - off.expected[c];
+        (d.is_finite() && d.abs() > 1e-9).then(|| Factor { rule_id: rule_id.into(), label, learned_weight: weight, raw_score: d, source })
+    };
+    for m in inp.state.marks.iter().filter(|m| m.t <= t) {
+        let (rule, label) = mark_rule(m);
+        let mut state = (*inp.state).clone();
+        state.marks.retain(|o| o.id != m.id);
+        let off = evaluate(&ModelInput { state: Arc::new(state), ..inp.clone() }, t);
+        let weight = inp.rules.weight_of(rule).unwrap_or(1.0);
+        let source = Source::Mark { id: m.id, kind: m.kind.label(), x: m.x, y: m.y };
+        factors.extend(factor(rule, format!("{label} ({})", m.kind.label()), weight, &off, source));
+    }
+    // the flag nearest the cell is what objective, defend and lane rules point it at
+    let nearest_flag = inp
+        .layer
+        .slots
+        .iter()
+        .filter(|s| s.team.is_none())
+        .min_by(|a, b| (a.x - x).hypot(a.y - y).total_cmp(&(b.x - x).hypot(b.y - y)))
+        .map(|s| Source::Flag { name: s.name.clone(), x: s.x, y: s.y });
+    let labels = [
+        ("objective", "Push toward flags"),
+        ("defend", "Defend own flags"),
+        ("lane", "Keep to the lane between flags"),
+        ("heading", "Follow tracked headings"),
+        ("info_floor", "Diffuse presence once detail fades"),
+        ("prefer_cover", "Prefer forest and built-up cover"),
+        ("avoid_open", "Avoid open ground"),
+        ("engage_friendly", "Pull toward our squads"),
+    ];
+    for (rule, label) in labels {
+        let w = inp.rules.weight_of(rule).unwrap_or(0.0);
+        let off = evaluate(&ModelInput { rules: inp.rules.with(rule, 0.0), ..inp.clone() }, t);
+        let source = if matches!(rule, "objective" | "defend" | "lane") { nearest_flag.clone().unwrap_or(Source::None) } else { Source::None };
+        factors.extend(factor(rule, label.into(), w, &off, source));
+    }
+    Some(Attribution::sorted(base.expected[c] - base.intel[c], here, factors))
+}
+
 #[cfg(test)]
 pub(crate) mod tests_support {
     use super::*;
@@ -1580,5 +1653,29 @@ mod tests {
         let inp = two_flag_input(vec![], "Invasion", evs);
         let flags = flags_at(&inp.layer, &inp.state, 100.0);
         assert!(enemy_transits(&inp.layer, &flags, inp.my_team).is_empty());
+    }
+
+    #[test]
+    fn explaining_a_cell_names_the_marks_and_rules_behind_it() {
+        let hab = Mark::new(7, MarkKind::Hab, 1000.0, 1000.0, 10.0);
+        let inp = test_input(vec![hab, Mark::new(8, MarkKind::Cleared, 100.0, 100.0, 20.0)]);
+        let f = evaluate(&inp, 120.0);
+        let a = explain_cell(&inp, 120.0, 1010.0, 1010.0).unwrap();
+        let c = (1010.0f32 / f.cell) as usize * f.w + (1010.0f32 / f.cell) as usize;
+        assert!((a.posterior - f.expected[c]).abs() < 1e-9);
+        assert!((a.prior - (f.expected[c] - f.intel[c])).abs() < 1e-9);
+        // the HAB puts mass here, weighted by the hab_spawn rule, and tops the list
+        let top = &a.factors[0];
+        assert_eq!(top.rule_id, "hab_spawn");
+        assert_eq!(top.learned_weight, Rules::default().hab_spawn);
+        assert_eq!(top.source, Source::Mark { id: 7, kind: "HAB", x: 1000.0, y: 1000.0 });
+        assert!(top.raw_score > 0.0 && a.posterior > a.prior);
+        assert!(a.factors.windows(2).all(|w| w[0].raw_score.abs() >= w[1].raw_score.abs()));
+        // a cell far from the HAB gets less from it
+        let far = explain_cell(&inp, 120.0, 100.0, 1900.0).unwrap();
+        let far_hab = far.factors.iter().find(|f| f.rule_id == "hab_spawn").map_or(0.0, |f| f.raw_score);
+        assert!(far_hab < top.raw_score);
+        assert!(explain_cell(&inp, 120.0, -1.0, 0.0).is_none());
+        assert!(explain_cell(&inp, 120.0, 1e7, 0.0).is_none());
     }
 }

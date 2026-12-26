@@ -27,6 +27,7 @@ use crate::data::Layer;
 use crate::emplacement::{buildable, fob_coupling, FOB_EMPLACEMENT_RADIUS, FOB_RADIUS};
 use crate::flags::{flag_events, flags_at, situation, Target};
 use crate::grid::point_in_poly;
+use crate::rules::{Attribution, Factor, Source};
 use crate::session::{EditState, FlagEvent, FlagState, FriendlyKind, Mark, MarkKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -546,6 +547,8 @@ impl Located {
 
 /// Where a contact came from: its position, its heading and how sharply that points, its weight.
 struct Origin {
+    id: u64,
+    kind: &'static str,
     x: f32,
     y: f32,
     dir: Option<(f32, f32)>,
@@ -580,6 +583,41 @@ impl Origin {
     }
 }
 
+/// Log-likelihood of a radio at (x, y) given an emplacement or HAB `m` that needs one within `r`.
+/// Marks are a little off: it fades over the last metres; weapons couple out to 400 m.
+fn built_term(m: &Mark, miss: f32, r: f32, x: f32, y: f32) -> f32 {
+    let d = (m.x - x).hypot(m.y - y);
+    let inside = if r > FOB_RADIUS {
+        0.65 / (1.0 + ((d - FOB_RADIUS) / 15.0).exp()) + 0.35 / (1.0 + ((d - FOB_EMPLACEMENT_RADIUS) / 20.0).exp())
+    } else {
+        1.0 / (1.0 + ((d - FOB_RADIUS) / 8.0).exp())
+    };
+    (miss + (1.0 - miss) * inside).ln()
+}
+
+/// Log-likelihood from the fitted emplacement spots `guns` (`gmax` the greatest weight) near (x, y).
+fn gun_term(guns: &[(f32, f32, f32)], gmax: f32, x: f32, y: f32) -> f32 {
+    if guns.is_empty() {
+        return 0.0;
+    }
+    let gs: f32 = guns.iter().map(|&(gx, gy, gw)| (gw / gmax) * fob_coupling((gx - x).hypot(gy - y))).fold(0.0f32, f32::max);
+    if gs > 0.0 {
+        (1.0 + 2.5 * gs).ln()
+    } else {
+        0.0
+    }
+}
+
+/// Log-likelihood of a radio at (x, y) given ground we cleared (`k`) at time `now`: they may build there again later.
+fn cleared_term(k: &Mark, now: f32, x: f32, y: f32) -> f32 {
+    let inside = if k.poly.len() >= 3 { point_in_poly(x, y, &k.poly) } else { (k.x - x).hypot(k.y - y) <= k.r.unwrap_or(75.0) };
+    if inside {
+        (1.0 - 0.9 * (-(now - k.t) / 900.0).exp()).ln()
+    } else {
+        0.0
+    }
+}
+
 /// The contacts at `t` that say something about where infantry comes from.
 fn origins(marks: &[Mark], t: f32) -> Vec<Origin> {
     let on: Vec<&Mark> = marks
@@ -591,7 +629,7 @@ fn origins(marks: &[Mark], t: f32) -> Vec<Origin> {
             // several marks of one group of enemies are one piece of evidence
             let same = on.iter().filter(|o| (o.x - m.x).hypot(o.y - m.y) < 150.0 && (o.t - m.t).abs() < 180.0).count();
             let moving = m.heading.filter(|_| m.speed != Some(0.0));
-            Origin { x: m.x, y: m.y, dir: moving.map(|h| (h.cos(), h.sin())), w: (-(t - m.t) / CONTACT_AGE).exp() / same as f32 }
+            Origin { id: m.id, kind: m.kind.label(), x: m.x, y: m.y, dir: moving.map(|h| (h.cos(), h.sin())), w: (-(t - m.t) / CONTACT_AGE).exp() / same as f32 }
         })
         .collect()
 }
@@ -729,6 +767,101 @@ impl Model {
         self.field(ctx, live, true)
     }
 
+    /// Why the model gives a FOB at (x, y) the chance it does (#441), on the grid `locate` uses. `prior` is the
+    /// chance of the cell before this match's sightings, `posterior` after them (both from `prior` / `locate`).
+    /// Each factor's `raw_score` is its change to the log-likelihood (`NEG_INFINITY` when it rules the spot
+    /// out), so the sightings' scores add up to the log of how much the cell gained or lost against its
+    /// neighbours before normalising. Built on request only; `locate` itself is unchanged. Largest first.
+    /// `None` when the point is off the map.
+    pub fn explain_fob_candidate(&self, ctx: &Context, live: &Live, x: f32, y: f32) -> Option<Attribution> {
+        let g = Frame::new(self.width, self.height, 15.0);
+        if !(x >= 0.0 && y >= 0.0) {
+            return None;
+        }
+        let (i, j) = ((x / g.cell) as usize, (y / g.cell) as usize);
+        if i >= g.w || j >= g.h {
+            return None;
+        }
+        let c = j * g.w + i;
+        let (x, y) = g.at(c);
+        let (prior, posterior) = (self.prior(ctx, live).p[c], self.locate(ctx, live).p[c]);
+        let foe = if ctx.team == 1 { 2 } else { 1 };
+        let mut factors: Vec<Factor> = Vec::new();
+        let mut add = |rule_id: &str, label: String, learned_weight: f32, raw_score: f32, source: Source| {
+            if raw_score != 0.0 {
+                factors.push(Factor { rule_id: rule_id.into(), label, learned_weight, raw_score, source });
+            }
+        };
+
+        // ground nothing can be built on
+        let mut zoned = false;
+        for z in live.layer.protection_zones.iter().filter(|z| z.shapes.is_empty() && (x - z.x).hypot(y - z.y) <= z.r) {
+            zoned = true;
+            add("protection_zone", "Inside a protection zone".into(), 1.0, f32::NEG_INFINITY, Source::Exclusion { x: z.x, y: z.y, r: z.r });
+        }
+        if !zoned && !buildable(live.layer, foe, live.blocked, x, y) {
+            add("unbuildable", "Water, no-deploy zone or no-go ground".into(), 1.0, f32::NEG_INFINITY, Source::None);
+        }
+        add(
+            "objective_relevance",
+            "Distance to the objective the side is playing for".into(),
+            self.params.objective,
+            objective_relevance(x, y, &ctx.targets).ln(),
+            ctx.targets.iter().min_by(|a, b| (a.x - x).hypot(a.y - y).total_cmp(&(b.x - x).hypot(b.y - y))).map_or(Source::None, |t| Source::Exclusion { x: t.x, y: t.y, r: 350.0 }),
+        );
+
+        let active = |m: &&Mark| m.active_at(live.t);
+        // a radio of theirs we already know: another can't stand within the FOB spacing of it
+        for f in live.marks.iter().filter(active).filter(|m| m.kind == MarkKind::Fob) {
+            if (f.x - x).hypot(f.y - y) <= live.fob_spacing {
+                add("fob_exclusion", "Within FOB spacing of a known FOB".into(), 1.0, f32::NEG_INFINITY, Source::Exclusion { x: f.x, y: f.y, r: live.fob_spacing });
+            }
+        }
+        // where they couldn't have been yet
+        if let (Some(a), Some((_, w, h, cell))) = (live.arrival, live.blocked) {
+            let (ai, aj) = (((x / cell) as usize).min(w - 1), ((y / cell) as usize).min(h - 1));
+            if let Some(&at) = a.get(aj * w + ai).filter(|at| **at > live.t) {
+                let origin = live.layer.main_of(ctx.team).map_or((x, y), |m| (m.x, m.y));
+                add("road_access", "Enemy could not have travelled here yet".into(), 1.0, f32::NEG_INFINITY, Source::RoadOrigin { x: origin.0, y: origin.1, arrive: at.is_finite().then_some(at) });
+            }
+        }
+
+        let fobs: Vec<&Mark> = live.marks.iter().filter(active).filter(|m| m.kind == MarkKind::Fob).collect();
+        let near_known = |px: f32, py: f32, r: f32| fobs.iter().any(|f| (f.x - px).hypot(f.y - py) <= r);
+        let known: Vec<&Mark> = live.marks.iter().filter(active).filter(|m| m.kind.is_spawn()).collect();
+        let came = origins(live.marks, live.t);
+        for o in &came {
+            let other = 1.0 / (PI * 900.0 * 900.0) + known.iter().map(|k| o.from(k.x, k.y)).sum::<f32>();
+            add(
+                "contact_origin",
+                format!("{} {}{}", o.kind, if o.points_at(x, y) { "heading back here" } else { "seen" }, if o.dir.is_some() { " (moving)" } else { "" }),
+                o.w,
+                o.w * ((o.from(x, y) + other) / other).ln(),
+                Source::Mark { id: o.id, kind: o.kind, x: o.x, y: o.y },
+            );
+        }
+        for m in live.marks.iter().filter(active) {
+            let (rule, miss, r, label) = match m.kind {
+                MarkKind::Weapon => ("emplacement_coupling", 0.03, FOB_EMPLACEMENT_RADIUS, "Emplacement needs a radio within 400 m"),
+                MarkKind::Hab => ("hab_radio", 0.01, FOB_RADIUS, "HAB needs a radio within 150 m"),
+                _ => continue,
+            };
+            if near_known(m.x, m.y, r) {
+                continue;
+            }
+            add(rule, label.into(), 1.0 - miss, built_term(m, miss, r, x, y), Source::Mark { id: m.id, kind: m.kind.label(), x: m.x, y: m.y });
+        }
+        let guns: Vec<(f32, f32, f32)> = live.guns.iter().copied().filter(|(gx, gy, _)| !near_known(*gx, *gy, FOB_EMPLACEMENT_RADIUS)).collect();
+        let gmax = guns.iter().map(|g| g.2).fold(0.0f32, f32::max).max(1e-9);
+        if let Some(&(gx, gy, _)) = guns.iter().max_by(|a, b| fob_coupling((a.0 - x).hypot(a.1 - y)).total_cmp(&fob_coupling((b.0 - x).hypot(b.1 - y)))) {
+            add("gun_spots", "Fitted emplacement spots nearby".into(), 1.0, gun_term(&guns, gmax, x, y), Source::Exclusion { x: gx, y: gy, r: FOB_EMPLACEMENT_RADIUS });
+        }
+        for k in live.marks.iter().filter(|m| m.kind == MarkKind::Cleared && m.t <= live.t) {
+            add("cleared_area", "Ground we cleared".into(), 0.9, cleared_term(k, live.t, x, y), Source::Mark { id: k.id, kind: k.kind.label(), x: k.x, y: k.y });
+        }
+        Some(Attribution::sorted(prior, posterior, factors))
+    }
+
     fn field(&self, ctx: &Context, live: &Live, seen: bool) -> Located {
         let g = Frame::new(self.width, self.height, 15.0);
         // `buildable` asks whether the enemy of a team can build
@@ -817,30 +950,11 @@ impl Model {
                     l += o.w * ((o.from(x, y) + other) / other).ln();
                 }
                 for (m, miss, r) in &built {
-                    // marks are a little off: fade over the last metres; weapons couple out to 400 m
-                    let d = (m.x - x).hypot(m.y - y);
-                    let inside = if *r > FOB_RADIUS {
-                        0.65 / (1.0 + ((d - FOB_RADIUS) / 15.0).exp()) + 0.35 / (1.0 + ((d - FOB_EMPLACEMENT_RADIUS) / 20.0).exp())
-                    } else {
-                        1.0 / (1.0 + ((d - FOB_RADIUS) / 8.0).exp())
-                    };
-                    l += (miss + (1.0 - miss) * inside).ln();
+                    l += built_term(m, *miss, *r, x, y);
                 }
-                if !guns.is_empty() {
-                    let gs: f32 = guns
-                        .iter()
-                        .map(|&(gx, gy, gw)| (gw / gmax) * fob_coupling((gx - x).hypot(gy - y)))
-                        .fold(0.0f32, f32::max);
-                    if gs > 0.0 {
-                        l += (1.0 + 2.5 * gs).ln();
-                    }
-                }
+                l += gun_term(&guns, gmax, x, y);
                 for k in &cleared {
-                    let inside = if k.poly.len() >= 3 { point_in_poly(x, y, &k.poly) } else { (k.x - x).hypot(k.y - y) <= k.r.unwrap_or(75.0) };
-                    if inside {
-                        // they may build there again later
-                        l += (1.0 - 0.9 * (-(live.t - k.t) / 900.0).exp()).ln();
-                    }
+                    l += cleared_term(k, live.t, x, y);
                 }
                 logp[c] = l;
             }
@@ -1175,5 +1289,46 @@ mod tests {
         assert_eq!(ctx_a.phase_t, Some(60.0));
         assert_eq!(ctx_b.phase_t, Some(1200.0));
         assert!(time_alike(&ctx_a, &Context { phase_t: Some(60.0), t: 960.0, ..Default::default() }) > time_alike(&ctx_b, &ctx_a));
+    }
+
+    #[test]
+    fn explaining_a_candidate_names_the_mortar_the_known_fob_and_road_access() {
+        let m = learn(&[]);
+        let l = layer();
+        let ctx = enemy("Y");
+        let marks = [mark(1, MarkKind::Weapon, 2250.0, 1500.0, 550.0), mark(2, MarkKind::Fob, 1500.0, 2500.0, 550.0)];
+        let lv = live(&l, &marks, 600.0);
+
+        // 100 m from the mortar: the emplacement term is about ln(1) and the contact-free score is its alone
+        let near = m.explain_fob_candidate(&ctx, &lv, 2300.0, 1500.0).unwrap();
+        let mortar = near.factors.iter().find(|f| f.rule_id == "emplacement_coupling").expect("mortar factor");
+        assert_eq!(mortar.source, Source::Mark { id: 1, kind: "Weapon", x: 2250.0, y: 1500.0 });
+        assert!((mortar.learned_weight - 0.97).abs() < 1e-6 && mortar.raw_score.abs() < 0.05, "{mortar:?}");
+        // 900 m away it argues strongly against
+        let far = m.explain_fob_candidate(&ctx, &lv, 2300.0, 600.0).unwrap();
+        let far_mortar = far.factors.iter().find(|f| f.rule_id == "emplacement_coupling").unwrap();
+        assert!(far_mortar.raw_score < -3.0, "{far_mortar:?}");
+        // the posterior of the near cell rose against its prior, the far one fell
+        assert!(near.posterior / near.prior > far.posterior / far.prior);
+        let loc = m.locate(&ctx, &lv);
+        let c = (1500.0f32 / loc.cell) as usize * loc.w + (2300.0f32 / loc.cell) as usize;
+        assert!((near.posterior - loc.p[c]).abs() < 1e-9);
+
+        // within the FOB spacing of the known FOB the spot is ruled out, naming the circle
+        let ex = m.explain_fob_candidate(&ctx, &lv, 1500.0, 2300.0).unwrap();
+        assert_eq!(ex.posterior, 0.0);
+        let f = &ex.factors[0];
+        assert_eq!((f.rule_id.as_str(), f.raw_score), ("fob_exclusion", f32::NEG_INFINITY));
+        assert_eq!(f.source, Source::Exclusion { x: 1500.0, y: 2500.0, r: 400.0 });
+
+        // no road access yet: the enemy main is the origin
+        let arrival = vec![10_000.0f32; 100 * 100];
+        let blocked = vec![0u8; 100 * 100];
+        let lv = Live { blocked: Some((&blocked, 100, 100, 30.0)), arrival: Some(&arrival), ..live(&l, &marks, 600.0) };
+        let road = m.explain_fob_candidate(&ctx, &lv, 2300.0, 1500.0).unwrap();
+        let r = road.factors.iter().find(|f| f.rule_id == "road_access").unwrap();
+        assert_eq!(r.source, Source::RoadOrigin { x: 2800.0, y: 1500.0, arrive: Some(10_000.0) });
+        assert_eq!(road.posterior, 0.0);
+        assert!(m.explain_fob_candidate(&ctx, &lv, -5.0, 10.0).is_none());
     }
 }
