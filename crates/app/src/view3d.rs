@@ -260,13 +260,7 @@ fn fov_for(pitch: f32) -> f32 {
 
 /// The contour step for a ground, from the span of most of its heights as the 2D lines choose it (#444).
 fn contour_step_of(g: &Ground) -> f32 {
-    let mut v: Vec<f32> = g.heights().iter().step_by(7).copied().filter(|v| v.is_finite()).collect();
-    if v.len() < 2 {
-        return 1.0;
-    }
-    v.sort_by(|a, b| a.total_cmp(b));
-    let (lo, hi) = (v[(v.len() - 1) / 100], v[(v.len() - 1) * 99 / 100]);
-    squadprob_core::topo::contour_step(hi.max(lo + 1.0) - lo)
+    crate::map2d_gpu::contour_step_of(g.heights())
 }
 
 impl View3d {

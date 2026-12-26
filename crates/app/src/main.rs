@@ -45,6 +45,7 @@ mod tutorial;
 mod tone;
 #[cfg(test)]
 mod topocheck;
+mod map2d_gpu;
 mod view3d;
 mod welcome;
 mod widgets;
