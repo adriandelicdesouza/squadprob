@@ -332,6 +332,12 @@ pub struct Settings {
     /// The active Tactical Lens (#446). None = no lens, every toggle is manual.
     #[serde(default)]
     pub lens: Option<Lens>,
+    /// The Live drawer docks on the right instead of the left (#447).
+    #[serde(default)]
+    pub drawer_right: bool,
+    /// The Live drawer is folded to its title row (#447).
+    #[serde(default)]
+    pub drawer_collapsed: bool,
     /// Seconds of future shown past "now" on the timeline.
     pub future_span: f32,
     /// Linked game server (ip:query port) for live layer and player counts. Empty = none.
@@ -430,6 +436,8 @@ impl Default for Settings {
             show_defilade: false,
             show_model_lens: false,
             lens: None,
+            drawer_right: false,
+            drawer_collapsed: false,
             future_span: 600.0,
             game_server: String::new(),
             server_headcount: true,
@@ -825,6 +833,20 @@ mod settings_tests {
         let on = Settings { show_model_lens: true, ..s };
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
         assert!(back.show_model_lens);
+        assert_eq!(back, on);
+    }
+
+    /// Settings files from before the dockable drawer (#447) load with it left and open, and the choice survives.
+    #[test]
+    fn older_settings_load_without_drawer_dock() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        let o = old.as_object_mut().unwrap();
+        assert!(o.remove("drawer_right").is_some());
+        assert!(o.remove("drawer_collapsed").is_some());
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert!(!s.drawer_right && !s.drawer_collapsed && !s.show_grid);
+        let on = Settings { drawer_right: true, drawer_collapsed: true, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
         assert_eq!(back, on);
     }
 

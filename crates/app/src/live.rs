@@ -457,6 +457,9 @@ pub struct Live {
     leaving_3d: bool,
     tilt_flat: bool,
     view_applied: bool,
+    /// The open drawer's dock side and fold, mirrored from Settings each frame (#447).
+    drawer_right: bool,
+    drawer_collapsed: bool,
     view3d: Option<crate::view3d::View3d>,
     /// Buildings and trees for the 3D view (#102): loading, or why they are missing.
     /// The scenery and the exposure tool's sight-blocking surface built from it (#120).
@@ -620,6 +623,8 @@ impl Live {
             leaving_3d: false,
             tilt_flat: false,
             view_applied: false,
+            drawer_right: false,
+            drawer_collapsed: false,
             view3d: None,
             scenery_job: None,
             scenery_note: None,
@@ -1110,6 +1115,8 @@ impl Live {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus, settings_ui: &mut dyn FnMut(&mut egui::Ui)) -> LiveEvent {
         self.no_deploy_on = settings.show_no_deploy;
+        self.drawer_right = settings.drawer_right;
+        self.drawer_collapsed = settings.drawer_collapsed;
         self.layer_on = [settings.show_flags, settings.show_mains, settings.show_border, settings.show_lanes, settings.show_distances, settings.show_next_chances];
         self.mortar_panel(ui.ctx(), settings);
         self.matchup_drawer(ui.ctx());

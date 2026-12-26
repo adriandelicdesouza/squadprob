@@ -180,6 +180,23 @@ fn callout_guide(ui: &mut egui::Ui, hint: Option<&squadprob_core::sitrep::Callou
     }
 }
 
+/// The drawer's title row (#447): name, dock side, collapse and close. Plain buttons, so a collapsed drawer
+/// is only this row and takes clicks nowhere else.
+fn drawer_header(ui: &mut egui::Ui, title: &str, right: bool, collapsed: bool, flip: &mut bool, fold: &mut bool, close: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label(style::header(title));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let b = |t: &str| egui::Button::new(RichText::new(t).size(12.0).color(style::TEXT_DIM)).fill(Color32::TRANSPARENT).min_size(Vec2::new(22.0, 20.0));
+            *close |= ui.add(b("×")).on_hover_text("Close the drawer").clicked();
+            *fold |= ui.add(b(if collapsed { "+" } else { "-" })).on_hover_text(if collapsed { "Expand the drawer" } else { "Collapse to its title" }).clicked();
+            *flip |= ui.add(b(if right { "‹" } else { "›" })).on_hover_text(if right { "Dock on the left" } else { "Dock on the right" }).clicked();
+        });
+    });
+    if !collapsed {
+        ui.separator();
+    }
+}
+
 impl Live {
     /// Where things drawn on the map start, clear of the top bar.
     pub(super) fn chrome_top(&self, rect: Rect) -> f32 {
@@ -188,7 +205,7 @@ impl Live {
 
     /// Likewise for the left edge, clear of the open panel.
     pub(super) fn chrome_left(&self, rect: Rect) -> f32 {
-        rect.left() + if self.tab.is_some() { GAP + PANEL_W + 8.0 } else { 3.0 }
+        rect.left() + if self.tab.is_some() && !self.drawer_right && !self.drawer_collapsed { GAP + PANEL_W + 8.0 } else { 3.0 }
     }
 
     /// Everything that floats over the map.
@@ -276,6 +293,9 @@ impl Live {
                             self.apply_lens(l, settings);
                         }
                     }
+                    if !narrow {
+                        self.flag_strip(ui);
+                    }
                     ui.label(RichText::new(crate::live::fmt_clock(self.now())).monospace().size(13.0).color(style::TEXT_DIM)).on_hover_text("Match clock");
                     ui.separator();
                     let key = keymap.text(Action::Command);
@@ -301,6 +321,33 @@ impl Live {
         ev
     }
 
+    /// One dot per open capture zone in capture order, coloured by owner (#447). A click opens the Flags
+    /// drawer and moves the map to that zone.
+    fn flag_strip(&mut self, ui: &mut egui::Ui) {
+        let flags = self.flags_at(self.view_t);
+        let mut zones = self.zones(&flags);
+        zones.retain(|z| z.open);
+        zones.sort_by_key(|z| z.number.unwrap_or(usize::MAX));
+        if zones.is_empty() {
+            return;
+        }
+        let mut go: Option<(f32, f32)> = None;
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for z in zones.iter().take(12) {
+            let p = &self.data.layer.slots[z.slot].points[z.point];
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
+            let col = style::flag_color(z.implied.unwrap_or(z.state));
+            ui.painter().circle_filled(r.center(), if resp.hovered() { 6.0 } else { 5.0 }, col);
+            if resp.on_hover_text(format!("{}: {}", p.name, z.state.label())).clicked() {
+                go = Some((p.x, p.y));
+            }
+        }
+        if let Some((x, y)) = go {
+            self.tab = Some(Tab::Flags);
+            self.go_to(x, y);
+        }
+    }
+
     fn tab_panel(&mut self, ctx: &egui::Context, settings: &mut Settings, settings_ui: &mut dyn FnMut(&mut egui::Ui)) {
         let Some(tab) = self.tab else { return };
         let rect = self.map_rect;
@@ -315,11 +362,19 @@ impl Live {
             foot = foot.max(HELP_H + 8.0);
         }
         let max_h = (rect.bottom() - foot - top - 20.0).max(120.0);
-        egui::Area::new(egui::Id::unique(("tab-panel", tab.label()))).order(egui::Order::Middle).fixed_pos(Pos2::new(rect.left() + GAP, top)).show(ctx, |ui| {
+        // docked right, the drawer sits left of the details card so the two never overlap
+        let (pos, pivot) = if self.drawer_right { (Pos2::new(rect.right() - GAP - 30.0 - GAP - DETAILS_W - 8.0, top), Align2::RIGHT_TOP) } else { (Pos2::new(rect.left() + GAP, top), Align2::LEFT_TOP) };
+        let (mut flip, mut fold, mut close) = (false, false, false);
+        let collapsed = self.drawer_collapsed;
+        egui::Area::new(egui::Id::unique(("tab-panel", tab.label()))).order(egui::Order::Middle).pivot(pivot).fixed_pos(pos).show(ctx, |ui| {
             card().inner_margin(10.0).show(ui, |ui| {
                 ui.set_width(PANEL_W - 20.0);
                 // an area offers its content last frame's size, which would never let the panel grow
                 ui.set_max_height(max_h);
+                drawer_header(ui, tab.label(), self.drawer_right, collapsed, &mut flip, &mut fold, &mut close);
+                if collapsed {
+                    return;
+                }
                 egui::ScrollArea::vertical().id_salt(tab.label()).max_height(max_h).auto_shrink([false, true]).show(ui, |ui| match tab {
                     Tab::Contacts => {
                         self.marks_section(ui);
@@ -359,6 +414,17 @@ impl Live {
                 });
             });
         });
+        if flip {
+            settings.drawer_right = !settings.drawer_right;
+            self.drawer_right = settings.drawer_right;
+        }
+        if fold {
+            settings.drawer_collapsed = !settings.drawer_collapsed;
+            self.drawer_collapsed = settings.drawer_collapsed;
+        }
+        if close {
+            self.tab = None;
+        }
     }
 
     /// The switch that marks this match as a test (#427): kept, but never learned from.

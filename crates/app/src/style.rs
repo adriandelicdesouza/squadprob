@@ -655,3 +655,9 @@ mod glyph_tests {
         }
     }
 }
+
+/// A panel or screen title in the tactical chrome (#447): small, upper case, dim. The Live drawers, Plan,
+/// Saved matches and the Stat Tracker all head their sections with it.
+pub fn header(text: &str) -> egui::RichText {
+    egui::RichText::new(text.to_uppercase()).size(12.0).strong().color(TEXT_DIM)
+}
