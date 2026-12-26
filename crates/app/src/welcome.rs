@@ -12,6 +12,8 @@ pub enum WelcomeOutcome {
     Planning,
     Stats,
     StatsScreenshot,
+    /// The saved matches (#427).
+    Matches,
     Tutorial,
     Settings,
 }
@@ -81,6 +83,9 @@ pub fn ui(ui: &mut egui::Ui) -> Option<WelcomeOutcome> {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("Settings").on_hover_text("Homeserver, token, local data and hotkeys").clicked() {
                 out = Some(WelcomeOutcome::Settings);
+            }
+            if ui.button("Saved matches").on_hover_text("Every match kept on this PC: mark test matches or delete them").clicked() {
+                out = Some(WelcomeOutcome::Matches);
             }
             if ui.button("Tutorial").on_hover_text("Quick-start guide for running a match in squadprob").clicked() {
                 out = Some(WelcomeOutcome::Tutorial);

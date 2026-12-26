@@ -166,15 +166,23 @@ fn load(remote: &Remote, raw: &str) -> Result<Loaded, String> {
 }
 
 /// The redrawn map, with its buildings, trees and fine ground when they can be had.
-fn draw(remote: &Remote, meta: VariantMeta, picture: Option<Arc<image::RgbaImage>>, look: usize, detail: u8, playable: Option<[f32; 4]>) -> (egui::ColorImage, squadprob_core::topo::Contours) {
+fn draw(
+    remote: &Remote,
+    meta: VariantMeta,
+    picture: Option<Arc<image::RgbaImage>>,
+    look: usize,
+    detail: u8,
+    playable: Option<[f32; 4]>,
+    border: Vec<(f32, f32)>,
+) -> (egui::ColorImage, squadprob_core::topo::Contours) {
     let heights = assets::load_heights(remote, &meta);
     let roads = Precomputed::roads_of(remote, &meta.id).unwrap_or_default();
     let plan = meta
         .world_corners
-        .and_then(|c| scenery::load(remote, &meta.map_id, meta.width, meta.height, c, heights.clone(), meta.squadcalc3d.clone()).ok())
+        .and_then(|c| scenery::load(remote, &meta.map_id, meta.width, meta.height, c, heights.clone(), meta.squadcalc3d.clone(), &border).ok())
         .map(|b| b.plan)
         .unwrap_or_default();
-    let from = topomap::Source { size: (meta.width, meta.height), map: meta.map_id, corners: meta.world_corners, picture, heights, roads: Arc::new(roads), playable };
+    let from = topomap::Source { size: (meta.width, meta.height), map: meta.map_id, corners: meta.world_corners, picture, heights, roads: Arc::new(roads), playable, border };
     from.draw(&plan, look, detail)
 }
 
@@ -272,7 +280,8 @@ impl ScenarioMap {
             if self.drawing.is_none() && m.topo.as_ref().is_none_or(|t| t.0 != key) {
                 let (r, meta, pic) = (remote.read().clone(), m.meta.clone(), m.picture.clone());
                 let playable = topomap::border_box(&m.layer.border);
-                self.drawing = Some((key, Job::spawn("scenario-topo", ctx, move || Ok(draw(&r, meta, pic, key.0, key.1, playable)))));
+                let border = m.layer.border.clone();
+                self.drawing = Some((key, Job::spawn("scenario-topo", ctx, move || Ok(draw(&r, meta, pic, key.0, key.1, playable, border)))));
             }
         }
     }

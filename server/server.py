@@ -7,7 +7,8 @@ retired; it is preserved in the v1.0.0 release. Its saved data was archived on t
   GET  /data/...                       built map data (--data)
   GET  /api/v2/health
   GET  /api/v2/matches                 list of matches (newest first)
-  GET|PUT /api/v2/matches/<id>         one match session; an older revision never overwrites a newer one
+  GET|PUT|DELETE /api/v2/matches/<id>  one match session; an older revision never overwrites a newer one.
+                                       A match with "excluded": true is a test: listed, never counted as played
   GET  /api/v2/scenarios               list of scenarios (newest first)
   GET|PUT|DELETE /api/v2/scenarios/<id> one scenario; an older revision never overwrites a newer one
   GET  /api/v2/outcomes?layer=<raw>    logged outcomes with their match context
@@ -42,6 +43,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -70,8 +72,11 @@ def prev_path(path: Path) -> Path:
 
 
 def is_real(m: dict) -> bool:
-    """Whether a saved match was played. Runs from the Scenario Builder are made up, and a Planning Tool
-    match counts once its clock was started (#237). Same rules as Session::is_real in the app."""
+    """Whether a saved match was played. A match the user marked as a test never counts (#427), runs from
+    the Scenario Builder are made up, and a Planning Tool match counts once its clock was started (#237).
+    Same rules as Session::is_real in the app."""
+    if m.get("excluded") is True:
+        return False
     origin = m.get("origin") or "match"
     if origin == "planning":
         clock = m.get("clock") or {}
@@ -209,7 +214,8 @@ class Handler(BaseHTTPRequestHandler):
                                    "scenery": "3D buildings and trees from SquadCalc's 3D mode (sh4rkman/SquadCalc); geometry from the Squad SDK, (c) Offworld Industries"})
         if p == ["matches"]:
             out = [{"id": m.get("id"), "name": m.get("name", ""), "layer": m.get("layer", ""), "updated": m.get("updated", 0),
-                    "revision": m.get("revision", 0), "marks": len(m.get("marks", [])), "outcomes": len(m.get("outcomes", []))}
+                    "revision": m.get("revision", 0), "marks": len(m.get("marks", [])), "outcomes": len(m.get("outcomes", [])),
+                    "excluded": m.get("excluded") is True}
                    for m in self.v2_matches()]
             out.sort(key=lambda m: -(m["updated"] or 0))
             return self.send_json(out)
@@ -241,6 +247,30 @@ class Handler(BaseHTTPRequestHandler):
                         continue
             out.sort(key=lambda s: (s.get("played_at") or "", s.get("updated_ms") or 0), reverse=True)
             return self.send_json(out)
+        if p == ["crashes"]:
+            out = []
+            cdir = self.v2_dir("crashes")
+            if cdir.exists():
+                for f in cdir.glob("*.json"):
+                    try:
+                        c = json.loads(f.read_text())
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(c, dict):
+                        continue
+                    out.append({
+                        "id": c.get("id") or f.stem,
+                        "timestamp_ms": c.get("timestamp_ms") or 0,
+                        "version": c.get("version") or "",
+                        "os": c.get("os") or "",
+                        "arch": c.get("arch") or "",
+                        "thread": c.get("thread") or "",
+                        "message": c.get("message") or "",
+                        "location": c.get("location"),
+                        "context": c.get("context") or {},
+                    })
+            out.sort(key=lambda c: -(c.get("timestamp_ms") or 0))
+            return self.send_json(out[:50])
         if len(p) == 2 and p[0] == "stats" and SAFE.match(p[1]):
             f = self.v2_dir("stats", f"{p[1]}.json")
             return self.send_file(f, "no-store") if f.exists() else self.send_json({"error": "not found"}, 404)
@@ -534,6 +564,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         p = self.route()
+        if p == ["api", "v2", "crashes"]:
+            return self._post_crash()
         try:
             body = self.read_json()
         except ValueError as e:
@@ -551,8 +583,51 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "upserted": upserted, "kept": kept})
         self.send_json({"error": "not found"}, 404)
 
+    def _post_crash(self):
+        max_bytes = 256 * 1024
+        max_files = 100
+        try:
+            n = int(self.headers.get("content-length") or 0)
+        except ValueError:
+            return self.send_json({"error": "bad content-length"}, 400)
+        if n <= 0:
+            return self.send_json({"error": "empty body"}, 400)
+        if n > max_bytes:
+            return self.send_json({"error": "crash report too large"}, 413)
+        raw = self.rfile.read(n)
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return self.send_json({"error": "invalid json"}, 400)
+        if not isinstance(body, dict):
+            return self.send_json({"error": "expected json object"}, 400)
+        ts = int(time.time() * 1000)
+        raw_id = str(body.get("id") or "")
+        safe_id = raw_id if SAFE.match(raw_id) else f"crash-{ts}-{os.getpid()}"
+        cdir = self.v2_dir("crashes")
+        cdir.mkdir(parents=True, exist_ok=True)
+        fname = f"{ts:013d}-{safe_id}.json"
+        atomic_write(cdir / fname, json.dumps(body).encode())
+        # Prune oldest crash logs beyond retention cap.
+        files = sorted(cdir.glob("*.json"))
+        for old in files[:-max_files]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        return self.send_json({"ok": True, "id": safe_id})
+
     def do_DELETE(self):
         p = self.route()
+        if len(p) == 4 and p[:3] == ["api", "v2", "matches"] and SAFE.match(p[3]):
+            # a test match the user threw away (#427); history and the list read the files, so it is gone
+            # from them at once
+            f = self.v2_dir("matches", f"{p[3]}.json")
+            try:
+                f.unlink()
+            except FileNotFoundError:
+                return self.send_json({"error": "not found"}, 404)
+            return self.send_json({"deleted": p[3]})
         if len(p) == 4 and p[:3] == ["api", "v2", "scenarios"] and SAFE.match(p[3]):
             f = self.v2_dir("scenarios", f"{p[3]}.json")
             if f.exists():
@@ -582,6 +657,7 @@ def main():
     (Handler.store / "v2" / "matches").mkdir(parents=True, exist_ok=True)
     (Handler.store / "v2" / "scenarios").mkdir(parents=True, exist_ok=True)
     (Handler.store / "v2" / "stats").mkdir(parents=True, exist_ok=True)
+    (Handler.store / "v2" / "crashes").mkdir(parents=True, exist_ok=True)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print(f"squadprob on http://{a.host}:{a.port}", flush=True)
     srv.serve_forever()

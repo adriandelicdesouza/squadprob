@@ -444,6 +444,102 @@ pub fn situation(
     Situation { slots, lanes, split, targets, routes, candidates }
 }
 
+/// An enemy-held frontline objective and the adjacent objective they can advance to along a live
+/// lane (#436).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrontlineTransit {
+    pub from_slot: usize,
+    pub to_slot: usize,
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub w: f32,
+}
+
+/// Frontline enemy objectives paired with the adjacent next objective toward our main along every
+/// consistent lane (#436). Empty when the enemy is defending Invasion (defenders cannot retake
+/// fallen flags) or holds no capture zone.
+pub fn enemy_transits(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> Vec<FrontlineTransit> {
+    let enemy_team = if my_team == 1 { 2 } else { 1 };
+    if invasion_attacker(layer).is_some_and(|a| a != enemy_team) {
+        return Vec::new();
+    }
+    let slots: Vec<SlotView> = layer.slots.iter().map(|s| slot_view(s, flags)).collect();
+    let seqs = lane_seqs(layer, enemy_team);
+    let LaneFit { picks, mut ok, split, .. } = lane_fit(layer, flags, &seqs);
+    let lanes: Vec<(usize, f32)> = if split {
+        ok = (0..seqs.len()).collect();
+        let hits: Vec<usize> = ok.iter().map(|&l| picks.iter().filter(|p| p.iter().any(|s| seqs[l].contains(s))).count()).collect();
+        let best = hits.iter().copied().max().unwrap_or(0);
+        let winners: Vec<usize> = ok.iter().zip(&hits).filter(|(_, &h)| h == best).map(|(&l, _)| l).collect();
+        let w = 1.0 / winners.len().max(1) as f32;
+        winners.into_iter().map(|l| (l, w)).collect()
+    } else {
+        if ok.is_empty() {
+            ok = (0..seqs.len()).collect();
+        }
+        let wl = 1.0 / ok.len().max(1) as f32;
+        ok.iter().map(|&l| (l, wl)).collect()
+    };
+    let mut edges: BTreeMap<(usize, usize), f32> = BTreeMap::new();
+    for (l, wl) in lanes {
+        if wl <= 0.0 {
+            continue;
+        }
+        let seq = &seqs[l];
+        let last_theirs = seq
+            .iter()
+            .enumerate()
+            .rfind(|&(_, &si)| layer.slots[si].team.is_none() && slots[si].state == FlagState::Theirs)
+            .map(|(idx, _)| idx);
+        let Some(idx) = last_theirs else { continue };
+        let from_slot = seq[idx];
+        let Some(&to_slot) = seq.get(idx + 1) else { continue };
+        if layer.slots[to_slot].team.is_some() || slots[to_slot].state == FlagState::Theirs {
+            continue;
+        }
+        *edges.entry((from_slot, to_slot)).or_default() += wl;
+    }
+    edges
+        .into_iter()
+        .map(|((from_slot, to_slot), w)| FrontlineTransit {
+            from_slot,
+            to_slot,
+            from: (slots[from_slot].x, slots[from_slot].y),
+            to: (slots[to_slot].x, slots[to_slot].y),
+            w,
+        })
+        .collect()
+}
+
+/// Consistent lane slot sequences oriented from our main toward the enemy main, with their weights (#433).
+pub fn frontline_lanes(layer: &Layer, flags: &BTreeMap<String, FlagState>, my_team: u8) -> Vec<(Vec<usize>, f32)> {
+    let enemy_team = if my_team == 1 { 2 } else { 1 };
+    let seqs = lane_seqs(layer, enemy_team);
+    let LaneFit { picks, mut ok, split, .. } = lane_fit(layer, flags, &seqs);
+    let lanes: Vec<(usize, f32)> = if split {
+        ok = (0..seqs.len()).collect();
+        let hits: Vec<usize> = ok.iter().map(|&l| picks.iter().filter(|p| p.iter().any(|s| seqs[l].contains(s))).count()).collect();
+        let best = hits.iter().copied().max().unwrap_or(0);
+        let winners: Vec<usize> = ok.iter().zip(&hits).filter(|(_, &h)| h == best).map(|(&l, _)| l).collect();
+        let w = 1.0 / winners.len().max(1) as f32;
+        winners.into_iter().map(|l| (l, w)).collect()
+    } else {
+        if ok.is_empty() {
+            ok = (0..seqs.len()).collect();
+        }
+        let wl = 1.0 / ok.len().max(1) as f32;
+        ok.iter().map(|&l| (l, wl)).collect()
+    };
+    lanes
+        .into_iter()
+        .map(|(l, wl)| {
+            let mut rev = seqs[l].clone();
+            rev.reverse();
+            (rev, wl)
+        })
+        .collect()
+}
+
 /// The lanes the picks point to, read from our main outward: flags confirmed on a lane imply the
 /// states of the other flags on it, every flag gets its number in the capture sequence, and the
 /// next flag to pick is the lowest-numbered one nothing has decided.
@@ -647,6 +743,203 @@ fn flags_of(layer: &Layer, flags: &BTreeMap<String, FlagState>, i: usize) -> Opt
     } else {
         None
     }
+}
+
+/// One capture zone that nobody has confirmed yet, with the chance it is in play this match.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZoneProb {
+    /// Point key of the copy that stands for the zone.
+    pub key: String,
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    /// The slot of that copy.
+    pub slot_index: usize,
+    /// Chance (0..=1) that the zone is one of this match's flags.
+    pub prob: f32,
+    /// Lanes still possible that can hold the zone.
+    pub matching_lanes: usize,
+    /// Lanes still possible.
+    pub total_valid_lanes: usize,
+}
+
+/// What the lanes and their clusters say about each zone, given the confirmed ones.
+struct LaneOdds {
+    zones: Vec<Vec<(usize, usize)>>,
+    confirmed: Vec<bool>,
+    /// Lanes still possible.
+    valid: Vec<usize>,
+    /// Per zone: summed chance over the possible lanes that the picks hold and the zone is in play,
+    /// and how many of those lanes can hold it.
+    per_zone: Vec<(f64, usize)>,
+    /// Summed chance over the possible lanes that the picks hold.
+    total: f64,
+}
+
+/// The exact chances behind `raas_point_probabilities`. Assumptions, so the result is an estimate:
+/// every lane is as likely as any other before the match, and each cluster on the lane takes one of
+/// its zones at random, each as likely. The confirmed zones are the evidence: a lane's weight is the
+/// chance its clusters roll every confirmed zone, and a zone's chance is the weighted share of rolls
+/// that hold it. Rolls are counted with a walk along the lane that keeps which confirmed zones it has
+/// met so far, so a zone listed in two clusters of one lane is handled exactly. When no lane can hold
+/// every confirmed zone, the lanes that hold the most of them are used.
+fn lane_odds(layer: &Layer, flags: &BTreeMap<String, FlagState>) -> LaneOdds {
+    let seqs = lane_seqs(layer, 2);
+    let zones = places(layer);
+    let mut zone_of: Vec<Vec<usize>> = layer.slots.iter().map(|s| vec![usize::MAX; s.points.len()]).collect();
+    for (zi, z) in zones.iter().enumerate() {
+        for &(s, p) in z {
+            zone_of[s][p] = zi;
+        }
+    }
+    let on_lane: Vec<bool> = (0..layer.slots.len()).map(|i| seqs.iter().any(|q| q.contains(&i))).collect();
+    let set = |&(s, p): &(usize, usize)| flags.get(&point_key(&layer.slots[s].id, &layer.slots[s].points[p].name)).is_some_and(|f| f.confirms());
+    let confirmed: Vec<bool> = zones.iter().map(|z| z.iter().any(set)).collect();
+    // one bit per confirmed zone on some lane; a zone off every lane says nothing about the lane
+    let mut bit: Vec<u64> = vec![0; zones.len()];
+    let mut picks = 0u32;
+    for (zi, z) in zones.iter().enumerate() {
+        if confirmed[zi] && picks < 64 && z.iter().any(|&(s, _)| on_lane[s]) {
+            bit[zi] = 1 << picks;
+            picks += 1;
+        }
+    }
+    // chance of each set of confirmed zones a lane's rolls can meet, with zone `ban` never rolled
+    let rolls = |lane: &[usize], ban: Option<usize>| -> HashMap<u64, f64> {
+        let mut cur: HashMap<u64, f64> = HashMap::from([(0, 1.0)]);
+        for &si in lane.iter().filter(|&&si| layer.slots[si].team.is_none() && !layer.slots[si].points.is_empty()) {
+            let w = 1.0 / layer.slots[si].points.len() as f64;
+            let mut next: HashMap<u64, f64> = HashMap::new();
+            for (&m, &p) in &cur {
+                for &zi in &zone_of[si] {
+                    if zi == usize::MAX || Some(zi) == ban {
+                        continue;
+                    }
+                    *next.entry(m | bit[zi]).or_default() += p * w;
+                }
+            }
+            cur = next;
+        }
+        cur
+    };
+    let full: Vec<HashMap<u64, f64>> = seqs.iter().map(|l| rolls(l, None)).collect();
+    let best = full.iter().flat_map(|d| d.iter().filter(|(_, &p)| p > 0.0).map(|(m, _)| m.count_ones())).max().unwrap_or(0);
+    let hold = |d: &HashMap<u64, f64>| d.iter().filter(|(m, _)| m.count_ones() == best).map(|(_, p)| p).sum::<f64>();
+    let like: Vec<f64> = full.iter().map(hold).collect();
+    let valid: Vec<usize> = (0..seqs.len()).filter(|&l| like[l] > 1e-12).collect();
+    let total: f64 = valid.iter().map(|&l| like[l]).sum();
+    let per_zone: Vec<(f64, usize)> = zones
+        .iter()
+        .enumerate()
+        .map(|(zi, z)| {
+            if confirmed[zi] {
+                return (0.0, 0);
+            }
+            let mut acc = (0.0, 0);
+            for &l in &valid {
+                if !z.iter().any(|&(s, _)| seqs[l].contains(&s)) {
+                    continue;
+                }
+                let with = (like[l] - hold(&rolls(&seqs[l], Some(zi)))).max(0.0);
+                if with > 1e-12 {
+                    acc.0 += with;
+                    acc.1 += 1;
+                }
+            }
+            acc
+        })
+        .collect();
+    LaneOdds { zones, confirmed, valid, per_zone, total }
+}
+
+/// The chance (0..=1) that each unconfirmed capture zone is in play, over every lane the confirmed
+/// zones still allow, most likely first. An estimate: see `lane_odds` for what it assumes. Each zone
+/// is listed once, however many lanes repeat it.
+pub fn raas_point_probabilities(layer: &Layer, flags: &BTreeMap<String, FlagState>) -> Vec<ZoneProb> {
+    let odds = lane_odds(layer, flags);
+    let seqs = lane_seqs(layer, 2);
+    let mut out: Vec<ZoneProb> = odds
+        .zones
+        .iter()
+        .enumerate()
+        .filter(|&(zi, _)| !odds.confirmed[zi])
+        .map(|(zi, z)| {
+            // stand for the zone by its first copy on a lane still possible
+            let on_valid = |&&(s, _): &&(usize, usize)| odds.valid.iter().any(|&l| seqs[l].contains(&s));
+            let &(s, p) = z.iter().find(on_valid).unwrap_or(&z[0]);
+            let pt = &layer.slots[s].points[p];
+            let (w, n) = odds.per_zone[zi];
+            ZoneProb {
+                key: point_key(&layer.slots[s].id, &pt.name),
+                name: pt.name.clone(),
+                x: pt.x,
+                y: pt.y,
+                slot_index: s,
+                prob: if odds.total > 0.0 { (w / odds.total).clamp(0.0, 1.0) as f32 } else { 0.0 },
+                matching_lanes: n,
+                total_valid_lanes: odds.valid.len(),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.prob.total_cmp(&a.prob).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+/// How far confirming one zone would narrow the lanes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NarrowingHint {
+    pub key: String,
+    pub name: String,
+    /// Lanes possible now, and once the zone is confirmed.
+    pub lanes_before: usize,
+    pub lanes_after: usize,
+    /// The zone's chance of being in play now.
+    pub prob: f32,
+    /// False when no lane can hold the zone along with the zones already confirmed.
+    pub fits: bool,
+}
+
+impl NarrowingHint {
+    /// Short text for the map, like "Confirming Gold Mine narrows 12 lanes to 3".
+    pub fn text(&self) -> String {
+        let lanes = |n: usize| if n == 1 { "1 lane".to_string() } else { format!("{n} lanes") };
+        if !self.fits {
+            format!("{} does not fit the confirmed flags", self.name)
+        } else if self.lanes_after >= self.lanes_before {
+            format!("Confirming {} leaves {}", self.name, lanes(self.lanes_before))
+        } else {
+            format!("Confirming {} narrows {} to {}", self.name, lanes(self.lanes_before), self.lanes_after)
+        }
+    }
+}
+
+/// What confirming the zone `key` (any copy of it) would do to the number of possible lanes. None when
+/// no capture zone has that key.
+pub fn raas_narrowing_hint(layer: &Layer, flags: &BTreeMap<String, FlagState>, key: &str) -> Option<NarrowingHint> {
+    let zi = places(layer).iter().position(|z| z.iter().any(|&(s, p)| point_key(&layer.slots[s].id, &layer.slots[s].points[p].name) == key))?;
+    let before = lane_odds(layer, flags);
+    let prob = if before.confirmed[zi] {
+        1.0
+    } else if before.total > 0.0 {
+        (before.per_zone[zi].0 / before.total) as f32
+    } else {
+        0.0
+    };
+    let mut f = flags.clone();
+    for k in copies_of(layer, key) {
+        f.entry(k).or_insert(FlagState::ConfirmedNeutral);
+    }
+    let after = lane_odds(layer, &f);
+    let (s, p) = before.zones[zi][0];
+    Some(NarrowingHint {
+        key: key.to_string(),
+        name: layer.slots[s].points[p].name.clone(),
+        lanes_before: before.valid.len(),
+        lanes_after: after.valid.len(),
+        prob,
+        // with the zone set, some lane must still roll every confirmed zone
+        fits: before.confirmed[zi] || prob > 0.0 || before.valid.is_empty(),
+    })
 }
 
 #[cfg(test)]
@@ -997,5 +1290,178 @@ mod tests {
         let mut st = EditState::default();
         pick(&l, &mut st, "X", FlagState::Ours, 1);
         assert_eq!(open_names(&l, &st), ["X", "Y"]);
+    }
+
+    fn prob_of(ps: &[ZoneProb], name: &str) -> f32 {
+        ps.iter().find(|z| z.name == name).unwrap_or_else(|| panic!("{name} not listed")).prob
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn point_odds_on_two_lanes() {
+        // north M1 - A{A1|A2} - B - M2, south M1 - A{A1|A2} - C - M2. By hand: each lane 1/2, each of
+        // A's zones 1/2 on either lane, B and C only on their own lane, so 1/2 each.
+        let l = layer();
+        let ps = raas_point_probabilities(&l, &BTreeMap::new());
+        assert_eq!(ps.len(), 4);
+        for n in ["A1", "A2", "B1", "C1"] {
+            assert!(close(prob_of(&ps, n), 0.5), "{n}");
+        }
+        assert!(ps.iter().all(|z| z.total_valid_lanes == 2));
+        assert_eq!(ps.iter().find(|z| z.name == "A1").unwrap().matching_lanes, 2);
+        // A2 seen: A1 is out, the confirmed zone itself is no longer listed
+        let f = BTreeMap::from([(point_key("A", "A2"), FlagState::ConfirmedNeutral)]);
+        let ps = raas_point_probabilities(&l, &f);
+        assert!(ps.iter().all(|z| z.name != "A2"));
+        assert!(close(prob_of(&ps, "A1"), 0.0));
+        assert!(close(prob_of(&ps, "B1"), 0.5) && close(prob_of(&ps, "C1"), 0.5));
+        // C1 theirs: only the south lane is left
+        let f = BTreeMap::from([(point_key("C", "C1"), FlagState::Theirs)]);
+        let ps = raas_point_probabilities(&l, &f);
+        assert!(close(prob_of(&ps, "B1"), 0.0));
+        assert!(close(prob_of(&ps, "A1"), 0.5));
+        let b = ps.iter().find(|z| z.name == "B1").unwrap();
+        assert_eq!((b.matching_lanes, b.total_valid_lanes), (0, 1));
+        assert_eq!(ps[0].name, "A1", "most likely first, ties by name");
+    }
+
+    #[test]
+    fn point_odds_follow_shared_zones() {
+        // Manicouagan in small. Worked by hand with three lanes of 1/3 and a 1/2 roll per cluster:
+        // Diefenbunker is in every lane: 1/2. Logging Camp only lane A: 1/3 x 1/2 = 1/6.
+        // Gold Mine in B and C: 2/3 x 1/2 = 1/3. Lost Reservists in A and B: 1/3. Cannabis Farm 1/3.
+        let l = shared_layer();
+        let ps = raas_point_probabilities(&l, &BTreeMap::new());
+        assert_eq!(ps.len(), 7);
+        for (n, p) in [("Diefenbunker", 0.5), ("Logging Camp", 1.0 / 6.0), ("Gold Mine", 1.0 / 3.0), ("Lost Reservists", 1.0 / 3.0), ("Garrison", 1.0 / 6.0), ("Cannabis Farm", 1.0 / 3.0), ("Warehouses", 1.0 / 6.0)] {
+            assert!(close(prob_of(&ps, n), p), "{n}: {}", prob_of(&ps, n));
+        }
+        assert_eq!(ps[0].name, "Diefenbunker");
+        // Diefenbunker seen: every lane rolls it with chance 1/2, so all three stay as likely. Its
+        // cluster mates are out; Lost Reservists is in A and B: (1/2 + 1/2) / 3 = 1/3
+        let mut st = EditState::default();
+        pick(&l, &mut st, "Diefenbunker", FlagState::Ours, 1);
+        let ps = raas_point_probabilities(&l, &flags_at(&l, &st, 1e9));
+        assert!(close(prob_of(&ps, "Logging Camp"), 0.0) && close(prob_of(&ps, "Gold Mine"), 0.0));
+        assert!(close(prob_of(&ps, "Lost Reservists"), 1.0 / 3.0));
+        assert!(close(prob_of(&ps, "Warehouses"), 1.0 / 6.0));
+        // the zones still open on the map are exactly the ones with a chance
+        let mut live: Vec<String> = ps.iter().filter(|z| z.prob > 0.0).map(|z| z.name.clone()).collect();
+        live.sort();
+        assert_eq!(live, ["Cannabis Farm", "Garrison", "Lost Reservists", "Warehouses"]);
+        // Cannabis Farm seen too: it fills the second cluster of B and C, so nothing else is left
+        pick(&l, &mut st, "Cannabis Farm", FlagState::Theirs, 1);
+        let ps = raas_point_probabilities(&l, &flags_at(&l, &st, 1e9));
+        assert!(ps.iter().all(|z| close(z.prob, 0.0) && z.total_valid_lanes == 2));
+    }
+
+    #[test]
+    fn a_zone_in_two_clusters_of_one_lane_is_counted_exactly() {
+        // one lane, C1{X|Y} then C2{X|Y}; X seen. The rolls that hold X: XX, XY, YX, each 1/4, so Y
+        // is in play in two of three: 2/3. Slot-by-slot reasoning would wrongly give 0 or 1/2.
+        let mut l = layer();
+        l.slots = vec![
+            slot("M1", Some(1), 0.0, &[("Main", 0.0)]),
+            slot("C1", None, 1000.0, &[("X", 1000.0), ("Y", 1200.0)]),
+            slot("C2", None, 1000.0, &[("X", 1000.0), ("Y", 1200.0)]),
+            slot("M2", Some(2), 3000.0, &[("Main", 3000.0)]),
+        ];
+        l.lanes = vec![Lane { name: "L".into(), slots: l.slots.iter().map(|s| s.id.clone()).collect() }];
+        let ps = raas_point_probabilities(&l, &BTreeMap::new());
+        // no picks: X is missed only by YY, 1/4
+        assert!(close(prob_of(&ps, "X"), 0.75) && close(prob_of(&ps, "Y"), 0.75));
+        let mut f = BTreeMap::new();
+        for k in copies_of(&l, &point_key("C1", "X")) {
+            f.insert(k, FlagState::Ours);
+        }
+        let ps = raas_point_probabilities(&l, &f);
+        assert_eq!(ps.len(), 1);
+        assert!(close(prob_of(&ps, "Y"), 2.0 / 3.0), "{}", prob_of(&ps, "Y"));
+    }
+
+    #[test]
+    fn a_lane_that_needs_luck_to_hold_a_zone_weighs_less() {
+        // lane P: M1 - Q - W - M2 (Q certain); lane R: M1 - {Q|Z} - M2. Before any pick Z = 1/2 x 1/2
+        // = 1/4 and W = 1/2. Q seen: P rolls it with chance 1, R with 1/2, so P is twice as likely
+        // as R. Z is only on R, and there Q took its cluster, so Z drops to 0.
+        let mut l = layer();
+        l.slots = vec![
+            slot("M1", Some(1), 0.0, &[("Main", 0.0)]),
+            slot("P", None, 1000.0, &[("Q", 1000.0)]),
+            slot("R", None, 1000.0, &[("Q", 1000.0), ("Z", 1500.0)]),
+            slot("S", None, 2000.0, &[("W", 2000.0)]),
+            slot("M2", Some(2), 3000.0, &[("Main", 3000.0)]),
+        ];
+        let lane = |n: &str, s: &[&str]| Lane { name: n.into(), slots: s.iter().map(|x| x.to_string()).collect() };
+        l.lanes = vec![lane("P", &["M1", "P", "S", "M2"]), lane("R", &["M1", "R", "M2"])];
+        let ps = raas_point_probabilities(&l, &BTreeMap::new());
+        assert!(close(prob_of(&ps, "Z"), 0.25) && close(prob_of(&ps, "W"), 0.5));
+        let f: BTreeMap<String, FlagState> = copies_of(&l, &point_key("P", "Q")).into_iter().map(|k| (k, FlagState::Ours)).collect();
+        let ps = raas_point_probabilities(&l, &f);
+        // Bayes: P(lane P | Q) = 1 / (1 + 1/2) = 2/3
+        assert!(close(prob_of(&ps, "W"), 2.0 / 3.0), "{}", prob_of(&ps, "W"));
+        assert!(close(prob_of(&ps, "Z"), 0.0));
+        assert!(ps.iter().all(|z| z.total_valid_lanes == 2));
+    }
+
+    #[test]
+    fn graph_lane_odds_split_each_step() {
+        // four paths through B1|B2 and D1|D2: each branch is in half of them
+        let l = graph_layer("RAAS");
+        let ps = raas_point_probabilities(&l, &BTreeMap::new());
+        for (n, p) in [("A", 1.0), ("B1", 0.5), ("B2", 0.5), ("C", 1.0), ("D1", 0.5), ("D2", 0.5)] {
+            assert!(close(prob_of(&ps, n), p), "{n}");
+        }
+        assert!(ps.iter().all(|z| z.total_valid_lanes == 4));
+        let f = BTreeMap::from([(point_key("D2", "D2"), FlagState::Theirs)]);
+        let ps = raas_point_probabilities(&l, &f);
+        assert!(close(prob_of(&ps, "D1"), 0.0) && close(prob_of(&ps, "B1"), 0.5));
+        assert_eq!(ps.iter().find(|z| z.name == "B1").unwrap().matching_lanes, 1);
+    }
+
+    #[test]
+    fn picks_no_lane_holds_fall_back_to_the_best_lanes() {
+        // B1 and C1 are on different lanes: each lane holds one pick, so both stay, A's zones 1/2
+        let l = layer();
+        let f = BTreeMap::from([(point_key("B", "B1"), FlagState::Ours), (point_key("C", "C1"), FlagState::Ours)]);
+        let ps = raas_point_probabilities(&l, &f);
+        assert!(ps.iter().all(|z| z.total_valid_lanes == 2));
+        assert!(close(prob_of(&ps, "A1"), 0.5));
+    }
+
+    #[test]
+    fn narrowing_hints_count_lanes() {
+        let l = shared_layer();
+        let none = BTreeMap::new();
+        let h = raas_narrowing_hint(&l, &none, &point_key("B2", "Cannabis Farm")).unwrap();
+        assert_eq!((h.lanes_before, h.lanes_after, h.fits), (3, 2, true));
+        assert!(close(h.prob, 1.0 / 3.0));
+        assert_eq!(h.text(), "Confirming Cannabis Farm narrows 3 lanes to 2");
+        let h = raas_narrowing_hint(&l, &none, &point_key("A1", "Logging Camp")).unwrap();
+        assert_eq!((h.lanes_before, h.lanes_after), (3, 1));
+        assert_eq!(h.text(), "Confirming Logging Camp narrows 3 lanes to 1");
+        // Diefenbunker is in every lane: no narrowing; any copy's key gives the same answer
+        for k in [point_key("A1", "Diefenbunker"), point_key("C1", "Diefenbunker")] {
+            let h = raas_narrowing_hint(&l, &none, &k).unwrap();
+            assert_eq!((h.lanes_before, h.lanes_after), (3, 3));
+            assert_eq!(h.text(), "Confirming Diefenbunker leaves 3 lanes");
+        }
+        // after Logging Camp, Gold Mine can't be in play any more
+        let f: BTreeMap<String, FlagState> = copies_of(&l, &point_key("A1", "Logging Camp")).into_iter().map(|k| (k, FlagState::Ours)).collect();
+        let h = raas_narrowing_hint(&l, &f, &point_key("B1", "Gold Mine")).unwrap();
+        assert!(!h.fits);
+        assert_eq!(h.text(), "Gold Mine does not fit the confirmed flags");
+        assert!(raas_narrowing_hint(&l, &none, "nope").is_none());
+    }
+
+    #[test]
+    fn point_odds_on_a_layer_with_no_flags() {
+        let mut l = layer();
+        l.slots = vec![];
+        l.lanes = vec![];
+        assert!(raas_point_probabilities(&l, &BTreeMap::new()).is_empty());
     }
 }

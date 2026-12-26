@@ -132,6 +132,7 @@ pub fn load(
     corners: [f32; 4],
     heights: Option<(Vec<f32>, usize, usize)>,
     frame: Option<Sc3dFrame>,
+    border: &[(f32, f32)],
 ) -> Result<Built, String> {
     let get = |n: &str| fetch(remote, map_id, n);
     let mut notes = Vec::new();
@@ -153,7 +154,7 @@ pub fn load(
         let pb = get("props.bin")?;
         let tj: Value = serde_json::from_slice(&get("trees.json")?).map_err(|e| format!("trees.json: {e}"))?;
         let tb = get("trees.bin")?;
-        Ok::<_, String>(build(&pj, &pb, &tj, &tb, &ground, corners))
+        Ok::<_, String>(build(&pj, &pb, &tj, &tb, &ground, corners, border))
     })();
     let mut b = match scenery {
         Ok(b) => b,
@@ -163,7 +164,7 @@ pub fn load(
         }
         Err(e) => return Err(e),
     };
-    apply_fallbacks(map_id, &mut b, &ground, corners);
+    apply_fallbacks(map_id, &mut b, &ground, corners, border);
     b.plan = Arc::new(plan(&b, sc_heights));
     if has_sc {
         // worked out here, off the UI thread
@@ -362,10 +363,19 @@ fn plan(b: &Built, ground: Option<(Vec<f32>, usize, usize)>) -> Plan {
     p
 }
 
+/// Margin outside the playable border polygon kept for 3D scenery so treeline/buildings right on
+/// the edge do not pop out (#434).
+const BORDER_CULL_MARGIN_M: f32 = 80.0;
+
 /// Build the GPU-ready scenery. `corners` are the map's world corners (min x, min y, max x, max y).
-pub fn build(pj: &Value, pb: &[u8], tj: &Value, tb: &[u8], ground: &Ground, corners: [f32; 4]) -> Built {
+/// When `border` has 3 or more vertices, trees and buildings outside the playable area (plus a small
+/// edge margin) are culled before creating GPU vertices or obstacles (#434).
+pub fn build(pj: &Value, pb: &[u8], tj: &Value, tb: &[u8], ground: &Ground, corners: [f32; 4], border: &[(f32, f32)]) -> Built {
     let (x0, z0) = (corners[0], corners[1]);
-    let inside = |x: f32, z: f32| x >= -50.0 && z >= -50.0 && x <= ground.w + 50.0 && z <= ground.h + 50.0;
+    let bounds = squadprob_core::grid::PlayableBorder::new(border, BORDER_CULL_MARGIN_M);
+    let inside = |x: f32, z: f32| {
+        x >= -50.0 && z >= -50.0 && x <= ground.w + 50.0 && z <= ground.h + 50.0 && bounds.contains(x, z)
+    };
     let empty = Vec::new();
     let species_json = tj.get("species").and_then(|s| s.as_array()).unwrap_or(&empty);
     let parts_json = pj.get("parts").and_then(|s| s.as_array()).unwrap_or(&empty);
@@ -450,7 +460,7 @@ pub fn build(pj: &Value, pb: &[u8], tj: &Value, tb: &[u8], ground: &Ground, corn
             hx = hx.max(x);
             hz = hz.max(z);
         }
-        if hx < -50.0 || hz < -50.0 || lx > ground.w + 50.0 || lz > ground.h + 50.0 {
+        if hx < -50.0 || hz < -50.0 || lx > ground.w + 50.0 || lz > ground.h + 50.0 || !bounds.intersects_aabb(lx, lz, hx, hz) {
             continue;
         }
         let anchor = ground.at((lx + hx) * 0.5, (lz + hz) * 0.5);
@@ -649,11 +659,12 @@ const BLACKCOAST_FALLBACKS: &[FallbackBuilding] = &[
 ];
 
 /// Add manual fallback building footprints for maps where SquadCalc's scenery export omits them.
-pub fn apply_fallbacks(map_id: &str, b: &mut Built, ground: &Ground, corners: [f32; 4]) {
+pub fn apply_fallbacks(map_id: &str, b: &mut Built, ground: &Ground, corners: [f32; 4], border: &[(f32, f32)]) {
     let list: &[FallbackBuilding] = match map_id.to_lowercase().as_str() {
         "blackcoast" => BLACKCOAST_FALLBACKS,
         _ => return,
     };
+    let bounds = squadprob_core::grid::PlayableBorder::new(border, BORDER_CULL_MARGIN_M);
     let mut box_inst = Vec::new();
     let mut wall_inst = Vec::new();
     let mut roof_inst = Vec::new();
@@ -663,7 +674,7 @@ pub fn apply_fallbacks(map_id: &str, b: &mut Built, ground: &Ground, corners: [f
     for fb in list {
         let px = fb.pos[0] - corners[0];
         let pz = fb.pos[1] - corners[1];
-        if px < -50.0 || pz < -50.0 || px > ground.w + 50.0 || pz > ground.h + 50.0 {
+        if px < -50.0 || pz < -50.0 || px > ground.w + 50.0 || pz > ground.h + 50.0 || !bounds.contains(px, pz) {
             continue;
         }
         let y = ground.at(px, pz);
@@ -773,7 +784,7 @@ mod tests {
             {"label": "SM_Oak_1", "kind": "tree", "instanceCount": 2, "layout": {"matrices": {"byteOffset": m_off, "byteLength": 80}}},
             {"label": "shed_0", "kind": "box", "bboxMin": [-1, 0, -1], "bboxMax": [1, 3, 1], "instanceCount": 1,
                 "layout": {"matrices": {"byteOffset": b_off, "byteLength": 40}}}]});
-        let b = build(&pj, &pb, &tj, &tb, &ground, corners);
+        let b = build(&pj, &pb, &tj, &tb, &ground, corners, &[]);
         assert_eq!(b.trees, 1, "the off-map tree and the repeated primitive are dropped");
         assert_eq!(b.buildings, 2);
         let names: Vec<&str> = b.groups.iter().map(|g| g.name).collect();
@@ -813,10 +824,10 @@ mod tests {
         let ground = Ground::new(4600.0, 4600.0, Some((&hs, 4, 4)));
         let corners = [-2300.0, -2127.0, 2300.0, 2473.0];
         let mut b = Built { solid: vec![], solid_idx: vec![], groups: vec![], buildings: 0, trees: 0, ground: None, texture: None, plan: Default::default(), note: None };
-        apply_fallbacks("gorodok", &mut b, &ground, corners);
+        apply_fallbacks("gorodok", &mut b, &ground, corners, &[]);
         assert_eq!(b.buildings, 0);
 
-        apply_fallbacks("blackcoast", &mut b, &ground, corners);
+        apply_fallbacks("blackcoast", &mut b, &ground, corners, &[]);
         assert_eq!(b.buildings, BLACKCOAST_FALLBACKS.len());
         let pl = plan(&b, None);
         assert!(!pl.buildings.is_empty());
@@ -829,6 +840,40 @@ mod tests {
         assert!(has_near(726.0, 1144.0), "Monastery footprint missing");
         assert!(has_near(-1080.0, -52.0), "Old Train Yard footprint missing");
         assert!(has_near(-507.0, -604.0), "Kalinovka footprint missing");
+    }
+
+    #[test]
+    fn scenery_outside_playable_border_is_culled() {
+        let hs = vec![5.0f32; 16];
+        let ground = Ground::new(1000.0, 1000.0, Some((&hs, 4, 4)));
+        let corners = [0.0, 0.0, 1000.0, 1000.0];
+        // One building inside (500, 500) and one outside (100, 100).
+        let mut pb = bytes_f32(&[
+            495.0, 5.0, 495.0, 505.0, 5.0, 495.0, 500.0, 12.0, 505.0,
+            95.0, 5.0, 95.0, 105.0, 5.0, 95.0, 100.0, 12.0, 105.0,
+        ]);
+        let idx_off = pb.len();
+        pb.extend([0u8, 0, 1, 0, 2, 0]);
+        let pj = json!({"parts": [
+            {"label": "in_0", "color": 0x102030, "layout": {"positions": {"byteOffset": 0, "byteLength": 36}, "indices": {"byteOffset": idx_off, "byteLength": 6, "bytesPerIndex": 2}}},
+            {"label": "out_0", "color": 0x102030, "layout": {"positions": {"byteOffset": 36, "byteLength": 36}, "indices": {"byteOffset": idx_off, "byteLength": 6, "bytesPerIndex": 2}}}
+        ]});
+        let mut tb = bytes_f32(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 8.0, 0.0]);
+        let m_off = tb.len();
+        // Tree 1 inside (500, 500), Tree 2 outside (100, 100).
+        tb.extend(bytes_f32(&[
+            500.0, 5.0, 500.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+            100.0, 5.0, 100.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0,
+        ]));
+        let tj = json!({"species": [{
+            "label": "SM_Oak_0", "kind": "tree", "instanceCount": 2,
+            "layout": {"positions": {"byteOffset": 0, "byteLength": 36}, "matrices": {"byteOffset": m_off, "byteLength": 80}}
+        }]});
+        let border = [(350.0, 350.0), (650.0, 350.0), (650.0, 650.0), (350.0, 650.0)];
+        let full = build(&pj, &pb, &tj, &tb, &ground, corners, &[]);
+        let culled = build(&pj, &pb, &tj, &tb, &ground, corners, &border);
+        assert_eq!((full.buildings, full.trees), (2, 2));
+        assert_eq!((culled.buildings, culled.trees), (1, 1));
     }
 }
 

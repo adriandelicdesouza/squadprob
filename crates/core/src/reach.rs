@@ -3,7 +3,9 @@
 //! Direct-fire emplacements shade the ground they can see (from [`viewshed::viewshed`] over the
 //! exposure surface, weapon eye at 1.0 m, target at 1.8 m), capped at their maximum reach.
 //! Indirect-fire ("ring") weapons shade only the reachable ground between minimum and maximum range
-//! using the firing solver from [`mortar`].
+//! using the firing solver from [`mortar`]. Wire-guided ATGMs (TOW, Kornet; #420) shade the ground
+//! they can see between their arming distance and maximum reach, within the launcher's elevation and
+//! depression limits.
 
 use crate::mortar;
 use crate::session::DeployableKind;
@@ -13,6 +15,17 @@ use crate::viewshed::{self, Surface, ViewParams};
 pub const EYE_WEAPON: f32 = 1.0;
 /// Eye height of a standing target above its ground (m).
 pub const EYE_TARGET: f32 = 1.8;
+
+/// Reach of an emplaced TOW or Kornet (m): the same figure the FOB advisor uses (Squad Wiki,
+/// "Deployables", see [`crate::fob_advisor::TOW_RANGE_M`]).
+pub const ATGM_RANGE_M: f32 = crate::fob_advisor::TOW_RANGE_M;
+/// Closest an ATGM can hit (m). An estimate: the real TOW-2's published minimum range is 65 m (the
+/// missile arms and gathers onto the sight line); not checked in the game.
+pub const ATGM_MIN_RANGE_M: f32 = 65.0;
+/// How far the launcher aims up and down from level (degrees). A guess from the real M220 TOW
+/// tripod's travel; not checked in the game.
+pub const ATGM_ELEV_DEG: f32 = 20.0;
+pub const ATGM_DEPR_DEG: f32 = 20.0;
 
 /// How an emplacement's covered ground is worked out.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,13 +40,27 @@ pub enum ReachSpec {
     Ring {
         mortar_name: &'static str,
     },
+    /// Wire-guided missile: line of sight between `min_range` and `max_range` (m), where the line to
+    /// the target is no steeper than `max_elev_deg` up or `max_depr_deg` down.
+    Guided {
+        min_range: f32,
+        max_range: f32,
+        max_elev_deg: f32,
+        max_depr_deg: f32,
+    },
 }
 
 /// Range data for an enemy deployable type, or `None` when the app has no reliable data for it
-/// (ATGMs, machine guns, ZU-23-2, fortifications, logistics).
+/// (machine guns, ZU-23-2, fortifications, logistics).
 pub fn reach_spec(kind: DeployableKind) -> Option<ReachSpec> {
     match kind {
         DeployableKind::Spg => Some(ReachSpec::Direct { max_range: 2600.0, mortar_name: None }),
+        DeployableKind::Tow => Some(ReachSpec::Guided {
+            min_range: ATGM_MIN_RANGE_M,
+            max_range: ATGM_RANGE_M,
+            max_elev_deg: ATGM_ELEV_DEG,
+            max_depr_deg: ATGM_DEPR_DEG,
+        }),
         DeployableKind::Mortar => Some(ReachSpec::Ring { mortar_name: "Mortar" }),
         DeployableKind::RocketPod => Some(ReachSpec::Ring { mortar_name: "UB-32" }),
         _ => None,
@@ -118,6 +145,33 @@ pub fn compute(surface: &Surface, at: (f32, f32), kind: DeployableKind, cell: f3
             }
             Some(ReachGrid { x0, y0, cell, w: gw, h: gh, hits })
         }
+        ReachSpec::Guided { min_range, max_range, max_elev_deg, max_depr_deg } => {
+            let range = max_range.min(diag);
+            let vs = viewshed::viewshed(
+                surface,
+                at,
+                &ViewParams { eye_ref: EYE_WEAPON, eye_obs: EYE_TARGET, range, cell, step: cell * 0.5 },
+            );
+            let (up, down) = (max_elev_deg.to_radians().tan(), max_depr_deg.to_radians().tan());
+            let eye = h0 + EYE_WEAPON;
+            let mut hits = vs.seen;
+            for j in 0..vs.h {
+                let y = vs.y0 + (j as f32 + 0.5) * vs.cell;
+                for i in 0..vs.w {
+                    let idx = j * vs.w + i;
+                    if hits[idx] == 0 {
+                        continue;
+                    }
+                    let x = vs.x0 + (i as f32 + 0.5) * vs.cell;
+                    let d = (x - at.0).hypot(y - at.1);
+                    let rise = surface.ground_at(x, y) + EYE_TARGET - eye;
+                    if d < min_range || rise > up * d || -rise > down * d {
+                        hits[idx] = 0;
+                    }
+                }
+            }
+            Some(ReachGrid { x0: vs.x0, y0: vs.y0, cell: vs.cell, w: vs.w, h: vs.h, hits })
+        }
     }
 }
 
@@ -179,9 +233,36 @@ mod tests {
     #[test]
     fn unknown_type_returns_none() {
         let s = Surface::new(500.0, 500.0, None, 10.0);
-        for k in [DeployableKind::Tow, DeployableKind::Hmg, DeployableKind::AntiAir, DeployableKind::AmmoCrate, DeployableKind::Sandbags] {
+        for k in [DeployableKind::Hmg, DeployableKind::AntiAir, DeployableKind::AmmoCrate, DeployableKind::Sandbags] {
             assert!(reach_spec(k).is_none(), "{k:?} has no range data");
             assert!(compute(&s, (250.0, 250.0), k, 10.0).is_none(), "{k:?} should produce no grid");
         }
+    }
+
+    #[test]
+    fn atgm_reach_runs_from_its_arming_distance_to_its_range() {
+        let s = Surface::new(4000.0, 4000.0, None, 10.0);
+        let Some(ReachSpec::Guided { max_range, min_range, .. }) = reach_spec(DeployableKind::Tow) else { panic!("TOW is guided") };
+        assert_eq!((max_range, min_range), (1500.0, 65.0));
+        let g = compute(&s, (2000.0, 2000.0), DeployableKind::Tow, 10.0).expect("TOW has reach data");
+        assert_eq!(grid_at(&g, 2030.0, 2000.0), 0, "inside the arming distance");
+        assert_eq!(grid_at(&g, 2100.0, 2000.0), 1);
+        assert_eq!(grid_at(&g, 3000.0, 2000.0), 1, "1000 m on flat ground");
+        assert_eq!(grid_at(&g, 2000.0, 3480.0), 1);
+        assert_eq!(grid_at(&g, 2000.0, 3600.0), 0, "beyond 1500 m");
+    }
+
+    #[test]
+    fn atgm_on_a_cliff_cannot_aim_steeply_down() {
+        // a 100 m sheer cliff at x = 510; the launcher stands 2 m from its edge
+        let s = Surface::from_fn(3000.0, 3000.0, 10.0, 0.0, |x, _| if x < 510.0 { 100.0 } else { 0.0 });
+        let g = compute(&s, (508.0, 505.0), DeployableKind::Tow, 10.0).unwrap();
+        // the cell centred on (625, 505): 117 m out and 99.2 m down from the sight, atan(99.2 / 117)
+        // = 40 degrees, past the 20 degree limit
+        assert_eq!(grid_at(&g, 625.0, 505.0), 0);
+        // (905, 505): 397 m out, atan(99.2 / 397) = 14 degrees
+        assert_eq!(grid_at(&g, 905.0, 505.0), 1);
+        // level along the clifftop
+        assert_eq!(grid_at(&g, 305.0, 505.0), 1);
     }
 }

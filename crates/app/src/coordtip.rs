@@ -199,6 +199,10 @@ impl Live {
             let (dx, dy) = (x - m.x, y - m.y);
             rows.push(row("From mark", format!("{}  ·  {:.0} m  ·  {}", m.kind.label(), dx.hypot(dy), bearing_text(dx, dy))));
         }
+        // the rollout and defilade maps under the cursor (#419, #420)
+        for (label, text, color) in self.exp_hover_rows(x, y) {
+            rows.push(TipRow { label, text, color });
+        }
         rows
     }
 
