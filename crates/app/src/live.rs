@@ -364,6 +364,11 @@ pub struct Live {
     exp_buf: Vec<f32>,
     veh_buf: Vec<f32>,
     rgba: Vec<u8>,
+    /// The heat as one byte per cell and its 256-colour palette, for the 3D shader (#444).
+    heat_scalar: Arc<Vec<u8>>,
+    heat_lut: Arc<Vec<u8>>,
+    /// The ground heights shared with the 2D shader's contour lines, copied once (#444).
+    heights_arc: Option<crate::map2d_gpu::Heights>,
     view: MapView,
     tool: Tool,
     friendly_kind: FriendlyKind,
@@ -544,6 +549,9 @@ impl Live {
             exp_buf: Vec::new(),
             veh_buf: Vec::new(),
             rgba: Vec::new(),
+            heat_scalar: Default::default(),
+            heat_lut: Default::default(),
+            heights_arc: None,
             view: MapView::new((data.meta.width, data.meta.height)),
             tool: Tool::Select,
             friendly_kind: FriendlyKind::Squad,
@@ -2280,10 +2288,19 @@ impl Live {
         };
         let inv = 1.0 / reference;
         self.rgba.resize(n * 4, 0);
+        let mut scalar = vec![0u8; n];
         for c in 0..n {
-            let px = style::heat_with_palette((self.exp_buf[c] * inv).sqrt(), settings.heat_opacity, settings.heat_palette);
+            let v = (self.exp_buf[c] * inv).sqrt();
+            let px = style::heat_with_palette(v, settings.heat_opacity, settings.heat_palette);
             self.rgba[c * 4..c * 4 + 4].copy_from_slice(&px);
+            scalar[c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
+        let mut lut = Vec::with_capacity(256 * 4);
+        for i in 0..256 {
+            lut.extend_from_slice(&style::heat_with_palette(i as f32 / 255.0, settings.heat_opacity, settings.heat_palette));
+        }
+        self.heat_scalar = Arc::new(scalar);
+        self.heat_lut = Arc::new(lut);
         self.heat_dims = (a.w, a.h);
         self.heat_rev = self.heat_rev.wrapping_add(1);
         let img = egui::ColorImage::from_rgba_unmultiplied([a.w, a.h], &self.rgba);
@@ -2297,6 +2314,37 @@ impl Live {
                 self.input_latency = None;
             }
         }
+    }
+
+    /// Heat and contour lines of the 2D map as one wgpu pass (#444). False when there is nothing to
+    /// draw this way (no GPU), so the caller falls back to the egui drawing.
+    fn paint_map2d_gpu(&mut self, painter: &egui::Painter, rect: Rect, settings: &Settings) -> bool {
+        let Some(rs) = &self.gpu else { return false };
+        let (mw, mh) = (self.data.meta.width, self.data.meta.height);
+        let contour_col = self.contour_lines(settings).map(|(_, c)| [c.r(), c.g(), c.b()]);
+        let contours = match (contour_col, &self.data.heights) {
+            (Some(c), Some((v, w, h))) => {
+                let arc = self.heights_arc.get_or_insert_with(|| (Arc::new(v.clone()), *w, *h)).clone();
+                Some((arc, c))
+            }
+            _ => None,
+        };
+        let g = &self.data.grid;
+        let heat = (self.heat_tex.is_some() && self.heat_dims.0 > 0).then(|| crate::map2d_gpu::HeatGrid {
+            scalar: self.heat_scalar.clone(),
+            lut: self.heat_lut.clone(),
+            w: self.heat_dims.0,
+            h: self.heat_dims.1,
+            rev: self.heat_rev,
+            ext: (g.w as f32 * g.cell, g.h as f32 * g.cell),
+        });
+        if heat.is_none() && contours.is_none() {
+            return true;
+        }
+        let format = rs.target_format;
+        let cb = crate::map2d_gpu::Map2d { heat, contours, map: (mw, mh), center: self.view.center, zoom: self.view.zoom, rect_center: (rect.center().x, rect.center().y), srgb: format.is_srgb(), format };
+        painter.add(eframe::egui_wgpu::Callback::new_paint_callback(rect, cb));
+        true
     }
 
     /// Where a mark's icon is drawn on the 2D map.
@@ -2381,13 +2429,17 @@ impl Live {
         } else {
             painter.rect_filled(map_rect, 0.0, Color32::from_rgb(52, 58, 50));
         }
-        if let Some((lines, col)) = self.contour_lines(settings) {
-            topomap::paint_contours(&painter, &lines, col, self.view.zoom, rect, |x, y| self.to_screen(rect, x, y));
-        }
-        if let Some(t) = &self.heat_tex {
-            let g = &self.data.grid;
-            let hr = Rect::from_min_max(self.to_screen(rect, 0.0, 0.0), self.to_screen(rect, g.w as f32 * g.cell, g.h as f32 * g.cell));
-            painter.image(t.id(), hr, uv, Color32::WHITE);
+        if self.gpu.is_some() && self.paint_map2d_gpu(&painter, rect, settings) {
+            // heat and contour lines drawn by the shader (#444)
+        } else {
+            if let Some((lines, col)) = self.contour_lines(settings) {
+                topomap::paint_contours(&painter, &lines, col, self.view.zoom, rect, |x, y| self.to_screen(rect, x, y));
+            }
+            if let Some(t) = &self.heat_tex {
+                let g = &self.data.grid;
+                let hr = Rect::from_min_max(self.to_screen(rect, 0.0, 0.0), self.to_screen(rect, g.w as f32 * g.cell, g.h as f32 * g.cell));
+                painter.image(t.id(), hr, uv, Color32::WHITE);
+            }
         }
         self.update_emplacements();
         self.intel.draw(ui.ctx(), &painter, map_rect);

@@ -33,6 +33,9 @@ struct Uniforms {
     flags: [f32; 4],
     /// Exposure image extent (#120): x0, y0, x1, y1 in map metres; x1 <= x0 for none.
     expo: [f32; 4],
+    /// Contour lines (#444): step (m), on, lowest point's absolute height (m), 0.
+    cont: [f32; 4],
+    cont_col: [f32; 4],
 }
 
 /// Free camera (#138): its own position and heading, never pinned to the terrain.
@@ -92,6 +95,7 @@ struct Gpu {
     base: wgpu::Texture,
     overlay: wgpu::Texture,
     heat: wgpu::Texture,
+    lut: wgpu::Texture,
     expo: wgpu::Texture,
     bind: wgpu::BindGroup,
     target: Option<Target>,
@@ -126,9 +130,17 @@ struct Target {
     id: egui::TextureId,
 }
 
-/// Heat as unmultiplied RGBA, its size in cells, a key that changes with the content, and its
-/// extent in metres.
-pub type HeatImage<'a> = (&'a [u8], usize, usize, u64, (f32, f32));
+/// Heat as a scalar grid (0..255, one byte per cell, #444), its size in cells, a key that changes
+/// with the content or the palette, its extent in metres, and the palette as 256 unmultiplied RGBA
+/// colours that the shader looks the scalar up in.
+pub type HeatImage<'a> = (&'a [u8], usize, usize, u64, (f32, f32), &'a [u8]);
+
+/// Contour lines the shader draws from the heights (#444): the level step in metres and the colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContourStyle {
+    pub step: f32,
+    pub rgb: [u8; 3],
+}
 
 /// Exposure shading (#120) as unmultiplied RGBA, its size, a key that changes with the content, and
 /// its extent on the map (x0, y0, x1, y1 metres).
@@ -153,6 +165,8 @@ pub struct Scene<'a> {
     /// Terrain or Topo overlay (premultiplied), its key (changes when the style changes) and opacity.
     pub overlay: Option<(&'a egui::ColorImage, u32)>,
     pub heat: Option<HeatImage<'a>>,
+    /// Contour lines drawn by the ground shader, when switched on (#444).
+    pub contours: Option<ContourStyle>,
     pub exposure: Option<ExposureImage<'a>>,
     /// Draw the 300 m grid and 100 m keypads on the ground.
     pub grid: bool,
@@ -179,6 +193,7 @@ struct SolidChunk {
 
 pub struct View3d {
     pub ground: Ground,
+    contour_step: f32,
     pub cam: Camera,
     pub exag: f32,
     gpu: Option<Gpu>,
@@ -243,9 +258,20 @@ fn fov_for(pitch: f32) -> f32 {
     BASE_FOV + (FLAT_FOV - BASE_FOV) * k * k * (3.0 - 2.0 * k)
 }
 
+/// The contour step for a ground, from the span of most of its heights as the 2D lines choose it (#444).
+fn contour_step_of(g: &Ground) -> f32 {
+    crate::map2d_gpu::contour_step_of(g.heights())
+}
+
 impl View3d {
+    /// The level step of the ground's contour lines (m).
+    pub fn contour_step(&self) -> f32 {
+        self.contour_step
+    }
+
     pub fn new(width: f32, height: f32, heights: Option<(&[f32], usize, usize)>) -> View3d {
         let ground = Ground::new(width, height, heights);
+        let contour_step = contour_step_of(&ground);
         let size = width.max(height);
         let target = Vec3::new(width * 0.5, ground.at(width * 0.5, height * 0.5), height * 0.5);
         let mut cam = Camera { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.75 };
@@ -255,6 +281,7 @@ impl View3d {
             ground,
             exag: 1.0,
             gpu: None,
+            contour_step,
             overlay_key: None,
             heat_key: None,
             expo_key: None,
@@ -282,6 +309,7 @@ impl View3d {
         let tex = b.texture.take();
         if ground.is_some() || tex.is_some() {
             if let Some(g) = ground {
+                self.contour_step = contour_step_of(&g);
                 self.ground = g;
             }
             if tex.is_some() {
@@ -759,14 +787,15 @@ impl View3d {
         }
         let hkey = scene.heat.map(|h| h.3);
         if hkey != self.heat_key {
-            if let Some((px, w, h, _, _)) = scene.heat {
-                if px.len() >= w * h * 4 && w > 0 && h > 0 {
-                    let same = gpu.heat.width() == w as u32 && gpu.heat.height() == h as u32;
+            if let Some((px, w, h, _, _, lut)) = scene.heat {
+                if px.len() >= w * h && w > 0 && h > 0 && lut.len() >= 256 * 4 {
+                    let same = gpu.heat.width() == w as u32 && gpu.heat.height() == h as u32 && gpu.heat.format() == wgpu::TextureFormat::R8Unorm;
                     if !same {
-                        gpu.heat = make_tex(rs, "heat", w as u32, h as u32, 1, wgpu::TextureFormat::Rgba8UnormSrgb);
+                        gpu.heat = make_tex(rs, "heat", w as u32, h as u32, 1, wgpu::TextureFormat::R8Unorm);
                         gpu.rebind(rs);
                     }
-                    write_level(rs, &gpu.heat, 0, w as u32, h as u32, &px[..w * h * 4]);
+                    write_level(rs, &gpu.heat, 0, w as u32, h as u32, &px[..w * h]);
+                    write_level(rs, &gpu.lut, 0, 256, 1, &lut[..256 * 4]);
                 }
             }
             self.heat_key = hkey;
@@ -793,6 +822,8 @@ impl View3d {
             map: [self.ground.w, self.ground.h, heat_ext.0, heat_ext.1],
             flags: [(scene.minimap.is_some() || self.ground_tex.is_some()) as u32 as f32, scene.overlay.is_some() as u32 as f32, scene.heat.is_some() as u32 as f32, scene.grid as u32 as f32],
             expo: scene.exposure.map(|e| e.4).unwrap_or([0.0; 4]),
+            cont: scene.contours.map_or([1.0, 0.0, 0.0, 0.0], |c| [c.step.max(0.01), 1.0, self.ground.base, 0.0]),
+            cont_col: scene.contours.map_or([0.0; 4], |c| [c.rgb[0] as f32 / 255.0, c.rgb[1] as f32 / 255.0, c.rgb[2] as f32 / 255.0, 1.0]),
         };
         rs.queue.write_buffer(&gpu.ubuf, 0, bytemuck::bytes_of(&u));
         if self.scenery_new {
@@ -965,6 +996,7 @@ impl Gpu {
                     count: None,
                 },
                 tex_entry(7),
+                tex_entry(8),
             ],
         });
         let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
@@ -1145,8 +1177,10 @@ impl Gpu {
         };
         let overlay = blank(rs);
         let heat = blank(rs);
+        let lut = make_tex(rs, "heat palette", 256, 1, 1, wgpu::TextureFormat::Rgba8UnormSrgb);
+        write_level(rs, &lut, 0, 256, 1, &[0u8; 256 * 4]);
         let expo = blank(rs);
-        let bind = make_bind(rs, &layout, &sampler, &ubuf, &base, &overlay, &heat, &expo, &heights, &normals);
+        let bind = make_bind(rs, &layout, &sampler, &ubuf, &base, &overlay, &heat, &lut, &expo, &heights, &normals);
         let unit_meshes = crate::scshapes::UnitModel::ALL
             .iter()
             .map(|&m| crate::scshapes::unit_mesh(m))
@@ -1158,11 +1192,11 @@ impl Gpu {
                 (vbuf, n)
             })
             .collect();
-        Gpu { pipeline, sky, layout, sampler, ubuf, walls, n_walls: wall_verts.len() as u32, wall_pipe, patch, patch_idx, n_patch_idx: pi.len() as u32, heights, normals, base, overlay, heat, expo, bind, target: None, rs: rs.clone(), solid_pipe, zone_pipe, inst_pipe, scenery: None, unit_meshes }
+        Gpu { pipeline, sky, layout, sampler, ubuf, walls, n_walls: wall_verts.len() as u32, wall_pipe, patch, patch_idx, n_patch_idx: pi.len() as u32, heights, normals, base, overlay, heat, lut, expo, bind, target: None, rs: rs.clone(), solid_pipe, zone_pipe, inst_pipe, scenery: None, unit_meshes }
     }
 
     fn rebind(&mut self, rs: &RenderState) {
-        self.bind = make_bind(rs, &self.layout, &self.sampler, &self.ubuf, &self.base, &self.overlay, &self.heat, &self.expo, &self.heights, &self.normals);
+        self.bind = make_bind(rs, &self.layout, &self.sampler, &self.ubuf, &self.base, &self.overlay, &self.heat, &self.lut, &self.expo, &self.heights, &self.normals);
     }
 
     fn ensure_target(&mut self, rs: &RenderState, size: [u32; 2]) {
@@ -1226,9 +1260,10 @@ impl SceneryGpu {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_bind(rs: &RenderState, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, ubuf: &wgpu::Buffer, base: &wgpu::Texture, overlay: &wgpu::Texture, heat: &wgpu::Texture, expo: &wgpu::Texture, heights: &wgpu::Texture, normals: &wgpu::Texture) -> wgpu::BindGroup {
+fn make_bind(rs: &RenderState, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, ubuf: &wgpu::Buffer, base: &wgpu::Texture, overlay: &wgpu::Texture, heat: &wgpu::Texture, lut: &wgpu::Texture, expo: &wgpu::Texture, heights: &wgpu::Texture, normals: &wgpu::Texture) -> wgpu::BindGroup {
     let (b, o, h) = (base.create_view(&Default::default()), overlay.create_view(&Default::default()), heat.create_view(&Default::default()));
     let e = expo.create_view(&Default::default());
+    let l = lut.create_view(&Default::default());
     let (hv, nv) = (heights.create_view(&Default::default()), normals.create_view(&Default::default()));
     rs.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("view3d"),
@@ -1242,6 +1277,7 @@ fn make_bind(rs: &RenderState, layout: &wgpu::BindGroupLayout, sampler: &wgpu::S
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&e) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&hv) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&nv) },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&l) },
         ],
     })
 }
@@ -1528,5 +1564,15 @@ mod cam_tests {
         // Without buildings, it falls through to bare ground (elev == 0).
         let (_, _, ground_elev) = v.pick_surface(roof_screen, false).unwrap();
         assert_eq!(ground_elev, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod shader_tests {
+    /// The 3D shader (heat palette lookup and contour lines, #444) parses and validates without a GPU.
+    #[test]
+    fn view3d_wgsl_validates() {
+        let module = naga::front::wgsl::parse_str(include_str!("view3d.wgsl")).expect("wgsl parses");
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("wgsl validates");
     }
 }

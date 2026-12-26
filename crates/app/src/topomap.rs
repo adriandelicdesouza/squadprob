@@ -19,8 +19,6 @@ struct Drawn {
     /// The contour lines, traced from the same ground; drawn at screen resolution by the 2D map.
     lines: Arc<topo::Contours>,
     /// The picture with the lines painted in, for the 3D ground: made when first wanted.
-    lined: std::cell::OnceCell<Arc<egui::ColorImage>>,
-    size: (f32, f32),
     look: usize,
     detail: u8,
 }
@@ -119,10 +117,9 @@ impl Live {
             t.job = None;
             match r {
                 Ok((img, lines)) => {
-                    let size = (self.data.meta.width, self.data.meta.height);
                     let img = Arc::new(img);
                     let opts = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
-                    t.drawn[l] = Some(Drawn { tex: ctx.load_texture(format!("topo{l}"), img.clone(), opts), img, rev, lines: Arc::new(lines), lined: Default::default(), size, look: l, detail });
+                    t.drawn[l] = Some(Drawn { tex: ctx.load_texture(format!("topo{l}"), img.clone(), opts), img, rev, lines: Arc::new(lines), look: l, detail });
                 }
                 Err(e) => self.notice = Some(format!("Couldn't draw the map: {e}")),
             }
@@ -174,14 +171,19 @@ impl Live {
         look(settings).and_then(|l| self.topo.drawn[l].as_ref()).map(|d| &d.tex).or(self.minimap_tex.as_ref())
     }
 
-    /// The drawing for the 3D ground, with a key that changes when the picture does.
+    /// The drawing for the 3D ground, with a key that changes when the picture does. The contour
+    /// lines are not in it: the 3D shader draws them from the heights (#444).
     pub(super) fn topo_image(&self, settings: &Settings) -> Option<(Arc<egui::ColorImage>, u32)> {
         let l = look(settings)?;
-        let contours = settings.show_contours;
-        self.topo.drawn[l].as_ref().map(|d| {
-            let img = if contours { d.lined.get_or_init(|| Arc::new(bake(&d.img, &d.lines, d.size, d.look))).clone() } else { d.img.clone() };
-            (img, topo_key(d.rev, l, contours, d.detail))
-        })
+        self.topo.drawn[l].as_ref().map(|d| (d.img.clone(), topo_key(d.rev, l, false, d.detail)))
+    }
+
+    /// The 3D ground's contour lines: the shader's level step and colour; none when switched off.
+    pub(super) fn contour_style(&self, settings: &Settings, v3: &crate::view3d::View3d) -> Option<crate::view3d::ContourStyle> {
+        let l = look(settings).filter(|_| settings.show_contours)?;
+        let d = self.topo.drawn[l].as_ref()?;
+        let c = line_color(d.look);
+        Some(crate::view3d::ContourStyle { step: v3.contour_step(), rgb: [c.r(), c.g(), c.b()] })
     }
 
     /// The contour lines to draw over the 2D map, and their colour; none when switched off.
@@ -504,38 +506,6 @@ pub fn paint_contours(painter: &egui::Painter, lines: &topo::Contours, colour: e
         built_clip: padded,
         mesh,
     });
-}
-
-/// The picture with the contour lines painted in, for the 3D ground.
-fn bake(img: &egui::ColorImage, lines: &topo::Contours, size: (f32, f32), look: usize) -> egui::ColorImage {
-    let mut out = img.clone();
-    let [w, h] = out.resolution();
-    let (kx, ky) = (w as f32 / size.0, h as f32 / size.1);
-    let c = line_color(look);
-    for (set, half, alpha) in [(&lines.minor, 0.6f32, 0.55f32), (&lines.major, 1.0, 0.85)] {
-        for l in set {
-            let (a, b) = ([l[0] * kx, l[1] * ky], [l[2] * kx, l[3] * ky]);
-            let n = ((b[0] - a[0]).hypot(b[1] - a[1]) * 2.0).ceil().max(1.0) as usize;
-            for s in 0..=n {
-                let t = s as f32 / n as f32;
-                let (x, y) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
-                let (x0, y0) = ((x - half - 1.0).floor().max(0.0) as usize, (y - half - 1.0).floor().max(0.0) as usize);
-                for j in y0..=(y + half + 1.0).ceil().max(0.0) as usize {
-                    for i in x0..=(x + half + 1.0).ceil().max(0.0) as usize {
-                        if i >= w || j >= h {
-                            continue;
-                        }
-                        let d = (i as f32 + 0.5 - x).hypot(j as f32 + 0.5 - y);
-                        let cover = (half + 0.5 - d).clamp(0.0, 1.0) * alpha;
-                        let p = &mut out.pixels_mut()[j * w + i];
-                        let mix = |from: u8, to: u8| (from as f32 + (to as f32 - from as f32) * cover) as u8;
-                        *p = egui::Color32::from_rgb(mix(p.r(), c.r()), mix(p.g(), c.g()), mix(p.b(), c.b()));
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 /// The 3D overlay's cache key: changes whenever the drawing does (inputs, style, contour lines or
