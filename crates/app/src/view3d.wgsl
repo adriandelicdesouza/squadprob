@@ -15,7 +15,7 @@ struct U {
     flags: vec4<f32>,
     // exposure image extent (#120): x0, y0, x1, y1 (m); none when x1 <= x0
     expo: vec4<f32>,
-    // contour lines drawn from the height texture (#444): step (m), on, lowest point's absolute height (m), 0
+    // contour lines drawn from the height texture (#444): step (m), on, lowest point's absolute height (m), sharper lighting effects on (#445)
     cont: vec4<f32>,
     // contour line colour
     cont_col: vec4<f32>,
@@ -55,6 +55,32 @@ fn iso_line(h: f32, step: f32, fw: f32, width: f32) -> f32 {
     let line = 1.0 - smoothstep(width * 0.5 - 0.5, width * 0.5 + 0.5, d);
     // fade out when the lines would be closer than a few pixels: only a haze
     return line * clamp(2.0 - 5.0 * fw / step, 0.0, 1.0);
+}
+
+// ground height (m, exaggerated) at a world xz position
+fn ground_y(p: vec2<f32>) -> f32 {
+    return ground_height(p / u.map.xy).x * u.cam.w;
+}
+
+// sharper terrain lighting (#445): soft shadow cast along the sun's direction by the terrain itself
+// (1 lit .. 0 in shadow) and ambient occlusion in hollows, from the height texture
+fn terrain_fx(p: vec2<f32>) -> vec2<f32> {
+    let h0 = ground_y(p) + 0.5;
+    let sd = normalize(SC_SUN.xz);
+    let tan_e = SC_SUN.y / max(length(SC_SUN.xz), 0.01);
+    var sh = 1.0;
+    for (var k = 1; k <= 6; k = k + 1) {
+        let d = f32(k) * f32(k) * 3.0;
+        let over = ground_y(p + sd * d) - (h0 + d * tan_e);
+        sh = min(sh, 1.0 - smoothstep(0.0, 4.0 + 0.1 * d, over));
+    }
+    var occ = 0.0;
+    for (var k = 0; k < 4; k = k + 1) {
+        let a = 1.5708 * f32(k);
+        let o = vec2<f32>(cos(a), sin(a));
+        occ = occ + clamp((ground_y(p + o * 8.0) - h0) / 8.0, 0.0, 1.0) + clamp((ground_y(p + o * 24.0) - h0) / 24.0, 0.0, 1.0) * 0.7;
+    }
+    return vec2<f32>(sh, 1.0 - clamp(occ * 0.22, 0.0, 0.45));
 }
 
 struct VOut {
@@ -158,6 +184,12 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
     if (u.flags.y > 0.5) {
         // the redrawn map has its relief drawn in already
         lit = mix(vec3<f32>(1.0), lit, 0.4);
+    }
+    if (u.cont.w > 0.5 && uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && i.world.y >= -0.5) {
+        // fade the effects with distance, where the texels are smaller than a pixel anyway
+        let near = 1.0 - smoothstep(1500.0, 4000.0, distance(u.cam.xyz, i.world));
+        let fx = terrain_fx(i.world.xz);
+        lit = lit * mix(vec3<f32>(1.0), vec3<f32>(mix(0.62, 1.0, fx.x)) * fx.y, near);
     }
     col = min(col * lit, vec3<f32>(1.0));
     // outside the map: darken
@@ -313,7 +345,17 @@ fn fs_obj(i: OOut) -> @location(0) vec4<f32> {
     if (dot(n, u.cam.xyz - i.world) < 0.0) {
         n = -n;
     }
-    return vec4<f32>(sc_shade(i.color, n), 1.0);
+    var c = sc_shade(i.color, n);
+    if (u.cont.w > 0.5) {
+        // crisp silhouettes (#445): darken towards grazing angles, and contact shadow at the base
+        let v = normalize(u.cam.xyz - i.world);
+        let rim = pow(1.0 - clamp(abs(dot(n, v)), 0.0, 1.0), 3.0);
+        let above = i.world.y - ground_y(i.world.xz);
+        let contact = mix(0.6, 1.0, smoothstep(0.0, 5.0, above));
+        let fade = 1.0 - smoothstep(1500.0, 4000.0, distance(u.cam.xyz, i.world));
+        c = c * mix(1.0, (1.0 - 0.45 * rim) * contact, fade);
+    }
+    return vec4<f32>(c, 1.0);
 }
 
 // ---- capture zones (#119): see-through volumes, brighter where the surface turns away from the eye

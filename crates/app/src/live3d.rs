@@ -103,7 +103,7 @@ impl Live {
         let zones = if settings.show3d_zones { self.zone_volumes(&v3) } else { Vec::new() };
         let units = self.units3d();
         let contours = self.contour_style(settings, &v3);
-        let scene = Scene { minimap: self.data.minimap.as_deref(), overlay, heat, contours, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, zones: &zones, units: &units };
+        let scene = Scene { minimap: self.data.minimap.as_deref(), overlay, heat, contours, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, fx: settings.show3d_fx, zones: &zones, units: &units };
         v3.paint(ui, rect, rs, &scene);
 
         let painter = ui.painter_at(rect);

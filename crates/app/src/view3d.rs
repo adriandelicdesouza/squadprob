@@ -33,7 +33,7 @@ struct Uniforms {
     flags: [f32; 4],
     /// Exposure image extent (#120): x0, y0, x1, y1 in map metres; x1 <= x0 for none.
     expo: [f32; 4],
-    /// Contour lines (#444): step (m), on, lowest point's absolute height (m), 0.
+    /// Contour lines (#444): step (m), on, lowest point's absolute height (m), sharper lighting on (#445).
     cont: [f32; 4],
     cont_col: [f32; 4],
 }
@@ -173,6 +173,8 @@ pub struct Scene<'a> {
     /// Draw the buildings and the trees (#102), when the scenery is loaded.
     pub buildings: bool,
     pub trees: bool,
+    /// Terrain shadows, ambient occlusion and building and tree silhouettes (#445).
+    pub fx: bool,
     /// Capture zone volumes (#119), see-through triangles from `zones3d`.
     pub zones: &'a [SVertex],
     /// 3D vehicle and infantry unit models (#200).
@@ -822,7 +824,7 @@ impl View3d {
             map: [self.ground.w, self.ground.h, heat_ext.0, heat_ext.1],
             flags: [(scene.minimap.is_some() || self.ground_tex.is_some()) as u32 as f32, scene.overlay.is_some() as u32 as f32, scene.heat.is_some() as u32 as f32, scene.grid as u32 as f32],
             expo: scene.exposure.map(|e| e.4).unwrap_or([0.0; 4]),
-            cont: scene.contours.map_or([1.0, 0.0, 0.0, 0.0], |c| [c.step.max(0.01), 1.0, self.ground.base, 0.0]),
+            cont: scene.contours.map_or([1.0, 0.0, 0.0, scene.fx as u32 as f32], |c| [c.step.max(0.01), 1.0, self.ground.base, scene.fx as u32 as f32]),
             cont_col: scene.contours.map_or([0.0; 4], |c| [c.rgb[0] as f32 / 255.0, c.rgb[1] as f32 / 255.0, c.rgb[2] as f32 / 255.0, 1.0]),
         };
         rs.queue.write_buffer(&gpu.ubuf, 0, bytemuck::bytes_of(&u));

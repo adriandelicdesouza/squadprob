@@ -656,6 +656,9 @@ impl Live {
             add(if on { "Switch to 2D" } else { "Switch to 3D" }.into(), keymap.text(Action::View3d), Do::Act(Action::View3d));
             let top = self.view3d.as_ref().is_some_and(|v| v.is_top_down());
             add(if !on { "Tilt into 3D (angled)" } else if top { "Tilt to the angled 3D view" } else { "Snap to top-down" }.into(), keymap.text(Action::Tilt), Do::Act(Action::Tilt));
+            if on {
+                add(if settings.show3d_fx { "Hide sharper 3D lighting" } else { "Show sharper 3D lighting" }.into(), String::new(), Do::ToggleExp("3d_fx"));
+            }
         }
         add(if settings.show_grid { "Hide the grid" } else { "Show the grid" }.into(), keymap.text(Action::Grid), Do::Act(Action::Grid));
         add("Exposure tool".into(), keymap.text(Action::Exposure), Do::Act(Action::Exposure));
@@ -797,6 +800,7 @@ impl Live {
                 }
                 "mortar_ranges" => settings.mortar_show_ranges = !settings.mortar_show_ranges,
                 "mortar_cone" => settings.mortar_show_cone = !settings.mortar_show_cone,
+                "3d_fx" => settings.show3d_fx = !settings.show3d_fx,
                 _ => {}
             },
             Do::RolloutMode(i) => {
