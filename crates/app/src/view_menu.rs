@@ -126,8 +126,14 @@ impl Live {
         });
         view_group(ui, "3d", "3D view", false, |ui| {
             let gpu = self.gpu.is_some();
-            toggle_row(ui, &mut self.show_3d, "3D view", gpu, "The map in 3D", "No GPU renderer for the 3D view");
+            let mut want = self.show_3d && !self.leaving_3d;
+            if toggle_row(ui, &mut want, "3D view", gpu, "The map in 3D", "No GPU renderer for the 3D view").changed() {
+                self.set_view_3d(want);
+            }
             let on = self.show_3d;
+            if ui.add_enabled(on, egui::Button::new("Snap top-down / angled")).on_hover_text("Tilt the camera between straight down and angled (Y by default)").clicked() {
+                self.tilt_snap = true;
+            }
             ui.add_enabled(on, egui::Slider::new(&mut self.exag3d, 1.0..=3.0).text("Height ×"));
             let off = "Switch to 3D first";
             toggle_row(ui, &mut settings.show_buildings, "Buildings", on, "Buildings in 3D", off);

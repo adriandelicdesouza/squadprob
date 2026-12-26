@@ -206,6 +206,7 @@ pub struct View3d {
     pub contrast: f32,
     /// The pointer is locked to the view and mouse motion looks around (C toggles).
     pub locked: bool,
+    tilt: Option<Tilt>,
 }
 
 /// Keys that drive the 3D camera (WASD move, Q/E yaw, R/F pitch, Z/X zoom, C pointer lock). In 3D they are not mark hotkeys.
@@ -214,6 +215,33 @@ pub const FLY_KEYS: [egui::Key; 11] = [
     egui::Key::R, egui::Key::F, egui::Key::Z, egui::Key::X, egui::Key::C,
 ];
 const PITCH_LIMIT: f32 = 1.55;
+/// Straight-down camera pitch (the 2D-equivalent view), and the default angled one.
+pub const TOP_DOWN_PITCH: f32 = PITCH_LIMIT;
+pub const ANGLED_PITCH: f32 = 0.75;
+const TILT_SECS: f32 = 0.45;
+
+/// A running pitch tween about a fixed ground pivot.
+#[derive(Clone, Copy)]
+struct Tilt {
+    from: f32,
+    to: f32,
+    t: f32,
+    pivot: Vec3,
+    /// Eye distance for the base lens.
+    dist: f32,
+    from_yaw: f32,
+    to_yaw: f32,
+}
+
+const BASE_FOV: f32 = 50.0 * std::f32::consts::PI / 180.0;
+const FLAT_FOV: f32 = 20.0 * std::f32::consts::PI / 180.0;
+
+/// The lens narrows as the camera nears straight down, so the top-down view flattens towards an
+/// orthographic one and sits at the same scale as the 2D map.
+fn fov_for(pitch: f32) -> f32 {
+    let k = ((pitch - 0.9) / (TOP_DOWN_PITCH - 0.9)).clamp(0.0, 1.0);
+    BASE_FOV + (FLAT_FOV - BASE_FOV) * k * k * (3.0 - 2.0 * k)
+}
 
 impl View3d {
     pub fn new(width: f32, height: f32, heights: Option<(&[f32], usize, usize)>) -> View3d {
@@ -243,6 +271,7 @@ impl View3d {
             brightness: 1.0,
             contrast: 1.0,
             locked: false,
+            tilt: None,
         }
     }
 
@@ -463,6 +492,107 @@ impl View3d {
         self.keep_in_bounds();
     }
 
+    /// Ground point at the middle of the view, if the centre ray meets the ground.
+    fn centre_pivot(&self) -> Option<Vec3> {
+        self.pick_ground_ray(self.cam.eye(), self.cam.forward()).map(|(x, z, _)| self.on_ground(x, z, 0.0))
+    }
+
+    /// Ease the pitch to `to` about the point at the middle of the view (smooth tilt, #443).
+    pub fn tilt_to(&mut self, to: f32) {
+        self.start_tilt(to, None);
+    }
+
+    /// Ease to straight down with north up, ready to hand over to the flat 2D map.
+    pub fn tilt_to_flat(&mut self) {
+        let turns = (self.cam.yaw / std::f32::consts::TAU).round();
+        self.start_tilt(TOP_DOWN_PITCH, Some(turns * std::f32::consts::TAU));
+    }
+
+    fn start_tilt(&mut self, to: f32, to_yaw: Option<f32>) {
+        let to = to.clamp(0.05, PITCH_LIMIT);
+        let pivot = self.centre_pivot().unwrap_or_else(|| self.cam.eye() + self.cam.forward() * self.altitude().max(50.0));
+        let dist = (pivot - self.cam.eye()).length().max(5.0);
+        // the distance as it would be with the base lens: the lens narrows near top-down, the framing stays
+        let base = dist * (fov_for(self.cam.pitch) * 0.5).tan() / (BASE_FOV * 0.5).tan();
+        self.tilt = Some(Tilt { from: self.cam.pitch, to, t: 0.0, pivot, dist: base, from_yaw: self.cam.yaw, to_yaw: to_yaw.unwrap_or(self.cam.yaw) });
+    }
+
+    /// Start a 2D-to-3D switch: straight down over map point `at`, showing `height_m` of the map
+    /// top to bottom (what the flat map showed), then ease out to pitch `to`. Without a frame the
+    /// camera keeps its place and only starts from straight down.
+    pub fn enter_from_top_down(&mut self, frame: Option<((f32, f32), f32)>, to: f32) {
+        self.tilt = None;
+        self.cam.yaw = 0.0;
+        let (pivot, dist) = match frame {
+            Some((at, h)) => (self.on_ground(at.0, at.1, 0.0), h * 0.5 / (fov_for(TOP_DOWN_PITCH) * 0.5).tan()),
+            None => {
+                let p = self.centre_pivot().unwrap_or(Vec3::new(self.ground.w * 0.5, 0.0, self.ground.h * 0.5));
+                (p, (p - self.cam.eye()).length())
+            }
+        };
+        self.cam.pitch = TOP_DOWN_PITCH;
+        self.cam.aim(pivot, dist);
+        self.tilt_to(to);
+    }
+
+    /// While straight down: the map point at the middle of the view and the map height (m) in
+    /// view, for the flat map to continue from.
+    pub fn flat_frame(&self) -> Option<((f32, f32), f32)> {
+        let p = self.centre_pivot()?;
+        let d = (p - self.cam.eye()).length();
+        Some(((p.x, p.z), 2.0 * d * (fov_for(self.cam.pitch) * 0.5).tan()))
+    }
+
+    /// Whether a tween is running.
+    pub fn tilting(&self) -> bool {
+        self.tilt.is_some()
+    }
+
+    /// The lens opening (radians) for the current pitch.
+    pub fn fov(&self) -> f32 {
+        fov_for(self.cam.pitch)
+    }
+
+    /// The camera looks (or is easing to look) straight down.
+    pub fn is_top_down(&self) -> bool {
+        self.tilt.map_or(self.cam.pitch, |t| t.to) >= TOP_DOWN_PITCH - 0.05
+    }
+
+    /// Advance the tilt tween by `dt` seconds. True while it still runs.
+    pub fn step_tilt(&mut self, dt: f32) -> bool {
+        let Some(mut t) = self.tilt else { return false };
+        t.t = (t.t + dt / TILT_SECS).min(1.0);
+        let e = t.t * t.t * (3.0 - 2.0 * t.t);
+        self.cam.pitch = t.from + (t.to - t.from) * e;
+        self.cam.yaw = t.from_yaw + (t.to_yaw - t.from_yaw) * e;
+        let dist = t.dist * (BASE_FOV * 0.5).tan() / (fov_for(self.cam.pitch) * 0.5).tan();
+        self.cam.aim(t.pivot, dist);
+        self.keep_in_bounds();
+        self.tilt = (t.t < 1.0).then_some(t);
+        self.tilt.is_some()
+    }
+
+    /// True when terrain lies between the eye and `p`: it cannot be seen, so it takes no click.
+    pub fn occluded(&self, p: Vec3) -> bool {
+        let eye = self.cam.eye();
+        let d = p - eye;
+        let len = d.length();
+        if len < 1.0 {
+            return false;
+        }
+        let dir = d / len;
+        let step = self.ground.spacing().clamp(4.0, 25.0);
+        let mut t = step;
+        while t < len - 3.0 {
+            let q = eye + dir * t;
+            if q.y < self.ground.at(q.x, q.z) * self.exag - 1.0 {
+                return true;
+            }
+            t += step;
+        }
+        false
+    }
+
     /// Terrain height (with exaggeration) under the camera.
     fn ground_under_eye(&self) -> f32 {
         self.ground.at(self.cam.pos.x, self.cam.pos.z) * self.exag
@@ -515,6 +645,10 @@ impl View3d {
     /// Returns true while a movement key is held.
     pub fn input(&mut self, ui: &egui::Ui, resp: &Response, keys: bool, allow_pan: bool, pick_buildings: bool) -> bool {
         let alt = self.altitude();
+        // the player taking the view over ends any running tilt
+        if self.tilt.is_some() && (resp.dragged() || self.locked || ui.input(|i| i.key_down(egui::Key::R) || i.key_down(egui::Key::F))) {
+            self.tilt = None;
+        }
         if allow_pan && resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
             let k = alt.max(20.0) / self.rect.height().max(1.0) * 1.6;
@@ -605,7 +739,7 @@ impl View3d {
         let alt = self.altitude();
         let near = (alt * 0.01).clamp(0.3, 50.0);
         let far = span * 6.0 + alt * 2.0;
-        let proj = Mat4::perspective_rh(50f32.to_radians(), rect.width() / rect.height().max(1.0), near, far);
+        let proj = Mat4::perspective_rh(self.fov(), rect.width() / rect.height().max(1.0), near, far);
         let view = Mat4::look_at_rh(eye, eye + self.cam.forward(), Vec3::Y);
         self.view_proj = proj * view;
 
@@ -1258,6 +1392,50 @@ fn ray_tri(orig: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tilt_eases_between_top_down_and_angled_about_a_fixed_point() {
+        let mut v = View3d::new(1000.0, 1000.0, None);
+        v.enter_from_top_down(None, ANGLED_PITCH);
+        assert!((v.cam.pitch - TOP_DOWN_PITCH).abs() < 1e-4);
+        let before = v.cam.pos + v.cam.forward() * (v.cam.pos.y.abs() / v.cam.forward().y.abs().max(1e-3));
+        let mut last = v.cam.pitch;
+        while v.step_tilt(0.05) {
+            assert!(v.cam.pitch <= last + 1e-5);
+            last = v.cam.pitch;
+        }
+        assert!((v.cam.pitch - ANGLED_PITCH).abs() < 1e-4);
+        assert!(!v.is_top_down());
+        let after = v.cam.pos + v.cam.forward() * (v.cam.pos.y / -v.cam.forward().y);
+        assert!(before.distance(after) < 5.0, "centre moved {before:?} -> {after:?}");
+        v.tilt_to(TOP_DOWN_PITCH);
+        assert!(v.is_top_down());
+    }
+
+    #[test]
+    fn flat_map_and_top_down_camera_share_a_frame() {
+        let mut v = View3d::new(1000.0, 1000.0, None);
+        v.enter_from_top_down(Some(((300.0, 400.0), 600.0)), ANGLED_PITCH);
+        let (c, h) = v.flat_frame().unwrap();
+        assert!((c.0 - 300.0).abs() < 1.0 && (c.1 - 400.0).abs() < 1.0 && (h - 600.0).abs() < 2.0, "{c:?} {h}");
+        // easing out and back keeps the same frame, so the hand-over to 2D does not jump
+        while v.step_tilt(0.05) {}
+        v.tilt_to_flat();
+        while v.step_tilt(0.05) {}
+        assert!(v.is_top_down() && v.cam.yaw.abs() < 1e-3);
+        let (c, h) = v.flat_frame().unwrap();
+        assert!((c.0 - 300.0).abs() < 2.0 && (c.1 - 400.0).abs() < 2.0 && (h - 600.0).abs() < 6.0, "{c:?} {h}");
+        // the lens narrows near top-down
+        assert!(v.fov() < 25f32.to_radians());
+    }
+
+    #[test]
+    fn terrain_hides_points_behind_it() {
+        let mut v = View3d::new(1000.0, 1000.0, None);
+        v.cam = Camera { pos: Vec3::new(500.0, 100.0, 900.0), yaw: 0.0, pitch: 0.3 };
+        assert!(!v.occluded(Vec3::new(500.0, 20.0, 500.0)));
+        assert!(v.occluded(Vec3::new(500.0, -50.0, 500.0)));
+    }
 
     #[test]
     fn trajectory_lands_on_target() {

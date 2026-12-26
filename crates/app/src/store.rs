@@ -248,6 +248,12 @@ pub struct Settings {
     /// Map marker size factor (#277): 1.0 = as before, 0.5..=2.0.
     #[serde(default = "one")]
     pub marker_size: f32,
+    /// Angled 3D camera pitch in radians (#443): where the tilt snap and the 2D to 3D switch settle.
+    #[serde(default = "default_tilt")]
+    pub tilt_pitch: f32,
+    /// Open the Live map in 3D.
+    #[serde(default)]
+    pub view_3d: bool,
     /// Keep the enemy vehicle board on the map (#247), and play a sound when a heavy one can be out.
     pub pin_vehicles: bool,
     pub vehicle_sound: bool,
@@ -301,6 +307,10 @@ pub struct Settings {
     pub dev_token: Option<(String, String)>,
 }
 
+fn default_tilt() -> f32 {
+    crate::view3d::ANGLED_PITCH
+}
+
 fn one() -> f32 {
     1.0
 }
@@ -326,6 +336,8 @@ impl Default for Settings {
             show_vehicles: true,
             map_look: 1,
             map_detail: 2,
+            tilt_pitch: default_tilt(),
+            view_3d: false,
             show_contours: true,
             show_no_deploy: false,
             show_buildings: true,
@@ -653,6 +665,18 @@ pub fn store_token(s: &mut Settings, t: &Token) -> Result<(), String> {
 mod settings_tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn old_settings_without_camera_fields_load_with_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"heat_opacity":0.5}"#).unwrap();
+        assert_eq!(s.tilt_pitch, crate::view3d::ANGLED_PITCH);
+        assert!(!s.view_3d);
+        let mut s2 = Settings::default();
+        s2.tilt_pitch = 0.4;
+        s2.view_3d = true;
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s2).unwrap()).unwrap();
+        assert_eq!((back.tilt_pitch, back.view_3d), (0.4, true));
+    }
 
     #[test]
     fn view_options_changed_in_a_match_are_kept() {

@@ -628,7 +628,10 @@ impl Live {
             }
         }
         if self.gpu.is_some() {
-            add(if self.show_3d { "Switch to 2D" } else { "Switch to 3D" }.into(), keymap.text(Action::View3d), Do::Act(Action::View3d));
+            let on = self.show_3d && !self.leaving_3d;
+            add(if on { "Switch to 2D" } else { "Switch to 3D" }.into(), keymap.text(Action::View3d), Do::Act(Action::View3d));
+            let top = self.view3d.as_ref().is_some_and(|v| v.is_top_down());
+            add(if !on { "Tilt into 3D (angled)" } else if top { "Tilt to the angled 3D view" } else { "Snap to top-down" }.into(), keymap.text(Action::Tilt), Do::Act(Action::Tilt));
         }
         add(if settings.show_grid { "Hide the grid" } else { "Show the grid" }.into(), keymap.text(Action::Grid), Do::Act(Action::Grid));
         add("Exposure tool".into(), keymap.text(Action::Exposure), Do::Act(Action::Exposure));

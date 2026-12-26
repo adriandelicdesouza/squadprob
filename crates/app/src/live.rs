@@ -439,6 +439,14 @@ pub struct Live {
     pub gpu: Option<eframe::egui_wgpu::RenderState>,
     /// Show the map in 3D.
     show_3d: bool,
+    /// The next 3D frame starts top-down and eases to the angled view (#443).
+    entering_3d: bool,
+    was_3d: bool,
+    tilt_snap: bool,
+    /// Easing to straight down before the flat 2D map takes over (#443).
+    leaving_3d: bool,
+    tilt_flat: bool,
+    view_applied: bool,
     view3d: Option<crate::view3d::View3d>,
     /// Buildings and trees for the 3D view (#102): loading, or why they are missing.
     /// The scenery and the exposure tool's sight-blocking surface built from it (#120).
@@ -593,6 +601,12 @@ impl Live {
             intel: crate::feeds::Intel::default(),
             gpu: None,
             show_3d: false,
+            entering_3d: false,
+            was_3d: false,
+            tilt_snap: false,
+            leaving_3d: false,
+            tilt_flat: false,
+            view_applied: false,
             view3d: None,
             scenery_job: None,
             scenery_note: None,
@@ -623,6 +637,21 @@ impl Live {
 
     pub fn now(&self) -> f32 {
         self.session.clock.now(wall_ms())
+    }
+
+    /// Switch the map view. Into 3D it opens straight down over what the flat map showed and
+    /// tilts up; out of 3D it tilts to straight down first, then hands over to the flat map.
+    pub(super) fn set_view_3d(&mut self, on: bool) {
+        if self.gpu.is_none() {
+            return;
+        }
+        if on {
+            self.leaving_3d = false;
+            self.show_3d = true;
+        } else if self.show_3d {
+            self.leaving_3d = true;
+            self.tilt_flat = true;
+        }
     }
 
     pub fn is_3d(&self) -> bool {
@@ -994,7 +1023,16 @@ impl Live {
                 Action::Grid => settings.show_grid = !settings.show_grid,
                 Action::View3d => {
                     if self.gpu.is_some() {
-                        self.show_3d = !self.show_3d;
+                        self.set_view_3d(!(self.show_3d && !self.leaving_3d));
+                    }
+                }
+                Action::Tilt => {
+                    if self.gpu.is_some() {
+                        if self.show_3d {
+                            self.tilt_snap = true;
+                        } else {
+                            self.set_view_3d(true);
+                        }
                     }
                 }
                 Action::StepBack => {
@@ -1074,6 +1112,17 @@ impl Live {
             if let Some(v) = self.view3d.as_mut() {
                 v.set_lock(&ctx, false);
             }
+        }
+        if !self.view_applied {
+            self.view_applied = true;
+            if settings.view_3d && self.gpu.is_some() {
+                self.show_3d = true;
+            }
+        }
+        if self.show_3d != self.was_3d {
+            self.entering_3d = self.show_3d;
+            self.was_3d = self.show_3d;
+            settings.view_3d = self.show_3d;
         }
         if self.show_3d != self.radial_3d {
             // a ring opened in one view has no place in the other
@@ -2059,8 +2108,13 @@ impl Live {
         ui.painter().rect_filled(at.expand(4.0), 4.0, Color32::from_rgba_premultiplied(17, 17, 17, 235));
         ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.show_3d, false, RichText::new(" 2D ").strong());
-                ui.selectable_value(&mut self.show_3d, true, RichText::new(" 3D ").strong());
+                let on = self.show_3d && !self.leaving_3d;
+                if ui.selectable_label(!on, RichText::new(" 2D ").strong()).clicked() {
+                    self.set_view_3d(false);
+                }
+                if ui.selectable_label(on, RichText::new(" 3D ").strong()).clicked() {
+                    self.set_view_3d(true);
+                }
             });
         });
     }
