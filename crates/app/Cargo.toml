@@ -36,3 +36,6 @@ eframe = { version = "0.38", default-features = false, features = ["wgpu", "defa
 
 [build-dependencies]
 winresource = "0.1"
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }

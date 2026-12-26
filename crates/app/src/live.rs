@@ -362,6 +362,9 @@ pub struct Live {
     exp_buf: Vec<f32>,
     veh_buf: Vec<f32>,
     rgba: Vec<u8>,
+    /// The heat as one byte per cell and its 256-colour palette, for the 3D shader (#444).
+    heat_scalar: Vec<u8>,
+    heat_lut: Vec<u8>,
     view: MapView,
     tool: Tool,
     friendly_kind: FriendlyKind,
@@ -542,6 +545,8 @@ impl Live {
             exp_buf: Vec::new(),
             veh_buf: Vec::new(),
             rgba: Vec::new(),
+            heat_scalar: Vec::new(),
+            heat_lut: Vec::new(),
             view: MapView::new((data.meta.width, data.meta.height)),
             tool: Tool::Select,
             friendly_kind: FriendlyKind::Squad,
@@ -2278,9 +2283,16 @@ impl Live {
         };
         let inv = 1.0 / reference;
         self.rgba.resize(n * 4, 0);
+        self.heat_scalar.resize(n, 0);
         for c in 0..n {
-            let px = style::heat_with_palette((self.exp_buf[c] * inv).sqrt(), settings.heat_opacity, settings.heat_palette);
+            let v = (self.exp_buf[c] * inv).sqrt();
+            let px = style::heat_with_palette(v, settings.heat_opacity, settings.heat_palette);
             self.rgba[c * 4..c * 4 + 4].copy_from_slice(&px);
+            self.heat_scalar[c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        self.heat_lut.clear();
+        for i in 0..256 {
+            self.heat_lut.extend_from_slice(&style::heat_with_palette(i as f32 / 255.0, settings.heat_opacity, settings.heat_palette));
         }
         self.heat_dims = (a.w, a.h);
         self.heat_rev = self.heat_rev.wrapping_add(1);

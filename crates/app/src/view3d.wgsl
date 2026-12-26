@@ -15,6 +15,10 @@ struct U {
     flags: vec4<f32>,
     // exposure image extent (#120): x0, y0, x1, y1 (m); none when x1 <= x0
     expo: vec4<f32>,
+    // contour lines drawn from the height texture (#444): step (m), on, lowest point's absolute height (m), 0
+    cont: vec4<f32>,
+    // contour line colour
+    cont_col: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: U;
@@ -27,6 +31,31 @@ struct U {
 // terrain heights (m above the lowest point), one texel per grid point, and the xz of its normals
 @group(0) @binding(6) var height_tex: texture_2d<f32>;
 @group(0) @binding(7) var normal_tex: texture_2d<f32>;
+// heat palette (#444): 256 colours, looked up by the scalar heat grid in heat_tex (R8)
+@group(0) @binding(8) var lut_tex: texture_2d<f32>;
+
+// ground height (m above the lowest point), bilinear from the texels. w: steepest rise across the texel, m per m
+fn ground_height(uv: vec2<f32>) -> vec4<f32> {
+    let dim = vec2<f32>(textureDimensions(height_tex));
+    let t = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * (dim - 1.0);
+    let i0 = vec2<i32>(floor(min(t, dim - 2.0)));
+    let f = t - vec2<f32>(i0);
+    let a = textureLoad(height_tex, i0, 0).r;
+    let b = textureLoad(height_tex, i0 + vec2<i32>(1, 0), 0).r;
+    let c = textureLoad(height_tex, i0 + vec2<i32>(0, 1), 0).r;
+    let d = textureLoad(height_tex, i0 + vec2<i32>(1, 1), 0).r;
+    let h = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    let span = max(max(a, max(b, max(c, d))) - min(a, min(b, min(c, d))), 0.0);
+    return vec4<f32>(h, 0.0, 0.0, span / (u.map.x / (dim.x - 1.0)));
+}
+
+// coverage (0..1) of an anti-aliased line `width` px wide where h / step crosses a whole number
+fn iso_line(h: f32, step: f32, fw: f32, width: f32) -> f32 {
+    let d = abs(fract(h / step + 0.5) - 0.5) * step / max(fw, 1e-6);
+    let line = 1.0 - smoothstep(width * 0.5 - 0.5, width * 0.5 + 0.5, d);
+    // fade out when the lines would be closer than a few pixels: only a haze
+    return line * clamp(2.0 - 5.0 * fw / step, 0.0, 1.0);
+}
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -78,10 +107,24 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
         // the redrawn map (#174) in place of the picture
         col = grade(textureSample(overlay_tex, samp, uv).rgb);
     }
+    if (u.cont.y > 0.5) {
+        // contour lines (#444): crisp at any distance, from the heights, 1 px ordinary lines and heavier every fifth
+        let g = ground_height(uv);
+        let hh = g.x + u.cont.z;
+        let fw = fwidth(hh);
+        let slope = g.w;
+        if (slope >= 0.01 && slope <= 5.0 && uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+            let minor = iso_line(hh, u.cont.x, fw, 1.0) * 0.55;
+            let major = iso_line(hh, u.cont.x * 5.0, fw, 1.8) * 0.85;
+            col = mix(col, u.cont_col.rgb, max(minor, major));
+        }
+    }
     if (u.flags.z > 0.5) {
         let huv = vec2<f32>(i.world.x / u.map.z, i.world.z / u.map.w);
         if (huv.x >= 0.0 && huv.x <= 1.0 && huv.y >= 0.0 && huv.y <= 1.0) {
-            let h = textureSample(heat_tex, samp, huv);
+            // scalar grid through the palette (#444): smooth at any zoom, nothing rebuilt on the CPU
+            let v = textureSample(heat_tex, samp, huv).r;
+            let h = textureSample(lut_tex, samp, vec2<f32>(v * (255.0 / 256.0) + 0.5 / 256.0, 0.5));
             col = mix(col, h.rgb, h.a);
         }
     }

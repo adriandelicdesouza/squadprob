@@ -88,7 +88,7 @@ impl Live {
         let topo = self.topo_image(settings);
         let overlay = topo.as_ref().map(|(i, key)| (&**i, *key));
         let g = &self.data.grid;
-        let heat = (self.heat_dims.0 > 0).then(|| (self.rgba.as_slice(), self.heat_dims.0, self.heat_dims.1, self.heat_rev, (g.w as f32 * g.cell, g.h as f32 * g.cell)));
+        let heat = (self.heat_dims.0 > 0).then(|| (self.heat_scalar.as_slice(), self.heat_dims.0, self.heat_dims.1, self.heat_rev, (g.w as f32 * g.cell, g.h as f32 * g.cell), self.heat_lut.as_slice()));
         let e = &self.exposure;
         // the exposure tool's shading, else the defilade map (#420), else where the route is seen from (#121),
         // else the opening rollout (#419); blended with emplacement reach (#303)
@@ -102,7 +102,8 @@ impl Live {
         let exposure = if blended { Some(self.reach_blend.image()) } else { base_expo };
         let zones = if settings.show3d_zones { self.zone_volumes(&v3) } else { Vec::new() };
         let units = self.units3d();
-        let scene = Scene { minimap: self.data.minimap.as_deref(), overlay, heat, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, zones: &zones, units: &units };
+        let contours = self.contour_style(settings, &v3);
+        let scene = Scene { minimap: self.data.minimap.as_deref(), overlay, heat, contours, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, zones: &zones, units: &units };
         v3.paint(ui, rect, rs, &scene);
 
         let painter = ui.painter_at(rect);
