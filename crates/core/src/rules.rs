@@ -128,6 +128,64 @@ impl Rules {
     }
 }
 
+/// Where an explained factor comes from on the map (#441).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum Source {
+    /// The model as a whole, with no single place behind it.
+    None,
+    /// A mark: its id, kind label and position.
+    Mark { id: u64, kind: &'static str, x: f32, y: f32 },
+    /// A flag by name.
+    Flag { name: String, x: f32, y: f32 },
+    /// A circle that rules a spot in or out.
+    Exclusion { x: f32, y: f32, r: f32 },
+    /// Where the enemy travels from to reach the spot (their main), and the earliest arrival (s) if known.
+    RoadOrigin { x: f32, y: f32, arrive: Option<f32> },
+}
+
+/// One reason behind a value, from `field::explain_cell` or `fobmodel::Model::explain_fob_candidate`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Factor {
+    /// The rule (a `Rules` field name) or model term (`past_fobs`, `contact_origin`, `fob_exclusion`, ...).
+    pub rule_id: String,
+    pub label: String,
+    /// The learned weight of the rule; 1 for a fixed term.
+    pub learned_weight: f32,
+    /// What it did: the change in expected enemies for a cell, the change in log-likelihood for a FOB candidate.
+    pub raw_score: f32,
+    pub source: Source,
+}
+
+/// A value explained: where it started, where it ended and what moved it, largest effect first.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Attribution {
+    pub prior: f32,
+    pub posterior: f32,
+    pub factors: Vec<Factor>,
+}
+
+impl Attribution {
+    pub fn sorted(prior: f32, posterior: f32, mut factors: Vec<Factor>) -> Attribution {
+        factors.sort_by(|a, b| b.raw_score.abs().total_cmp(&a.raw_score.abs()));
+        Attribution { prior, posterior, factors }
+    }
+}
+
+impl Rules {
+    /// The learned weight called `id`, if there is one.
+    pub fn weight_of(&self, id: &str) -> Option<f32> {
+        self.as_pairs().into_iter().find(|(n, _)| *n == id).map(|(_, v)| v)
+    }
+    /// These weights with `id` set to `v`.
+    pub fn with(&self, id: &str, v: f32) -> Rules {
+        let mut a = self.to_array();
+        if let Some(i) = self.as_pairs().iter().position(|(n, _)| *n == id) {
+            a[i] = v;
+        }
+        Rules::from_array(&a)
+    }
+}
+
 /// How the stored weights were learned. Raise it when weights from before must no longer be used:
 /// those without a number were spoiled by the first refit, which pushed them below zero (#360).
 const FIT: u32 = 2;

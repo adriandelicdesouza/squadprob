@@ -16,6 +16,7 @@
 use crate::data::Layer;
 use crate::emplacement::{buildable, fob_coupling, FOB_EMPLACEMENT_RADIUS, FOB_RADIUS};
 use crate::grid::point_in_poly;
+use crate::rules::{Attribution, Factor, Source};
 use crate::session::{FriendlyKind, Mark, MarkId, MarkKind};
 
 /// Side of one search cell (m).
@@ -289,6 +290,79 @@ fn search_group(inp: &Inputs, habs: &[(MarkId, f32, f32, f32)]) -> Search {
     s
 }
 
+/// Why the search gives a radio at (x, y) the chance it does (#441). `posterior` is the cell's chance in the
+/// `Search` it falls in; `prior` is an even spread over that search's build range. Each factor's `raw_score` is
+/// its log-multiplier on the cell (`NEG_INFINITY` when it rules the spot out). Built on request only, from the
+/// same rules `search` applies; `search` itself does no extra work. Largest effect first. `None` when no
+/// orphan HAB has (x, y) in build range.
+pub fn explain_search_spot(inp: &Inputs, x: f32, y: f32) -> Option<Attribution> {
+    let searches = search(inp);
+    let s = searches.iter().find(|s| s.habs.iter().any(|h| (h.1 - x).hypot(h.2 - y) <= FOB_RADIUS))?;
+    let (i, j) = (((x - s.x0) / CELL).floor(), ((y - s.y0) / CELL).floor());
+    let in_grid = i >= 0.0 && j >= 0.0 && (i as usize) < s.w && (j as usize) < s.h;
+    let posterior = if in_grid { s.p[j as usize * s.w + i as usize] } else { 0.0 };
+    let open = s.p.iter().filter(|v| **v > 0.0).count().max(1) as f32;
+    let prior = 1.0 / open;
+
+    let mark_src = |m: &Mark| Source::Mark { id: m.id, kind: m.kind.label(), x: m.x, y: m.y };
+    let mut out: Vec<Factor> = Vec::new();
+    let mut add = |rule: &str, label: &str, w: f32, score: f32, source: Source| {
+        if score != 0.0 {
+            out.push(Factor { rule_id: rule.into(), label: label.into(), learned_weight: w, raw_score: score, source });
+        }
+    };
+    if x < 0.0 || y < 0.0 || x > inp.width || y > inp.height || !buildable(inp.layer, inp.my_team, inp.blocked, x, y) {
+        add("buildable", "Water, protection or no-deploy ground, or off the map", 1.0, f32::NEG_INFINITY, Source::None);
+    }
+    for f in inp.marks.iter().filter(|m| m.kind == MarkKind::Fob && m.active_at(inp.t)) {
+        if (f.x - x).hypot(f.y - y) < inp.fob_spacing {
+            add("fob_exclusion", "Within FOB spacing of a known FOB", 1.0, f32::NEG_INFINITY, Source::Exclusion { x: f.x, y: f.y, r: inp.fob_spacing });
+        }
+    }
+    let on = |px: f32, py: f32| (px - s.x0 + FOB_EMPLACEMENT_RADIUS).min(s.x0 + s.w as f32 * CELL + FOB_EMPLACEMENT_RADIUS - px) > 0.0
+        && (py - s.y0 + FOB_EMPLACEMENT_RADIUS).min(s.y0 + s.h as f32 * CELL + FOB_EMPLACEMENT_RADIUS - py) > 0.0;
+    let guns: Vec<_> = inp.guns.iter().filter(|g| on(g.0, g.1)).collect();
+    let gmax = guns.iter().map(|g| g.2).fold(0.0, f32::max).max(1e-9);
+    let g: f32 = guns
+        .iter()
+        .map(|g| ((g.0 - x).hypot(g.1 - y), g.2))
+        .filter(|(d, _)| *d <= FOB_EMPLACEMENT_RADIUS)
+        .map(|(d, gw)| gw / gmax * fob_coupling(d) * gauss(d, 60.0))
+        .sum();
+    if let Some(top) = guns.iter().min_by(|a, b| (a.0 - x).hypot(a.1 - y).total_cmp(&(b.0 - x).hypot(b.1 - y))) {
+        add("gun_spots", "Likely emplacement spots within 400 m", 1.0, (1.0 + 4.0 * g / (g + 1.0)).ln(), Source::Exclusion { x: top.0, y: top.1, r: FOB_EMPLACEMENT_RADIUS });
+    }
+    let o: f32 = inp.past.iter().filter(|p| on(p.0, p.1)).map(|p| p.2 * gauss((p.0 - x).hypot(p.1 - y), 40.0)).sum();
+    if let Some(p) = inp.past.iter().filter(|p| on(p.0, p.1)).min_by(|a, b| (a.0 - x).hypot(a.1 - y).total_cmp(&(b.0 - x).hypot(b.1 - y))) {
+        add("past_fobs", "A radio on the same spot in a past match", 1.0, (1.0 + 3.0 * o.min(4.0)).ln(), Source::Exclusion { x: p.0, y: p.1, r: 40.0 });
+    }
+    for m in inp.marks.iter().filter(|m| m.kind == MarkKind::Weapon && m.active_at(inp.t)) {
+        let c = fob_coupling((m.x - x).hypot(m.y - y));
+        if c > 0.0 {
+            add("weapon_coupling", "Seen emplacement needs a radio within 400 m", c, (1.0 + (SHARED - 1.0) * c).ln(), mark_src(m));
+        }
+    }
+    let forced = inp.fob_spacing - 2.0 * FOB_RADIUS;
+    for hab in s.habs.iter().filter(|h| (h.1 - x).hypot(h.2 - y) <= FOB_RADIUS) {
+        for o in s.habs.iter().filter(|o| o.0 != hab.0) {
+            let src = inp.marks.iter().find(|m| m.id == o.0).map_or(Source::None, mark_src);
+            if (x - o.1).hypot(y - o.2) <= FOB_RADIUS {
+                add("shared_hab", "One radio could serve another HAB too", SHARED, SHARED.ln(), src);
+            } else if (o.1 - hab.1).hypot(o.2 - hab.2) < forced {
+                add("shared_hab", "HABs too close for two radios must share one", SHARED, f32::NEG_INFINITY, src);
+            }
+        }
+        for c in inp.marks.iter().filter(|m| m.kind == MarkKind::Cleared && m.t <= inp.t) {
+            let hab_t = inp.marks.iter().find(|m| m.id == hab.0).map_or(inp.t, |m| m.t);
+            let inside = if c.poly.len() >= 3 { point_in_poly(x, y, &c.poly) } else { (c.x - x).hypot(c.y - y) <= c.r.unwrap_or(75.0) };
+            if inside {
+                add("cleared_area", "Ground we cleared before the HAB was seen", 0.9, (1.0 - 0.9 * (-(hab_t - c.t).max(0.0) / 600.0).exp()).ln(), mark_src(c));
+            }
+        }
+    }
+    Some(Attribution::sorted(prior, posterior, out))
+}
+
 /// Up to three circles worth checking first. Only ones clearly better than an even spread over the
 /// area would be: an even area has no best place, and saying so is more use than a random ring.
 fn find_spots(s: &Search) -> Vec<Spot> {
@@ -521,5 +595,38 @@ mod tests {
         let s = &search(&inputs(&l, &m))[0];
         inside_build_range(s);
         assert!(s.within(1100.0, 1000.0, 40.0) > s.within(880.0, 1000.0, 40.0));
+    }
+
+    #[test]
+    fn explaining_a_search_spot_names_each_piece_of_evidence() {
+        let l = layer();
+        let m = [
+            mark(1, MarkKind::Hab, 1000.0, 1000.0, 100.0),
+            mark(2, MarkKind::Weapon, 1300.0, 1000.0, 100.0),
+            Mark { r: Some(30.0), ..mark(3, MarkKind::Cleared, 900.0, 1000.0, 50.0) },
+        ];
+        let past = [(1100.0, 1000.0, 1.0)];
+        let guns = [(1150.0, 1000.0, 1.0)];
+        let mut i = inputs(&l, &m);
+        i.past = &past;
+        i.guns = &guns;
+        let a = explain_search_spot(&i, 1100.0, 1000.0).unwrap();
+        let get = |a: &Attribution, id: &str| a.factors.iter().find(|f| f.rule_id == id).map(|f| f.raw_score);
+        assert!(get(&a, "weapon_coupling").unwrap() > 0.0);
+        assert!(get(&a, "past_fobs").unwrap() > 0.5);
+        assert!(get(&a, "gun_spots").unwrap() > 0.5);
+        assert_eq!(a.factors.iter().find(|f| f.rule_id == "weapon_coupling").unwrap().source, Source::Mark { id: 2, kind: "Weapon", x: 1300.0, y: 1000.0 });
+        assert!(a.posterior > a.prior);
+        assert!(a.factors.windows(2).all(|w| w[0].raw_score.abs() >= w[1].raw_score.abs()));
+        // cleared ground counts against the western side
+        let c = explain_search_spot(&i, 900.0, 1000.0).unwrap();
+        assert!(get(&c, "cleared_area").unwrap() < 0.0);
+        // outside every build range: nothing to explain
+        assert!(explain_search_spot(&i, 3000.0, 3000.0).is_none());
+        // a known FOB within spacing rules the spot out
+        let m2 = [mark(1, MarkKind::Hab, 1000.0, 1000.0, 100.0), mark(2, MarkKind::Fob, 1300.0, 1000.0, 50.0)];
+        let x = explain_search_spot(&inputs(&l, &m2), 1100.0, 1000.0).unwrap();
+        assert_eq!(x.factors[0].rule_id, "fob_exclusion");
+        assert_eq!(x.factors[0].source, Source::Exclusion { x: 1300.0, y: 1000.0, r: 400.0 });
     }
 }
