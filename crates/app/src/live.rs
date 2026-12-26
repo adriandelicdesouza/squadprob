@@ -900,7 +900,11 @@ impl Live {
                 Action::Cleared => self.arm(MarkKind::Cleared),
                 Action::Friendly => self.arm(MarkKind::Friendly),
                 Action::Select => {
-                    if self.picker.is_some() {
+                    if self.exp.pending_strike.is_some() {
+                        self.exp.pending_strike = None;
+                    } else if self.mortar_pick.is_some() {
+                        self.mortar_pick = None;
+                    } else if self.picker.is_some() {
                         self.picker = None;
                     } else if self.own_hab.is_some() {
                         self.own_hab = None;
@@ -1623,6 +1627,7 @@ impl Live {
         self.mortar_real_range = settings.mortar_real_range;
         if !self.mortar_open {
             self.mortar_was_open = false;
+            self.mortar_pick = None;
             return;
         }
         if !self.mortar_was_open {
@@ -4109,6 +4114,34 @@ mod tests {
 
     fn veh(name: &str, class: &str, tickets: f32, respawn: f32) -> Vehicle {
         serde_json::from_value(serde_json::json!({"type": name, "rawType": format!("BP_{name}"), "vehType": class, "tickets": tickets, "respawn": respawn})).unwrap()
+    }
+
+    /// Closing the mortar window drops a half-finished pick (#449).
+    #[test]
+    fn closing_mortar_window_clears_pick() {
+        let (mut l, ctx) = testlive::live();
+        let mut settings = Settings::default();
+        l.mortar_open = false;
+        l.mortar_pick = Some(true);
+        l.mortar_panel(&ctx, &mut settings);
+        assert_eq!(l.mortar_pick, None);
+    }
+
+    /// Esc cancels one active pick at a time and leaves the selection alone (#449).
+    #[test]
+    fn select_cancels_pending_picks_without_clearing_selection() {
+        let (mut l, _ctx) = testlive::live();
+        let mut settings = Settings::default();
+        l.selected = Some(1);
+        l.mortar_pick = Some(false);
+        l.exp.pending_strike = Some((1, l.exp.strike_asset));
+        l.handle_actions(&[Action::Select], &mut settings);
+        assert!(l.exp.pending_strike.is_none());
+        assert_eq!(l.mortar_pick, Some(false));
+        assert_eq!(l.selected, Some(1));
+        l.handle_actions(&[Action::Select], &mut settings);
+        assert_eq!(l.mortar_pick, None);
+        assert_eq!(l.selected, Some(1));
     }
 
     #[test]
