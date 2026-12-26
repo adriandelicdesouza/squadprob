@@ -769,7 +769,7 @@ impl View3d {
         let alt = self.altitude();
         let near = (alt * 0.01).clamp(0.3, 50.0);
         let far = span * 6.0 + alt * 2.0;
-        let proj = Mat4::perspective_rh(self.fov(), rect.width() / rect.height().max(1.0), near, far);
+        let proj = Mat4::perspective_rh(self.fov(), rect.width().max(1.0) / rect.height().max(1.0), near, far);
         let view = Mat4::look_at_rh(eye, eye + self.cam.forward(), Vec3::Y);
         self.view_proj = proj * view;
 
@@ -963,186 +963,203 @@ impl Drop for Gpu {
     }
 }
 
+struct Pipelines {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    wall_pipe: wgpu::RenderPipeline,
+    sky: wgpu::RenderPipeline,
+    solid_pipe: wgpu::RenderPipeline,
+    zone_pipe: wgpu::RenderPipeline,
+    inst_pipe: wgpu::RenderPipeline,
+}
+
+fn bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 9] {
+    let tex_entry = |b: u32| wgpu::BindGroupLayoutEntry {
+        binding: b,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+        count: None,
+    };
+    [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+        tex_entry(2),
+        tex_entry(3),
+        tex_entry(4),
+        tex_entry(5),
+        // terrain heights, read per vertex (patches) and per fragment (contours, terrain shadows/AO, contact shadows)
+        wgpu::BindGroupLayoutEntry {
+            binding: 6,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            count: None,
+        },
+        tex_entry(7),
+        tex_entry(8),
+    ]
+}
+
+fn build_pipelines(dev: &wgpu::Device) -> Pipelines {
+    let shader = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("view3d"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("view3d.wgsl").into()),
+    });
+    let entries = bind_group_layout_entries();
+    let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("view3d"), entries: &entries });
+    let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+    let ms = wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false };
+    let target = [Some(wgpu::ColorTargetState { format: COLOR_FMT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
+    let depth = || {
+        Some(wgpu::DepthStencilState {
+            format: DEPTH_FMT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        })
+    };
+    let ground_pipe = |label: &str, entry: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
+        dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some(entry), compilation_options: Default::default(), buffers },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: depth(),
+            multisample: ms,
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_terrain"), compilation_options: Default::default(), targets: &target }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let pipeline = ground_pipe(
+        "view3d terrain",
+        "vs_patch",
+        &[
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<PatchVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Uint8x4],
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Patch>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![1 => Uint32x3, 2 => Float32],
+            }),
+        ],
+    );
+    let wall_pipe = ground_pipe(
+        "view3d walls",
+        "vs_wall",
+        &[Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<WallVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+        })],
+    );
+    let sky = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("view3d sky"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
+        primitive: Default::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FMT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: ms,
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_sky"), compilation_options: Default::default(), targets: &target }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let solid_pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("view3d buildings"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_solid"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<SVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Unorm8x4],
+            })],
+        },
+        primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+        depth_stencil: depth(),
+        multisample: ms,
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_obj"), compilation_options: Default::default(), targets: &target }),
+        multiview_mask: None,
+        cache: None,
+    });
+    // see-through capture zones (#119): hidden by the ground and buildings, not hiding anything
+    let zone_target = [Some(wgpu::ColorTargetState { format: COLOR_FMT, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })];
+    let zone_pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("view3d zones"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_zone"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<SVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Unorm8x4],
+            })],
+        },
+        primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FMT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: ms,
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_zone"), compilation_options: Default::default(), targets: &zone_target }),
+        multiview_mask: None,
+        cache: None,
+    });
+    let inst_pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("view3d trees"),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_inst"),
+            compilation_options: Default::default(),
+            buffers: &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<IVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Inst>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32, 6 => Float32x3],
+                }),
+            ],
+        },
+        primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+        depth_stencil: depth(),
+        multisample: ms,
+        fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_obj"), compilation_options: Default::default(), targets: &target }),
+        multiview_mask: None,
+        cache: None,
+    });
+    Pipelines { layout, pipeline, wall_pipe, sky, solid_pipe, zone_pipe, inst_pipe }
+}
+
 impl Gpu {
     fn new(rs: &RenderState, ground: &Ground, minimap: Option<&egui::ColorImage>) -> Gpu {
         let dev = &rs.device;
-        let shader = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("view3d"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("view3d.wgsl").into()),
-        });
-        let tex_entry = |b: u32| wgpu::BindGroupLayoutEntry {
-            binding: b,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-            count: None,
-        };
-        let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("view3d"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
-                tex_entry(2),
-                tex_entry(3),
-                tex_entry(4),
-                tex_entry(5),
-                // terrain heights, read per vertex, and normals
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                    count: None,
-                },
-                tex_entry(7),
-                tex_entry(8),
-            ],
-        });
-        let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-        let ms = wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false };
-        let target = [Some(wgpu::ColorTargetState { format: COLOR_FMT, blend: None, write_mask: wgpu::ColorWrites::ALL })];
-        let depth = || {
-            Some(wgpu::DepthStencilState {
-                format: DEPTH_FMT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            })
-        };
-        let ground_pipe = |label: &str, entry: &str, buffers: &[Option<wgpu::VertexBufferLayout>]| {
-            dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState { module: &shader, entry_point: Some(entry), compilation_options: Default::default(), buffers },
-                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-                depth_stencil: depth(),
-                multisample: ms,
-                fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_terrain"), compilation_options: Default::default(), targets: &target }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let pipeline = ground_pipe(
-            "view3d terrain",
-            "vs_patch",
-            &[
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<PatchVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Uint8x4],
-                }),
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Patch>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![1 => Uint32x3, 2 => Float32],
-                }),
-            ],
-        );
-        let wall_pipe = ground_pipe(
-            "view3d walls",
-            "vs_wall",
-            &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<WallVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-            })],
-        );
-        let sky = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("view3d sky"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_sky"), compilation_options: Default::default(), buffers: &[] },
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FMT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: ms,
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_sky"), compilation_options: Default::default(), targets: &target }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let solid_pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("view3d buildings"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_solid"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<SVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Unorm8x4],
-                })],
-            },
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: depth(),
-            multisample: ms,
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_obj"), compilation_options: Default::default(), targets: &target }),
-            multiview_mask: None,
-            cache: None,
-        });
-        // see-through capture zones (#119): hidden by the ground and buildings, not hiding anything
-        let zone_target = [Some(wgpu::ColorTargetState { format: COLOR_FMT, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })];
-        let zone_pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("view3d zones"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_zone"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<SVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Unorm8x4],
-                })],
-            },
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FMT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: ms,
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_zone"), compilation_options: Default::default(), targets: &zone_target }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let inst_pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("view3d trees"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_inst"),
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<IVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Inst>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32, 6 => Float32x3],
-                    }),
-                ],
-            },
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: depth(),
-            multisample: ms,
-            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_obj"), compilation_options: Default::default(), targets: &target }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let Pipelines { layout, pipeline, wall_pipe, sky, solid_pipe, zone_pipe, inst_pipe } = build_pipelines(dev);
         let sampler = dev.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("view3d"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1571,10 +1588,209 @@ mod cam_tests {
 
 #[cfg(test)]
 mod shader_tests {
-    /// The 3D shader (heat palette lookup and contour lines, #444) parses and validates without a GPU.
+    use super::*;
+
+    /// Every entry point's global bindings in `view3d.wgsl` must exist in the Rust bind group layout
+    /// with visibility covering that shader stage (#468). Runs without a GPU.
     #[test]
-    fn view3d_wgsl_validates() {
+    fn view3d_wgsl_validates_and_matches_layout() {
         let module = naga::front::wgsl::parse_str(include_str!("view3d.wgsl")).expect("wgsl parses");
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("wgsl validates");
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("wgsl validates");
+        let entries = bind_group_layout_entries();
+        for (idx, ep) in module.entry_points.iter().enumerate() {
+            let need = match ep.stage {
+                naga::ShaderStage::Vertex => wgpu::ShaderStages::VERTEX,
+                naga::ShaderStage::Fragment => wgpu::ShaderStages::FRAGMENT,
+                _ => continue,
+            };
+            let ep_info = info.get_entry_point(idx);
+            for (handle, gv) in module.global_variables.iter() {
+                if ep_info[handle].is_empty() {
+                    continue;
+                }
+                let Some(rb) = &gv.binding else { continue };
+                assert_eq!(rb.group, 0, "{} uses unexpected group {}", ep.name, rb.group);
+                let layout_entry = entries.iter().find(|e| e.binding == rb.binding).unwrap_or_else(|| panic!("{} uses binding {} missing from layout", ep.name, rb.binding));
+                assert!(
+                    layout_entry.visibility.contains(need),
+                    "entry {} ({:?}) uses binding {} ({:?}), but layout visibility is {:?}",
+                    ep.name,
+                    ep.stage,
+                    rb.binding,
+                    gv.name,
+                    layout_entry.visibility,
+                );
+            }
+        }
+    }
+
+    /// Block on a single wgpu future in tests without pulling in an async runtime.
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(v) => return v,
+                std::task::Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    /// Build all 3D render pipelines on a real wgpu device when an adapter is available (including
+    /// Mesa llvmpipe on Linux), catching any layout, vertex-format or shader compilation errors (#468).
+    #[test]
+    fn view3d_pipelines_build_on_wgpu() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((dev, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+            return;
+        };
+        let pipes = build_pipelines(&dev);
+        // also exercise bind-group creation and a full render pass with all 3D pipelines
+        let g = Ground::new(1000.0, 1000.0, None);
+        let mk = |label: &str, w: u32, h: u32, fmt: wgpu::TextureFormat| {
+            dev.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let sampler = dev.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let ubuf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("u"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let base = mk("base", 1, 1, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let overlay = mk("overlay", 1, 1, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let heat = mk("heat", 2, 2, wgpu::TextureFormat::R8Unorm);
+        let lut = mk("lut", 256, 1, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let expo = mk("expo", 1, 1, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let (gw, gh) = g.size();
+        let heights = mk("heights", gw as u32, gh as u32, wgpu::TextureFormat::R32Float);
+        let normals = mk("normals", gw as u32, gh as u32, wgpu::TextureFormat::Rg8Snorm);
+        let (bv, ov, hv, lv, ev, htv, nv) = (
+            base.create_view(&Default::default()),
+            overlay.create_view(&Default::default()),
+            heat.create_view(&Default::default()),
+            lut.create_view(&Default::default()),
+            expo.create_view(&Default::default()),
+            heights.create_view(&Default::default()),
+            normals.create_view(&Default::default()),
+        );
+        let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("view3d"),
+            layout: &pipes.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&bv) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&ov) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&hv) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&ev) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&htv) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&nv) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&lv) },
+            ],
+        });
+        let msaa = dev.create_texture(&wgpu::TextureDescriptor {
+            label: Some("msaa"),
+            size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FMT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        }).create_view(&Default::default());
+        let out = dev.create_texture(&wgpu::TextureDescriptor {
+            label: Some("out"),
+            size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: COLOR_FMT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[SHOWN_FMT],
+        });
+        let resolve = out.create_view(&Default::default());
+        let depth = dev.create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth"),
+            size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: SAMPLES,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FMT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        }).create_view(&Default::default());
+        let u = Uniforms {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            cam: [500.0, 200.0, 500.0, 1.0],
+            sun: [-0.45, 0.75, 0.35, 1.0],
+            fog: [0.55, 0.62, 0.70, 1.0],
+            map: [1000.0, 1000.0, 1000.0, 1000.0],
+            flags: [1.0, 0.0, 1.0, 1.0],
+            expo: [0.0; 4],
+            cont: [10.0, 1.0, 0.0, 1.0],
+            cont_col: [0.2, 0.2, 0.2, 1.0],
+        };
+        queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&u));
+        let (pv, pi) = crate::terrain3d::patch_mesh();
+        let patch = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&pv), usage: wgpu::BufferUsages::VERTEX });
+        let patch_idx = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&pi), usage: wgpu::BufferUsages::INDEX });
+        let patches = [Patch { x: 0, y: 0, step: 1, drop: 1.0 }];
+        let pbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&patches), usage: wgpu::BufferUsages::VERTEX });
+        let walls = g.walls();
+        let wbuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&walls), usage: wgpu::BufferUsages::VERTEX });
+        let mut enc = dev.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("view3d test"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &msaa,
+                    depth_slice: None,
+                    resolve_target: Some(&resolve),
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Discard },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &bind, &[]);
+            pass.set_pipeline(&pipes.sky);
+            pass.draw(0..3, 0..1);
+            pass.set_pipeline(&pipes.pipeline);
+            pass.set_vertex_buffer(0, patch.slice(..));
+            pass.set_vertex_buffer(1, pbuf.slice(..));
+            pass.set_index_buffer(patch_idx.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..pi.len() as u32, 0, 0..1);
+            pass.set_pipeline(&pipes.wall_pipe);
+            pass.set_vertex_buffer(0, wbuf.slice(..));
+            pass.draw(0..walls.len() as u32, 0..1);
+        }
+        queue.submit([enc.finish()]);
+        let _ = dev.poll(wgpu::PollType::wait_indefinitely());
     }
 }

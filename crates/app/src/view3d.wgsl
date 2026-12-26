@@ -149,8 +149,8 @@ fn fs_terrain(i: VOut) -> @location(0) vec4<f32> {
         let huv = vec2<f32>(i.world.x / u.map.z, i.world.z / u.map.w);
         if (huv.x >= 0.0 && huv.x <= 1.0 && huv.y >= 0.0 && huv.y <= 1.0) {
             // scalar grid through the palette (#444): smooth at any zoom, nothing rebuilt on the CPU
-            let v = textureSample(heat_tex, samp, huv).r;
-            let h = textureSample(lut_tex, samp, vec2<f32>(v * (255.0 / 256.0) + 0.5 / 256.0, 0.5));
+            let v = textureSampleLevel(heat_tex, samp, huv, 0.0).r;
+            let h = textureSampleLevel(lut_tex, samp, vec2<f32>(v * (255.0 / 256.0) + 0.5 / 256.0, 0.5), 0.0);
             col = mix(col, h.rgb, h.a);
         }
     }
