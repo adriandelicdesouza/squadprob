@@ -19,8 +19,8 @@ pub(super) enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 7] = [Tab::Contacts, Tab::Flags, Tab::Losses, Tab::Plan, Tab::Intel, Tab::View, Tab::Settings];
-    fn label(self) -> &'static str {
+    pub(super) const ALL: [Tab; 7] = [Tab::Contacts, Tab::Flags, Tab::Losses, Tab::Plan, Tab::Intel, Tab::View, Tab::Settings];
+    pub(super) fn label(self) -> &'static str {
         match self {
             Tab::Contacts => "Contacts",
             Tab::Flags => "Flags",
@@ -199,7 +199,7 @@ impl Live {
         if std::mem::take(&mut self.outcomes_open) {
             self.tab = Some(Tab::Losses);
         }
-        let mut ev = self.top_bar(ctx, keymap, sync);
+        let mut ev = self.top_bar(ctx, settings, keymap, sync);
         if !self.exp.zen_mode {
             self.tab_panel(ctx, settings, settings_ui);
             self.mark_bar(ctx, keymap);
@@ -220,7 +220,7 @@ impl Live {
         ev
     }
 
-    fn top_bar(&mut self, ctx: &egui::Context, keymap: &Keymap, sync: &crate::net::SyncStatus) -> LiveEvent {
+    fn top_bar(&mut self, ctx: &egui::Context, settings: &mut Settings, keymap: &Keymap, sync: &crate::net::SyncStatus) -> LiveEvent {
         let mut ev = LiveEvent::None;
         let rect = self.map_rect;
         let narrow = rect.width() < NARROW;
@@ -259,14 +259,24 @@ impl Live {
                     resp.on_hover_text(tip);
                     ui.separator();
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    for t in Tab::ALL {
-                        let on = self.tab == Some(t);
-                        let txt = RichText::new(t.label()).size(13.0).color(if on { style::TEXT } else { style::TEXT_DIM });
-                        let b = egui::Button::new(txt).fill(if on { style::ACCENT } else { Color32::TRANSPARENT }).min_size(Vec2::new(0.0, 28.0));
-                        if ui.add(b).clicked() {
-                            self.tab = if on { None } else { Some(t) };
+                    let tab_name = self.tab.map_or("Drawers", |t| t.label());
+                    let r = ui.add(egui::Button::new(RichText::new(format!("{tab_name} ›")).size(13.0).color(if self.tab.is_some() { style::TEXT } else { style::TEXT_DIM })).fill(if self.tab.is_some() { style::ACCENT } else { Color32::TRANSPARENT }).min_size(Vec2::new(0.0, 28.0)));
+                    self.picker_anchor[Picker::Panels as usize] = r.rect;
+                    if r.on_hover_text("Open a drawer: contacts, flags, losses, plan, intel, view or settings").clicked() {
+                        self.toggle_picker(Picker::Panels);
+                    }
+                    let lens_name = settings.lens.map_or("Lens", |l| l.label());
+                    let r = ui.add(egui::Button::new(RichText::new(format!("{lens_name} ›")).size(13.0).color(if settings.lens.is_some() { style::TEXT } else { style::TEXT_DIM })).fill(if settings.lens.is_some() { style::FRIEND_DARK } else { Color32::TRANSPARENT }).min_size(Vec2::new(0.0, 28.0)));
+                    self.picker_anchor[Picker::Lens as usize] = r.rect;
+                    if r.on_hover_text("Tactical Lens: a role's bundle of overlays and tools").clicked() {
+                        self.toggle_picker(Picker::Lens);
+                    }
+                    if let Some(l) = settings.lens {
+                        if ui.add(egui::Button::new(RichText::new("Reset").size(12.0).color(style::TEXT_DIM)).min_size(Vec2::new(0.0, 28.0))).on_hover_text("Reset Lens: put its default overlays back").clicked() {
+                            self.apply_lens(l, settings);
                         }
                     }
+                    ui.label(RichText::new(crate::live::fmt_clock(self.now())).monospace().size(13.0).color(style::TEXT_DIM)).on_hover_text("Match clock");
                     ui.separator();
                     let key = keymap.text(Action::Command);
                     let txt = if narrow { "Find".to_string() } else { format!("Find   {key}") };
