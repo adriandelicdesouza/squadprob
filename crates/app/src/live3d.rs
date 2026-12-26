@@ -239,6 +239,8 @@ impl Live {
                 } else if self.mortar_open && !mods.alt {
                     // with the mortar window open a click aims (Alt+click still opens the ring)
                     if mods.ctrl || mods.shift { self.mortar_from = Some(w) } else { self.mortar_to = Some(w) }
+                } else if self.model_viewer_click(w, mods.alt) {
+                    // with the Model viewer open a click pins Explain to that spot (#469)
                 } else if mods.alt {
                     // Alt+click goes straight through marks and flags to the ground
                     self.selected = None;

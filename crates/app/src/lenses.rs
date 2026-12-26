@@ -66,7 +66,11 @@ impl Live {
         settings.pin_vehicles = b.pin_vehicles;
         self.show_hunts = b.hunts;
         self.mortar_open = b.mortar_open;
-        self.lens.open = b.explain;
+        if b.explain {
+            self.enter_model_lens();
+        } else {
+            self.close_lens();
+        }
         settings.lens = Some(l);
     }
 

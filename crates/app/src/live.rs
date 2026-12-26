@@ -1001,6 +1001,8 @@ impl Live {
                         self.plan_drawing_route = false;
                     } else if self.tool != Tool::Select {
                         self.tool = Tool::Select;
+                    } else if self.lens.open && self.lens.pinned && !self.view3d.as_ref().is_some_and(|v| v.locked) {
+                        self.unpin_lens();
                     } else {
                         self.selected = None;
                         self.selection.clear();
@@ -2764,13 +2766,15 @@ impl Live {
                             self.route_click(w, hit);
                         }
                         Tool::Select => {
-                            // left click: a flag or empty ground opens its ring (v1); a mark selects.
-                            // Alt+click goes straight through markers and flags to the ground.
+                            // left click: in the Model viewer it pins Explain here (#469); otherwise a flag or empty
+                            // ground opens its ring (v1), and a mark selects. Alt+click goes straight to the ground.
                             let through = ui.input(|i| i.modifiers.alt);
                             if through {
                                 self.selected = None;
                                 self.selection.clear();
                                 self.radial = Some(Menu::new(pp, self.empty_menu(w)));
+                            } else if self.model_viewer_click(w, false) {
+                                // pinned the Explain inspector to the clicked spot (#469)
                             } else if let Some((id, _)) = self.plan_item_hit(pp, |x, y| Some(self.to_screen(rect, x, y))) {
                                 self.plan_selected_item = Some(id);
                                 self.selected = None;

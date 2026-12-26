@@ -93,8 +93,12 @@ type ExplainKey = (u64, u64, i64, u32, u32, u64, usize);
 pub(super) struct LensState {
     /// The inspector window is open.
     pub open: bool,
-    /// The inspected place follows the cursor.
+    /// The inspected place follows the cursor when not pinned.
     pub follow: bool,
+    /// The inspected place is pinned to a specific spot (click to pin, Esc to unpin, #469).
+    pub pinned: bool,
+    /// Whether `follow` was active before pinning, so Esc resumes it.
+    resume_follow: bool,
     pub target: Option<Target>,
     explain: Bg<ExplainKey, Explained>,
     pub result: Option<Explained>,
@@ -163,14 +167,63 @@ fn fade(c: Color32, a: u8) -> Color32 {
 }
 
 impl Live {
-    /// Open the inspector on a place.
+    /// Open and pin the inspector on a place (#442, #469).
     pub(super) fn inspect_at(&mut self, x: f32, y: f32, title: Option<String>) {
         let (x, y) = (snap(x.clamp(0.0, self.data.meta.width)), snap(y.clamp(0.0, self.data.meta.height)));
         let title = title.unwrap_or_else(|| format!("Cell {}", style::grid_ref_sub(x, y)));
+        if !self.lens.pinned {
+            self.lens.resume_follow = self.lens.follow;
+        }
+        let moved = self.lens.target.as_ref().is_none_or(|t| (t.x, t.y) != (x, y));
         self.lens.target = Some(Target { x, y, title });
         self.lens.open = true;
+        self.lens.pinned = true;
+        self.lens.follow = false;
+        if moved {
+            self.lens.result = None;
+        }
+        self.lens.hot = None;
+    }
+
+    /// Remove the active pin (#469), resuming cursor follow if it was active before pinning.
+    pub(super) fn unpin_lens(&mut self) -> bool {
+        if !self.lens.pinned {
+            return false;
+        }
+        self.lens.pinned = false;
+        self.lens.follow = std::mem::take(&mut self.lens.resume_follow);
+        self.lens.target = None;
         self.lens.result = None;
         self.lens.hot = None;
+        true
+    }
+
+    /// Enter the Model Lens with live cursor preview ready to pin on click (#469).
+    pub(super) fn enter_model_lens(&mut self) {
+        self.lens.open = true;
+        self.lens.pinned = false;
+        self.lens.resume_follow = false;
+        self.lens.follow = true;
+    }
+
+    /// Close the Explain inspector and drop any active pin.
+    pub(super) fn close_lens(&mut self) {
+        self.lens.open = false;
+        self.lens.pinned = false;
+        self.lens.resume_follow = false;
+        self.lens.target = None;
+        self.lens.result = None;
+        self.lens.hot = None;
+    }
+
+    /// Handle a plain left-click on the map while the Model viewer / Explain inspector is open:
+    /// pin the viewer to the clicked spot (#469). `Alt+click` still passes through to the map menu.
+    pub(super) fn model_viewer_click(&mut self, w: (f32, f32), alt: bool) -> bool {
+        if !self.lens.open || alt {
+            return false;
+        }
+        self.inspect_at(w.0, w.1, None);
+        true
     }
 
     /// Where the lens waves start: both mains and the flags in play.
@@ -226,9 +279,13 @@ impl Live {
             }
         }
         if !self.lens.open {
+            if self.lens.pinned {
+                self.lens.pinned = false;
+                self.lens.resume_follow = false;
+            }
             return;
         }
-        if self.lens.follow {
+        if self.lens.follow && !self.lens.pinned {
             if let Some((x, y)) = self.hover_world {
                 let (x, y) = (snap(x.clamp(0.0, self.data.meta.width)), snap(y.clamp(0.0, self.data.meta.height)));
                 if self.lens.target.as_ref().is_none_or(|t| (t.x, t.y) != (x, y)) {
@@ -309,24 +366,35 @@ impl Live {
         let mut open = true;
         let mut follow = self.lens.follow;
         let mut show_all = self.lens.show_all;
+        let pinned = self.lens.pinned;
+        let mut unpin = false;
+        let mut unpin_to_follow = false;
         let mut hot = None;
         let busy = self.lens.explain.busy();
         let target = self.lens.target.clone();
         let pos = self.map_rect.right_top() + Vec2::new(-390.0, 70.0);
         egui::Window::new("Explain").open(&mut open).default_width(370.0).default_pos(pos).show(ctx, |ui| {
             let Some(tg) = &target else {
-                ui.label(RichText::new("Pick Inspect in a map ring, or tick Follow the cursor.").size(11.0).color(style::TEXT_DIM));
+                ui.label(RichText::new("Click the map to pin a spot (Esc to unpin), or tick Follow the cursor.").size(11.0).color(style::TEXT_DIM));
                 ui.checkbox(&mut follow, "Follow the cursor");
                 return;
             };
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&tg.title).strong());
+                if pinned {
+                    ui.label(RichText::new("Pinned").size(10.5).color(style::ACCENT).strong());
+                    if ui.small_button("Unpin (Esc)").on_hover_text("Remove the pin (or press Esc)").clicked() {
+                        unpin = true;
+                    }
+                }
                 if busy {
                     ui.spinner();
                 }
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut follow, "Follow the cursor").on_hover_text("Inspect the cell under the pointer as it moves");
+                if ui.checkbox(&mut follow, "Follow the cursor").on_hover_text("Inspect the cell under the pointer as it moves").changed() && follow && pinned {
+                    unpin_to_follow = true;
+                }
                 ui.checkbox(&mut show_all, "All factors");
             });
             let Some(res) = &self.lens.result else {
@@ -372,92 +440,120 @@ impl Live {
             }
             ui.label(RichText::new("Scores are estimates: for a cell, the change in expected enemies; for a radio, the change in log-likelihood.").size(10.0).color(style::TEXT_DIM));
         });
-        self.lens.open = open;
-        self.lens.follow = follow;
+        if !open {
+            self.close_lens();
+        } else if unpin {
+            self.unpin_lens();
+        } else if unpin_to_follow {
+            self.lens.pinned = false;
+            self.lens.resume_follow = false;
+            self.lens.follow = true;
+        } else {
+            self.lens.follow = follow;
+        }
         self.lens.show_all = show_all;
         self.lens.hot = hot;
     }
 
     /// The lens on the map, in 2D or 3D: `at` takes map metres to a screen point, or nothing when it is hidden.
     pub(super) fn draw_model_lens(&self, painter: &egui::Painter, settings: &Settings, at: impl Fn(f32, f32) -> Option<Pos2>) {
-        if !settings.show_model_lens {
+        let lens = &self.lens;
+        let show_pin = lens.open && lens.pinned;
+        if !settings.show_model_lens && !show_pin {
             return;
         }
         let t = self.view_t;
-        let lens = &self.lens;
-        // travel-time waves, under everything else
-        if let Some(w) = &lens.wave_lines {
-            for line in &w.lines {
-                let base = match line.side {
-                    Side::Ours => style::FRIEND,
-                    Side::Enemy => style::ENEMY,
-                    Side::Flag => RAISES,
+        if settings.show_model_lens {
+            // travel-time waves, under everything else
+            if let Some(w) = &lens.wave_lines {
+                for line in &w.lines {
+                    let base = match line.side {
+                        Side::Ours => style::FRIEND,
+                        Side::Enemy => style::ENEMY,
+                        Side::Flag => RAISES,
+                    };
+                    let a = 150 - (line.secs / 60).min(4) as u8 * 22;
+                    let stroke = Stroke::new(1.2, fade(base, a));
+                    for (p, q) in &line.segs {
+                        if let (Some(p), Some(q)) = (at(p.0, p.1), at(q.0, q.1)) {
+                            painter.line_segment([p, q], stroke);
+                        }
+                    }
+                    if let Some((p, _)) = line.segs.first() {
+                        if let Some(s) = at(p.0, p.1) {
+                            text_badge(painter, s, Align2::CENTER_CENTER, &format!("{} s", line.secs), Color32::from_black_alpha(150), fade(base, 120));
+                        }
+                    }
+                }
+            }
+            // exclusion rings: the map's FOB spacing round FOBs, 150 m round mains
+            let spacing = self.data.meta.fob_exclusion;
+            for m in self.session.state.marks.iter().filter(|m| m.active_at(t)) {
+                let col = match (m.kind, m.friendly) {
+                    (MarkKind::Fob, _) => style::ENEMY,
+                    (MarkKind::Friendly, Some(FriendlyKind::Fob)) => style::FRIEND,
+                    _ => continue,
                 };
-                let a = 150 - (line.secs / 60).min(4) as u8 * 22;
-                let stroke = Stroke::new(1.2, fade(base, a));
-                for (p, q) in &line.segs {
-                    if let (Some(p), Some(q)) = (at(p.0, p.1), at(q.0, q.1)) {
-                        painter.line_segment([p, q], stroke);
+                let runs = ring_runs((m.x, m.y), spacing, &at);
+                dashed(painter, &runs, col, 1.6);
+                if let Some(top) = at(m.x, m.y - spacing) {
+                    text_badge(painter, top, Align2::CENTER_BOTTOM, &format!("{spacing:.0} m"), Color32::from_black_alpha(150), fade(col, 140));
+                }
+            }
+            for s in self.data.layer.slots.iter().filter(|s| s.team.is_some()) {
+                let col = if s.team == Some(self.session.my_team) { style::FRIEND } else { style::ENEMY };
+                dashed(painter, &ring_runs((s.x, s.y), MAIN_CLEARANCE_M, &at), col, 1.2);
+            }
+            // what the marks saw: a cone along a heading, else the whole range round the mark
+            let grid = &self.data.grid;
+            let sight = self.sight.as_deref();
+            for m in self.session.state.marks.iter().rev().filter(|m| m.active_at(t)).filter(|m| matches!(m.kind, MarkKind::Seen | MarkKind::Sound | MarkKind::Vehicle | MarkKind::Weapon | MarkKind::Bearing)).take(MAX_CONES) {
+                let r = squadprob_core::field::sight_range(grid, &self.cfg, sight, m.x, m.y);
+                let col = if m.kind == MarkKind::Bearing { style::FRIEND } else { style::ENEMY };
+                let (pts, closed_fill) = match m.heading {
+                    Some(h) => (contour::wedge((m.x, m.y), h, CONE_HALF, r, 10), true),
+                    None if m.kind == MarkKind::Bearing => continue,
+                    None => (contour::circle((m.x, m.y), r, 40), false),
+                };
+                let runs = outline_runs(&pts, &at);
+                if closed_fill && runs.len() == 1 {
+                    painter.add(Shape::convex_polygon(runs[0].clone(), fade(col, 38), Stroke::new(1.0, fade(col, 160))));
+                } else {
+                    for run in runs {
+                        painter.add(Shape::line(run, Stroke::new(1.0, fade(col, 110))));
                     }
                 }
-                if let Some((p, _)) = line.segs.first() {
-                    if let Some(s) = at(p.0, p.1) {
-                        text_badge(painter, s, Align2::CENTER_CENTER, &format!("{} s", line.secs), Color32::from_black_alpha(150), fade(base, 120));
+            }
+        }
+        // vectors from each factor's source to the place under inspection, plus the target / pin marker
+        let Some(tg) = &lens.target else { return };
+        let Some(to) = at(tg.x, tg.y) else { return };
+        if settings.show_model_lens {
+            if let Some(res) = &lens.result {
+                if let Some(res_to) = at(res.x, res.y) {
+                    for (ai, (_, a)) in res.all().into_iter().enumerate() {
+                        let Some(a) = a else { continue };
+                        let top = a.factors.iter().filter(|f| f.raw_score.is_finite()).map(|f| f.raw_score.abs()).fold(1e-12, f32::max);
+                        for (fi, f) in a.factors.iter().enumerate().take(SHOWN + 2) {
+                            self.draw_vector(painter, &at, res_to, f, top, lens.hot == Some((ai, fi)), fi < 3);
+                        }
                     }
                 }
             }
         }
-        // exclusion rings: the map's FOB spacing round FOBs, 150 m round mains
-        let spacing = self.data.meta.fob_exclusion;
-        for m in self.session.state.marks.iter().filter(|m| m.active_at(t)) {
-            let col = match (m.kind, m.friendly) {
-                (MarkKind::Fob, _) => style::ENEMY,
-                (MarkKind::Friendly, Some(FriendlyKind::Fob)) => style::FRIEND,
-                _ => continue,
-            };
-            let runs = ring_runs((m.x, m.y), spacing, &at);
-            dashed(painter, &runs, col, 1.6);
-            if let Some(top) = at(m.x, m.y - spacing) {
-                text_badge(painter, top, Align2::CENTER_BOTTOM, &format!("{spacing:.0} m"), Color32::from_black_alpha(150), fade(col, 140));
+        if lens.pinned {
+            painter.circle_stroke(to, 11.0, Stroke::new(2.0, Color32::from_black_alpha(190)));
+            painter.circle_stroke(to, 9.0, Stroke::new(2.2, style::ACCENT));
+            painter.circle_filled(to, 2.5, style::ACCENT);
+            for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                painter.line_segment([to + Vec2::new(dx * 5.0, dy * 5.0), to + Vec2::new(dx * 13.0, dy * 13.0)], Stroke::new(1.6, style::ACCENT));
             }
+            text_badge(painter, to + Vec2::new(0.0, -16.0), Align2::CENTER_BOTTOM, &format!("Pinned · {}", tg.title), Color32::from_black_alpha(190), style::ACCENT);
+        } else {
+            painter.circle_stroke(to, 9.0, Stroke::new(2.0, Color32::WHITE));
+            painter.circle_stroke(to, 11.0, Stroke::new(1.0, Color32::from_black_alpha(180)));
+            text_badge(painter, to + Vec2::new(0.0, -14.0), Align2::CENTER_BOTTOM, &tg.title, Color32::from_black_alpha(170), Color32::from_white_alpha(90));
         }
-        for s in self.data.layer.slots.iter().filter(|s| s.team.is_some()) {
-            let col = if s.team == Some(self.session.my_team) { style::FRIEND } else { style::ENEMY };
-            dashed(painter, &ring_runs((s.x, s.y), MAIN_CLEARANCE_M, &at), col, 1.2);
-        }
-        // what the marks saw: a cone along a heading, else the whole range round the mark
-        let grid = &self.data.grid;
-        let sight = self.sight.as_deref();
-        for m in self.session.state.marks.iter().rev().filter(|m| m.active_at(t)).filter(|m| matches!(m.kind, MarkKind::Seen | MarkKind::Sound | MarkKind::Vehicle | MarkKind::Weapon | MarkKind::Bearing)).take(MAX_CONES) {
-            let r = squadprob_core::field::sight_range(grid, &self.cfg, sight, m.x, m.y);
-            let col = if m.kind == MarkKind::Bearing { style::FRIEND } else { style::ENEMY };
-            let (pts, closed_fill) = match m.heading {
-                Some(h) => (contour::wedge((m.x, m.y), h, CONE_HALF, r, 10), true),
-                None if m.kind == MarkKind::Bearing => continue,
-                None => (contour::circle((m.x, m.y), r, 40), false),
-            };
-            let runs = outline_runs(&pts, &at);
-            if closed_fill && runs.len() == 1 {
-                painter.add(Shape::convex_polygon(runs[0].clone(), fade(col, 38), Stroke::new(1.0, fade(col, 160))));
-            } else {
-                for run in runs {
-                    painter.add(Shape::line(run, Stroke::new(1.0, fade(col, 110))));
-                }
-            }
-        }
-        // vectors from each factor's source to the place under inspection
-        let (Some(tg), Some(res)) = (&lens.target, &lens.result) else { return };
-        let Some(to) = at(res.x, res.y) else { return };
-        for (ai, (_, a)) in res.all().into_iter().enumerate() {
-            let Some(a) = a else { continue };
-            let top = a.factors.iter().filter(|f| f.raw_score.is_finite()).map(|f| f.raw_score.abs()).fold(1e-12, f32::max);
-            for (fi, f) in a.factors.iter().enumerate().take(SHOWN + 2) {
-                self.draw_vector(painter, &at, to, f, top, lens.hot == Some((ai, fi)), fi < 3);
-            }
-        }
-        painter.circle_stroke(to, 9.0, Stroke::new(2.0, Color32::WHITE));
-        painter.circle_stroke(to, 11.0, Stroke::new(1.0, Color32::from_black_alpha(180)));
-        text_badge(painter, to + Vec2::new(0.0, -14.0), Align2::CENTER_BOTTOM, &tg.title, Color32::from_black_alpha(170), Color32::from_white_alpha(90));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -535,5 +631,58 @@ mod tests {
         // nothing new starts while the inputs hold still
         l.update_lens(&ctx, &settings);
         assert!(!l.lens.explain.busy() && !l.lens.waves.busy());
+    }
+
+    /// In the Model viewer, clicking pins the spot (pausing cursor follow) and Esc removes the pin (#469).
+    #[test]
+    fn model_viewer_click_pins_and_esc_unpins() {
+        let (mut l, ctx) = testlive::live();
+        let mut settings = Settings::default();
+
+        // While the Explain inspector is closed, map clicks are not intercepted.
+        assert!(!l.model_viewer_click((400.0, 500.0), false));
+        assert!(!l.lens.pinned && l.lens.target.is_none());
+
+        // Switching to Model Lens opens Explain with live cursor follow.
+        l.apply_lens(crate::store::Lens::Model, &mut settings);
+        assert!(l.lens.open && l.lens.follow && !l.lens.pinned);
+        l.hover_world = Some((200.0, 200.0));
+        l.update_lens(&ctx, &settings);
+        assert_eq!(l.lens.target.as_ref().map(|t| (t.x, t.y)), Some((snap(200.0), snap(200.0))));
+
+        // Alt+click passes through to the map menu rather than pinning.
+        assert!(!l.model_viewer_click((400.0, 500.0), true));
+        assert!(!l.lens.pinned);
+
+        // Plain left-click pins the viewer to that spot and stops cursor hover from moving it.
+        assert!(l.model_viewer_click((400.0, 500.0), false));
+        assert!(l.lens.pinned && !l.lens.follow);
+        assert_eq!(l.lens.target.as_ref().map(|t| (t.x, t.y)), Some((snap(400.0), snap(500.0))));
+        l.hover_world = Some((900.0, 900.0));
+        l.update_lens(&ctx, &settings);
+        assert_eq!(l.lens.target.as_ref().map(|t| (t.x, t.y)), Some((snap(400.0), snap(500.0))));
+
+        // Clicking another spot moves the pin there.
+        assert!(l.model_viewer_click((650.0, 750.0), false));
+        assert!(l.lens.pinned);
+        assert_eq!(l.lens.target.as_ref().map(|t| (t.x, t.y)), Some((snap(650.0), snap(750.0))));
+
+        // Esc (Action::Select) removes the pin and resumes cursor follow.
+        l.handle_actions(&[crate::keys::Action::Select], &mut settings);
+        assert!(l.lens.open && !l.lens.pinned && l.lens.follow && l.lens.target.is_none());
+        l.update_lens(&ctx, &settings);
+        assert_eq!(l.lens.target.as_ref().map(|t| (t.x, t.y)), Some((snap(900.0), snap(900.0))));
+
+        // When cursor follow was off before pinning, Esc clears the pin without enabling follow.
+        l.lens.follow = false;
+        assert!(l.model_viewer_click((300.0, 300.0), false));
+        assert!(l.lens.pinned);
+        l.handle_actions(&[crate::keys::Action::Select], &mut settings);
+        assert!(!l.lens.pinned && !l.lens.follow && l.lens.target.is_none());
+
+        // Switching to a non-Explain lens closes the inspector and drops any pin.
+        assert!(l.model_viewer_click((300.0, 300.0), false));
+        l.apply_lens(crate::store::Lens::SquadLeader, &mut settings);
+        assert!(!l.lens.open && !l.lens.pinned && l.lens.target.is_none());
     }
 }
