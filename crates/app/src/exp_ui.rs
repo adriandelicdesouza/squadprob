@@ -578,43 +578,39 @@ impl Live {
         }
     }
 
-    /// Compact ATAK/C2 bottom-right cursor telemetry strip.
-    pub(super) fn draw_c2_telemetry_strip(&self, painter: &egui::Painter, rect: Rect, settings: &Settings) {
+    /// Compact ATAK/C2 bottom-right cursor telemetry strip. `elev` is the real ground height under the
+    /// cursor (None without a heightmap); nothing is drawn with the cursor off the map (#448).
+    pub(super) fn draw_c2_telemetry_strip(&self, painter: &egui::Painter, rect: Rect, settings: &Settings, elev: Option<f32>) {
         if !settings.show_telemetry_strip {
             return;
         }
         let Some((x, y)) = self.hover_world else { return };
-        let grid = style::grid_ref_sub(x, y);
-        let elev = if self.data.has_heights {
-            format!(" · {:.0} m", self.hover_elev)
-        } else {
-            String::new()
-        };
+        if !c2_in_bounds(x, y, self.data.meta.width, self.data.meta.height) {
+            return;
+        }
         let slope = if self.data.has_heights {
             let g = &self.data.grid;
             let ci = ((x / g.cell).floor() as usize).min(g.w.saturating_sub(1));
             let cj = ((y / g.cell).floor() as usize).min(g.h.saturating_sub(1));
-            let deg = g.slope.get(cj * g.w + ci).copied().unwrap_or(0.0).atan().to_degrees();
-            format!(" · {deg:.0}°")
+            Some(g.slope.get(cj * g.w + ci).copied().unwrap_or(0.0).atan().to_degrees())
         } else {
-            String::new()
+            None
         };
-        let heat = self.exp_buf_at(x, y).map(|v| format!(" · est {v:.1}")).unwrap_or_default();
-        let text = format!("{grid}{elev}{slope}{heat}");
-        let font = egui::FontId::monospace(11.5);
-        let galley = painter.layout_no_wrap(text, font, style::TEXT);
+        let text = c2_text(&style::grid_ref_sub(x, y), elev, slope, self.exp_buf_at(x, y));
+        let galley = painter.layout_no_wrap(text, egui::FontId::monospace(11.5), style::TEXT);
         let pad = Vec2::new(8.0, 4.0);
         let size = galley.size() + pad * 2.0;
-        let bottom_offset = if self.show_3d { 24.0 } else { 12.0 };
-        let pos = Pos2::new(rect.right() - size.x - 12.0, rect.bottom() - size.y - bottom_offset);
-        let r = Rect::from_min_size(pos, size);
+        let r = c2_strip_rect(rect, size, self.show_3d, self.gpu.is_some());
         painter.rect(r, 4.0, Color32::from_rgba_unmultiplied(16, 18, 20, 220), Stroke::new(1.0, Color32::from_white_alpha(32)), StrokeKind::Inside);
-        painter.galley(pos + pad, galley, style::TEXT);
+        painter.galley(r.min + pad, galley, style::TEXT);
     }
 
     fn exp_buf_at(&self, x: f32, y: f32) -> Option<f32> {
         let (w, h) = self.heat_dims;
         if w == 0 || h == 0 || self.exp_buf.len() != w * h {
+            return None;
+        }
+        if !c2_in_bounds(x, y, self.data.meta.width, self.data.meta.height) {
             return None;
         }
         let cell = self.data.grid.cell;
@@ -1074,9 +1070,70 @@ impl Live {
     }
 }
 
+/// Whether a world point lies on the map.
+fn c2_in_bounds(x: f32, y: f32, w: f32, h: f32) -> bool {
+    (0.0..=w).contains(&x) && (0.0..=h).contains(&y)
+}
+
+/// The telemetry strip's text: grid reference, then elevation, slope and the exposure estimate when known.
+fn c2_text(grid: &str, elev: Option<f32>, slope_deg: Option<f32>, heat: Option<f32>) -> String {
+    let elev = elev.map(|e| format!(" · {e:.0} m")).unwrap_or_default();
+    let slope = slope_deg.map(|d| format!(" · {d:.0}°")).unwrap_or_default();
+    let heat = heat.map(|v| format!(" · est {v:.1}")).unwrap_or_default();
+    format!("{grid}{elev}{slope}{heat}")
+}
+
+/// Where the strip sits. In 2D: bottom right. In 3D it keeps left of the map tools column and above the
+/// 2D/3D switch, which itself sits above the corner minimap.
+fn c2_strip_rect(rect: Rect, size: Vec2, show_3d: bool, has_switch: bool) -> Rect {
+    if !show_3d {
+        if has_switch {
+            // clear of the 2D/3D switch (bottom right) and the map tools column
+            return Rect::from_min_size(Pos2::new(rect.right() - 54.0 - size.x - 12.0, rect.bottom() - 48.0 - size.y), size);
+        }
+        return Rect::from_min_size(Pos2::new(rect.right() - size.x - 12.0, rect.bottom() - size.y - 12.0), size);
+    }
+    let inset = (rect.width().min(rect.height()) * 0.22).clamp(110.0, 220.0) + 20.0;
+    // the switch's top edge is `bottom - 40 - inset`
+    let bottom = rect.bottom() - 40.0 - inset - 8.0;
+    Rect::from_min_size(Pos2::new(rect.right() - 54.0 - size.x - 12.0, bottom - size.y), size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_text_uses_real_elevation_and_omits_unknowns() {
+        assert_eq!(c2_text("A1", Some(123.6), Some(5.2), Some(1.25)), "A1 · 124 m · 5° · est 1.2");
+        assert_eq!(c2_text("A1", None, None, None), "A1");
+    }
+
+    #[test]
+    fn telemetry_is_bounded_to_the_map() {
+        assert!(c2_in_bounds(0.0, 0.0, 100.0, 50.0) && c2_in_bounds(100.0, 50.0, 100.0, 50.0));
+        assert!(!c2_in_bounds(-1.0, 10.0, 100.0, 50.0) && !c2_in_bounds(10.0, 51.0, 100.0, 50.0));
+        let (l, _ctx) = testlive::live();
+        assert_eq!(l.exp_buf_at(-5.0, -5.0), None);
+        assert_eq!(l.exp_buf_at(l.data.meta.width + 1.0, 0.0), None);
+    }
+
+    #[test]
+    fn telemetry_in_3d_clears_the_minimap_switch_and_tools() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let size = Vec2::new(200.0, 22.0);
+        let r = c2_strip_rect(rect, size, true, true);
+        let side = (800.0_f32 * 0.22).clamp(110.0, 220.0);
+        let switch_top = rect.bottom() - 40.0 - (side + 20.0);
+        assert!(r.bottom() <= switch_top);
+        assert!(r.right() <= rect.right() - 42.0 - 12.0);
+        let flat = c2_strip_rect(rect, size, false, false);
+        assert!(flat.bottom() > r.bottom() && flat.right() > r.right());
+        // 2D with the switch: above it (top at bottom - 40) and left of the tools column
+        let sw = c2_strip_rect(rect, size, false, true);
+        assert!(sw.bottom() <= rect.bottom() - 40.0);
+        assert!(sw.right() <= rect.right() - 42.0 - 12.0);
+    }
 
     /// The Stat Tracker entry carries what the match knows (#421): the layer, the mode and the latest
     /// result logged.

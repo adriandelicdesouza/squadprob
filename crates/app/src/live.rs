@@ -4009,7 +4009,8 @@ impl Live {
             let x0 = lr.left() + v * (w - 3.0);
             painter.rect_filled(Rect::from_min_size(Pos2::new(x0, lr.top()), Vec2::new(w / 60.0 + 1.0, 12.0)), 0.0, Color32::from_rgba_unmultiplied(r, g, b, a));
         }
-        self.draw_c2_telemetry_strip(painter, rect, settings);
+        let elev = self.hover_world.and_then(|(x, y)| self.data.height_at(x, y));
+        self.draw_c2_telemetry_strip(painter, rect, settings, elev);
         painter.rect_stroke(lr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(200)), StrokeKind::Outside);
         let (title, hi) = match settings.heat_mode {
             HeatMode::Relative => (
