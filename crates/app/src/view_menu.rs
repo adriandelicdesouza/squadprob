@@ -15,6 +15,8 @@ impl Live {
     pub(super) fn view_section(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
         self.test_match_toggle(ui);
         ui.add_space(4.0);
+        self.lens_picker(ui, settings);
+        ui.add_space(4.0);
         view_group(ui, "heat", "Heatmap & presence", true, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Heat");

@@ -3,7 +3,7 @@
 //! Right: the details of the selected mark, beside the tool column. Ctrl+K: find anything.
 
 use super::*;
-use crate::store::{HeatPalette, SupplyView};
+use crate::store::{HeatPalette, Lens, SupplyView};
 use crate::style::card;
 
 /// What the panel under the top bar shows.
@@ -86,6 +86,12 @@ enum Do {
     TestMatch,
     Callout(squadprob_core::sitrep::ParsedCallout),
     Zen,
+    /// Switch to a Tactical Lens (#446).
+    Lens(Lens),
+    /// Put the active Lens's bundle back.
+    ResetLens,
+    /// Drop the Lens, keep the overlays as they are.
+    ClearLens,
     Act(Action),
     Tab(Tab),
     PinVehicles,
@@ -603,6 +609,15 @@ impl Live {
                 add(format!("Heat palette: {}", p.label()), String::new(), Do::Palette(p));
             }
         }
+        for l in Lens::ALL {
+            if settings.lens != Some(l) {
+                add(format!("Lens: {}", l.label()), l.blurb().into(), Do::Lens(l));
+            }
+        }
+        if let Some(l) = settings.lens {
+            add(format!("Reset Lens ({})", l.label()), "Restore its default overlays".into(), Do::ResetLens);
+            add("Clear Lens".into(), String::new(), Do::ClearLens);
+        }
         add(if settings.show_recon_gaps { "Hide recon gaps & optimal search" } else { "Show recon gaps & optimal search" }.into(), String::new(), Do::ToggleExp("recon"));
         add(if settings.show_threat_rings { "Hide hostile threat rings (WEZ)" } else { "Show hostile threat rings (WEZ)" }.into(), String::new(), Do::ToggleExp("threats"));
         add(if settings.show_hab_proxy { "Hide HAB overrun rings" } else { "Show HAB overrun rings" }.into(), String::new(), Do::ToggleExp("hab_proxy"));
@@ -796,6 +811,13 @@ impl Live {
             Do::TestMatch => self.set_test_match(!self.session.excluded),
             Do::Callout(c) => self.apply_callout(c),
             Do::Zen => self.exp.zen_mode = !self.exp.zen_mode,
+            Do::Lens(l) => self.apply_lens(l, settings),
+            Do::ResetLens => {
+                if let Some(l) = settings.lens {
+                    self.apply_lens(l, settings);
+                }
+            }
+            Do::ClearLens => settings.lens = None,
             Do::Act(a) => return self.handle_actions(&[a], settings),
             Do::Tab(t) => self.tab = Some(t),
             Do::PinVehicles => settings.pin_vehicles = !settings.pin_vehicles,

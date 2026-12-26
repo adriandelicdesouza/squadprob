@@ -115,6 +115,43 @@ pub enum HeatMode {
     Headcount,
 }
 
+/// A role-based Tactical Lens (#446): a curated bundle of overlays and tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lens {
+    SquadLeader,
+    Commander,
+    Mortar,
+    Armor,
+    FobHunt,
+    Model,
+}
+
+impl Lens {
+    pub const ALL: [Lens; 6] = [Lens::SquadLeader, Lens::Commander, Lens::Mortar, Lens::Armor, Lens::FobHunt, Lens::Model];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Lens::SquadLeader => "SL",
+            Lens::Commander => "CMD",
+            Lens::Mortar => "Mortar",
+            Lens::Armor => "Armor",
+            Lens::FobHunt => "FOB Hunt",
+            Lens::Model => "Model Lens",
+        }
+    }
+
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Lens::SquadLeader => "Rollout race, routes, flags and callouts",
+            Lens::Commander => "Full-map presence, SITREP, assets and cooldowns, FOB advisor",
+            Lens::Mortar => "Min and max range rings, flightpath cone, mortar calculator",
+            Lens::Armor => "Hull-down defilade, ATGM and WEZ reach, vehicle marks",
+            Lens::FobHunt => "Enemy FOB model, search and evidence, HAB proxy, exclusion rings",
+            Lens::Model => "Live causal rings, sightline cones, travel waves, evidence vectors and Explain",
+        }
+    }
+}
+
 /// Whose logistics trucks the supply roads show (#364).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SupplyView {
@@ -292,6 +329,9 @@ pub struct Settings {
     /// The Model Lens (#442): the causes behind the presence model drawn on the map. Off by default.
     #[serde(default)]
     pub show_model_lens: bool,
+    /// The active Tactical Lens (#446). None = no lens, every toggle is manual.
+    #[serde(default)]
+    pub lens: Option<Lens>,
     /// Seconds of future shown past "now" on the timeline.
     pub future_span: f32,
     /// Linked game server (ip:query port) for live layer and player counts. Empty = none.
@@ -389,6 +429,7 @@ impl Default for Settings {
             rollout_mode: 0,
             show_defilade: false,
             show_model_lens: false,
+            lens: None,
             future_span: 600.0,
             game_server: String::new(),
             server_headcount: true,
@@ -680,6 +721,15 @@ mod settings_tests {
         s2.view_3d = true;
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s2).unwrap()).unwrap();
         assert_eq!((back.tilt_pitch, back.view_3d), (0.4, true));
+    }
+
+    #[test]
+    fn old_settings_without_a_lens_load_with_none() {
+        let s: Settings = serde_json::from_str(r#"{"heat_opacity":0.5}"#).unwrap();
+        assert_eq!(s.lens, None);
+        let s2 = Settings { lens: Some(Lens::Armor), ..Settings::default() };
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s2).unwrap()).unwrap();
+        assert_eq!(back.lens, Some(Lens::Armor));
     }
 
     #[test]
