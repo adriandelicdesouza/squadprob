@@ -6,6 +6,7 @@ pub mod acoustics;
 pub mod armor;
 pub mod attack_cones;
 pub mod bearing;
+pub mod contour;
 pub mod data;
 pub mod defilade;
 pub mod emplacement;

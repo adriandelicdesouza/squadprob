@@ -289,6 +289,9 @@ pub struct Settings {
     /// Hull-down defilade round one threat (#420). Off by default.
     #[serde(default)]
     pub show_defilade: bool,
+    /// The Model Lens (#442): the causes behind the presence model drawn on the map. Off by default.
+    #[serde(default)]
+    pub show_model_lens: bool,
     /// Seconds of future shown past "now" on the timeline.
     pub future_span: f32,
     /// Linked game server (ip:query port) for live layer and player counts. Empty = none.
@@ -385,6 +388,7 @@ impl Default for Settings {
             show_rollout: false,
             rollout_mode: 0,
             show_defilade: false,
+            show_model_lens: false,
             future_span: 600.0,
             game_server: String::new(),
             server_headcount: true,
@@ -757,6 +761,20 @@ mod settings_tests {
         // and the new options survive a restart once changed
         let on = Settings { show_rollout: true, rollout_mode: 2, show_defilade: true, mortar_show_ranges: false, mortar_show_cone: false, ..s };
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
+        assert_eq!(back, on);
+    }
+
+    /// Settings files from before the Model Lens (#442) still load, with it off, and the switch survives a restart.
+    #[test]
+    fn older_settings_load_without_model_lens() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("show_model_lens").is_some());
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert!(!s.show_model_lens);
+        assert!(!s.show_grid);
+        let on = Settings { show_model_lens: true, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
+        assert!(back.show_model_lens);
         assert_eq!(back, on);
     }
 

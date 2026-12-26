@@ -54,6 +54,8 @@ mod exp_ui;
 mod mortar_overlay;
 #[path = "view_menu.rs"]
 mod view_menu;
+#[path = "model_lens.rs"]
+mod model_lens;
 #[cfg(test)]
 #[path = "testlive.rs"]
 mod testlive;
@@ -185,6 +187,8 @@ enum ROp {
     RouteMode(RouteMode),
     /// A bearing called from here (#365): the direction comes next.
     BearingFrom(f32, f32),
+    /// Open the Explain inspector on a place (#442), with its title if it is a mark or a flag.
+    Inspect(f32, f32, Option<String>),
 }
 
 /// Rosters this long are split by vehicle class so the ring stays readable.
@@ -490,6 +494,8 @@ pub struct Live {
     veh_watch: vehicleboard::Watch,
     /// State and caches for v6.1 experimental intelligence & C2 HUD features.
     exp: exp_ui::ExpState,
+    /// The Technical Explain inspector and the Model Lens (#442).
+    lens: model_lens::LensState,
     /// With the Route tool armed, whether a map click adds a waypoint (#422). Esc pauses drawing
     /// while the Route card stays open; a second Esc closes it.
     route_drawing: bool,
@@ -588,6 +594,7 @@ impl Live {
             find: None,
             veh_watch: Default::default(),
             exp: Default::default(),
+            lens: Default::default(),
             route_drawing: false,
             log_to_stats: false,
             mortar_show: (true, true, true),
@@ -1152,6 +1159,8 @@ impl Live {
         self.update_supply(&ctx, settings.supply_roads);
         self.update_plan_scores(&ctx);
         self.update_exp_state(&ctx, settings);
+        self.update_lens(&ctx, settings);
+        self.explain_window(&ctx);
         self.update_topo(&ctx, settings);
         self.watch_vehicles(settings.vehicle_sound);
 
@@ -3257,7 +3266,10 @@ impl Live {
 
     fn flag_menu(&self, slot: usize, point: usize) -> Ring<ROp> {
         let items = FlagState::CYCLE.iter().map(|st| Node::leaf(st.label(), style::flag_color(*st), ROp::Flag { slot, point, state: *st })).collect();
-        Ring::new(self.data.layer.slots[slot].points[point].name.clone(), items)
+        let p = &self.data.layer.slots[slot].points[point];
+        let mut items: Vec<Node<ROp>> = items;
+        items.push(Node::leaf("Inspect", style::ACCENT, ROp::Inspect(p.x, p.y, Some(format!("Flag {}", p.name)))).titled("Explain what the model says here, factor by factor"));
+        Ring::new(p.name.clone(), items)
     }
 
     /// A placed exposure point's ring (#142, #199): adjust range, remove it, or every placed point.
@@ -3406,6 +3418,10 @@ impl Live {
         }
         ours.push(Node::sub("Deploy", fr, deploy(true, fr)).titled("A deployable of ours on a FOB"));
         items.push(Node::sub("Friendly", fr, Ring::new("Ours", ours)).titled("Ours: a squad (clears what it can see), or a FOB / emplacement to watch"));
+        // at most 9 to a ring: Inspect is also in Ctrl+K and the View menu when this one is full
+        if items.len() < 9 {
+            items.push(Node::leaf("Inspect", style::ACCENT, ROp::Inspect(x, y, None)).titled("Explain what the model says here, factor by factor"));
+        }
         Ring::new("", items)
     }
 
@@ -3509,6 +3525,9 @@ impl Live {
             // a cleared area or a recorded impact can only be deleted
             MarkKind::Cleared | MarkKind::Impact => {}
         }
+        if items.len() < 8 {
+            items.push(Node::leaf("Inspect", style::ACCENT, ROp::Inspect(m.x, m.y, Some(format!("{} mark", m.kind.label())))).titled("Explain what the model says at this mark, factor by factor"));
+        }
         items.push(Node::leaf("Delete", style::DANGER, mk(MOp::Delete)).titled("Remove this mark").at_bottom());
         let title = format!("{}{}", m.kind.label(), if m.count > 1 { format!(" ×{}", m.count) } else { String::new() });
         Some(Ring::new(title, items))
@@ -3529,6 +3548,7 @@ impl Live {
                 self.place_deployable(kind, ours, x, y);
             }
             ROp::Mark { id, op } => self.apply_mop(id, op),
+            ROp::Inspect(x, y, title) => self.inspect_at(x, y, title),
             ROp::Loss(loss) => self.edit(|st, _| st.losses.push(loss)),
             ROp::Exposure(Some(i)) => self.edit(|st, _| st.remove_exposure(i)),
             ROp::Exposure(None) => self.edit(|st, _| st.clear_exposure()),

@@ -78,6 +78,8 @@ enum Do {
     Palette(HeatPalette),
     Supply(SupplyView),
     ToggleExp(&'static str),
+    /// Open the Explain inspector on the cell under the cursor (#442).
+    Inspect,
     /// How both sides roll out on the rollout map (#419): 0 wheeled, 1 tracked, 2 on foot.
     RolloutMode(u8),
     /// Mark this match as a test, or count it again (#427).
@@ -615,6 +617,13 @@ impl Live {
                 add(format!("Rollout: {}", m.label().to_lowercase()), String::new(), Do::RolloutMode(i as u8));
             }
         }
+        add(if settings.show_model_lens { "Hide the Model Lens" } else { "Show the Model Lens (why the model says so)" }.into(), String::new(), Do::ToggleExp("lens"));
+        if self.hover_world.is_some() {
+            add("Explain the model at the cursor (Inspect)".into(), String::new(), Do::Inspect);
+        }
+        if self.lens.open {
+            add("Close the Explain inspector".into(), String::new(), Do::ToggleExp("explain"));
+        }
         add(if settings.show_defilade { "Hide hull-down defilade" } else { "Show hull-down defilade" }.into(), String::new(), Do::ToggleExp("defilade"));
         add(if settings.mortar_show_ranges { "Hide mortar range circles" } else { "Show mortar range circles" }.into(), String::new(), Do::ToggleExp("mortar_ranges"));
         add(if settings.mortar_show_cone { "Hide mortar flightpath cone" } else { "Show mortar flightpath cone" }.into(), String::new(), Do::ToggleExp("mortar_cone"));
@@ -763,6 +772,8 @@ impl Live {
                 "raas_probs" => settings.show_raas_probs = !settings.show_raas_probs,
                 "telemetry" => settings.show_telemetry_strip = !settings.show_telemetry_strip,
                 "rollout" => settings.show_rollout = !settings.show_rollout,
+                "lens" => settings.show_model_lens = !settings.show_model_lens,
+                "explain" => self.lens.open = !self.lens.open,
                 "defilade" => {
                     settings.show_defilade = !settings.show_defilade;
                     if settings.show_defilade {
@@ -776,6 +787,11 @@ impl Live {
             Do::RolloutMode(i) => {
                 settings.rollout_mode = i;
                 settings.show_rollout = true;
+            }
+            Do::Inspect => {
+                if let Some((x, y)) = self.hover_world {
+                    self.inspect_at(x, y, None);
+                }
             }
             Do::TestMatch => self.set_test_match(!self.session.excluded),
             Do::Callout(c) => self.apply_callout(c),

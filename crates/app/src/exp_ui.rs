@@ -50,7 +50,7 @@ impl<K, T> Default for Bg<K, T> {
 
 impl<K: Copy + PartialEq, T: Send + 'static> Bg<K, T> {
     /// A result that just landed. Its inputs may have moved on meanwhile: `due` then starts the next.
-    fn landed(&mut self) -> Option<T> {
+    pub(super) fn landed(&mut self) -> Option<T> {
         let (k, job) = self.job.as_mut()?;
         let r = job.take()?;
         let k = *k;
@@ -60,11 +60,11 @@ impl<K: Copy + PartialEq, T: Send + 'static> Bg<K, T> {
     }
 
     /// Whether to start work for `want`: what we have is for other inputs, and nothing is running.
-    fn due(&self, want: K) -> bool {
+    pub(super) fn due(&self, want: K) -> bool {
         self.key != Some(want) && self.job.is_none()
     }
 
-    fn start(&mut self, want: K, name: &str, ctx: &egui::Context, f: impl FnOnce() -> Result<T, String> + Send + 'static) {
+    pub(super) fn start(&mut self, want: K, name: &str, ctx: &egui::Context, f: impl FnOnce() -> Result<T, String> + Send + 'static) {
         self.job = Some((want, Job::spawn(name, ctx, f)));
     }
 
@@ -514,6 +514,7 @@ impl Live {
             self.draw_raas_badges(painter, at);
         }
         self.draw_selected_weapon_rings(painter, settings, at, line);
+        self.draw_model_lens(painter, settings, at);
         search_overlay::draw_circle_legend(painter, self.legend_rect(rect), &self.circle_legend_items(settings));
     }
 
@@ -563,6 +564,7 @@ impl Live {
             this.draw_raas_badges(painter, at);
         }
         this.draw_selected_weapon_rings(painter, settings, at, line);
+        this.draw_model_lens(painter, settings, at);
         search_overlay::draw_circle_legend(painter, this.legend_rect(rect), &this.circle_legend_items(settings));
     }
 
