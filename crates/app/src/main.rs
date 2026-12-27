@@ -13,6 +13,7 @@ mod defilade_overlay;
 mod feeds;
 // icon key registry (#274); the drawn icons in style.rs don't use it yet
 #[allow(dead_code)]
+mod heli_lz_overlay;
 mod icons;
 mod keys;
 mod live;

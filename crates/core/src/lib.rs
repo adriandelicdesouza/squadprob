@@ -25,6 +25,7 @@ pub mod navmesh;
 pub mod plan;
 pub mod precomputed;
 pub mod profile;
+pub mod heli_lz;
 pub mod reach;
 pub mod roads;
 pub mod rollout;

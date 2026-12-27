@@ -703,6 +703,7 @@ impl Live {
         add(if settings.show_threat_rings { "Hide hostile threat rings (WEZ)" } else { "Show hostile threat rings (WEZ)" }.into(), String::new(), Do::ToggleExp("threats"));
         add(if settings.show_hab_proxy { "Hide HAB overrun rings" } else { "Show HAB overrun rings" }.into(), String::new(), Do::ToggleExp("hab_proxy"));
         add(if settings.show_fob_advisor { "Hide friendly FOB advisor" } else { "Show friendly FOB advisor" }.into(), String::new(), Do::ToggleExp("fob_advisor"));
+        add(if settings.show_heli_lz { "Hide helicopter landing zones" } else { "Show helicopter landing zones (AA cover)" }.into(), String::new(), Do::ToggleExp("heli_lz"));
         add(if settings.show_commander_strikes { "Hide Commander strike zones" } else { "Show Commander strike zones" }.into(), String::new(), Do::ToggleExp("strikes"));
         add(if settings.pin_commander_hud { "Unpin Commander asset timers" } else { "Pin Commander asset timers" }.into(), String::new(), Do::ToggleExp("cmd_hud"));
         add(if settings.show_raas_probs { "Hide RAAS next-flag probabilities" } else { "Show RAAS next-flag probabilities" }.into(), String::new(), Do::ToggleExp("raas_probs"));
@@ -871,6 +872,7 @@ impl Live {
                 "hab_proxy" => settings.show_hab_proxy = !settings.show_hab_proxy,
                 "ambush" => settings.show_ambush_spots = !settings.show_ambush_spots,
                 "fob_advisor" => settings.show_fob_advisor = !settings.show_fob_advisor,
+                "heli_lz" => settings.show_heli_lz = !settings.show_heli_lz,
                 "strikes" => settings.show_commander_strikes = !settings.show_commander_strikes,
                 "cmd_hud" => settings.pin_commander_hud = !settings.pin_commander_hud,
                 "raas_probs" => settings.show_raas_probs = !settings.show_raas_probs,

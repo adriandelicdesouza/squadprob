@@ -12,6 +12,9 @@ const MAX_CACHED: usize = 8;
 /// Enemy red at ~25% opacity (matches the issue spec).
 const SHADE: [u8; 4] = [220, 60, 50, 64];
 
+/// The same red, fainter, where only a helicopter flying high is in an AA gun's view (#461).
+const SHADE_HIGH: [u8; 4] = [220, 60, 50, 28];
+
 /// What uniquely determines one emplacement's reach grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ReachKey {
@@ -43,8 +46,11 @@ impl ReachOverlay {
     fn from_grid(key: ReachKey, g: ReachGrid) -> Self {
         let mut rgba = vec![0u8; g.w * g.h * 4];
         for (i, &hit) in g.hits.iter().enumerate() {
-            if hit != 0 {
+            if hit & reach::AIR_LOW != 0 || (hit != 0 && hit & reach::AIR_HIGH == 0) {
                 rgba[i * 4..i * 4 + 4].copy_from_slice(&SHADE);
+            } else if hit != 0 {
+                // anti-aircraft ground only a high flyer is seen over: the low valleys stay lighter
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&SHADE_HIGH);
             }
         }
         let rect = [g.x0, g.y0, g.x0 + g.w as f32 * g.cell, g.y0 + g.h as f32 * g.cell];
