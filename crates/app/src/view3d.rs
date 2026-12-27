@@ -568,8 +568,15 @@ impl View3d {
     /// While straight down: the map point at the middle of the view and the map height (m) in
     /// view, for the flat map to continue from.
     pub fn flat_frame(&self) -> Option<((f32, f32), f32)> {
-        let p = self.centre_pivot()?;
-        let d = (p - self.cam.eye()).length();
+        let eye = self.cam.eye();
+        let fwd = self.cam.forward();
+        let p = match self.centre_pivot() {
+            Some(p) => p,
+            // the centre is past the map edge: meet the ground plane under the eye instead (#475)
+            None if fwd.y < -1e-3 => eye + fwd * ((self.ground_under_eye() - eye.y) / fwd.y).max(5.0),
+            None => return None,
+        };
+        let d = (p - eye).length();
         Some(((p.x, p.z), 2.0 * d * (fov_for(self.cam.pitch) * 0.5).tan()))
     }
 
@@ -1482,6 +1489,21 @@ mod tests {
         assert!((c.0 - 300.0).abs() < 2.0 && (c.1 - 400.0).abs() < 2.0 && (h - 600.0).abs() < 6.0, "{c:?} {h}");
         // the lens narrows near top-down
         assert!(v.fov() < 25f32.to_radians());
+    }
+
+    #[test]
+    fn flat_frame_survives_a_camera_panned_past_the_map_edge() {
+        let mut v = View3d::new(1000.0, 1000.0, None);
+        v.cam = Camera { pos: Vec3::new(1300.0, 200.0, 500.0), yaw: 0.0, pitch: 0.6 };
+        assert!(v.centre_pivot().is_none());
+        v.tilt_to_flat();
+        while v.step_tilt(0.05) {}
+        assert!(v.cam.pos.x > 1000.0);
+        let (c, h) = v.flat_frame().expect("flat frame off-map");
+        assert!(v.is_top_down());
+        // TOP_DOWN_PITCH is a hair short of vertical, so the centre sits a little ahead of the eye
+        assert!((c.0 - v.cam.pos.x).abs() < 2.0 && (c.1 - v.cam.pos.z).abs() < 20.0, "{c:?} {:?}", v.cam.pos);
+        assert!(h > 0.0);
     }
 
     #[test]
