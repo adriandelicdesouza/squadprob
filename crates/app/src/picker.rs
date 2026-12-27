@@ -10,6 +10,8 @@ use parking_lot::RwLock;
 use squadprob_core::data::{IndexEntry, IndexLayer, IndexVariant, Layer, Units};
 use squadprob_core::factions;
 use squadprob_core::session::Session;
+use squadprob_core::stats::{self, StatEntry};
+use squadprob_core::vehicles::{self as veh, GapWindow};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -64,6 +66,10 @@ pub struct Picker {
     server_job: Option<Job<crate::feeds::ServerInfo>>,
     server_msg: Option<String>,
     server_next: bool,
+    /// Personal Stat Tracker entries, kept in step by the app, for the matchup strip (#463).
+    pub stats: Vec<StatEntry>,
+    /// The setup card each team's list is hovered over this frame (a candidate against the other side).
+    hover_unit: [Option<String>; 2],
 }
 
 fn mode_rank(m: &str) -> u8 {
@@ -108,6 +114,8 @@ impl Picker {
             server_job: None,
             server_msg: None,
             server_next: false,
+            stats: Vec::new(),
+            hover_unit: [None, None],
         }
     }
 
@@ -394,11 +402,80 @@ impl Picker {
                         })
                         .response
                         .interact(Sense::click());
+                    if resp.hovered() {
+                        self.hover_unit[k] = Some(id.to_string());
+                    }
                     if resp.clicked() {
                         self.units[k] = Some(id.to_string());
                     }
                 }
             });
+        });
+    }
+
+    /// The Matchup Comparison strip (#463): shown when both sides are known, taking a hovered
+    /// candidate in place of the chosen setup on its side.
+    fn matchup_strip(&self, ui: &mut egui::Ui, cat: &Catalog, width: f32, mode: &str) {
+        let side = |k: usize| self.hover_unit[k].as_ref().or(self.units[k].as_ref()).and_then(|id| cat.units.get(id));
+        let (Some(a), Some(b)) = (side(0), side(1)) else { return };
+        let hovering = self.hover_unit.iter().any(|h| h.is_some());
+        let (mine, theirs) = if self.my_team <= 1 { (a, b) } else { (b, a) };
+        let d = veh::capability_delta(&veh::capability(&mine.vehicles), &veh::capability(&theirs.vehicles));
+        let gap = veh::spawn_gap(&mine.vehicles, &theirs.vehicles);
+        let record = match (mine.faction.as_deref(), theirs.faction.as_deref()) {
+            (Some(f), Some(e)) => matchup_record(&self.stats, f, e, Some(mode)),
+            _ => None,
+        };
+        egui::Frame::new().fill(style::PANEL_2).corner_radius(2.0).inner_margin(10.0).show(ui, |ui| {
+            ui.set_width(width - 20.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(if hovering { "MATCHUP  ·  previewing" } else { "MATCHUP" }).size(10.5).color(style::TEXT_DIM));
+                let badge = |ui: &mut egui::Ui, name: &str, n: i32| {
+                    let col = if n > 0 { style::FRIEND_TEXT } else if n < 0 { style::ENEMY_TEXT } else { style::TEXT_DIM };
+                    ui.label(RichText::new(format!("{name} {n:+}")).size(11.0).color(col));
+                };
+                badge(ui, "MBT", d.mbt);
+                badge(ui, "IFV/MGS", d.ifv_mgs);
+                badge(ui, "APC", d.apc);
+                badge(ui, "Heli", d.heli);
+                badge(ui, "Logi", d.logi);
+                badge(ui, "Tickets", d.tickets.round() as i32);
+            });
+            ui.add_space(4.0);
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+            let x_of = |m: f32| r.left() + r.width() * m / veh::GAP_MINUTES as f32;
+            ui.painter().rect_filled(r, 2.0, Color32::from_rgb(24, 24, 24));
+            for GapWindow { leader, from, to } in &gap.windows {
+                let col = if *leader == 0 { style::FRIEND } else { style::ENEMY_DARK };
+                ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(x_of(*from), r.top()), egui::pos2(x_of(*to), r.bottom())), 2.0, col);
+            }
+            let tip = if gap.windows.is_empty() {
+                "No armor spawn gap in the first 20 min".to_string()
+            } else {
+                gap.windows
+                    .iter()
+                    .map(|w| {
+                        let team_no = if self.my_team <= 1 { w.leader + 1 } else { 2 - w.leader };
+                        let side_who = if w.leader == 0 { "Your side" } else { "Enemy" };
+                        format!("{side_who} (Team {team_no}) has heavy armor alone from {:.0} to {:.0} min", w.from, w.to)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            resp.on_hover_text(format!("Armor spawn gap, 0-20 min (MBT/IFV/MGS)\n{tip}"));
+            let line = match &record {
+                Some(b) => format!(
+                    "Your record, {} vs {}: {} match{}, {} win rate, {} avg ticket diff",
+                    mine.faction.as_deref().unwrap_or("?"),
+                    theirs.faction.as_deref().unwrap_or("?"),
+                    b.matches,
+                    if b.matches == 1 { "" } else { "es" },
+                    b.win_rate.map_or("no".to_string(), |w| format!("{:.0}%", w * 100.0)),
+                    b.avg_ticket_diff.map_or("no".to_string(), |t| format!("{t:+.0}")),
+                ),
+                None => "No logged matches for this faction matchup".to_string(),
+            };
+            ui.label(RichText::new(line).size(10.5).color(style::TEXT_DIM));
         });
     }
 
@@ -760,7 +837,7 @@ impl Picker {
                         },
                     );
                     ui.add_space(8.0);
-
+                    self.hover_unit = [None, None];
                     // per team: faction tiles, setup cards and the "which one am I?" hint
                                         ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
                         ui.columns(2, |cols| {
@@ -769,6 +846,8 @@ impl Picker {
                             }
                         });
                     });
+                    ui.add_space(8.0);
+                    self.matchup_strip(ui, cat, width, &ld.gamemode);
                     ui.add_space(8.0);
                     // the rosters, mirrored like SquadCalc's
                                         ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
@@ -965,6 +1044,50 @@ fn natural(s: &str) -> Vec<(String, u64)> {
     }
     out.push((text, num.parse().unwrap_or(0)));
     out
+}
+
+/// Your results over the logged matches where you played `mine` against `theirs` (faction codes,
+/// any case). With a game `mode`, the matches in that mode are used when there are any, else all
+/// matches of the faction pair. `None` when there are none.
+pub fn matchup_record(entries: &[StatEntry], mine: &str, theirs: &str, mode: Option<&str>) -> Option<stats::Breakdown> {
+    let pair: Vec<&StatEntry> = entries
+        .iter()
+        .filter(|e| stats::friendly_side(e).eq_ignore_ascii_case(mine) && stats::enemy_side(e).eq_ignore_ascii_case(theirs))
+        .collect();
+    let mode = mode.map(str::trim).filter(|m| !m.is_empty());
+    let in_mode: Vec<&StatEntry> = match mode {
+        Some(m) => pair.iter().copied().filter(|e| stats::game_mode_name(e).eq_ignore_ascii_case(m)).collect(),
+        None => Vec::new(),
+    };
+    let chosen = if in_mode.is_empty() { pair } else { in_mode };
+    let hits: Vec<StatEntry> = chosen.into_iter().cloned().collect();
+    stats::breakdown_by_matchup(&hits).into_iter().next()
+}
+
+impl Picker {
+    /// Whether the Stat Tracker entries are needed this frame (only the Teams step shows them).
+    pub fn wants_stats(&self) -> bool {
+        self.step == Step::Teams
+    }
+}
+
+#[cfg(test)]
+mod matchup_tests {
+    use super::*;
+
+    fn game(f: &str, e: &str, win: bool, diff: i32) -> StatEntry {
+        StatEntry { friendly_faction: f.into(), enemy_faction: e.into(), win: Some(win), ticket_diff: Some(diff), ..Default::default() }
+    }
+
+    #[test]
+    fn record_covers_only_this_faction_matchup() {
+        let log = [game("USA", "RGF", true, 100), game("usa", "rgf", false, -50), game("USA", "RGF", true, 30), game("RGF", "USA", false, -80), game("USA", "CAF", true, 10)];
+        let b = matchup_record(&log, "USA", "RGF", None).unwrap();
+        assert_eq!((b.matches, b.wins, b.losses), (3, 2, 1));
+        assert!((b.win_rate.unwrap() - 2.0 / 3.0).abs() < 1e-6);
+        assert!((b.avg_ticket_diff.unwrap() - 80.0 / 3.0).abs() < 1e-4);
+        assert!(matchup_record(&log, "CAF", "RGF", None).is_none());
+    }
 }
 
 #[cfg(test)]
