@@ -738,6 +738,7 @@ impl Live {
                 add(if settings.show3d_fx { "Hide sharper 3D lighting" } else { "Show sharper 3D lighting" }.into(), String::new(), Do::ToggleExp("3d_fx"));
             }
         }
+        add(if settings.show_spot_heights { "Hide summit heights" } else { "Show summit heights" }.into(), String::new(), Do::ToggleExp("spot_heights"));
         add(if settings.show_grid { "Hide the grid" } else { "Show the grid" }.into(), keymap.text(Action::Grid), Do::Act(Action::Grid));
         add("Exposure tool".into(), keymap.text(Action::Exposure), Do::Act(Action::Exposure));
         add("Route tool".into(), keymap.text(Action::Route), Do::Act(Action::Route));
@@ -885,6 +886,7 @@ impl Live {
                 "mortar_ranges" => settings.mortar_show_ranges = !settings.mortar_show_ranges,
                 "mortar_cone" => settings.mortar_show_cone = !settings.mortar_show_cone,
                 "3d_fx" => settings.show3d_fx = !settings.show3d_fx,
+                "spot_heights" => settings.show_spot_heights = !settings.show_spot_heights,
                 _ => {}
             },
             Do::RolloutMode(i) => {

@@ -103,6 +103,7 @@ impl Source {
             paved: if detail >= 1 { &self.roads.paved } else { &[] },
             playable: if look == HEIGHT_LOOK { self.playable } else { None },
             border: &self.border,
+            slope_limit: squadprob_core::rules::Config::default().slope_limit,
         };
         let (px, pw, ph) = topo::render(&scene, SIDE, [&topo::DAY, &topo::NIGHT, &topo::HEIGHT][look]);
         (egui::ColorImage::from_rgba_unmultiplied([pw, ph], &px), topo::contour_lines(&scene))
@@ -184,6 +185,13 @@ impl Live {
         let d = self.topo.drawn[l].as_ref()?;
         let c = line_color(d.look);
         Some(crate::view3d::ContourStyle { step: v3.contour_step(), rgb: [c.r(), c.g(), c.b()] })
+    }
+
+    /// The summit heights to label over the 2D map (lines carrying them) and their colour; none when
+    /// switched off or when the map is not topographic.
+    pub(super) fn spot_heights(&self, settings: &Settings) -> Option<(Arc<topo::Contours>, egui::Color32)> {
+        let l = look(settings).filter(|_| settings.show_spot_heights)?;
+        self.topo.drawn[l].as_ref().map(|d| (d.lines.clone(), line_color(d.look)))
     }
 
     /// The contour lines to draw over the 2D map, and their colour; none when switched off.
@@ -446,6 +454,23 @@ fn build_contour_mesh(idx: &ContourIndex, colour: egui::Color32, zoom: f32, sx: 
     mesh
 }
 
+/// The label of a summit spot height: whole metres.
+pub fn spot_label(h: f32) -> String {
+    format!("{} m", h.round() as i32)
+}
+
+/// Label the major summits with a dot and their height (#460). Only those inside `clip` are drawn.
+pub fn paint_spot_heights(painter: &egui::Painter, lines: &topo::Contours, colour: egui::Color32, clip: egui::Rect, to_screen: impl Fn(f32, f32) -> egui::Pos2) {
+    for s in &lines.peaks {
+        let p = to_screen(s.x, s.y);
+        if !clip.expand(40.0).contains(p) {
+            continue;
+        }
+        painter.circle_filled(p, 2.0, colour);
+        painter.text(p + egui::vec2(4.0, -2.0), egui::Align2::LEFT_BOTTOM, spot_label(s.h), egui::FontId::proportional(10.5), colour);
+    }
+}
+
 /// Draw contour lines over a 2D map as one cached GPU mesh (#432). `to_screen` maps metres to
 /// screen points (affine scale + offset), `zoom` is points per metre and `clip` the visible area.
 pub fn paint_contours(painter: &egui::Painter, lines: &topo::Contours, colour: egui::Color32, zoom: f32, clip: egui::Rect, to_screen: impl Fn(f32, f32) -> egui::Pos2) {
@@ -583,12 +608,19 @@ mod tests {
     }
 
     #[test]
+    fn spot_heights_read_in_whole_metres() {
+        assert_eq!(super::spot_label(141.6), "142 m");
+        assert_eq!(super::spot_label(98.2), "98 m");
+    }
+
+    #[test]
     fn paint_contours_reuses_cached_mesh_when_stationary_and_panning() {
         use std::sync::Arc;
         let ctx = egui::Context::default();
         let lines = squadprob_core::topo::Contours {
             major: vec![[100.0, 100.0, 200.0, 150.0], [300.0, 200.0, 400.0, 250.0]],
             minor: vec![[120.0, 120.0, 180.0, 140.0]],
+            ..Default::default()
         };
         let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
         // Frame 1: builds cache
