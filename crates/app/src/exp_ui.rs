@@ -79,6 +79,8 @@ type SearchKey = (u64, i64, bool, u64);
 type RingKey = (u64, i64, u64);
 /// Input revision, match revision (flags/marks), 5 s bucket, sight revision (#433).
 type FobKey = (u64, u64, i64, u64);
+/// Match revision (flags/marks), 5 s bucket, sight surface revision (#461).
+type LzKey = (u64, i64, u64);
 /// Input revision, match revision, 5 s bucket.
 type IntelKey = (u64, u64, i64);
 
@@ -121,6 +123,10 @@ pub(super) struct ExpState {
     pub search_uav: bool,
     pub fob_advice: Option<Advice>,
     fob: Bg<FobKey, Advice>,
+    /// Helicopter landing zones (#461), and whether any enemy AA mark was in play when they were worked out.
+    pub heli_lz: Vec<squadprob_core::heli_lz::Lz>,
+    pub heli_guns: bool,
+    heli: Bg<LzKey, (Vec<squadprob_core::heli_lz::Lz>, bool)>,
     pub hab_risks: Vec<HabProxyRisk>,
     pub threat_rings: Vec<ThreatRing>,
     threats: Bg<RingKey, (Vec<ThreatRing>, Vec<HabProxyRisk>)>,
@@ -170,6 +176,9 @@ impl Default for ExpState {
             search_uav: false,
             fob_advice: None,
             fob: Bg::default(),
+            heli_lz: Vec::new(),
+            heli_guns: false,
+            heli: Bg::default(),
             hab_risks: Vec::new(),
             threat_rings: Vec::new(),
             threats: Bg::default(),
@@ -339,11 +348,37 @@ impl Live {
             }
         }
 
+        self.update_heli_lz(ctx, settings, bucket);
         // the opening rollout map (#419): its own background job, only when the mode or side changes
         let want = settings.show_rollout.then(|| RolloutKey::new(self.session.my_team, rollout_overlay::mode_of(settings.rollout_mode), 0.0, 0.0, 0));
         self.exp.rollout.sync(ctx, &self.data.grid, &self.data.layer, want);
         self.update_defilade(ctx, settings);
         self.update_mortar_cone(settings);
+    }
+
+    /// The helicopter landing zones (#461): worked out on a background thread, and again only when the
+    /// flags or marks, the 5 s bucket or the sight surface change.
+    fn update_heli_lz(&mut self, ctx: &egui::Context, settings: &Settings, bucket: i64) {
+        if let Some((lzs, guns)) = self.exp.heli.landed() {
+            self.exp.heli_lz = lzs;
+            self.exp.heli_guns = guns;
+        }
+        if !settings.show_heli_lz {
+            return;
+        }
+        let Some((surface, rev)) = self.sight_surface_rev() else { return };
+        let key = (self.session.revision, bucket, rev);
+        if !self.exp.heli.due(key) {
+            return;
+        }
+        let t = self.view_t;
+        let flags = self.flags_at(t);
+        let objectives: Vec<(f32, f32)> = fob_advisor::objectives(&self.data.layer, &flags, self.session.my_team).iter().map(|o| (o.x, o.y)).collect();
+        let mut friendly: Vec<(f32, f32)> = self.session.state.marks.iter().filter(|m| m.kind == MarkKind::Friendly && m.active_at(t)).map(|m| (m.x, m.y)).collect();
+        friendly.extend(self.data.layer.main_of(self.session.my_team).map(|m| (m.x, m.y)));
+        let guns: Vec<(f32, f32)> = self.session.state.marks.iter().filter(|m| m.kind == MarkKind::Weapon && m.deployable == Some(DeployableKind::AntiAir) && m.active_at(t)).map(|m| (m.x, m.y)).collect();
+        let inp = crate::heli_lz_overlay::Inputs { surface, grid: self.data.grid.clone(), objectives, friendly, guns };
+        self.exp.heli.start(key, "heli-lz", ctx, move || Ok((crate::heli_lz_overlay::work(&inp), !inp.guns.is_empty())));
     }
 
     /// The defilade map (#420): pointed at the selected enemy vehicle or TOW, or at an exposure point,
@@ -499,6 +534,9 @@ impl Live {
                 crate::threat_overlay::draw_fob_advisor_spots(painter, adv, None, at);
             }
         }
+        if settings.show_heli_lz {
+            crate::heli_lz_overlay::draw(painter, &self.exp.heli_lz, self.exp.heli_guns, at);
+        }
         if settings.show_commander_strikes {
             let zones = self.session.state.commander.danger_zones(self.view_t);
             if !zones.is_empty() {
@@ -548,6 +586,9 @@ impl Live {
             if let Some(adv) = &this.exp.fob_advice {
                 crate::threat_overlay::draw_fob_advisor_spots(painter, adv, None, at);
             }
+        }
+        if settings.show_heli_lz {
+            crate::heli_lz_overlay::draw(painter, &this.exp.heli_lz, this.exp.heli_guns, at);
         }
         if settings.show_commander_strikes {
             let zones = this.session.state.commander.danger_zones(this.view_t);

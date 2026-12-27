@@ -332,6 +332,10 @@ pub struct Settings {
     /// Hull-down defilade round one threat (#420). Off by default.
     #[serde(default)]
     pub show_defilade: bool,
+    /// Helicopter landing zones near the flags and how the enemy's anti-aircraft guns cover them (#461).
+    /// Off by default.
+    #[serde(default)]
+    pub show_heli_lz: bool,
     /// The Model Lens (#442): the causes behind the presence model drawn on the map. Off by default.
     #[serde(default)]
     pub show_model_lens: bool,
@@ -442,6 +446,7 @@ impl Default for Settings {
             show_rollout: false,
             rollout_mode: 0,
             show_defilade: false,
+            show_heli_lz: false,
             show_model_lens: false,
             lens: None,
             drawer_right: false,
@@ -822,6 +827,18 @@ mod settings_tests {
         assert!(!s.show_recon_gaps && !s.show_threat_rings && !s.show_fob_advisor && !s.pin_commander_hud);
         assert!(s.show_hab_proxy && s.show_commander_strikes && s.show_raas_probs && s.show_telemetry_strip);
         assert!(!s.show_grid);
+    }
+
+    /// Settings files from before the helicopter landing zones (#461) still load, with them off.
+    #[test]
+    fn older_settings_load_without_heli_lz() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("show_heli_lz").is_some());
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert!(!s.show_heli_lz && !s.show_grid);
+        let on = Settings { show_heli_lz: true, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
+        assert!(back.show_heli_lz);
     }
 
     /// Settings files from before the rollout, defilade and mortar circle options (#419, #420, #429,
