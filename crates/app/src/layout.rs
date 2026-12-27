@@ -205,7 +205,7 @@ impl Live {
 
     /// Likewise for the left edge, clear of the open panel.
     pub(super) fn chrome_left(&self, rect: Rect) -> f32 {
-        rect.left() + if self.tab.is_some() && !self.drawer_right && !self.drawer_collapsed { GAP + PANEL_W + 8.0 } else { 3.0 }
+        rect.left() + if !self.exp.zen_mode && self.tab.is_some() && !self.drawer_right && !self.drawer_collapsed { GAP + PANEL_W + 8.0 } else { 3.0 }
     }
 
     /// Everything that floats over the map.
@@ -447,7 +447,7 @@ impl Live {
     /// The bottom edge for keys drawn in the map's bottom-left corner: clear of the mark bar and the
     /// 3D view's list of controls.
     pub(super) fn corner_floor(&self, rect: Rect) -> f32 {
-        let mut foot = GAP + BAR_H + 8.0;
+        let mut foot = if self.exp.zen_mode { GAP } else { GAP + BAR_H + 8.0 };
         if self.show_3d {
             foot = foot.max(HELP_H + 8.0);
         }
@@ -938,6 +938,25 @@ mod tests {
         for bad in ["", "C", "7", "C0", "C2-0", "C2-4-0", "C2-4-1-1", "C2--1", "C2-", "3D", "flag 2", "ABC1"] {
             assert_eq!(parse_grid(bad), None, "{bad}");
         }
+    }
+
+    /// Zen mode hides the drawer and the mark bar, so their margins collapse (#477).
+    #[test]
+    fn zen_mode_collapses_the_drawer_and_mark_bar_margins() {
+        let (mut l, _ctx) = testlive::live();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        l.tab = Some(Tab::Losses);
+        l.drawer_right = false;
+        l.drawer_collapsed = false;
+        l.exp.zen_mode = false;
+        assert_eq!(l.chrome_left(rect), GAP + PANEL_W + 8.0);
+        l.show_3d = false;
+        assert_eq!(l.corner_floor(rect), 900.0 - (GAP + BAR_H + 8.0));
+        l.exp.zen_mode = true;
+        assert_eq!(l.chrome_left(rect), 3.0);
+        assert_eq!(l.corner_floor(rect), 900.0 - GAP);
+        l.show_3d = true;
+        assert_eq!(l.corner_floor(rect), 900.0 - (HELP_H + 8.0).max(GAP));
     }
 
     #[test]
