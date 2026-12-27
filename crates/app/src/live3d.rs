@@ -110,6 +110,14 @@ impl Live {
         if settings.show_grid {
             Self::draw3d_grid_labels(&v3, &painter);
         }
+        if let Some((lines, col)) = self.spot_heights(settings) {
+            for s in &lines.peaks {
+                if let Some(p) = v3.project(v3.on_ground(s.x, s.y, 6.0)) {
+                    painter.circle_filled(p, 2.0, col);
+                    style::label(&painter, p + egui::vec2(0.0, -8.0), Align2::CENTER_BOTTOM, &topomap::spot_label(s.h), 11.0, col);
+                }
+            }
+        }
         self.draw3d_layer(&v3, &painter, settings.show3d_flag_order);
         self.draw3d_exposure(&v3, &painter);
         self.draw3d_cones(&v3, &painter);

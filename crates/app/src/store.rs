@@ -208,6 +208,9 @@ pub struct Settings {
     /// Draw elevation contour lines on the topographic map.
     #[serde(default = "yes")]
     pub show_contours: bool,
+    /// Label the major summits with their height on the topographic map (#460).
+    #[serde(default = "yes")]
+    pub show_spot_heights: bool,
     /// Draw the no-deploy zones (#30). Off by default: they may only apply until a phase starts.
     #[serde(default)]
     pub show_no_deploy: bool,
@@ -391,6 +394,7 @@ impl Default for Settings {
             tilt_pitch: default_tilt(),
             view_3d: false,
             show_contours: true,
+            show_spot_heights: true,
             show_no_deploy: false,
             show_buildings: true,
             show_trees: true,
@@ -750,6 +754,11 @@ mod settings_tests {
         assert!(s.show3d_fx);
         let s: Settings = serde_json::from_str(r#"{"show3d_fx":false}"#).unwrap();
         assert!(!s.show3d_fx);
+        // old settings files have no spot-height switch: it defaults on
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.show_spot_heights);
+        let s: Settings = serde_json::from_str(r#"{"show_spot_heights":false}"#).unwrap();
+        assert!(!s.show_spot_heights);
     }
 
     #[test]
@@ -758,6 +767,7 @@ mod settings_tests {
         let before = s.clone();
         let mut view = before.clone();
         view.show_contours = !view.show_contours;
+        view.show_spot_heights = !view.show_spot_heights;
         view.show_no_deploy = !view.show_no_deploy;
         view.show_coord_tip = !view.show_coord_tip;
         assert!(s.merge_changes(&before, &view));

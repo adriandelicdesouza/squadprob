@@ -49,6 +49,7 @@ impl Live {
             }
             let topo = topomap::look(settings).is_some();
             toggle_row(ui, &mut settings.show_contours, "Contour lines", topo, "Elevation contour lines on the topographic map", "Only the topographic map styles have contour lines");
+            toggle_row(ui, &mut settings.show_spot_heights, "Summit heights", topo, "Labels the major summits with their height in metres", "Only the topographic map styles have summit heights");
             toggle_row(ui, &mut settings.show_grid, "Grid and keypads", true, "The 300 m grid with its keypads", "");
             toggle_row(ui, &mut settings.show_border, "Map border", true, "The edge of the playable area", "");
             // only Destruction layers have no-deploy zones; elsewhere the switch would draw nothing (#123)

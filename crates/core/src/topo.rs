@@ -35,6 +35,9 @@ pub struct Scene<'a> {
     /// The playable border polygon in metres; when non-empty (>= 3 vertices), contours, trees,
     /// buildings, roads and paved areas outside it are culled (#434).
     pub border: &'a [(f32, f32)],
+    /// Steepest slope infantry can cross (the grid's `slope_limit`, rise over run). Ground steeper than
+    /// this is hachured as an impassable cliff; 0 draws none.
+    pub slope_limit: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -256,6 +259,100 @@ const CELL: f32 = 4.0;
 /// that paint.
 const PAINT: f32 = 22.0;
 
+/// The width of that paint by road kind (metres): a dirt track is painted far narrower than a highway.
+fn paint_for(kind: RoadKind) -> f32 {
+    match kind {
+        RoadKind::Minor => 8.0,
+        RoadKind::Secondary => 14.0,
+        RoadKind::Highway => PAINT,
+        RoadKind::Railroad => 0.0,
+    }
+}
+
+/// A summit: where it is (metres) and its height (metres).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spot {
+    pub x: f32,
+    pub y: f32,
+    pub h: f32,
+}
+
+/// The major summits of the playable ground: local maxima of the calmed heights that stand at least
+/// `prominence` metres over the ground a `radius` away, not in water, at least `spacing` metres apart
+/// (the highest wins), at most `max` of them.
+pub fn spot_heights(scene: &Scene, prominence: f32, radius: f32, spacing: f32, max: usize) -> Vec<Spot> {
+    let Some((h, w, ht)) = scene.heights else { return Vec::new() };
+    if w < 4 || ht < 4 || h.len() < w * ht || max == 0 {
+        return Vec::new();
+    }
+    let (ds, w, ht) = downsample_heights(h, w, ht, 256);
+    let g = calm(&ds, w, ht, 1, 2);
+    let (dx, dy) = (scene.width / (w - 1) as f32, scene.height / (ht - 1) as f32);
+    let bounds = PlayableBorder::new(scene.border, 25.0);
+    let rc = ((radius / dx.min(dy)).round() as isize).max(2);
+    let wet = |x: f32, y: f32| {
+        scene.water.is_some_and(|(m, n)| {
+            let (i, j) = (((x / scene.width * n as f32) as usize).min(n - 1), ((y / scene.height * n as f32) as usize).min(n - 1));
+            m.get(j * n + i).copied().unwrap_or(false)
+        })
+    };
+    let at = |i: isize, j: isize| g[(j.clamp(0, ht as isize - 1) as usize) * w + i.clamp(0, w as isize - 1) as usize];
+    let mut found: Vec<Spot> = Vec::new();
+    for j in 0..ht as isize {
+        for i in 0..w as isize {
+            let (x, y) = (i as f32 * dx, j as f32 * dy);
+            let v = g[j as usize * w + i as usize];
+            if let Some([x0, y0, x1, y1]) = scene.playable {
+                if x < x0 || x > x1 || y < y0 || y > y1 {
+                    continue;
+                }
+            }
+            if !bounds.contains(x, y) || wet(x, y) {
+                continue;
+            }
+            // the highest in its neighbourhood (ties go to the first in reading order)
+            let mut top = true;
+            'near: for b in -rc..=rc {
+                for a in -rc..=rc {
+                    if (a == 0 && b == 0) || a * a + b * b > rc * rc {
+                        continue;
+                    }
+                    let o = at(i + a, j + b);
+                    if o > v || (o == v && (b < 0 || (b == 0 && a < 0))) {
+                        top = false;
+                        break 'near;
+                    }
+                }
+            }
+            if !top {
+                continue;
+            }
+            // and standing clear of the ground all round, at twice that reach
+            let ring = (rc * 2) as f32;
+            let low = (0..8)
+                .map(|k| {
+                    let t = k as f32 * std::f32::consts::FRAC_PI_4;
+                    at(i + (ring * t.cos()).round() as isize, j + (ring * t.sin()).round() as isize)
+                })
+                .fold(f32::MAX, f32::min);
+            if v - low >= prominence {
+                found.push(Spot { x, y, h: v });
+            }
+        }
+    }
+    found.sort_by(|a, b| b.h.total_cmp(&a.h));
+    let mut out: Vec<Spot> = Vec::new();
+    for s in found {
+        if out.len() >= max {
+            break;
+        }
+        if out.iter().all(|o| (o.x - s.x).hypot(o.y - s.y) >= spacing) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// Metres between contour lines: the round step that gives a map some twenty of them. Every fifth is
 /// drawn heavier.
 pub fn contour_step(range: f32) -> f32 {
@@ -276,6 +373,8 @@ pub struct Contours {
     pub minor: Vec<[f32; 4]>,
     /// Every fifth line, drawn heavier.
     pub major: Vec<[f32; 4]>,
+    /// Summit spot heights, labelled on the map when asked for.
+    pub peaks: Vec<Spot>,
 }
 
 /// Largest height-grid side used for marching-squares contour tracing (#432). Downsampling 1 m
@@ -354,7 +453,7 @@ pub fn contour_lines(scene: &Scene) -> Contours {
             m.get(j * n + i).copied().unwrap_or(false)
         })
     };
-    let mut out = Contours::default();
+    let mut out = Contours { peaks: spot_heights(scene, (step * 2.0).max(8.0), 120.0, 400.0, 12), ..Default::default() };
     for j in 0..ht - 1 {
         let y0 = j as f32 * dy;
         let cy = y0 + dy * 0.5;
@@ -959,7 +1058,11 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                     let keep = theme.chroma * 0.5 / y.max(tone.mid);
                     px[i] = std::array::from_fn(|c| (theme.ground + d * theme.spread + ((smooth[i][c] - y) * keep).clamp(-0.2, 0.2)).clamp(0.0, 1.0));
                     if !roads[ti].is_empty() {
-                        let near = 1.0 - smoothstep(PAINT * 0.45, PAINT, to_road[0][i].min(to_road[1][i]).min(to_road[2][i]) / k);
+                        let near = [RoadKind::Minor, RoadKind::Secondary, RoadKind::Highway]
+                            .iter()
+                            .enumerate()
+                            .map(|(c, kind)| 1.0 - smoothstep(paint_for(*kind) * 0.45, paint_for(*kind), to_road[c][i] / k))
+                            .fold(0.0f32, f32::max);
                         let plain = std::array::from_fn(|c| theme.ground + tone.tint[c] * theme.chroma * 0.5 / tone.mid);
                         mix(&mut px[i], plain, near);
                     }
@@ -982,7 +1085,8 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                     let (tx, ty) = (fx - gx as f32, fy - gy as f32);
                     let g = gy * cw + gx;
                     let d = (woods[g] * (1.0 - tx) + woods[g + 1] * tx) * (1.0 - ty) + (woods[g + cw] * (1.0 - tx) + woods[g + cw + 1] * tx) * ty;
-                    mix(&mut px[i], theme.forest, smoothstep(0.12, 0.4, d) * 0.85);
+                    // no woods over water: a riverbank's crowns leave no green halo round the shore
+                    mix(&mut px[i], theme.forest, smoothstep(0.12, 0.4, d) * 0.85 * (1.0 - wet[i]).clamp(0.0, 1.0));
                 }
                 for &t in &trees[ti] {
                     let [x, y, r] = scene.trees[t as usize];
@@ -995,7 +1099,7 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                             let d = dx.hypot(dy);
                             // lit from the north-west, like the relief
                             let lit = 1.0 - 0.16 * ((dx + dy) / (r * 1.4)).clamp(-1.0, 1.0);
-                            mix(&mut px[j * n + i], theme.tree.map(|c| c * lit), (r + 0.5 - d).clamp(0.0, 1.0) * 0.8);
+                            mix(&mut px[j * n + i], theme.tree.map(|c| c * lit), (r + 0.5 - d).clamp(0.0, 1.0) * 0.8 * (1.0 - wet[j * n + i]).clamp(0.0, 1.0));
                         }
                     }
                 }
@@ -1024,6 +1128,16 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                     let wall = smoothstep(WALL, 10.0, gx.hypot(gy) / steep);
                     let f = 1.0 + (shade(lit, theme.relief) - 1.0) * (1.0 - wall);
                     px[i] = px[i].map(|c| c * (f + (1.0 - f) * wet[i]));
+                    // slopes past what infantry can cross: hachures, ticks down the slope over a tint
+                    if scene.slope_limit > 0.0 {
+                        let raw = gx.hypot(gy) / steep;
+                        let cliff = smoothstep(scene.slope_limit, scene.slope_limit * 1.25, raw) * (1.0 - wall) * (1.0 - wet[i]);
+                        if cliff > 0.0 {
+                            let (x, y) = (ox + (i % n) as isize, oy + (i / n) as isize);
+                            let tick = if (x + y).rem_euclid(4) < 2 { 0.55 } else { 0.2 };
+                            mix(&mut px[i], theme.contour, cliff * tick);
+                        }
+                    }
                 }
             }
 
@@ -1073,7 +1187,12 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                         mix(&mut px[i], theme.rail, rail_ink[i]);
                     }
                     let any_road = minor[i].min(sec[i]).min(hwy[i]);
-                    mix(&mut px[i], theme.casing, (1.5 - any_road).clamp(0.0, 1.0));
+                    // a bridge: over water the deck is edged by dark parapets
+                    let over = smoothstep(0.35, 0.65, wet[i]);
+                    if over > 0.0 {
+                        mix(&mut px[i], theme.outline, (2.2 - any_road).clamp(0.0, 1.0) * over);
+                    }
+                    mix(&mut px[i], theme.casing, (1.5 - any_road).clamp(0.0, 1.0) * (1.0 - over));
                     mix(&mut px[i], theme.minor_road, (0.5 - minor[i]).clamp(0.0, 1.0));
                     mix(&mut px[i], theme.road, (0.5 - sec[i]).clamp(0.0, 1.0));
                     mix(&mut px[i], theme.main_road, (0.5 - hwy[i]).clamp(0.0, 1.0));
@@ -1487,5 +1606,56 @@ mod tests {
         let img = render(&s, 1000, &DAY);
         assert!(px(&img, 500, 500)[0] < 120, "inside building should render");
         assert!(px(&img, 80, 80)[0] > 180, "outside building should be culled, got {:?}", px(&img, 80, 80));
+    }
+
+    #[test]
+    fn road_paint_clearing_scales_with_the_road_kind() {
+        assert!(paint_for(RoadKind::Minor) < paint_for(RoadKind::Secondary));
+        assert!(paint_for(RoadKind::Secondary) < paint_for(RoadKind::Highway));
+        assert_eq!(paint_for(RoadKind::Highway), PAINT);
+        assert_eq!(paint_for(RoadKind::Railroad), 0.0);
+    }
+
+    #[test]
+    fn cliffs_steeper_than_the_slope_limit_are_hachured() {
+        // a 1 in 1 ramp across the middle of the map, flat either side
+        let n = 101;
+        let h: Vec<f32> = (0..n * n).map(|i| ((i % n) as f32 * 10.0 - 400.0).clamp(0.0, 200.0) * 0.5 + (i % n) as f32 * 0.0).collect();
+        let base = Scene { width: 1000.0, height: 1000.0, heights: Some((&h, n, n)), ..Default::default() };
+        let plain = render(&base, 250, &DAY);
+        let marked = render(&Scene { slope_limit: 0.4, ..base }, 250, &DAY);
+        // the ramp (x 400..600) changes; flat ground does not
+        let diff = |x: usize| (0..250).map(|y| (px(&plain, x, y)[0] as i32 - px(&marked, x, y)[0] as i32).abs()).sum::<i32>();
+        assert!((100..150).map(diff).sum::<i32>() > 0, "cliff drawn");
+        assert_eq!((0..40).map(diff).sum::<i32>(), 0, "flat ground untouched");
+    }
+
+    #[test]
+    fn spot_heights_find_the_summit_and_skip_water() {
+        let n = 101;
+        let hill = |i: usize, cx: f32, cy: f32, a: f32| {
+            let (x, y) = ((i % n) as f32 * 10.0, (i / n) as f32 * 10.0);
+            a * (-((x - cx).powi(2) + (y - cy).powi(2)) / (2.0 * 120.0f32.powi(2))).exp()
+        };
+        let h: Vec<f32> = (0..n * n).map(|i| 100.0 + hill(i, 300.0, 300.0, 60.0) + hill(i, 700.0, 700.0, 30.0)).collect();
+        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&h, n, n)), ..Default::default() };
+        let spots = spot_heights(&s, 10.0, 120.0, 300.0, 5);
+        assert_eq!(spots.len(), 2, "{spots:?}");
+        assert!((spots[0].h - 160.0).abs() < 3.0 && (spots[0].x - 300.0).abs() < 30.0);
+        assert!(spots[1].h < spots[0].h);
+        assert_eq!(spot_heights(&s, 10.0, 120.0, 300.0, 1).len(), 1);
+        assert_eq!(contour_lines(&s).peaks.len(), 2);
+        // the lower hill drowned
+        let mut wet = vec![false; 100];
+        for j in 6..9 {
+            for i in 6..9 {
+                wet[j * 10 + i] = true;
+            }
+        }
+        let w = Scene { water: Some((&wet, 10)), ..s };
+        assert_eq!(spot_heights(&w, 10.0, 120.0, 300.0, 5).len(), 1);
+        // a flat map has none
+        let flat = vec![50.0; n * n];
+        assert!(spot_heights(&Scene { heights: Some((&flat, n, n)), ..s }, 10.0, 120.0, 300.0, 5).is_empty());
     }
 }

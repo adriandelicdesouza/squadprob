@@ -528,9 +528,53 @@ fn trace(s: &[f32], dir: &[u8], w: usize, h: usize, p: &Params) -> Vec<Vec<(f32,
     out
 }
 
-/// Returns true if a line hugs a water shoreline without ever crossing water.
+/// Samples a polyline densely so a bridge deck between two sparse vertices is still seen crossing water.
+fn dense_samples(l: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    for pair in l.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let n = ((b.0 - a.0).hypot(b.1 - a.1) / step.max(0.1)).ceil().max(1.0) as usize;
+        for i in 0..n {
+            let t = i as f32 / n as f32;
+            out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+        }
+    }
+    if let Some(&p) = l.last() {
+        out.push(p);
+    }
+    out
+}
+
+/// True if a line is a real bridge: dry, then a stretch of at least `min_wet` water samples, then dry
+/// again. A line that only nicks the water's edge, or ends in it, is a riverbank hit.
+fn crosses_water(l: &[(f32, f32)], wm: &[bool], w: usize, h: usize, sx: f32, sy: f32, min_wet: usize) -> bool {
+    let wet = |p: (f32, f32)| {
+        let xi = ((p.0 / sx).floor() as isize).clamp(0, w as isize - 1) as usize;
+        let yi = ((p.1 / sy).floor() as isize).clamp(0, h as isize - 1) as usize;
+        wm[yi * w + xi]
+    };
+    let mut seen_dry = false;
+    let mut run = 0usize;
+    for p in dense_samples(l, sx.min(sy)) {
+        if wet(p) {
+            run += 1;
+        } else {
+            if seen_dry && run >= min_wet {
+                return true;
+            }
+            run = 0;
+            seen_dry = true;
+        }
+    }
+    false
+}
+
+/// Returns true if a line hugs a water shoreline without being a bridge across it.
 fn is_riverbank_line(l: &[(f32, f32)], wm: &[bool], w: usize, h: usize, sx: f32, sy: f32) -> bool {
     if l.is_empty() {
+        return false;
+    }
+    if crosses_water(l, wm, w, h, sx, sy, 3) {
         return false;
     }
     let to_px = |p: (f32, f32)| {
@@ -539,13 +583,13 @@ fn is_riverbank_line(l: &[(f32, f32)], wm: &[bool], w: usize, h: usize, sx: f32,
             ((p.1 / sy).floor() as isize).clamp(0, h as isize - 1) as usize,
         )
     };
-    let mut on_water = 0usize;
     let mut near_water = 0usize;
     let rad = 5isize; // ~10 m at 2 m/px
-    for &p in l {
+    let pts = dense_samples(l, sx.min(sy) * 4.0);
+    for &p in &pts {
         let (px, py) = to_px(p);
         if wm[py * w + px] {
-            on_water += 1;
+            near_water += 1;
             continue;
         }
         'search: for dy in -rad..=rad {
@@ -562,7 +606,7 @@ fn is_riverbank_line(l: &[(f32, f32)], wm: &[bool], w: usize, h: usize, sx: f32,
             }
         }
     }
-    on_water == 0 && near_water * 4 >= l.len() * 3
+    near_water * 4 >= pts.len() * 3
 }
 
 fn end_tangent(l: &[(f32, f32)], from_start: bool) -> Option<(f32, f32)> {
@@ -1232,5 +1276,21 @@ mod tests {
             assert!(palette(id).is_some(), "{id}");
         }
         assert!(palette("JensensRange").is_none());
+    }
+
+    #[test]
+    fn real_bridges_are_told_from_riverbank_hits() {
+        // a river 10 px wide across a 100 x 100 picture at 1 m / px, x in 40..50
+        let (w, h) = (100usize, 100usize);
+        let wm: Vec<bool> = (0..w * h).map(|i| (40..50).contains(&(i % w))).collect();
+        let bridge = vec![(10.0, 50.0), (90.0, 50.0)];
+        assert!(crosses_water(&bridge, &wm, w, h, 1.0, 1.0, 3));
+        assert!(!is_riverbank_line(&bridge, &wm, w, h, 1.0, 1.0), "sparse vertices still cross the water");
+        let bank = vec![(30.0, 10.0), (38.0, 40.0), (39.0, 90.0)];
+        assert!(!crosses_water(&bank, &wm, w, h, 1.0, 1.0, 3));
+        assert!(is_riverbank_line(&bank, &wm, w, h, 1.0, 1.0));
+        let nick = vec![(36.0, 10.0), (40.0, 50.0), (36.0, 90.0)];
+        assert!(!crosses_water(&nick, &wm, w, h, 1.0, 1.0, 3), "a brief edge hit is no bridge");
+        assert!(!is_riverbank_line(&[(5.0, 5.0), (5.0, 90.0)], &wm, w, h, 1.0, 1.0));
     }
 }

@@ -2454,6 +2454,9 @@ impl Live {
                 painter.image(t.id(), hr, uv, Color32::WHITE);
             }
         }
+        if let Some((lines, col)) = self.spot_heights(settings) {
+            topomap::paint_spot_heights(&painter, &lines, col, rect, |x, y| self.to_screen(rect, x, y));
+        }
         self.update_emplacements();
         self.intel.draw(ui.ctx(), &painter, map_rect);
         if settings.show_grid {
