@@ -30,8 +30,15 @@ pub struct HeatGrid {
     pub ext: (f32, f32),
 }
 
-/// Ground heights (m, row by row) shared with the callback; the pointer says when they are new.
-pub type Heights = (Arc<Vec<f32>>, usize, usize);
+/// Ground heights (m, row by row) shared with the callback, with a revision from `next_rev` that says when they are new.
+pub type Heights = (Arc<Vec<f32>>, usize, usize, u64);
+
+/// A process-wide, never-zero revision. The callback resources outlive a match, so revisions must not repeat
+/// across `Live` instances (and a freed `Arc`'s address can be reused, so pointers do not do) (#474).
+pub fn next_rev() -> u64 {
+    static REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// What one frame of the 2D map's heat and contours needs.
 pub struct Map2d {
@@ -57,14 +64,10 @@ struct Resources {
     lut: wgpu::Texture,
     heights: wgpu::Texture,
     heat_rev: Option<u64>,
-    heights_ptr: Option<*const Vec<f32>>,
+    heights_rev: Option<u64>,
     step: f32,
     bind: wgpu::BindGroup,
 }
-
-// the raw pointer is only compared, never read
-unsafe impl Send for Resources {}
-unsafe impl Sync for Resources {}
 
 /// The contour step for some heights, from the span of most of them (as the 2D lines choose it).
 pub fn contour_step_of(heights: &[f32]) -> f32 {
@@ -163,7 +166,7 @@ impl Resources {
         let heights = tex(dev, "map2d heights", 2, 2, wgpu::TextureFormat::R32Float);
         write(queue, &heights, 2, 2, bytemuck::cast_slice(&[0.0f32; 4]));
         let bind = Self::bind(dev, &layout, &sampler, &ubuf, &heat, &lut, &heights);
-        Resources { pipeline, layout, sampler, ubuf, format, heat, lut, heights, heat_rev: None, heights_ptr: None, step: 1.0, bind }
+        Resources { pipeline, layout, sampler, ubuf, format, heat, lut, heights, heat_rev: None, heights_rev: None, step: 1.0, bind }
     }
 
     fn bind(dev: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, ubuf: &wgpu::Buffer, heat: &wgpu::Texture, lut: &wgpu::Texture, heights: &wgpu::Texture) -> wgpu::BindGroup {
@@ -209,12 +212,12 @@ impl egui_wgpu::CallbackTrait for Map2d {
                 r.heat_rev = Some(h.rev);
             }
         }
-        if let Some(((hs, w, h), _)) = &self.contours {
-            if r.heights_ptr != Some(Arc::as_ptr(hs)) && *w >= 2 && *h >= 2 && hs.len() >= w * h {
+        if let Some(((hs, w, h, rev), _)) = &self.contours {
+            if r.heights_rev != Some(*rev) && *w >= 2 && *h >= 2 && hs.len() >= w * h {
                 r.heights = tex(dev, "map2d heights", *w as u32, *h as u32, wgpu::TextureFormat::R32Float);
                 write(queue, &r.heights, *w as u32, *h as u32, bytemuck::cast_slice(&hs[..w * h]));
                 r.step = contour_step_of(&hs[..w * h]);
-                r.heights_ptr = Some(Arc::as_ptr(hs));
+                r.heights_rev = Some(*rev);
                 rebind = true;
             }
         }
@@ -224,7 +227,7 @@ impl egui_wgpu::CallbackTrait for Map2d {
         let ppp = screen.pixels_per_point;
         let ext = self.heat.as_ref().map_or((1.0, 1.0), |h| h.ext);
         let rgb = self.contours.as_ref().map_or([0.0; 3], |c| c.1.map(|v| v as f32 / 255.0));
-        let has_c = self.contours.is_some() && r.heights_ptr.is_some();
+        let has_c = self.contours.is_some() && r.heights_rev.is_some();
         let u = Uniforms {
             view: [self.center.0, self.center.1, self.zoom * ppp, self.srgb as u32 as f32],
             rect: [self.rect_center.0 * ppp, self.rect_center.1 * ppp, ppp, 0.0],
@@ -248,6 +251,24 @@ impl egui_wgpu::CallbackTrait for Map2d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Revisions are non-zero and never repeat, so a new match cannot collide with a stale texture (#474).
+    #[test]
+    fn revisions_are_unique_and_nonzero() {
+        let a: Vec<u64> = (0..100).map(|_| next_rev()).collect();
+        assert!(a.iter().all(|&r| r != 0));
+        let set: std::collections::HashSet<_> = a.iter().collect();
+        assert_eq!(set.len(), a.len());
+    }
+
+    /// Two heights built from equal data still get distinct revisions.
+    #[test]
+    fn heights_revisions_differ_for_equal_data() {
+        let v = Arc::new(vec![0.0f32; 4]);
+        let x: Heights = (v.clone(), 2, 2, next_rev());
+        let y: Heights = (v, 2, 2, next_rev());
+        assert_ne!(x.3, y.3);
+    }
 
     /// The 2D shader (heat palette lookup and contour lines, #444) parses, validates, and matches
     /// the Rust bind group layout without a GPU (#468).
