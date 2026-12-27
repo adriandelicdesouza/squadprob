@@ -158,6 +158,18 @@ fn compute_chains(marks: &[&Mark], cfg: &Config) -> HashMap<MarkId, ChainInfo> {
             }
         }
         let mut manual = (m.group.is_some() || by_hand.contains(&m.id)) && p.is_some_and(|p| m.t > p.t) && vx.hypot(vy) > 0.05;
+        // a contact we dragged (#473) moved from its old spot to this one: that is its velocity
+        if let (None, None, Some(((fx, fy), (tx, ty))), Some(at)) = (p, m.heading, m.displacement(), m.moved_at) {
+            let (dx, dy) = (tx - fx, ty - fy);
+            let d = dx.hypot(dy);
+            let dt = at - m.t;
+            if m.takes_heading() && d > 0.5 {
+                let sp = if dt < 1.0 { cfg.moving_speed } else { (d / dt).min(cfg.max_speed) };
+                vx = dx / d * sp;
+                vy = dy / d * sp;
+                manual = true;
+            }
+        }
         if let Some(hd) = m.heading {
             let sp = m.speed.unwrap_or(cfg.moving_speed);
             vx = hd.cos() * sp;
@@ -1488,6 +1500,17 @@ mod tests {
         m.count = 5;
         m.heading = Some(0.0); // east
         m.speed = Some(2.5);
+        let f = evaluate(&test_input(vec![m]), 120.0);
+        let ahead = mass_near(&f, 800.0, 500.0, 100.0);
+        let behind = mass_near(&f, 200.0, 500.0, 100.0);
+        assert!(ahead > 3.0 * behind.max(1e-3), "ahead {ahead} behind {behind}");
+    }
+
+    #[test]
+    fn a_dragged_contact_moves_mass_along_its_displacement() {
+        let mut m = Mark::new(1, MarkKind::Seen, 200.0, 500.0, 0.0);
+        m.count = 5;
+        m.displace((300.0, 0.0), 120.0); // dragged east, now at 500
         let f = evaluate(&test_input(vec![m]), 120.0);
         let ahead = mass_near(&f, 800.0, 500.0, 100.0);
         let behind = mass_near(&f, 200.0, 500.0, 100.0);

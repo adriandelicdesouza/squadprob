@@ -629,6 +629,12 @@ impl Live {
                     draw_link(painter, &run);
                 }
             }
+            // origin -> destination of a dragged mark (#473), draped on the ground
+            if let Some((from, to)) = m.displacement() {
+                for run in Self::draped(v3, &[from, to], false, 2.0) {
+                    painter.add(Shape::line(run, Stroke::new(1.0, style::ACCENT.gamma_multiply(0.6 * fade))));
+                }
+            }
             let sel = self.selected == Some(m.id);
             // dim marks the ground hides from the camera
             let hidden = !v3.ground.clear_line(v3.cam.eye(), v3.on_ground(m.x, m.y, 14.0), v3.exag);
