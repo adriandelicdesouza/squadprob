@@ -331,6 +331,20 @@ pub fn forecast(g: &Grid, roads: &Roads, layer: &Layer, main: (f32, f32), places
     Forecast { flow, spots, together: caught(g, &trips, &at) }
 }
 
+/// Share of one side's simulated trips through each grid cell, from `main` to `places` (#462). Empty when no
+/// truck gets anywhere.
+pub fn flow(g: &Grid, main: (f32, f32), places: &[Place]) -> Vec<f32> {
+    let trips = trips(g, main, places, 0..DRIVERS as u32, TASTE);
+    if trips.is_empty() {
+        return Vec::new();
+    }
+    let mut flow = vec![0.0f32; g.w * g.h];
+    for t in &trips {
+        t.cells.iter().for_each(|&c| flow[c as usize] += t.w);
+    }
+    flow
+}
+
 /// A piece of road and the share of the trips along it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stretch {

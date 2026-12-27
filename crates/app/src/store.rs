@@ -251,6 +251,9 @@ pub struct Settings {
     /// Colour the roads logistics trucks are likely to use (#364). Off by default.
     #[serde(default)]
     pub supply_roads: SupplyView,
+    /// Mark the road spots where a mine or an ambush would catch the enemy's trucks (#462). Off by default.
+    #[serde(default)]
+    pub show_ambush_spots: bool,
     /// Heatmap colour ramp (Classic, Inferno, Viridis, NVG).
     #[serde(default)]
     pub heat_palette: HeatPalette,
@@ -409,6 +412,7 @@ impl Default for Settings {
             show_respawn_cam: false,
             show_emplacement_reach: false,
             supply_roads: SupplyView::Off,
+            show_ambush_spots: false,
             heat_palette: HeatPalette::Classic,
             show_recon_gaps: false,
             show_threat_rings: false,
@@ -787,6 +791,18 @@ mod settings_tests {
         let on = Settings { supply_roads: SupplyView::Ours, ..s };
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
         assert_eq!(back.supply_roads, SupplyView::Ours);
+    }
+
+    /// Settings files from before the ambush spots (#462) still load, with the layer off.
+    #[test]
+    fn older_settings_load_without_ambush_spots() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("show_ambush_spots").is_some());
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert_eq!((s.show_ambush_spots, s.show_grid), (false, false));
+        let on = Settings { show_ambush_spots: true, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
+        assert!(back.show_ambush_spots);
     }
 
     /// Settings files from before the v6.1 experimental toggles still load with their defaults.

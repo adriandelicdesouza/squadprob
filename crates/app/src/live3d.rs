@@ -120,6 +120,7 @@ impl Live {
             Self::draped(&v3, &pts, false, 2.0)
         };
         self.draw_supply(&painter, |l| Self::draped(&v3, l, false, 1.5), ring);
+        self.draw_ambush(&painter, at, |l| Self::draped(&v3, l, false, 1.5), ring);
         self.draw_fobs(&painter, at, ring);
         self.draw_hunts(&painter, at, ring);
         self.draw_route(&painter, at, |l| Self::draped(&v3, l, false, 1.5));

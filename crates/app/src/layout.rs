@@ -403,6 +403,9 @@ impl Live {
                         ui.separator();
                         ui.label(RichText::new("Supply roads").strong());
                         self.supply_section(ui, settings);
+                        ui.separator();
+                        ui.label(RichText::new("Ambush and mine spots").strong());
+                        self.ambush_section(ui, settings);
                         self.exp_intel_sections(ui, settings);
                     }
                     Tab::View => self.view_section(ui, settings),
@@ -723,6 +726,9 @@ impl Live {
         add(if self.session.excluded { "Count this match again" } else { "Mark as test match (exclude from learning)" }.into(), String::new(), Do::TestMatch);
         add(if self.exp.zen_mode { "Exit Zen mode" } else { "Enter Zen mode (hide panels)" }.into(), String::new(), Do::Zen);
         if self.no_supply_reason().is_none() {
+            add(if settings.show_ambush_spots { "Hide ambush and mine spots" } else { "Show ambush and mine spots" }.into(), String::new(), Do::ToggleExp("ambush"));
+        }
+        if self.no_supply_reason().is_none() {
             for (label, v) in [("Hide the supply roads", SupplyView::Off), ("Supply roads: enemy trucks", SupplyView::Enemy), ("Supply roads: our trucks", SupplyView::Ours)] {
                 if settings.supply_roads != v {
                     add(label.into(), String::new(), Do::Supply(v));
@@ -862,6 +868,7 @@ impl Live {
                 "recon" => settings.show_recon_gaps = !settings.show_recon_gaps,
                 "threats" => settings.show_threat_rings = !settings.show_threat_rings,
                 "hab_proxy" => settings.show_hab_proxy = !settings.show_hab_proxy,
+                "ambush" => settings.show_ambush_spots = !settings.show_ambush_spots,
                 "fob_advisor" => settings.show_fob_advisor = !settings.show_fob_advisor,
                 "strikes" => settings.show_commander_strikes = !settings.show_commander_strikes,
                 "cmd_hud" => settings.pin_commander_hud = !settings.pin_commander_hud,
