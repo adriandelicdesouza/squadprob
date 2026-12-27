@@ -120,7 +120,15 @@ impl Live {
                 }
             }
             toggle_row(ui, &mut settings.show_model_lens, "Model Lens", true, "Draw why the model says what it does: exclusion rings (FOB spacing, 150 m round mains), what the marks saw, travel-time waves from the mains and flags, and vectors from each factor to the inspected place. An estimate.", "");
-            toggle_row(ui, &mut self.lens.open, "Explain inspector", true, "A small window with prior and posterior and every factor behind them (rule, learned weight, raw score, source) for the inspected place. Click the map to pin a spot (Esc to unpin), or follow the cursor.", "");
+            let mut lens_open = self.lens.open;
+            let lens_resp = toggle_row(ui, &mut lens_open, "Explain inspector", true, "A small window with prior and posterior and every factor behind them (rule, learned weight, raw score, source) for the inspected place. Click the map to pin a spot (Esc to unpin), or follow the cursor.", "");
+            if lens_resp.changed() {
+                if lens_open {
+                    self.lens.open = true;
+                } else {
+                    self.close_lens();
+                }
+            }
             toggle_row(ui, &mut settings.show_defilade, "Hull-down defilade", true, "Round the selected enemy vehicle or TOW, or an exposure point: covered approaches, hull-down spots and roof shots. An estimate.", "");
             if let Some(why) = self.exp.defilade_why.filter(|_| settings.show_defilade) {
                 note(ui, why);

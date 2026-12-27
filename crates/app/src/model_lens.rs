@@ -279,9 +279,8 @@ impl Live {
             }
         }
         if !self.lens.open {
-            if self.lens.pinned {
-                self.lens.pinned = false;
-                self.lens.resume_follow = false;
+            if self.lens.pinned || self.lens.target.is_some() {
+                self.close_lens();
             }
             return;
         }
@@ -684,5 +683,23 @@ mod tests {
         assert!(l.model_viewer_click((300.0, 300.0), false));
         l.apply_lens(crate::store::Lens::SquadLeader, &mut settings);
         assert!(!l.lens.open && !l.lens.pinned && l.lens.target.is_none());
+    }
+
+    /// Turning the inspector off (view drawer) leaves no stale target, result, hot spot or pin (#476).
+    #[test]
+    fn closing_the_inspector_clears_stale_state() {
+        let (mut l, ctx) = testlive::live();
+        let settings = Settings { show_model_lens: true, ..Settings::default() };
+        l.inspect_at(400.0, 500.0, None);
+        assert!(l.lens.open && l.lens.pinned && l.lens.target.is_some());
+        l.close_lens();
+        assert!(!l.lens.open && !l.lens.pinned);
+        assert!(l.lens.target.is_none() && l.lens.result.is_none() && l.lens.hot.is_none());
+
+        // Flipping `open` alone leaves state behind; update_lens cleans it up.
+        l.inspect_at(400.0, 500.0, None);
+        l.lens.open = false;
+        l.update_lens(&ctx, &settings);
+        assert!(!l.lens.pinned && l.lens.target.is_none() && l.lens.result.is_none() && l.lens.hot.is_none());
     }
 }
