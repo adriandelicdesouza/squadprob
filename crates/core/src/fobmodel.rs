@@ -628,7 +628,7 @@ fn origins(marks: &[Mark], t: f32) -> Vec<Origin> {
         .map(|m| {
             // several marks of one group of enemies are one piece of evidence
             let same = on.iter().filter(|o| (o.x - m.x).hypot(o.y - m.y) < 150.0 && (o.t - m.t).abs() < 180.0).count();
-            let moving = m.heading.filter(|_| m.speed != Some(0.0));
+            let moving = m.heading.or_else(|| m.displacement_heading()).filter(|_| m.speed != Some(0.0));
             Origin { id: m.id, kind: m.kind.label(), x: m.x, y: m.y, dir: moving.map(|h| (h.cos(), h.sin())), w: (-(t - m.t) / CONTACT_AGE).exp() / same as f32 }
         })
         .collect()
@@ -1007,6 +1007,21 @@ mod tests {
 
     fn mark(id: u64, kind: MarkKind, x: f32, y: f32, t: f32) -> Mark {
         Mark::new(id, kind, x, y, t)
+    }
+
+    #[test]
+    fn a_dragged_contact_gives_the_origin_a_direction() {
+        let still = mark(1, MarkKind::Seen, 500.0, 500.0, 0.0);
+        let mut dragged = mark(2, MarkKind::Seen, 200.0, 500.0, 0.0);
+        dragged.displace((300.0, 0.0), 30.0);
+        let o = origins(&[still, dragged], 60.0);
+        assert!(o.iter().find(|o| o.id == 1).unwrap().dir.is_none());
+        let d = o.iter().find(|o| o.id == 2).unwrap().dir.unwrap();
+        assert!(d.0 > 0.99 && d.1.abs() < 1e-3, "{d:?}");
+        // a kind that stays put keeps no heading from a drag
+        let mut hab = mark(3, MarkKind::Hab, 0.0, 0.0, 0.0);
+        hab.displace((50.0, 0.0), 30.0);
+        assert_eq!(hab.displacement_heading(), None);
     }
 
     fn ours(id: u64, x: f32, y: f32, t: f32) -> Mark {

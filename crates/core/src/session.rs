@@ -351,6 +351,12 @@ pub struct Mark {
     /// The direction called, on a bearing mark (#365).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearing: Option<Bearing>,
+    /// Where this mark was before it was last dragged (#473): the origin of its displacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<(f32, f32)>,
+    /// Match time of that drag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_at: Option<f32>,
 }
 
 /// Squad's match time limit (#108): every vanilla round is capped at two hours. Not a setting.
@@ -396,7 +402,26 @@ impl Mark {
             fob: None,
             removed: false,
             bearing: None,
+            moved_from: None,
+            moved_at: None,
         }
+    }
+    /// Drag the mark by `d` at match time `t`, remembering where it was (#473). Any kind.
+    pub fn displace(&mut self, d: (f32, f32), t: f32) {
+        self.moved_from = Some((self.x, self.y));
+        self.moved_at = Some(t);
+        self.shift(d);
+    }
+    /// The origin -> destination displacement of the last drag: (from, to), if it was dragged.
+    pub fn displacement(&self) -> Option<((f32, f32), (f32, f32))> {
+        self.moved_from.map(|f| (f, (self.x, self.y)))
+    }
+    /// The heading from where a dragged mark was to where it is (#473), for a kind that takes a heading.
+    /// None when it was not dragged, moved under half a metre, or is a kind that stays put.
+    pub fn displacement_heading(&self) -> Option<f32> {
+        let ((fx, fy), (tx, ty)) = self.displacement()?;
+        let (dx, dy) = (tx - fx, ty - fy);
+        (self.takes_heading() && dx.hypot(dy) > 0.5).then(|| dy.atan2(dx))
     }
     /// Whether a drag can give this mark a heading and speed.
     pub fn takes_heading(&self) -> bool {
@@ -1239,6 +1264,31 @@ mod tests {
         assert_eq!(back, s0);
         let fwd = h.redo(&back).unwrap();
         assert_eq!(fwd, s1);
+    }
+
+    #[test]
+    fn displace_all_kinds_serde_undo() {
+        for kind in MarkKind::ALL {
+            let mut m = Mark::new(1, kind, 10.0, 20.0, 5.0);
+            assert_eq!(m.displacement(), None);
+            m.displace((3.0, -4.0), 60.0);
+            assert_eq!(m.displacement(), Some(((10.0, 20.0), (13.0, 16.0))), "{kind:?}");
+            assert_eq!(m.moved_at, Some(60.0));
+            let back: Mark = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+            assert_eq!(back, m);
+        }
+        let old: Mark = serde_json::from_str(r#"{"id":1,"kind":"seen","x":1.0,"y":2.0,"t":3.0}"#).unwrap();
+        assert_eq!((old.moved_from, old.moved_at), (None, None));
+        assert!(!serde_json::to_string(&old).unwrap().contains("moved"));
+        let mut h = History::default();
+        let mut s0 = EditState::default();
+        s0.marks.push(Mark::new(1, MarkKind::Seen, 0.0, 0.0, 0.0));
+        let mut s1 = s0.clone();
+        s1.marks[0].displace((5.0, 0.0), 1.0);
+        h.record(s0.clone());
+        let back = h.undo(&s1).unwrap();
+        assert_eq!(back.marks[0].displacement(), None);
+        assert_eq!(h.redo(&back).unwrap().marks[0].displacement(), Some(((0.0, 0.0), (5.0, 0.0))));
     }
 
     #[test]

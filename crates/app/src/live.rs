@@ -3113,14 +3113,14 @@ impl Live {
                     n.id = *next;
                     *next += 1;
                     n.t = now;
-                    n.shift(d);
+                    n.displace(d, now);
                     out.push(n.id);
                     let to = n.id;
                     st.marks.push(n);
                     // the new position continues the old one (#354): one track, no removal
                     st.link_mark_chain(*id, to);
                 } else {
-                    m.shift(d);
+                    m.displace(d, now);
                     out.push(m.id);
                 }
             }
@@ -3241,6 +3241,13 @@ impl Live {
                 } else {
                     let r = m.r.unwrap_or(75.0) * z;
                     painter.circle(p, r, col.gamma_multiply(0.12 * fade), Stroke::new(2.0, col.gamma_multiply(fade)));
+                }
+            }
+            // displacement cue (#473): where a dragged mark came from
+            if let Some((from, _)) = m.displacement() {
+                let o = self.to_screen(rect, from.0, from.1) + bearings::icon_offset(m);
+                if (p - o).length() > 4.0 {
+                    painter.arrow(o, p - o, Stroke::new(1.0, style::ACCENT.gamma_multiply(0.6 * fade)));
                 }
             }
             // known heading
@@ -4381,6 +4388,22 @@ mod move_tests {
         }
         l.session.next_id = 4;
         l
+    }
+
+    /// Dragging any kind records where it came from (#473), and undo takes it back.
+    #[test]
+    fn every_kind_records_its_displacement() {
+        for kind in MarkKind::ALL {
+            let mut l = live();
+            l.follow = false;
+            l.session.state.marks = vec![Mark::new(9, kind, 100.0, 200.0, 0.0)];
+            l.commit_move(9, (160.0, 280.0));
+            let m = l.session.mark(9).unwrap();
+            assert_eq!(m.displacement(), Some(((100.0, 200.0), (160.0, 280.0))), "{kind:?}");
+            assert!(m.moved_at.is_some());
+            l.undo();
+            assert_eq!(l.session.mark(9).unwrap().displacement(), None, "{kind:?} undone");
+        }
     }
 
     #[test]
