@@ -2,6 +2,7 @@
 //! cache that keeps scrubbing smooth. No UI, no I/O beyond parsing.
 
 pub mod aar;
+pub mod ambush;
 pub mod acoustics;
 pub mod armor;
 pub mod attack_cones;

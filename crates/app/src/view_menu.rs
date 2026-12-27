@@ -92,6 +92,7 @@ impl Live {
             }
             ui.label("Supply roads").on_hover_text("The roads logistics trucks are likely to use between their main and their FOBs, and the best places to stop them. The Intel panel lists the places.");
             self.supply_choice(ui, settings);
+            self.ambush_toggle(ui, settings);
             toggle_row(ui, &mut settings.show_emplacement_reach, "Enemy emplacement reach", true, "Shade the ground every active typed enemy emplacement can reach and see (the selected one always shows)", "");
             let has_field = self.cache.sample(self.view_t).is_some();
             toggle_row(ui, &mut settings.show_recon_gaps, "Recon gaps & where to look", has_field, "Where the enemy is likely and nobody has looked, and the best 3 checks. An estimate.", "Waiting for the enemy presence model to finish");

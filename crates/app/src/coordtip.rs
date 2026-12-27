@@ -118,6 +118,9 @@ impl Live {
         if let Some(t) = self.fob_tip(x, y) {
             rows.push(row("FOB", t));
         }
+        for t in self.ambush_tip(x, y) {
+            rows.push(row("Ambush", t));
+        }
 
         // zones: capture zone (with its flag state), main protection, no-deploy, playable border
         let layer = &self.data.layer;
