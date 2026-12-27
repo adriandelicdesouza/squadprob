@@ -732,6 +732,9 @@ impl eframe::App for App {
                                     if self.picker.server_addr.is_empty() && !self.settings.game_server.is_empty() {
                                         self.picker.server_addr = self.settings.game_server.clone();
                                     }
+                                    if self.picker.wants_stats() {
+                                        self.picker.stats = self.stat_sync.snapshot();
+                                    }
                                     let r = self.picker.ui(ui, cat, &mut self.thumbs, &self.remote, &recents, &resumable);
                                     let a = self.picker.server_addr.trim();
                                     if crate::feeds::valid_addr(a) && a != self.settings.game_server {

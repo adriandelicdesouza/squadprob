@@ -170,6 +170,153 @@ fn see(slots: &mut [Slot], n: usize, at: f32) {
     }
 }
 
+/// What a unit can field, counted by role, for the pre-match matchup strip (#463).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Capability {
+    pub mbt: u32,
+    /// IFVs and gun carriers.
+    pub ifv_mgs: u32,
+    pub apc: u32,
+    pub heli: u32,
+    pub logi: u32,
+    /// Sum of the ticket cost of every vehicle (count times cost), where the data gives one.
+    pub tickets: f32,
+}
+
+/// The capability of a unit's vehicles. Counts add up over every entry, so a unit that lists one
+/// vehicle twice with different delays counts both.
+pub fn capability(roster: &[Vehicle]) -> Capability {
+    let mut c = Capability::default();
+    for v in roster {
+        match v.veh_type.as_str() {
+            "MBT" => c.mbt += v.count,
+            "IFV" | "MGS" => c.ifv_mgs += v.count,
+            "APC" => c.apc += v.count,
+            "AH" | "UH" => c.heli += v.count,
+            "TRAN" | "LOGI" => c.logi += v.count,
+            _ => {}
+        }
+        c.tickets += v.count as f32 * v.tickets.unwrap_or(0.0);
+    }
+    c
+}
+
+/// Side A minus side B, per role.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CapabilityDelta {
+    pub mbt: i32,
+    pub ifv_mgs: i32,
+    pub apc: i32,
+    pub heli: i32,
+    pub logi: i32,
+    pub tickets: f32,
+}
+
+pub fn capability_delta(a: &Capability, b: &Capability) -> CapabilityDelta {
+    let d = |x: u32, y: u32| x as i32 - y as i32;
+    CapabilityDelta {
+        mbt: d(a.mbt, b.mbt),
+        ifv_mgs: d(a.ifv_mgs, b.ifv_mgs),
+        apc: d(a.apc, b.apc),
+        heli: d(a.heli, b.heli),
+        logi: d(a.logi, b.logi),
+        tickets: a.tickets - b.tickets,
+    }
+}
+
+/// How far the armor spawn-gap timeline reaches (minutes).
+pub const GAP_MINUTES: usize = 20;
+
+/// A stretch where one side has heavy armor out and the other has none yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GapWindow {
+    /// 0 for the first unit, 1 for the second.
+    pub leader: usize,
+    /// Minutes into the match.
+    pub from: f32,
+    pub to: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpawnGap {
+    /// Heavy vehicles (MBT/IFV/MGS) that have spawned by each minute 0..=20, per side.
+    pub heavy: [Vec<u32>; 2],
+    pub windows: Vec<GapWindow>,
+}
+
+/// Minutes (as in the unit data) of the first heavy spawn, if any.
+fn first_heavy(roster: &[Vehicle]) -> Option<f32> {
+    roster.iter().filter(|v| is_heavy(&v.veh_type) && v.count > 0).map(|v| v.delay).min_by(|a, b| a.total_cmp(b))
+}
+
+/// The 0-20 minute armor spawn-gap between two units. `delay` in the unit data is minutes.
+pub fn spawn_gap(a: &[Vehicle], b: &[Vehicle]) -> SpawnGap {
+    let by_minute = |r: &[Vehicle]| -> Vec<u32> {
+        (0..=GAP_MINUTES).map(|m| r.iter().filter(|v| is_heavy(&v.veh_type) && v.delay <= m as f32).map(|v| v.count).sum()).collect()
+    };
+    let mut windows = Vec::new();
+    let (fa, fb) = (first_heavy(a), first_heavy(b));
+    let cap = GAP_MINUTES as f32;
+    for (leader, mine, theirs) in [(0, fa, fb), (1, fb, fa)] {
+        let Some(from) = mine else { continue };
+        if from >= cap {
+            continue;
+        }
+        let to = theirs.map_or(cap, |t| t.min(cap));
+        if to > from {
+            windows.push(GapWindow { leader, from, to });
+        }
+    }
+    windows.sort_by(|x, y| x.from.total_cmp(&y.from));
+    SpawnGap { heavy: [by_minute(a), by_minute(b)], windows }
+}
+
+#[cfg(test)]
+mod matchup_tests {
+    use super::*;
+
+    fn v(class: &str, count: u32, delay: f32, tickets: f32) -> Vehicle {
+        serde_json::from_value(serde_json::json!({"type": class, "rawType": format!("BP_{class}"), "vehType": class, "count": count, "delay": delay, "tickets": tickets})).unwrap()
+    }
+
+    #[test]
+    fn capability_counts_roles_and_tickets() {
+        let r = [v("MBT", 2, 0.0, 10.0), v("MBT", 1, 10.0, 10.0), v("IFV", 2, 5.0, 8.0), v("MGS", 1, 5.0, 8.0), v("APC", 3, 0.0, 6.0), v("UH", 1, 0.0, 12.0), v("TRAN", 2, 0.0, 2.0), v("LOGI", 1, 0.0, 2.0)];
+        let c = capability(&r);
+        assert_eq!((c.mbt, c.ifv_mgs, c.apc, c.heli, c.logi), (3, 3, 3, 1, 3));
+        assert_eq!(c.tickets, 30.0 + 24.0 + 18.0 + 12.0 + 4.0 + 2.0);
+    }
+
+    #[test]
+    fn delta_is_first_minus_second() {
+        let a = capability(&[v("MBT", 4, 0.0, 10.0)]);
+        let b = capability(&[v("MBT", 1, 0.0, 10.0), v("APC", 2, 0.0, 5.0)]);
+        let d = capability_delta(&a, &b);
+        assert_eq!((d.mbt, d.apc), (3, -2));
+        assert_eq!(d.tickets, 40.0 - 20.0);
+    }
+
+    #[test]
+    fn gap_window_where_one_side_has_armor_first() {
+        // A's tanks come at minute 0, B's at minute 7 (delays are minutes, not seconds)
+        let a = [v("MBT", 2, 0.0, 10.0)];
+        let b = [v("APC", 3, 0.0, 5.0), v("IFV", 1, 7.0, 8.0)];
+        let g = spawn_gap(&a, &b);
+        assert_eq!(g.windows, vec![GapWindow { leader: 0, from: 0.0, to: 7.0 }]);
+        assert_eq!((g.heavy[0][0], g.heavy[1][6], g.heavy[1][7]), (2, 0, 1));
+    }
+
+    #[test]
+    fn gap_is_capped_at_twenty_minutes_and_ignores_equal_starts() {
+        let a = [v("MBT", 1, 3.0, 10.0)];
+        let none = [v("APC", 1, 0.0, 5.0)];
+        assert_eq!(spawn_gap(&a, &none).windows, vec![GapWindow { leader: 0, from: 3.0, to: 20.0 }]);
+        let same = [v("IFV", 1, 3.0, 8.0)];
+        assert!(spawn_gap(&a, &same).windows.is_empty());
+        assert!(spawn_gap(&none, &none).windows.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
