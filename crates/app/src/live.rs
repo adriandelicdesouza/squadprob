@@ -2315,7 +2315,7 @@ impl Live {
         self.heat_scalar = Arc::new(scalar);
         self.heat_lut = Arc::new(lut);
         self.heat_dims = (a.w, a.h);
-        self.heat_rev = self.heat_rev.wrapping_add(1);
+        self.heat_rev = crate::map2d_gpu::next_rev();
         let img = egui::ColorImage::from_rgba_unmultiplied([a.w, a.h], &self.rgba);
         match &mut self.heat_tex {
             Some(t) => t.set(img, egui::TextureOptions::LINEAR),
@@ -2337,7 +2337,7 @@ impl Live {
         let contour_col = self.contour_lines(settings).map(|(_, c)| [c.r(), c.g(), c.b()]);
         let contours = match (contour_col, &self.data.heights) {
             (Some(c), Some((v, w, h))) => {
-                let arc = self.heights_arc.get_or_insert_with(|| (Arc::new(v.clone()), *w, *h)).clone();
+                let arc = self.heights_arc.get_or_insert_with(|| (Arc::new(v.clone()), *w, *h, crate::map2d_gpu::next_rev())).clone();
                 Some((arc, c))
             }
             _ => None,
