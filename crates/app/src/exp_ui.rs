@@ -671,7 +671,7 @@ impl Live {
             let flags = self.flags_at(self.view_t);
             let field = self.sampled_field(self.view_t);
             let fob_spots: Vec<squadprob_core::fobhunt::Spot> = self.hunts.iter().flat_map(|h| h.spots.iter().cloned()).collect();
-            let enemy_roster: Vec<Vehicle> = self.enemy_vehicles.values().cloned().collect();
+            let enemy_roster: Vec<Vehicle> = self.enemy_roster.as_ref().clone();
             let board_rows = if enemy_roster.is_empty() {
                 None
             } else {
@@ -1148,6 +1148,22 @@ mod tests {
     fn telemetry_text_uses_real_elevation_and_omits_unknowns() {
         assert_eq!(c2_text("A1", Some(123.6), Some(5.2), Some(1.25)), "A1 · 124 m · 5° · est 1.2");
         assert_eq!(c2_text("A1", None, None, None), "A1");
+    }
+
+    #[test]
+    fn intel_keeps_duplicate_raw_type_slots_with_different_delays() {
+        let (mut l, _ctx) = testlive::live();
+        let mk = |delay: u32| -> Vehicle {
+            serde_json::from_value(serde_json::json!({"type": "Dup", "rawType": "BP_Dup", "vehType": "MBT", "count": 1, "delay": delay})).unwrap()
+        };
+        l.enemy_roster = Arc::new(vec![mk(0), mk(10)]);
+        l.enemy_vehicles = Arc::new(l.enemy_roster.iter().map(|v| (v.raw_type.clone(), v.clone())).collect());
+        let _ = l.intel_readouts();
+        assert_eq!(l.enemy_roster.len(), 2);
+        let rows = squadprob_core::vehicles::board(&l.enemy_roster, l.session.enemy_team(), &[], &[], 0.0, &l.cfg);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].total, 2, "both delayed slots count");
+        assert_eq!(rows[0].first.len(), 1, "the later slot is still to come");
     }
 
     #[test]

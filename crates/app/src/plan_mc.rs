@@ -314,6 +314,7 @@ mod tests {
             field: Arc::new(field),
             spawns: Vec::new(),
             enemy_vehicles: Arc::new(HashMap::new()),
+            enemy_roster: Arc::new(Vec::new()),
             sight: None,
             cfg,
             air_threats: Vec::new(),
