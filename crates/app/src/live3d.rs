@@ -229,9 +229,9 @@ impl Live {
                     let units = self.encounter_units(w, t);
                     self.add_outcome(kind, t, Some(w), units);
                 } else if let Some(id) = self.pending_move.take() {
-                    let hit = self.mark_hit3d(&v3, p);
+                    let hit = self.mark_hit3d(&v3, p, settings.show3d_marks);
                     self.moved_to(id, w, hit);
-                } else if self.bearing_click(w, self.mark_hit3d(&v3, p)) {
+                } else if self.bearing_click(w, self.mark_hit3d(&v3, p, settings.show3d_marks)) {
                     // the caller, or the direction they called (#365)
                 } else if self.plan_click(w) {
                     // a planned unit or way-point, as in 2D (#241)
@@ -254,7 +254,7 @@ impl Live {
                     // Alt+click goes straight through marks and flags to the ground
                     self.selected = None;
                     self.radial = Some(Menu::new(p, self.empty_menu(w)).turned(turn));
-                } else if let Some(id) = self.mark_hit3d(&v3, p) {
+                } else if let Some(id) = self.mark_hit3d(&v3, p, settings.show3d_marks) {
                     self.selected = Some(id);
                 } else if let Some(i) = self.exposure_hit(p, |i, x, y| v3.project(v3.on_ground(x, y, self.session.state.exposure_elev(i) + super::exposure::EYE_M))) {
                     self.radial = Some(Menu::new(p, self.exposure_menu(i)).turned(turn));
@@ -275,7 +275,7 @@ impl Live {
         if resp.secondary_clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 let through = ui.input(|i| i.modifiers.alt);
-                let mark = if through { None } else { self.mark_hit3d(&v3, p) };
+                let mark = if through { None } else { self.mark_hit3d(&v3, p, settings.show3d_marks) };
                 let expo = if through || mark.is_some() { None } else { self.exposure_hit(p, |i, x, y| v3.project(v3.on_ground(x, y, self.session.state.exposure_elev(i) + super::exposure::EYE_M))) };
                 let way = if through || mark.is_some() || expo.is_some() { None } else { self.route_hit(p, |x, y| v3.project(v3.on_ground(x, y, 1.5))) };
                 let flag = if through || mark.is_some() || expo.is_some() || way.is_some() { None } else { self.flag_hit3d(&v3, p) };
@@ -571,7 +571,11 @@ impl Live {
         }).collect()
     }
 
-    fn mark_hit3d(&self, v3: &View3d, p: Pos2) -> Option<MarkId> {
+    /// The mark under the pointer; hidden marks (`show` false) take no clicks (#495).
+    fn mark_hit3d(&self, v3: &View3d, p: Pos2, show: bool) -> Option<MarkId> {
+        if !show {
+            return None;
+        }
         let mut best: Option<(f32, MarkId)> = None;
         for m in self.visible_marks3d() {
             if let Some((_, head)) = self.mark3d_pos(v3, m) {
@@ -1006,4 +1010,25 @@ fn plan_item_pose(item: &squadprob_core::plan::PlanItem, t: f32) -> (f32, f32, f
     let last = r[r.len() - 1];
     let prev = r[r.len() - 2];
     (last.x, last.y, (last.y - prev.y).atan2(last.x - prev.x))
+}
+
+#[cfg(test)]
+mod hidden_marks_tests {
+    use super::super::testlive;
+    use super::*;
+
+    /// Marks switched off in the 3D view cannot be picked (#495).
+    #[test]
+    fn hidden_marks_take_no_clicks() {
+        let (mut l, _ctx) = testlive::live();
+        let id = l.place(MarkKind::Weapon, 1000.0, 1000.0, None, None);
+        l.view_t = l.session.state.marks.iter().map(|m| m.t).fold(0.0, f32::max) + 1.0;
+        let mut v3 = View3d::new(2000.0, 2000.0, None);
+        v3.look_at(1000.0, 1000.0, 300.0);
+        v3.frame_for_test(Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(800.0, 600.0)));
+        let m = l.session.state.marks.iter().find(|m| m.id == id).unwrap();
+        let Some((_, head)) = l.mark3d_pos(&v3, m) else { panic!("mark not on screen") };
+        assert_eq!(l.mark_hit3d(&v3, head, true), Some(id));
+        assert_eq!(l.mark_hit3d(&v3, head, false), None);
+    }
 }
