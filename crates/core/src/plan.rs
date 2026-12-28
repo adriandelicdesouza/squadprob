@@ -629,6 +629,7 @@ mod tests {
             rules: Rules::default(),
             cfg,
             enemy_vehicles: Arc::new(HashMap::new()),
+            enemy_roster: Arc::new(Vec::new()),
             sight: None,
             shapes: Default::default(),
         }

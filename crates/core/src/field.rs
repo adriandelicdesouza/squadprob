@@ -24,6 +24,8 @@ pub struct ModelInput {
     pub cfg: Config,
     /// rawType -> roster entry of the enemy unit.
     pub enemy_vehicles: Arc<HashMap<String, Vehicle>>,
+    /// The enemy unit's full roster, duplicate rawType slots (different delays) included.
+    pub enemy_roster: Arc<Vec<Vehicle>>,
     /// Sightlines over the 3D scene (#95). None until it has loaded: then our squads see all of the
     /// circle around them.
     pub sight: Option<Arc<Sight>>,
@@ -1227,6 +1229,7 @@ pub(crate) mod tests_support {
             rules: Rules::default(),
             cfg,
             enemy_vehicles: Arc::new(HashMap::new()),
+            enemy_roster: Arc::new(Vec::new()),
             sight: None,
             shapes: Default::default(),
         }

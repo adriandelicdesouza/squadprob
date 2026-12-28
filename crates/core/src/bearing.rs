@@ -200,6 +200,7 @@ impl Key {
         Arc::ptr_eq(&a.grid, &b.grid)
             && Arc::ptr_eq(&a.layer, &b.layer)
             && Arc::ptr_eq(&a.enemy_vehicles, &b.enemy_vehicles)
+            && Arc::ptr_eq(&a.enemy_roster, &b.enemy_roster)
             && match (&a.sight, &b.sight) {
                 (Some(x), Some(y)) => Arc::ptr_eq(x, y),
                 (None, None) => true,

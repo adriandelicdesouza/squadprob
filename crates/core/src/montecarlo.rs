@@ -153,6 +153,8 @@ pub struct SimWorld {
     pub spawns: Vec<(f32, f32)>,
     /// rawType -> roster entry of the enemy unit.
     pub enemy_vehicles: Arc<HashMap<String, Vehicle>>,
+    /// The enemy unit's full roster, duplicate rawType slots (different delays) included.
+    pub enemy_roster: Arc<Vec<Vehicle>>,
     /// Sightlines over the 3D scene; None while it loads, and then nothing blocks a line.
     pub sight: Option<Arc<Sight>>,
     pub cfg: Config,
@@ -173,7 +175,7 @@ impl SimWorld {
                 spawns.push((m.x, m.y));
             }
         }
-        SimWorld { grid: base.grid.clone(), roads, field, spawns, enemy_vehicles: base.enemy_vehicles.clone(), sight: base.sight.clone(), cfg: base.cfg, air_threats: Vec::new() }
+        SimWorld { grid: base.grid.clone(), roads, field, spawns, enemy_vehicles: base.enemy_vehicles.clone(), enemy_roster: base.enemy_roster.clone(), sight: base.sight.clone(), cfg: base.cfg, air_threats: Vec::new() }
     }
 }
 
@@ -707,7 +709,7 @@ impl Prepared {
 
         // enemy vehicles: from where the field has them, else from their spawns by the roster
         let roster: Vec<&Vehicle> = {
-            let mut v: Vec<&Vehicle> = world.enemy_vehicles.values().collect();
+            let mut v: Vec<&Vehicle> = world.enemy_roster.iter().collect();
             v.sort_by(|a, b| a.raw_type.cmp(&b.raw_type));
             v
         };
@@ -1164,6 +1166,22 @@ pub fn simulate(plan: &Plan, world: &SimWorld, config: SimConfig) -> SimProgress
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duplicate_raw_type_roster_slots_are_all_counted() {
+        let mk = |delay: u32| -> Vehicle {
+            serde_json::from_value(serde_json::json!({"type": "Heli", "rawType": "BP_Heli", "vehType": "UH", "count": 2, "delay": delay})).unwrap()
+        };
+        let (a, b) = (mk(0), mk(600));
+        let mut w = world(open_grid(), Roads::default(), field(&[], &[]));
+        w.spawns = vec![(1000.0, 1950.0)];
+        w.enemy_vehicles = Arc::new(HashMap::from([(a.raw_type.clone(), a.clone())]));
+        w.enemy_roster = Arc::new(vec![a.clone()]);
+        let one = Prepared::new(&walk_plan(), &w, &cfg(EngageMode::StopAtContact, 50).clone()).heli_lambda;
+        w.enemy_roster = Arc::new(vec![a, b]);
+        let two = Prepared::new(&walk_plan(), &w, &cfg(EngageMode::StopAtContact, 50).clone()).heli_lambda;
+        assert!(one > 0.0 && two > one, "both slots count: {one} vs {two}");
+    }
+
     use super::*;
     use crate::data::VariantMeta;
     use crate::plan::{time_route, Plans};
@@ -1210,6 +1228,7 @@ mod tests {
             field: Arc::new(field),
             spawns: Vec::new(),
             enemy_vehicles: Arc::new(HashMap::new()),
+            enemy_roster: Arc::new(Vec::new()),
             sight: None,
             cfg: Config::default(),
             air_threats: Vec::new(),
@@ -1394,6 +1413,7 @@ mod tests {
         let mut w = world(open_grid(), Roads::default(), field(&[], &[]));
         w.spawns = vec![(1000.0, 1950.0)];
         let uh: Vehicle = serde_json::from_value(serde_json::json!({"type": "Heli", "rawType": "BP_Heli", "vehType": "UH", "count": 4})).unwrap();
+        w.enemy_roster = Arc::new(vec![uh.clone()]);
         w.enemy_vehicles = Arc::new(HashMap::from([(uh.raw_type.clone(), uh)]));
         w.air_threats = vec![ThreatZone { x: 1000.0, y: 1500.0, r: 250.0 }, ThreatZone { x: 1400.0, y: 1350.0, r: 150.0 }];
         let sim = Simulator::new(&walk_plan(), &w, cfg(EngageMode::StopAtContact, 50));

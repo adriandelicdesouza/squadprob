@@ -349,6 +349,8 @@ pub struct Live {
     pub data: MatchData,
     units: Arc<Units>,
     enemy_vehicles: Arc<HashMap<String, Vehicle>>,
+    /// Full enemy roster, keeping duplicate rawType slots with different delays.
+    enemy_roster: Arc<Vec<Vehicle>>,
     my_vehicles: Vec<Vehicle>,
     pub rules: Rules,
     cfg: Config,
@@ -534,6 +536,7 @@ impl Live {
         let enemy_unit = session.unit_of(session.enemy_team()).and_then(|u| units.get(u));
         let enemy_vehicles: HashMap<String, Vehicle> =
             enemy_unit.map(|u| u.vehicles.iter().map(|v| (v.raw_type.clone(), v.clone())).collect()).unwrap_or_default();
+        let enemy_roster: Vec<Vehicle> = enemy_unit.map(|u| u.vehicles.clone()).unwrap_or_default();
         let my_vehicles = session.unit_of(session.my_team).and_then(|u| units.get(u)).map(|u| u.vehicles.clone()).unwrap_or_default();
         let minimap_tex = data.minimap.clone().map(|img| {
             ctx.load_texture("minimap", img, egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR })
@@ -543,6 +546,7 @@ impl Live {
         let mut live = Live {
             history: History::default(),
             enemy_vehicles: Arc::new(enemy_vehicles),
+            enemy_roster: Arc::new(enemy_roster),
             my_vehicles,
             units,
             rules,
@@ -722,6 +726,7 @@ impl Live {
             rules: self.rules,
             cfg: self.cfg,
             enemy_vehicles: self.enemy_vehicles.clone(),
+            enemy_roster: self.enemy_roster.clone(),
             sight: self.sight.clone(),
             shapes: self.shapes.clone(),
         }
@@ -1328,7 +1333,7 @@ impl Live {
                 }
             }
             MarkKind::Vehicle => {
-                let roster: Vec<Vehicle> = self.enemy_vehicles.values().cloned().collect();
+                let roster: Vec<Vehicle> = self.enemy_roster.as_ref().clone();
                 vehicle_combo(ui, "eveh", &roster, &mut e.vehicle, &mut e.vclass);
             }
             MarkKind::Seen | MarkKind::Sound | MarkKind::Death => {
@@ -1696,7 +1701,7 @@ impl Live {
                     crate::widgets::field(ui, label, false, |t| t.hint_text("Which squad (optional)").desired_width(f32::INFINITY));
                 }
                 OutcomeKind::VehicleLost { side, vehicle, vclass } => {
-                    let roster: Vec<Vehicle> = if *side == Side::Mine { self.my_vehicles.clone() } else { self.enemy_vehicles.values().cloned().collect() };
+                    let roster: Vec<Vehicle> = if *side == Side::Mine { self.my_vehicles.clone() } else { self.enemy_roster.as_ref().clone() };
                     vehicle_combo(ui, ("ov", o.id), &roster, vehicle, vclass);
                 }
                 _ => {}
@@ -3345,7 +3350,7 @@ impl Live {
         if team == self.session.my_team {
             roster_list(self.my_vehicles.iter().cloned())
         } else {
-            roster_list(self.enemy_vehicles.values().cloned())
+            roster_list(self.enemy_roster.iter().cloned())
         }
     }
 
