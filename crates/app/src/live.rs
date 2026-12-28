@@ -2399,6 +2399,9 @@ impl Live {
 
     /// The capture zone whose icon is nearest the pointer, among the zones the map draws.
     fn flag_hit(&self, rect: Rect, pos: Pos2) -> Option<(usize, usize)> {
+        if !self.layer_on[0] {
+            return None;
+        }
         let mut best: Option<(f32, (usize, usize))> = None;
         for z in self.flag_frame().zones.iter().filter(|z| z.open) {
             let p = &self.data.layer.slots[z.slot].points[z.point];

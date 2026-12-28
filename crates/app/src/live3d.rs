@@ -467,6 +467,9 @@ impl Live {
     /// Capture zone volumes for the GPU (#119): every piece of each point still in play, as the
     /// game's shape at its real height, coloured by flag state like the outlines.
     fn zone_volumes(&self, v3: &View3d) -> Vec<crate::scenery::SVertex> {
+        if !self.layer_on[0] {
+            return Vec::new();
+        }
         let layer = &self.data.layer;
         let flags = self.flags_at(self.view_t);
         // one datum for the whole layer, from every capture point's pieces
@@ -494,12 +497,12 @@ impl Live {
 
     fn draw3d_layer(&self, v3: &View3d, painter: &egui::Painter, flag_order: bool) {
         let layer = &self.data.layer;
-        if layer.border.len() >= 3 {
+        if self.layer_on[2] && layer.border.len() >= 3 {
             for run in Self::draped(v3, &layer.border, true, 2.0) {
                 painter.add(Shape::line(run, Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 80, 60, 170))));
             }
         }
-        for z in &layer.protection_zones {
+        for z in layer.protection_zones.iter().filter(|_| self.layer_on[1]) {
             let c = if z.team == self.session.my_team { style::FRIEND } else { style::ENEMY };
             let rings: Vec<Vec<(f32, f32)>> = if z.shapes.is_empty() {
                 vec![Self::ground_ring(v3, (z.x, z.y), z.r)]
@@ -524,9 +527,9 @@ impl Live {
         }
         let flags = self.flags_at(self.view_t);
         // the mains, then each zone in play once, however many lanes list it (#155)
-        let mains = layer.slots.iter().filter(|s| s.team.is_some()).flat_map(|s| s.points.iter().map(|p| (p, FlagState::Neutral, None, None)));
+        let mains = layer.slots.iter().filter(|s| s.team.is_some() && self.layer_on[1]).flat_map(|s| s.points.iter().map(|p| (p, FlagState::Neutral, None, None)));
         let zones = self.zones(&flags);
-        let open = zones.iter().filter(|z| z.open).map(|z| (&layer.slots[z.slot].points[z.point], z.state, z.implied, z.number));
+        let open = zones.iter().filter(|z| z.open && self.layer_on[0]).map(|z| (&layer.slots[z.slot].points[z.point], z.state, z.implied, z.number));
         for (pt, st, implied, number) in mains.chain(open) {
             let col = match implied {
                 Some(imp) => style::flag_color(imp).gamma_multiply(0.7),
@@ -594,6 +597,9 @@ impl Live {
 
     /// The flag under the pointer: its pole and name label, for flags still in play.
     fn flag_hit3d(&self, v3: &View3d, p: Pos2) -> Option<(usize, usize)> {
+        if !self.layer_on[0] {
+            return None;
+        }
         let layer = &self.data.layer;
         let flags = self.flags_at(self.view_t);
         let mut best: Option<(f32, (usize, usize))> = None;
@@ -1030,5 +1036,28 @@ mod hidden_marks_tests {
         let Some((_, head)) = l.mark3d_pos(&v3, m) else { panic!("mark not on screen") };
         assert_eq!(l.mark_hit3d(&v3, head, true), Some(id));
         assert_eq!(l.mark_hit3d(&v3, head, false), None);
+    }
+
+    /// Flags switched off (`layer_on[0]`) take no clicks in 2D or 3D and draw no volumes (#496).
+    #[test]
+    fn hidden_flags_take_no_clicks() {
+        let (mut l, _ctx) = testlive::live();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(800.0, 600.0));
+        let mut v3 = View3d::new(2000.0, 2000.0, None);
+        v3.look_at(1000.0, 1000.0, 300.0);
+        v3.frame_for_test(rect);
+        let foot = v3.on_ground(1000.0, 1000.0, 0.0);
+        let mid = v3.project(foot + glam::Vec3::new(0.0, 20.0, 0.0)).expect("flag on screen");
+        let p2 = l.to_screen(rect, 1000.0, 1000.0);
+
+        l.layer_on[0] = true;
+        assert!(l.flag_hit(rect, p2).is_some());
+        assert!(l.flag_hit3d(&v3, mid).is_some());
+        assert!(!l.zone_volumes(&v3).is_empty());
+
+        l.layer_on[0] = false;
+        assert_eq!(l.flag_hit(rect, p2), None);
+        assert_eq!(l.flag_hit3d(&v3, mid), None);
+        assert!(l.zone_volumes(&v3).is_empty());
     }
 }
