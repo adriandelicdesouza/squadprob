@@ -491,11 +491,9 @@ pub fn compute_medals(entries: &[StatEntry]) -> Vec<Medal> {
         .any(|e| e.kit.is_anti_armor() && e.combat_score >= 800);
 
     // Hot streak: 3+ consecutive entries (in chronological order) with K/D >= 2.0
-    let mut sorted: Vec<&StatEntry> = entries.iter().collect();
-    sorted.sort_by(|a, b| a.played_at.cmp(&b.played_at));
     let mut streak = 0u32;
     let mut best_streak = 0u32;
-    for e in sorted {
+    for e in chronological(entries) {
         if e.kd() >= 2.0 && e.kills >= 4 {
             streak += 1;
             best_streak = best_streak.max(streak);
@@ -1849,6 +1847,15 @@ RTG,Date,Match ID,Server,Maps,Gamemode,Friendly Faction,,Tickets,,,,Enemy Factio
         let w = |d: &str, win| StatEntry { played_at: d.into(), win: Some(win), ..Default::default() };
         let st = compute_streaks(&[w("2026-01-01", true), w("2026-01-02", true), w("2026-01-03", true), w("2026-01-04", false)]);
         assert_eq!((st.best_win_streak, st.current_win_streak), (3, 0));
+    }
+
+    #[test]
+    fn hot_streak_follows_chronological_order_for_us_dates() {
+        let e = |d: &str, kills, deaths| StatEntry { played_at: d.into(), kills, deaths, ..Default::default() };
+        // Lexicographic order would be 10/1, 11/1, 5/1 (bad), 9/1 and cap the streak at 2.
+        let rows = [e("10/1/2025", 5, 1), e("5/1/2025", 0, 5), e("9/1/2025", 5, 1), e("11/1/2025", 5, 1)];
+        let medals = compute_medals(&rows);
+        assert!(medals.iter().find(|m| m.id == "hot_streak").unwrap().earned);
     }
 
     #[test]
