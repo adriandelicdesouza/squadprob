@@ -177,6 +177,7 @@ impl Picker {
                     if next {
                         self.units = [None, None];
                     }
+                    self.teams_for = None;
                     self.step = Step::Teams;
                     self.server_msg = Some(format!("{} · {} players", s.name, s.players));
                     let _ = self.layer(&ctx, remote, &m.raw_name);
@@ -277,11 +278,20 @@ impl Picker {
 
     /// Set up the Teams step for a layer. Factions are voted per team (#103), so a layer that offers
     /// a choice starts with nothing picked; a legacy layer with one setup per team keeps it.
+    /// Units already in `self.units` (filled from the server) survive when the layer allows them.
     fn enter_teams(&mut self, cat: &Catalog, l: &Layer) {
+        let prefilled = std::mem::replace(&mut self.units, [None, None]);
         self.faction_pick = [None, None];
-        self.units = [None, None];
         for k in 0..2 {
             let team = (k + 1) as u8;
+            let kept = prefilled[k].as_ref().filter(|u| {
+                cat.units.contains_key(u.as_str()) && (l.allowed_units(team).contains(u) || l.default_unit(team) == Some(u.as_str()))
+            });
+            if let Some(u) = kept {
+                self.faction_pick[k] = cat.units.get(u.as_str()).and_then(|x| x.faction.clone());
+                self.units[k] = Some(u.clone());
+                continue;
+            }
             let fs = factions::team_factions(l, &cat.units, team);
             if fs.len() == 1 {
                 self.faction_pick[k] = Some(fs[0].clone());
@@ -728,6 +738,7 @@ impl Picker {
                     let (v, l) = list[i].clone();
                     let raw = l.raw_name.clone();
                     self.layer_pick = Some((v, l));
+                    self.units = [None, None];
                     if let Some(ld) = self.layer(&ctx, remote, &raw) {
                         self.enter_teams(cat, &ld);
                     } else {
@@ -1087,6 +1098,44 @@ mod matchup_tests {
         assert!((b.win_rate.unwrap() - 2.0 / 3.0).abs() < 1e-6);
         assert!((b.avg_ticket_diff.unwrap() - 80.0 / 3.0).abs() < 1e-4);
         assert!(matchup_record(&log, "CAF", "RGF", None).is_none());
+    }
+}
+
+#[cfg(test)]
+mod prefill_tests {
+    use super::*;
+
+    fn unit(id: &str, f: &str) -> (String, squadprob_core::data::Unit) {
+        let u = serde_json::from_value(serde_json::json!({"id": id, "faction": f})).unwrap();
+        (id.to_string(), u)
+    }
+
+    #[test]
+    fn prefilled_units_survive_layer_load() {
+        let units: Units = [unit("USA_A", "USA"), unit("USA_B", "USA"), unit("RGF_A", "RGF"), unit("CAF_A", "CAF")].into_iter().collect();
+        let cat = Catalog { maps: Vec::new(), units: Arc::new(units) };
+        let layer: Layer = serde_json::from_value(serde_json::json!({
+            "rawName": "L", "name": "L", "gamemode": "RAAS", "variant": "v", "slots": [],
+            "units": {"1": ["USA_A", "USA_B"], "2": ["RGF_A"]},
+            "defaultUnits": {"1": "USA_A", "2": "RGF_A"}
+        }))
+        .unwrap();
+        let mut p = Picker::new();
+        // team 1: allowed, non-default; team 2: known unit the layer doesn't allow
+        p.units = [Some("USA_B".into()), Some("CAF_A".into())];
+        p.enter_teams(&cat, &layer);
+        assert_eq!(p.units[0].as_deref(), Some("USA_B"));
+        assert_eq!(p.faction_pick[0].as_deref(), Some("USA"));
+        assert_eq!(p.units[1].as_deref(), Some("RGF_A"));
+        assert_eq!(p.teams_for.as_deref(), Some("L"));
+        // a unit from another layer's catalogue entry is dropped
+        p.units = [Some("RGF_A".into()), None];
+        p.enter_teams(&cat, &layer);
+        assert_eq!(p.units[0].as_deref(), Some("USA_A"));
+        // clean start
+        p.units = [None, None];
+        p.enter_teams(&cat, &layer);
+        assert_eq!(p.units[1].as_deref(), Some("RGF_A"));
     }
 }
 
