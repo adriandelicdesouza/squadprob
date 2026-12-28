@@ -585,6 +585,15 @@ impl View3d {
         self.tilt.is_some()
     }
 
+    /// Set the screen rect and projection as `paint` would, without rendering (tests only).
+    #[cfg(test)]
+    pub fn frame_for_test(&mut self, rect: Rect) {
+        self.rect = rect;
+        let eye = self.cam.eye();
+        let proj = Mat4::perspective_rh(self.fov(), rect.width() / rect.height(), 0.5, 20000.0);
+        self.view_proj = proj * Mat4::look_at_rh(eye, eye + self.cam.forward(), Vec3::Y);
+    }
+
     /// The lens opening (radians) for the current pitch.
     pub fn fov(&self) -> f32 {
         fov_for(self.cam.pitch)
