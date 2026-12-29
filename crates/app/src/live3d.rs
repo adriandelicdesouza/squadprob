@@ -101,7 +101,7 @@ impl Live {
         let blended = self.reach_blend.update(base_expo, &self.reach);
         let exposure = if blended { Some(self.reach_blend.image()) } else { base_expo };
         let zones = if settings.show3d_zones { self.zone_volumes(&v3) } else { Vec::new() };
-        let units = self.units3d();
+        let units = self.units3d(settings.show3d_marks);
         let contours = self.contour_style(settings, &v3);
         let scene = Scene { minimap: self.data.minimap.as_deref(), overlay, heat, contours, exposure, grid: settings.show_grid, buildings: settings.show_buildings, trees: settings.show_trees, fx: settings.show3d_fx, zones: &zones, units: &units };
         v3.paint(ui, rect, rs, &scene);
@@ -882,7 +882,7 @@ impl Live {
     }
 
     /// Collect 3D vehicle, infantry, and spawn models for live marks, plans, and recent outcomes (#200).
-    pub(super) fn units3d(&self) -> Vec<UnitInstance> {
+    pub(super) fn units3d(&self, show_marks: bool) -> Vec<UnitInstance> {
         let mut out = Vec::new();
         let t = self.view_t;
         let to_tint = |c: Color32, k: f32| -> [f32; 3] {
@@ -890,8 +890,9 @@ impl Live {
             [lin(c.r()), lin(c.g()), lin(c.b())]
         };
 
-        // 1. Live / timeline marks
-        for m in self.visible_marks3d() {
+        // 1. Live / timeline marks (skipped when the 3D marks are switched off, #511)
+        let marks = if show_marks { self.visible_marks3d() } else { Vec::new() };
+        for m in marks {
             let age = t - m.t;
             let ended = m.end.is_some_and(|e| e <= t);
             let fade = match m.kind {
@@ -1036,6 +1037,24 @@ mod hidden_marks_tests {
         let Some((_, head)) = l.mark3d_pos(&v3, m) else { panic!("mark not on screen") };
         assert_eq!(l.mark_hit3d(&v3, head, true), Some(id));
         assert_eq!(l.mark_hit3d(&v3, head, false), None);
+    }
+
+    /// Marks switched off in the 3D view emit no live mesh instances (#511).
+    #[test]
+    fn hidden_marks_emit_no_meshes() {
+        let (mut l, _ctx) = testlive::live();
+        l.place(MarkKind::Vehicle, 1000.0, 1000.0, None, None);
+        l.view_t = l.session.state.marks.iter().map(|m| m.t).fold(0.0, f32::max) + 1.0;
+        assert!(!l.units3d(true).is_empty());
+        assert!(l.units3d(false).is_empty());
+        // plan units are unaffected by hiding marks
+        l.fork_plan_now();
+        l.plan_placing = Some(squadprob_core::plan::PlanKind::Hab);
+        assert!(l.plan_click((400.0, 500.0)));
+        let (with, without) = (l.units3d(true), l.units3d(false));
+        assert_eq!(without.len(), 1);
+        assert_eq!(without[0].x, 400.0);
+        assert_eq!(with.len(), without.len() + 1);
     }
 
     /// Flags switched off (`layer_on[0]`) take no clicks in 2D or 3D and draw no volumes (#496).
