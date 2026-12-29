@@ -146,6 +146,9 @@ impl Live {
                     note(ui, e);
                 }
             }
+            // a switch that is on stays usable, so it can always be turned off
+            let can_playbook = self.exp.playbook.available() || settings.show_playbook;
+            toggle_row(ui, &mut settings.show_playbook, "Scrim playbook", can_playbook, "Opening FOBs, HABs and first contacts of every match you played on this layer, by time slice and result. Blue is ours, red the enemy's. The Intel panel has the openings and the stratbook export.", "Needs two played matches on this layer");
             toggle_row(ui, &mut settings.show_model_lens, "Model Lens", true, "Draw why the model says what it does: exclusion rings (FOB spacing, 150 m round mains), what the marks saw, travel-time waves from the mains and flags, and vectors from each factor to the inspected place. An estimate.", "");
             let mut lens_open = self.lens.open;
             let lens_resp = toggle_row(ui, &mut lens_open, "Explain inspector", true, "A small window with prior and posterior and every factor behind them (rule, learned weight, raw score, source) for the inspected place. Click the map to pin a spot (Esc to unpin), or follow the cursor.", "");

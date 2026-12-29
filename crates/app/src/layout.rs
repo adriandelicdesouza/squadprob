@@ -715,6 +715,7 @@ impl Live {
         add(if settings.show_raas_probs { "Hide RAAS next-flag probabilities" } else { "Show RAAS next-flag probabilities" }.into(), String::new(), Do::ToggleExp("raas_probs"));
         add(if settings.show_raas_probes { "Hide best scout points" } else { "Show best scout points" }.into(), String::new(), Do::ToggleExp("raas_probes"));
         add(if settings.show_telemetry_strip { "Hide C2 telemetry strip" } else { "Show C2 telemetry strip" }.into(), String::new(), Do::ToggleExp("telemetry"));
+        add(if settings.show_playbook { "Hide the scrim playbook" } else { "Show the scrim playbook (past openings)" }.into(), String::new(), Do::ToggleExp("playbook"));
         add(if settings.show_rollout { "Hide the opening rollout" } else { "Show the opening rollout (meet-line)" }.into(), String::new(), Do::ToggleExp("rollout"));
         for (i, m) in squadprob_core::rollout::RolloutMode::ALL.iter().enumerate() {
             if !settings.show_rollout || settings.rollout_mode as usize != i {
@@ -888,6 +889,7 @@ impl Live {
                 "raas_probes" => settings.show_raas_probes = !settings.show_raas_probes,
                 "telemetry" => settings.show_telemetry_strip = !settings.show_telemetry_strip,
                 "rollout" => settings.show_rollout = !settings.show_rollout,
+                "playbook" => settings.show_playbook = !settings.show_playbook,
                 "lens" => settings.show_model_lens = !settings.show_model_lens,
                 "explain" => {
                     if self.lens.open {

@@ -153,6 +153,8 @@ pub(super) struct ExpState {
     pub sitrep_copied: Option<std::time::Instant>,
     /// The opening rollout map (#419) and its capture zone list.
     pub rollout: RolloutOverlay,
+    /// The scrim playbook (#491): the played matches on this layer and what they add up to.
+    pub playbook: crate::playbook_ui::PlaybookState,
     rollout_flags: Option<((u64, u64, i64), Vec<FlagRollout>)>,
     /// The hull-down defilade map (#420), and where its threat comes from.
     pub defilade: DefiladeOverlay,
@@ -207,6 +209,7 @@ impl Default for ExpState {
             profile_cache: None,
             sitrep_copied: None,
             rollout: RolloutOverlay::default(),
+            playbook: Default::default(),
             rollout_flags: None,
             defilade: DefiladeOverlay::default(),
             defilade_src: DefSource::default(),
@@ -407,6 +410,13 @@ impl Live {
         self.exp.rollout.sync(ctx, &self.data.grid, &self.data.layer, want);
         self.update_defilade(ctx, settings);
         self.update_mortar_cone(settings);
+        // the scrim playbook (#491): the matches are read in the background, the sum reworked only on a change
+        self.exp.playbook.sync(ctx, &self.session.layer, &self.data.layer, self.session.my_team, settings.show_playbook || intel_open);
+    }
+
+    /// Let the playbook read the saved matches.
+    pub fn set_paths(&mut self, paths: &crate::store::Paths) {
+        self.exp.playbook.paths = Some(paths.clone());
     }
 
     /// The helicopter landing zones (#461): worked out on a background thread, and again only when the
@@ -579,6 +589,11 @@ impl Live {
         if settings.show_threat_rings && !self.exp.threat_rings.is_empty() {
             crate::threat_overlay::draw_threat_rings(painter, &self.exp.threat_rings, at);
         }
+        if settings.show_playbook {
+            if let Some(p) = self.exp.playbook.summary() {
+                crate::playbook_ui::draw(painter, p, at);
+            }
+        }
         if settings.show_hab_proxy && !self.exp.hab_risks.is_empty() {
             crate::threat_overlay::draw_hab_proxy_rings(painter, &self.exp.hab_risks, at);
         }
@@ -637,6 +652,11 @@ impl Live {
         }
         if settings.show_threat_rings && !this.exp.threat_rings.is_empty() {
             crate::threat_overlay::draw_threat_rings(painter, &this.exp.threat_rings, at);
+        }
+        if settings.show_playbook {
+            if let Some(p) = this.exp.playbook.summary() {
+                crate::playbook_ui::draw(painter, p, at);
+            }
         }
         if settings.show_hab_proxy && !this.exp.hab_risks.is_empty() {
             crate::threat_overlay::draw_hab_proxy_rings(painter, &this.exp.hab_risks, at);
@@ -1003,6 +1023,12 @@ impl Live {
         ui.separator();
         egui::CollapsingHeader::new(RichText::new("Opening rollout").strong()).id_salt("exp-rollout").default_open(settings.show_rollout).show(ui, |ui| {
             self.exp_rollout_section(ui, settings);
+        });
+
+        // 5b. Scrim playbook (#491)
+        ui.separator();
+        egui::CollapsingHeader::new(RichText::new("Scrim playbook").strong()).id_salt("exp-playbook").default_open(settings.show_playbook).show(ui, |ui| {
+            crate::playbook_ui::section(ui, &mut self.exp.playbook, &mut settings.show_playbook);
         });
 
         // 6. Hull-down defilade (#420)

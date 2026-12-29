@@ -23,6 +23,7 @@ mod mortargrid;
 mod marquee;
 mod net;
 mod picker;
+mod playbook_ui;
 mod plan_mc;
 mod profile_ui;
 mod radial;
@@ -475,6 +476,7 @@ impl eframe::App for App {
                     Ok(data) => {
                         let units = self.catalog.as_mut().and_then(|c| c.poll()).and_then(|r| r.as_ref().ok()).map(|c| c.units.clone()).unwrap_or_default();
                         let mut live = Live::new(p.session, data, units, Rules::default(), &ctx);
+                        live.set_paths(&self.paths);
                         let enemy = live.session.enemy_team();
                         let layer = live.session.layer.clone();
                         let exposure = live.data.exposure.clone();
