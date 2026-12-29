@@ -854,7 +854,7 @@ fn evaluate_with(inp: &ModelInput, t: f32, areas: &[Area], eyes: bool) -> Field 
                         vm *= ch.carry.unwrap_or(0.25);
                     }
                     add_kernel(&ctx, &mut vacc, m.x, m.y, age, 30.0, vm, ch.vx, ch.vy, &vo(ch.manual));
-                } else if let Some(r) = ros.filter(|r| r.respawn > 0.0) {
+                } else if let Some(r) = ros.filter(|r| !r.single_use && r.respawn > 0.0) {
                     // destroyed: it comes back from the enemy main after its respawn time
                     let back = m.end.unwrap() + r.respawn * 60.0;
                     if let Some(main) = inp.layer.main_of(inp.enemy_team()) {
@@ -1449,6 +1449,40 @@ mod tests {
         let with = near(&lake_input(vec![m.clone()], Some(road)), 1000.0, 1500.0);
         let without = near(&lake_input(vec![m], None), 1000.0, 1500.0);
         assert!(with > 1.3 * without, "with {with} without {without}");
+    }
+
+    #[test]
+    fn single_use_vehicle_never_respawns_from_the_enemy_main() {
+        let veh_mass = |single_use: bool| {
+            let v: crate::data::Vehicle = serde_json::from_str(&format!(
+                r#"{{"type": "Drone", "rawType": "BP_D", "respawn": 1, "vehType": "MBT", "singleUse": {single_use}}}"#
+            ))
+            .unwrap();
+            let mut m = Mark::new(1, MarkKind::Vehicle, 300.0, 1000.0, 0.0);
+            m.vehicle = Some("Drone".into());
+            m.end = Some(10.0);
+            let mut inp = test_input(vec![m]);
+            inp.rules.main_spawn = 0.0;
+            inp.enemy_vehicles = Arc::new(HashMap::from([("Drone".to_string(), v)]));
+            let f = evaluate(&inp, 200.0);
+            mass_near_of(&f.vehicles, &f, 1900.0, 1000.0, 200.0)
+        };
+        let once = veh_mass(true);
+        let again = veh_mass(false);
+        assert!(once < 1e-4, "single-use vehicle respawned: {once}");
+        assert!(again > 0.1, "ordinary vehicle should respawn: {again}");
+    }
+
+    fn mass_near_of(v: &[f32], f: &Field, x: f32, y: f32, r: f32) -> f32 {
+        let mut s = 0.0;
+        for c in 0..f.w * f.h {
+            let cx = ((c % f.w) as f32 + 0.5) * f.cell;
+            let cy = ((c / f.w) as f32 + 0.5) * f.cell;
+            if (cx - x).hypot(cy - y) <= r {
+                s += v[c];
+            }
+        }
+        s
     }
 
     #[test]
