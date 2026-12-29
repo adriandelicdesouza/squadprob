@@ -1191,6 +1191,8 @@ impl Live {
         self.update_supply(&ctx, settings.supply_roads);
         self.update_ambush(&ctx, settings.show_ambush_spots);
         self.update_plan_scores(&ctx);
+        self.start_scenery(&ctx);
+        self.poll_scenery_job();
         self.update_exp_state(&ctx, settings);
         self.update_lens(&ctx, settings);
         self.explain_window(&ctx);
