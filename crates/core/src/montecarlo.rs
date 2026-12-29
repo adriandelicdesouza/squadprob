@@ -914,7 +914,8 @@ fn run_one(prep: &Prepared, config: &SimConfig, run: u32) -> RunOutcome {
     let steps = ((span / STEP_S).ceil() as usize).clamp(1, MAX_STEPS);
     let dt = (span / steps as f32).max(1e-3);
     for s in 0..=steps {
-        let t = prep.t0 + s as f32 * dt;
+        // land exactly on t1 at the last step so f32 rounding cannot leave t < track end
+        let t = if s == steps && span > 0.0 { prep.t1 } else { prep.t0 + s as f32 * dt };
         let step = s as i32;
         for (ui, u) in prep.units.iter().enumerate() {
             if stopped[ui] || out.unit_arrived[ui] || t < u.track.start() {
@@ -1273,6 +1274,26 @@ mod tests {
             }
         }
         v
+    }
+
+    #[test]
+    fn final_step_lands_on_t1_when_the_span_rounds_down() {
+        let w = world(open_grid(), Roads::default(), field(&[], &[]));
+        let mut prep = Prepared::new(&walk_plan(), &w, &cfg(EngageMode::StopAtContact, 1));
+        let t1 = 13.560_000_4f32;
+        prep.t0 = 0.0;
+        prep.t1 = t1;
+        let track = &mut prep.units[0].track;
+        track.pts = vec![(200.0, 1000.0), (250.0, 1000.0)];
+        track.ts = vec![0.0, t1];
+        // the stepped time falls short of t1 without the clamp
+        let span = prep.t1 - prep.t0;
+        let steps = ((span / STEP_S).ceil() as usize).clamp(1, MAX_STEPS);
+        let dt = (span / steps as f32).max(1e-3);
+        assert!(prep.t0 + steps as f32 * dt < t1, "precondition: un-clamped final step falls short of t1");
+        let out = run_one(&prep, &cfg(EngageMode::StopAtContact, 1), 0);
+        assert!(out.arrived, "unit must arrive on the final step");
+        assert_eq!(out.unit_arrived, vec![true; prep.units.len()]);
     }
 
     #[test]
