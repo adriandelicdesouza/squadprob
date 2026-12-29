@@ -11,7 +11,24 @@ fn note(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(11.0).color(style::TEXT_DIM));
 }
 
+/// Whether any mark active at `t` gets a ring from `fob_advisor::threat_rings`.
+fn marks_have_threats(marks: &[squadprob_core::session::Mark], t: f32) -> bool {
+    use squadprob_core::session::{DeployableKind, MarkKind};
+    marks.iter().filter(|m| m.active_at(t)).any(|m| match m.kind {
+        MarkKind::Weapon => matches!(m.deployable, Some(DeployableKind::Tow | DeployableKind::Mortar)),
+        MarkKind::Vehicle => matches!(m.vclass.as_deref(), Some("MBT" | "IFV")),
+        MarkKind::Hab | MarkKind::Rally | MarkKind::Fob => true,
+        _ => false,
+    })
+}
+
 impl Live {
+    /// True when a mark on the map at the viewed time would get a threat ring, so the switch can be used
+    /// before the background ring job has landed.
+    pub(super) fn has_threat_marks(&self) -> bool {
+        marks_have_threats(&self.session.state.marks, self.view_t)
+    }
+
     pub(super) fn view_section(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
         self.test_match_toggle(ui);
         ui.add_space(4.0);
@@ -80,7 +97,7 @@ impl Live {
             toggle_row(ui, &mut settings.show_lanes, "Lane lines", true, "The lanes between the flags", "");
             toggle_row(ui, &mut settings.show_next_chances, "Next-flag chances", true, "Lane percentages for the next flag", "");
             toggle_row(ui, &mut settings.show_distances, "Distances", true, "Distances along lanes and for the mortar", "");
-            let has_raas = !self.exp.raas_probs.is_empty();
+            let has_raas = !self.exp.raas_probs.is_empty() || settings.show_raas_probs;
             toggle_row(ui, &mut settings.show_raas_probs, "RAAS next-flag odds", has_raas, "Lane-based odds on capture zones not yet confirmed. An estimate.", "No unconfirmed multi-lane RAAS points left on this layer");
             let on3d = self.show_3d;
             toggle_row(ui, &mut settings.show3d_flag_order, "Flag order (3D)", on3d, "Number the flags in capture order in 3D", "Switch to 3D first");
@@ -97,7 +114,7 @@ impl Live {
             let has_field = self.cache.sample(self.view_t).is_some();
             toggle_row(ui, &mut settings.show_recon_gaps, "Recon gaps & where to look", has_field, "Where the enemy is likely and nobody has looked, and the best 3 checks. An estimate.", "Waiting for the enemy presence model to finish");
             // a switch that is on stays usable, so it can always be turned off
-            let has_threats = !self.exp.threat_rings.is_empty() || settings.show_threat_rings;
+            let has_threats = self.has_threat_marks() || settings.show_threat_rings;
             toggle_row(ui, &mut settings.show_threat_rings, "Enemy threat rings (WEZ)", has_threats, "Weapon reach and rule radii round marked enemy armour, TOWs, mortars, HABs and rallies", "Mark an enemy vehicle, emplacement, HAB, FOB or rally first");
             let has_habs = self.session.state.marks.iter().any(|m| m.active_at(self.view_t) && (m.kind == MarkKind::Hab || (m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Hab))));
             let has_habs = has_habs || settings.show_hab_proxy;
@@ -180,5 +197,32 @@ impl Live {
                 note(ui, &format!("Last update shown {ms:.0} ms after the edit"));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::marks_have_threats;
+    use squadprob_core::session::{DeployableKind, Mark, MarkKind};
+
+    #[test]
+    fn has_threat_marks_matches_threat_ring_eligibility() {
+        assert!(!marks_have_threats(&[], 0.0));
+        let mut tow = Mark::new(1, MarkKind::Weapon, 1.0, 1.0, 0.0);
+        tow.deployable = Some(DeployableKind::Tow);
+        let mut ammo = Mark::new(2, MarkKind::Weapon, 1.0, 1.0, 0.0);
+        ammo.deployable = Some(DeployableKind::AmmoCrate);
+        let mut truck = Mark::new(3, MarkKind::Vehicle, 1.0, 1.0, 0.0);
+        truck.vclass = Some("LOGI".into());
+        let mut mbt = Mark::new(4, MarkKind::Vehicle, 1.0, 1.0, 0.0);
+        mbt.vclass = Some("MBT".into());
+        let mut gone = Mark::new(5, MarkKind::Rally, 1.0, 1.0, 0.0);
+        gone.end = Some(1.0);
+        assert!(marks_have_threats(&[tow], 0.0));
+        assert!(!marks_have_threats(&[ammo, truck], 0.0));
+        assert!(marks_have_threats(&[mbt], 0.0));
+        assert!(marks_have_threats(&[Mark::new(6, MarkKind::Hab, 1.0, 1.0, 0.0)], 0.0));
+        assert!(marks_have_threats(&[Mark::new(7, MarkKind::Fob, 1.0, 1.0, 0.0)], 0.0));
+        assert!(!marks_have_threats(&[gone], 10.0));
     }
 }
