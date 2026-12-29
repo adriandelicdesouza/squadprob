@@ -511,6 +511,17 @@ pub fn label(painter: &egui::Painter, p: Pos2, anchor: Align2, text: &str, size:
     painter.text(p, anchor, text, font, color);
 }
 
+/// A compact callsign pill above a friendly mark (#488), the same in 2D and 3D. `p` is the mark's centre,
+/// `s` its icon size.
+pub fn callsign_pill(painter: &egui::Painter, p: Pos2, s: f32, text: &str, fade: f32) {
+    let font = FontId::proportional(10.0);
+    let galley = painter.layout_no_wrap(text.to_string(), font, Color32::BLACK.gamma_multiply(fade));
+    let size = galley.size() + Vec2::new(8.0, 2.0);
+    let r = egui::Rect::from_center_size(p - Vec2::new(0.0, s + size.y / 2.0 + 2.0), size);
+    painter.rect_filled(r, size.y / 2.0, FRIEND.gamma_multiply(0.9 * fade));
+    painter.galley(r.center() - galley.size() / 2.0, galley, Color32::BLACK);
+}
+
 /// Grid column letter like Squad's minimap grid (A, B, ... Z, AA, ...).
 pub fn grid_letter(i: usize) -> String {
     let mut i = i;

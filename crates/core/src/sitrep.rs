@@ -8,7 +8,7 @@ use crate::data::Layer;
 use crate::field::Field;
 use crate::flags;
 use crate::fobhunt::Spot;
-use crate::session::{point_key, DeployableKind, FlagState, MarkKind};
+use crate::session::{point_key, DeployableKind, FlagState, Mark, MarkKind};
 use crate::vehicles::Row;
 use std::collections::{BTreeMap, HashMap};
 
@@ -125,6 +125,12 @@ pub struct ParsedCallout {
     pub grid_label: String,
     /// One line for the log: "Enemy BTR at C4-5, heading north-west".
     pub summary: String,
+    /// Compass degrees, for a call made from an ally (#488): the mark is a bearing, not a point.
+    pub bearing_deg: Option<f32>,
+    /// The distance called along that bearing (m).
+    pub range_m: Option<f32>,
+    /// The callsign of the friendly mark the bearing is from, as the mark shows it.
+    pub anchor_callsign: Option<String>,
 }
 
 /// Why a callout could not be read.
@@ -370,6 +376,96 @@ pub fn parse_callout(input: &str, map_w: f32, map_h: f32) -> Result<ParsedCallou
         deployable: t.deployable,
         grid_label: label,
         summary,
+        bearing_deg: None,
+        range_m: None,
+        anchor_callsign: None,
+    })
+}
+
+/// A bearing call read from an ally's callsign: "me 245", "s2 110 400m btr", "sq3 bearing 090".
+struct Anchored {
+    mark: usize,
+    deg: f32,
+    range_m: Option<f32>,
+    thing: Option<Thing>,
+}
+
+/// A distance word: "400m", "0.4km", "400" is not one (a bare number is the bearing).
+fn range_of(w: &str) -> Option<f32> {
+    let (num, mul) = match w.strip_suffix("km") {
+        Some(n) => (n, 1000.0),
+        None => (w.strip_suffix('m')?, 1.0),
+    };
+    num.parse::<f32>().ok().filter(|v| *v > 0.0 && v.is_finite()).map(|v| v * mul)
+}
+
+/// The friendly mark a callsign word names, and what else the call says. The latest active mark wins
+/// when several share a callsign. None unless a callsign and a bearing are both there.
+fn scan_anchored(input: &str, marks: &[Mark], t: f32) -> Option<Anchored> {
+    let lower = input.to_lowercase();
+    let words: Vec<&str> =
+        lower.split(|c: char| c.is_whitespace() || c == ',' || c == ';').map(|w| w.trim_matches(|c: char| ".!?:".contains(c))).filter(|w| !w.is_empty()).collect();
+    let pick = |w: &str| {
+        marks.iter().enumerate().filter(|(_, m)| m.kind == MarkKind::Friendly && !m.removed && m.active_at(t) && m.answers_to(w)).max_by(|a, b| a.1.t.total_cmp(&b.1.t)).map(|(i, _)| i)
+    };
+    // the first word that names an ally; a bare digit only counts as the first word of the call
+    let (at, mark) = words.iter().enumerate().find_map(|(i, w)| {
+        let bare = w.chars().all(|c| c.is_ascii_digit());
+        (i == 0 || !bare).then(|| pick(w)).flatten().map(|m| (i, m))
+    })?;
+    let (mut deg, mut range_m, mut found, mut after_bearing) = (None, None, None, false);
+    for w in words.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, w)| w) {
+        let was = std::mem::replace(&mut after_bearing, false);
+        let num = w.trim_end_matches('°').trim_end_matches("deg");
+        if let Some(r) = range_of(w) {
+            range_m.get_or_insert(r);
+        } else if matches!(*w, "bearing" | "brg" | "azimuth" | "heading") {
+            after_bearing = true;
+        } else if let Some(d) = num.parse::<f32>().ok().filter(|d| (0.0..=360.0).contains(d)).filter(|_| deg.is_none()) {
+            deg = Some(d);
+        } else if let Some(d) = compass(w).filter(|_| deg.is_none() || was) {
+            deg = Some(d);
+        } else if let Some(th) = thing(w) {
+            if found.is_none_or(|f: Thing| priority(th.kind) > priority(f.kind)) {
+                found = Some(th);
+            }
+        }
+    }
+    Some(Anchored { mark, deg: deg?.rem_euclid(360.0), range_m, thing: found })
+}
+
+/// Like `parse_callout`, but a call from one of our own ("me 245", "s2 110 400m btr", "tank 065",
+/// "sq3 bearing 090") is read as a bearing from the active friendly mark with that callsign or label
+/// (#488). The mark is the anchor; `x`/`y` are its position. Anything that is not such a call reads
+/// as `parse_callout` does. `t` is the match time now.
+pub fn parse_callout_with_marks(input: &str, map_w: f32, map_h: f32, marks: &[Mark], t: f32) -> Result<ParsedCallout, CalloutError> {
+    let Some(a) = scan_anchored(input, marks, t) else { return parse_callout(input, map_w, map_h) };
+    let m = &marks[a.mark];
+    let call = m.callsign.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| m.label.clone());
+    let th = a.thing.unwrap_or(SEEN);
+    // the target's kind rides on the bearing mark as a label, as typed ("BTR"); only vehicles and guns have one
+    let hint = th.hint.map(str::to_string);
+    let what = match &hint {
+        Some(h) => format!("enemy {h}"),
+        None => "enemy".to_string(),
+    };
+    let range = a.range_m.map(|r| if r >= 1000.0 { format!(" at {:.1} km", r / 1000.0) } else { format!(" at {r:.0} m") }).unwrap_or_default();
+    let summary = sentence(format!("{what} bearing {:03.0}° from {call}{range}", a.deg));
+    Ok(ParsedCallout {
+        kind: MarkKind::Bearing,
+        x: m.x,
+        y: m.y,
+        radius_m: 0.0,
+        count: 1,
+        heading_rad: None,
+        vehicle_or_weapon_hint: hint,
+        vclass: th.vclass.map(str::to_string),
+        deployable: th.deployable,
+        grid_label: grid_label(m.x, m.y, 0),
+        summary,
+        bearing_deg: Some(a.deg),
+        range_m: a.range_m,
+        anchor_callsign: Some(call),
     })
 }
 
@@ -419,8 +515,28 @@ fn compass_abbr(deg: f32) -> &'static str {
 /// HABs, FOBs, rallies, weapons and cleared areas get neither. None for an empty box. `map_w` and
 /// `map_h` are the map's size in metres.
 pub fn callout_hint(input: &str, map_w: f32, map_h: f32) -> Option<CalloutHint> {
+    callout_hint_with_marks(input, map_w, map_h, &[], 0.0)
+}
+
+/// `callout_hint`, aware of the friendly callsigns on the map (#488): a call from an ally gets its own
+/// guide (bearing, then range and kind).
+pub fn callout_hint_with_marks(input: &str, map_w: f32, map_h: f32, marks: &[Mark], t: f32) -> Option<CalloutHint> {
     if input.trim().is_empty() {
         return None;
+    }
+    if let Ok(c) = parse_callout_with_marks(input, map_w, map_h, marks, t).and_then(|c| c.bearing_deg.map(|_| c).ok_or(CalloutError::NoGrid)) {
+        let call = c.anchor_callsign.clone().unwrap_or_default();
+        let mut more: Vec<&str> = Vec::new();
+        if c.range_m.is_none() {
+            more.push("range (400m)");
+        }
+        if c.vehicle_or_weapon_hint.is_none() {
+            more.push("kind (btr)");
+        }
+        let next_tokens = if more.is_empty() { "Enter to place".to_string() } else { format!("Enter to place, or add {}", and_list(&more)) };
+        let deg = c.bearing_deg.unwrap_or(0.0);
+        let kind = c.vehicle_or_weapon_hint.clone().unwrap_or_else(|| "btr".into());
+        return Some(CalloutHint { recognized: c.summary, next_tokens, example: format!("{call} {deg:03.0} 400m {kind}"), ready: true, error: None });
     }
     let s = scan(input);
     let last = s.last.clone().unwrap_or_default();
@@ -654,6 +770,47 @@ mod tests {
 
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    fn ally(id: u64, call: &str, x: f32, y: f32) -> Mark {
+        let mut m = Mark::new(id, MarkKind::Friendly, x, y, 0.0);
+        m.callsign = Some(call.to_string());
+        m
+    }
+
+    #[test]
+    fn a_call_from_an_ally_is_a_bearing_from_that_mark() {
+        let marks = [ally(1, "Me", 100.0, 200.0), ally(2, "2", 500.0, 600.0), ally(3, "Tank", 900.0, 100.0)];
+        let p = |s: &str| parse_callout_with_marks(s, W, W, &marks, 10.0).unwrap_or_else(|e| panic!("{s}: {e}"));
+        let c = p("me 245");
+        assert_eq!((c.kind, c.x, c.y, c.bearing_deg, c.range_m), (MarkKind::Bearing, 100.0, 200.0, Some(245.0), None));
+        assert_eq!(c.anchor_callsign.as_deref(), Some("Me"));
+        let c = p("s2 110 400m btr");
+        assert_eq!((c.x, c.y, c.bearing_deg, c.range_m), (500.0, 600.0, Some(110.0), Some(400.0)));
+        assert_eq!(c.vehicle_or_weapon_hint.as_deref(), Some("BTR"));
+        assert_eq!(p("tank 065").bearing_deg, Some(65.0));
+        assert_eq!(p("sq2 bearing 090").bearing_deg, Some(90.0));
+        assert_eq!(p("2 ne 0.4km").range_m, Some(400.0));
+        assert_eq!(p("2 ne 0.4km").bearing_deg, Some(45.0));
+        assert_eq!(p("me 360").bearing_deg, Some(0.0));
+    }
+
+    #[test]
+    fn an_ally_call_needs_an_active_mark_and_a_bearing() {
+        let mut gone = ally(2, "2", 1.0, 1.0);
+        gone.removed = true;
+        let mut left = ally(3, "3", 1.0, 1.0);
+        left.end = Some(5.0);
+        let marks = [ally(1, "Me", 100.0, 200.0), gone, left];
+        // no such ally, removed, left before now, or no bearing: read as a plain callout
+        for s in ["s4 110", "s2 110", "s3 110", "me btr"] {
+            assert_eq!(parse_callout_with_marks(s, W, W, &marks, 10.0), parse_callout(s, W, W), "{s}");
+        }
+        // a grid callout is unchanged
+        assert_eq!(parse_callout_with_marks("btr C4-5 nw", W, W, &marks, 10.0), parse_callout("btr C4-5 nw", W, W));
+        let h = callout_hint_with_marks("me 245", W, W, &marks, 10.0).unwrap();
+        assert!(h.ready && h.recognized.contains("245"), "{h:?}");
+        assert_eq!(callout_hint_with_marks("me 245", W, W, &[], 10.0), callout_hint("me 245", W, W));
     }
 
     #[test]
