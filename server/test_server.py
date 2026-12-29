@@ -102,6 +102,27 @@ class MatchRouteTests(unittest.TestCase):
         self.assertEqual(listed, {"real": False, "test": True, "notest": False, "plantest": True})
         self.assertEqual(self.call("/api/v2/matches/test")[1]["excluded"], True)
 
+    def test_data_static_rejects_sibling_prefix_traversal(self):
+        sibling = Path(self.tmp.name) / "data-secret"
+        sibling.mkdir()
+        (sibling / "x.txt").write_text("secret")
+        try:
+            urlopen(Request(self.base + "/data/..%2Fdata-secret%2Fx.txt"))
+            self.fail("expected 404")
+        except Exception as e:
+            self.assertEqual(e.code, 404)
+        # a legitimate file still serves
+        with urlopen(Request(self.base + "/data/index.json")) as r:
+            self.assertEqual(r.status, 200)
+
+    def test_history_skips_non_integer_my_team(self):
+        self.save("good")
+        self.save("bad", my_team="abc")
+        self.save("none", my_team=None)
+        s, h = self.call("/api/v2/history?layer=Narva_RAAS_v1&enemy_team=2&res=16")
+        self.assertEqual(s, 200)
+        self.assertEqual(h["matches"], 1)
+
     def test_delete_a_match(self):
         self.save("keep")
         self.save("gone")
