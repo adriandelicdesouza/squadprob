@@ -164,7 +164,7 @@ fn callout_guide(ui: &mut egui::Ui, hint: Option<&squadprob_core::sitrep::Callou
     ui.spacing_mut().item_spacing.y = 1.0;
     let small = |t: String, c: Color32| RichText::new(t).size(11.0).color(c);
     let Some(h) = hint else {
-        ui.label(small("Tip: type a callout such as \"btr C4-5 x2 nw\" and press Enter to place it".into(), style::TEXT_DIM));
+        ui.label(small("Tip: type a callout such as \"btr C4-5 x2 nw\", or a bearing from an ally such as \"s2 110 400m btr\", and press Enter".into(), style::TEXT_DIM));
         return;
     };
     ui.horizontal_wrapped(|ui| {
@@ -779,7 +779,7 @@ impl Live {
         hits.sort_by_key(|h| h.0);
         if let Some((x, y)) = parse_grid(&q).filter(|p| p.0 < self.data.meta.width && p.1 < self.data.meta.height) {
             hits.insert(0, (0, Entry { label: format!("Go to grid {}", q.to_uppercase()), hint: String::new(), act: Do::Goto(x, y) }));
-        } else if let Ok(c) = squadprob_core::sitrep::parse_callout(&q, self.data.meta.width, self.data.meta.height) {
+        } else if let Ok(c) = squadprob_core::sitrep::parse_callout_with_marks(&q, self.data.meta.width, self.data.meta.height, &self.session.state.marks, self.view_t) {
             hits.insert(0, (0, Entry { label: format!("Place: {}", c.summary), hint: c.grid_label.clone(), act: Do::Callout(c) }));
         }
         let (up, down, enter, esc) = ctx.input_mut(|i| {
@@ -796,7 +796,7 @@ impl Live {
         let mut pick = (enter && !hits.is_empty()).then_some(find.sel);
         let rect = self.map_rect;
         let (mw, mh) = (self.data.meta.width, self.data.meta.height);
-        let hint = squadprob_core::sitrep::callout_hint(&find.query, mw, mh);
+        let hint = squadprob_core::sitrep::callout_hint_with_marks(&find.query, mw, mh, &self.session.state.marks, self.view_t);
         let list_h = find_list_height(hits.len(), (rect.height() - 260.0).clamp(120.0, 330.0));
         let area = egui::Area::new(egui::Id::unique("find")).order(egui::Order::Foreground).pivot(Align2::CENTER_TOP).fixed_pos(Pos2::new(rect.center().x, self.chrome_top(rect) + 20.0)).show(ctx, |ui| {
             card().inner_margin(8.0).show(ui, |ui| {

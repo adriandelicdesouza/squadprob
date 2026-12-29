@@ -1330,6 +1330,24 @@ impl Live {
                     });
                     crate::widgets::field(ui, &mut e.label, false, |t| t.hint_text("Label e.g. SQ2").desired_width(90.0));
                 });
+                // callsign (#488): a few presets, or type your own
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Callsign").color(style::TEXT_DIM));
+                    let mut text = e.callsign.clone().unwrap_or_default();
+                    egui::ComboBox::from_id_salt("callsign").selected_text(if text.is_empty() { "None" } else { text.as_str() }).width(70.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(text.is_empty(), "None").clicked() {
+                            text.clear();
+                        }
+                        for c in squadprob_core::session::CALLSIGN_PRESETS {
+                            if ui.selectable_label(text == c, c).clicked() {
+                                text = c.to_string();
+                            }
+                        }
+                    });
+                    crate::widgets::field(ui, &mut text, false, |t| t.hint_text("Custom").desired_width(60.0));
+                    text = text.chars().take(12).collect();
+                    e.callsign = Some(text).filter(|c| !c.trim().is_empty());
+                });
                 if e.friendly == Some(FriendlyKind::Vehicle) {
                     vehicle_combo(ui, "fveh", &self.my_vehicles, &mut e.vehicle, &mut e.vclass);
                 }
@@ -1473,7 +1491,7 @@ impl Live {
             self.edit(|st, _| st.marks.retain(|x| x.id != id));
         } else if e != m {
             // text fields commit on every change; coalesce typing into one undo step per field focus
-            let typing = e.note != m.note || e.label != m.label;
+            let typing = e.note != m.note || e.label != m.label || e.callsign != m.callsign;
             if typing {
                 if let Some(x) = self.session.mark_mut(id) {
                     *x = e;
@@ -3288,6 +3306,9 @@ impl Live {
             match m.bearing {
                 Some(_) => style::draw_bearing(painter, p, bearings::icon_offset(m).normalized(), s, fade, sel),
                 None => style::draw_mark_of(painter, p, m, s, fade, sel),
+            }
+            if let Some(c) = m.callsign.as_deref().filter(|c| m.kind == MarkKind::Friendly && !c.is_empty()) {
+                style::callsign_pill(painter, p, s, c, fade);
             }
             if ended {
                 let d = s * 0.9;

@@ -351,12 +351,44 @@ pub struct Mark {
     /// The direction called, on a bearing mark (#365).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearing: Option<Bearing>,
+    /// Squad callsign of a friendly mark (#488): "Me", "1".."9", "Tank", "Heli", or free text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callsign: Option<String>,
     /// Where this mark was before it was last dragged (#473): the origin of its displacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<(f32, f32)>,
     /// Match time of that drag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_at: Option<f32>,
+}
+
+/// Callsign presets for a friendly mark (#488): the compact selector offers these (nine or fewer).
+pub const CALLSIGN_PRESETS: [&str; 9] = ["Me", "1", "2", "3", "4", "5", "6", "Tank", "Heli"];
+
+/// A callsign or label reduced to what it is matched on: "SQ2", "s2", "squad 2" and "2" all give "2";
+/// "me", "tank" and "heli" give themselves; anything else is lower-case letters and digits.
+/// None when nothing is left.
+pub fn normalize_callsign(s: &str) -> Option<String> {
+    let k: String = s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let digits = ["squad", "sq", "s"].iter().find_map(|p| k.strip_prefix(p)).unwrap_or(&k);
+    if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        return Some(digits.trim_start_matches('0').to_string()).filter(|d| !d.is_empty());
+    }
+    match k.as_str() {
+        "" => None,
+        "helo" | "helicopter" | "chopper" => Some("heli".to_string()),
+        _ => Some(k),
+    }
+}
+
+impl Mark {
+    /// Whether the friendly mark answers to this callsign (compared normalized), by its callsign or,
+    /// failing that, its label.
+    pub fn answers_to(&self, call: &str) -> bool {
+        let Some(want) = normalize_callsign(call) else { return false };
+        let own = self.callsign.as_deref().filter(|c| !c.is_empty()).unwrap_or(self.label.as_str());
+        self.kind == MarkKind::Friendly && normalize_callsign(own).is_some_and(|k| k == want)
+    }
 }
 
 /// Squad's match time limit (#108): every vanilla round is capped at two hours. Not a setting.
@@ -402,6 +434,7 @@ impl Mark {
             fob: None,
             removed: false,
             bearing: None,
+            callsign: None,
             moved_from: None,
             moved_at: None,
         }
@@ -1123,6 +1156,25 @@ mod tests {
         // the reading error and the distance may be left out
         let b: Bearing = serde_json::from_str(r#"{"deg":245.0}"#).unwrap();
         assert_eq!(b, Bearing::new(245.0));
+    }
+
+    #[test]
+    fn callsigns_normalize_and_old_saves_open() {
+        for (a, b) in [("SQ2", "2"), ("s2", "2"), ("Squad 2", "2"), ("2", "2"), ("Me", "me"), ("TANK", "tank"), ("Helo", "heli"), ("Heli", "heli")] {
+            assert_eq!(normalize_callsign(a).as_deref(), Some(b), "{a}");
+        }
+        assert_eq!(normalize_callsign(" - "), None);
+        assert!(CALLSIGN_PRESETS.len() <= 9);
+        let old: Mark = serde_json::from_str(r#"{"id":4,"kind":"friendly","x":1.0,"y":2.0,"t":3.0}"#).unwrap();
+        assert_eq!(old.callsign, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("callsign"));
+        let mut m = Mark::new(5, MarkKind::Friendly, 1.0, 2.0, 3.0);
+        m.callsign = Some("Tank".into());
+        assert_eq!(serde_json::from_str::<Mark>(&serde_json::to_string(&m).unwrap()).unwrap(), m);
+        assert!(m.answers_to("tank") && !m.answers_to("heli"));
+        let mut l = Mark::new(6, MarkKind::Friendly, 0.0, 0.0, 0.0);
+        l.label = "SQ3".into();
+        assert!(l.answers_to("s3") && l.answers_to("3"));
     }
 
     #[test]

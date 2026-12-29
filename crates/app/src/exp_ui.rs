@@ -30,6 +30,7 @@ use squadprob_core::mortar;
 use squadprob_core::profile::{self, Profile, ProfileParams};
 use squadprob_core::rollout::{FlagRollout, RolloutMode};
 use squadprob_core::search::{self, SearchMap};
+use squadprob_core::session::Bearing;
 use squadprob_core::sitrep::{self, ParsedCallout, Sitrep, SitrepInput};
 use squadprob_core::stats::StatEntry;
 use squadprob_core::tactics::{
@@ -1124,9 +1125,14 @@ impl Live {
         let vclass = c.vclass;
         let deployable = c.deployable;
         let label = c.vehicle_or_weapon_hint;
+        // a call from an ally (#488): a bearing anchored at that friendly mark, with its range
+        let bearing = c.bearing_deg.map(|deg| Bearing { dist: c.range_m, ..Bearing::new(deg) });
         // one edit, so one undo step (#450)
         let id = self.place_with(c.kind, c.x, c.y, None, heading.map(|h| h.0), heading.map(|h| h.1), radius, None, None, |m| {
             m.count = count;
+            if bearing.is_some() {
+                m.bearing = bearing;
+            }
             if vclass.is_some() {
                 m.vclass = vclass;
             }
@@ -1213,6 +1219,9 @@ mod tests {
             deployable: None,
             grid_label: "C4-5".into(),
             summary: "Enemy BTR at C4-5".into(),
+            bearing_deg: None,
+            range_m: None,
+            anchor_callsign: None,
         };
         l.apply_callout(c);
         let m = l.session.state.marks.last().unwrap();
@@ -1221,6 +1230,24 @@ mod tests {
         l.undo();
         assert!(l.session.state.marks.is_empty());
         assert!(!l.history.can_undo());
+    }
+
+    #[test]
+    fn an_ally_bearing_call_is_one_undo_step() {
+        let (mut l, _ctx) = testlive::live();
+        let mut ally = Mark::new(1, MarkKind::Friendly, 400.0, 500.0, 0.0);
+        ally.callsign = Some("2".into());
+        l.session.state.marks.push(ally);
+        let c = sitrep::parse_callout_with_marks("s2 110 400m btr", 3000.0, 3000.0, &l.session.state.marks, 10.0).unwrap();
+        let before = l.session.state.marks.len();
+        l.apply_callout(c);
+        assert_eq!(l.session.state.marks.len(), before + 1);
+        let m = l.session.state.marks.last().unwrap();
+        assert_eq!((m.kind, m.x, m.y, m.label.as_str()), (MarkKind::Bearing, 400.0, 500.0, "BTR"));
+        let b = m.bearing.unwrap();
+        assert_eq!((b.deg, b.dist, b.err), (110.0, Some(400.0), Bearing::new(110.0).err));
+        l.undo();
+        assert_eq!(l.session.state.marks.len(), before);
     }
 
     #[test]

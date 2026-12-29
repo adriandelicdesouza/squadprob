@@ -673,6 +673,9 @@ impl Live {
                 Some(dir) => style::draw_bearing(painter, head, dir, s, fade, sel),
                 None => style::draw_mark_of(painter, head, m, s, fade, sel),
             }
+            if let Some(c) = m.callsign.as_deref().filter(|c| m.kind == MarkKind::Friendly && !c.is_empty()) {
+                style::callsign_pill(painter, head, s, c, fade);
+            }
         }
     }
 
