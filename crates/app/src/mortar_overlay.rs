@@ -267,6 +267,194 @@ impl Live {
     }
 }
 
+/// One impact's counter-battery picture (#506): the band the tube is in, and the buildable ground in it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct CbEntry {
+    pub id: u64,
+    pub impact: (f32, f32),
+    pub band: mortar::OriginBand,
+    /// Buildable candidate cells with their share of the weight, best first, and the cell size (m).
+    pub cells: Vec<(f32, f32, f32)>,
+    pub step: f32,
+}
+
+/// What the counter-battery picture was worked out for.
+pub(super) type CbKey = Vec<[u32; 8]>;
+
+/// The weapons an Impact mark can be fired from, as the card offers them.
+const CB_WEAPONS: [(squadprob_core::session::DeployableKind, &str); 2] =
+    [(squadprob_core::session::DeployableKind::Mortar, "Mortar"), (squadprob_core::session::DeployableKind::RocketPod, "UB-32")];
+
+/// The reverse-origin input an Impact mark stands for.
+pub(super) fn cb_input(m: &Mark) -> mortar::ReverseOriginInput {
+    let mut inp = mortar::ReverseOriginInput::new((m.x, m.y), m.origin_weapon.unwrap_or(squadprob_core::session::DeployableKind::Mortar));
+    inp.bearing_deg = m.thump_bearing;
+    inp.gap_s = m.thump_gap;
+    inp
+}
+
+fn cb_key(m: &Mark, hunts: u32) -> [u32; 8] {
+    let w = m.origin_weapon.unwrap_or(squadprob_core::session::DeployableKind::Mortar);
+    [
+        m.id as u32,
+        m.x.to_bits(),
+        m.y.to_bits(),
+        CB_WEAPONS.iter().position(|c| c.0 == w).unwrap_or(0) as u32,
+        m.thump_bearing.map_or(u32::MAX, f32::to_bits),
+        m.thump_gap.map_or(u32::MAX, f32::to_bits),
+        m.t.to_bits(),
+        hunts,
+    ]
+}
+
+impl Live {
+    /// Whether any Impact mark is active at the viewed time, for the View toggle.
+    pub(super) fn has_active_impacts(&self) -> bool {
+        self.session.state.marks.iter().any(|m| m.kind == MarkKind::Impact && m.active_at(self.view_t))
+    }
+
+    /// Work the counter-battery bands out again when an Impact mark, its clues or the HAB search areas
+    /// changed. Cheap (a few hundred ballistic solves and a coarse grid), and kept between frames.
+    pub(super) fn update_counter_battery(&mut self, settings: &Settings) {
+        let marks: Vec<&Mark> = self
+            .session
+            .state
+            .marks
+            .iter()
+            .filter(|m| m.kind == MarkKind::Impact && m.active_at(self.view_t) && (settings.show_counter_battery || self.selected == Some(m.id)))
+            .collect();
+        if marks.is_empty() {
+            self.exp.cb = None;
+            return;
+        }
+        let key: CbKey = marks.iter().map(|m| cb_key(m, self.hunts.len() as u32)).collect();
+        if self.exp.cb.as_ref().is_some_and(|c| c.0 == key) {
+            return;
+        }
+        let g = &self.data.grid;
+        let blocked = Some((g.water.as_slice(), g.w, g.h, g.cell));
+        let (layer, enemy) = (&self.data.layer, if self.session.my_team == 1 { 2 } else { 1 });
+        let entries = marks
+            .iter()
+            .filter_map(|m| {
+                let inp = cb_input(m);
+                let band = mortar::reverse_origin(&inp)?;
+                let step = (band.max_range_m / 60.0).max(25.0);
+                let cells = mortar::origin_cells(&band, inp.impact, step, |x, y| squadprob_core::emplacement::buildable(layer, enemy, blocked, x, y));
+                let cells = mortar::score_origins(&cells, |x, y| mortar::fobhunt_prior(&self.hunts, x, y));
+                Some(CbEntry { id: m.id, impact: inp.impact, band, cells, step })
+            })
+            .collect();
+        self.exp.cb = Some((key, entries));
+    }
+
+    /// Points on a circle of radius `r` round `c`, over the band's sector or all the way round.
+    fn cb_ring(e: &CbEntry, r: f32) -> Vec<(f32, f32)> {
+        const N: usize = 48;
+        let (a0, width) = match e.band.sector {
+            Some((a0, a1)) => (a0, (a1 - a0).rem_euclid(std::f32::consts::TAU)),
+            None => (0.0, std::f32::consts::TAU),
+        };
+        (0..=N)
+            .map(|k| {
+                let a = a0 + width * k as f32 / N as f32;
+                (e.impact.0 + r * a.cos(), e.impact.1 + r * a.sin())
+            })
+            .collect()
+    }
+
+    /// The counter-battery origin band of each active Impact mark, in 2D and 3D (#506): the likely
+    /// range as a solid arc, the nearest and furthest as dashed ones, and the buildable ground inside as
+    /// dots. Shown for all of them with "Counter-battery origins" on, and for the selected one always.
+    pub(super) fn draw_counter_battery(&self, painter: &egui::Painter, at: impl Fn(f32, f32) -> Option<Pos2>, line: impl Fn(&[(f32, f32)]) -> Vec<Vec<Pos2>>) {
+        let Some((_, entries)) = &self.exp.cb else { return };
+        let col = Color32::from_rgb(255, 150, 40);
+        let halo = Color32::from_black_alpha(150);
+        for e in entries {
+            let b = &e.band;
+            for (r, dashed) in [(b.min_range_m, true), (b.max_range_m, true), (b.likely_range_m, false)] {
+                if r < 1.0 {
+                    continue;
+                }
+                for run in line(&Self::cb_ring(e, r)) {
+                    if dashed {
+                        painter.extend(Shape::dashed_line(&run, Stroke::new(3.0, halo), 6.0, 4.0));
+                        painter.extend(Shape::dashed_line(&run, Stroke::new(1.5, col), 6.0, 4.0));
+                    } else {
+                        painter.add(Shape::line(run.clone(), Stroke::new(3.5, halo)));
+                        painter.add(Shape::line(run, Stroke::new(2.0, col)));
+                    }
+                }
+            }
+            // the sector's two sides
+            if b.sector.is_some() {
+                let (inner, outer) = (Self::cb_ring(e, b.min_range_m), Self::cb_ring(e, b.max_range_m));
+                for (a, z) in [(inner.first(), outer.first()), (inner.last(), outer.last())] {
+                    if let (Some(a), Some(z)) = (a, z) {
+                        for run in line(&[*a, *z]) {
+                            painter.add(Shape::line(run, Stroke::new(1.2, col.gamma_multiply(0.8))));
+                        }
+                    }
+                }
+            }
+            // where a tube could stand: heavier dots for the likelier cells
+            let top = e.cells.first().map_or(0.0, |c| c.2).max(1e-6);
+            for c in &e.cells {
+                if let Some(p) = at(c.0, c.1) {
+                    let a = (40.0 + 140.0 * (c.2 / top)).clamp(0.0, 255.0) as u8;
+                    painter.circle_filled(p, 2.2, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a));
+                }
+            }
+            if let Some(p) = at(e.impact.0, e.impact.1 - b.likely_range_m) {
+                let txt = format!("Origin estimate {:.0} to {:.0} m · {}", b.min_range_m, b.max_range_m, b.weapon);
+                style::label(painter, p - Vec2::new(0.0, 4.0), Align2::CENTER_BOTTOM, &txt, 11.5, col);
+            }
+        }
+    }
+
+    /// The Impact mark card (#506): the weapon, the heard bearing of the thump and the thump-to-impact gap.
+    pub(super) fn impact_origin_card(&self, ui: &mut egui::Ui, e: &mut Mark) {
+        let dim = |s: String| RichText::new(s).size(11.5).color(style::TEXT_DIM);
+        let cur = e.origin_weapon.unwrap_or(squadprob_core::session::DeployableKind::Mortar);
+        ui.horizontal(|ui| {
+            ui.label("Fired from");
+            for (k, name) in CB_WEAPONS {
+                if ui.selectable_label(cur == k, name).clicked() {
+                    e.origin_weapon = Some(k);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let mut heard = e.thump_bearing.is_some();
+            if ui.checkbox(&mut heard, "Heard the thump").on_hover_text("Tick it when you heard which way the tube fired from").changed() {
+                e.thump_bearing = heard.then_some(0.0);
+            }
+            if let Some(d) = &mut e.thump_bearing {
+                if ui.add(egui::DragValue::new(d).speed(0.5).range(-360.0..=720.0).max_decimals(0).suffix("°")).changed() {
+                    *d = d.rem_euclid(360.0);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let mut timed = e.thump_gap.is_some();
+            if ui.checkbox(&mut timed, "Thump to impact").on_hover_text("Seconds from hearing the shot to the shell landing").changed() {
+                e.thump_gap = timed.then_some(8.0);
+            }
+            if let Some(g) = &mut e.thump_gap {
+                ui.add(egui::DragValue::new(g).speed(0.1).range(0.5..=60.0).max_decimals(1).suffix(" s"));
+            }
+        });
+        match mortar::reverse_origin(&cb_input(e)) {
+            Some(b) => {
+                ui.label(dim(format!("Estimate: the tube is {:.0} to {:.0} m away, most likely {:.0} m ({})", b.min_range_m, b.max_range_m, b.likely_range_m, b.weapon)));
+            }
+            None => {
+                ui.label(dim("This weapon can't reach here".into()));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -338,6 +338,9 @@ pub struct Settings {
     /// Draw the spread of the shells along the flightpath and where it clips cover (#430).
     #[serde(default = "yes")]
     pub mortar_show_cone: bool,
+    /// Draw where the tube that fired each active Impact mark may be, and the buildable ground there (#506).
+    #[serde(default = "yes")]
+    pub show_counter_battery: bool,
     /// The opening rollout map: who reaches each spot first from the mains (#419). Off by default.
     #[serde(default)]
     pub show_rollout: bool,
@@ -466,6 +469,7 @@ impl Default for Settings {
             mortar_real_range: false,
             mortar_show_ranges: true,
             mortar_show_cone: true,
+            show_counter_battery: true,
             show_rollout: false,
             rollout_mode: 0,
             show_defilade: false,
@@ -933,6 +937,18 @@ mod settings_tests {
         let on = Settings { show_rollout: true, rollout_mode: 2, show_defilade: true, mortar_show_ranges: false, mortar_show_cone: false, ..s };
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
         assert_eq!(back, on);
+    }
+
+    /// Settings files from before the counter-battery overlay (#506) still load, with it on, and the switch survives.
+    #[test]
+    fn older_settings_load_without_counter_battery() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("show_counter_battery").is_some());
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert!(s.show_counter_battery && !s.show_grid);
+        let off = Settings { show_counter_battery: false, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&off).unwrap()).unwrap();
+        assert!(!back.show_counter_battery);
     }
 
     /// Settings files from before the Model Lens (#442) still load, with it off, and the switch survives a restart.

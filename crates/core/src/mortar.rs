@@ -854,9 +854,265 @@ pub fn flightpath_cone(w: &Weapon, v: f32, theta: f32, range: f32, dh: f32, grou
     }
 }
 
+// ---- Counter-battery: where did the shell come from (#506) ----
+
+/// Default angular tolerance (degrees, each side) of a heard thump bearing.
+pub const THUMP_TOL_DEG: f32 = 10.0;
+/// How far a timed thump-to-impact gap may be off (s): the thump and the burst are both judged by ear and eye.
+pub const GAP_TOL_S: f32 = 1.0;
+
+/// What is known about one impact, to work back to the tube that fired it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReverseOriginInput {
+    /// Where the shell landed (map metres, y south).
+    pub impact: (f32, f32),
+    /// The weapon that fired: a mortar or a rocket pod. Anything else has no origin to estimate.
+    pub weapon: crate::session::DeployableKind,
+    /// Compass degrees (0 = north, clockwise) from the impact towards the heard tube thump.
+    pub bearing_deg: Option<f32>,
+    /// How far off the bearing may be (degrees, each side).
+    pub tol_deg: f32,
+    /// Seconds between the thump of the shot and the shell landing, as timed.
+    pub gap_s: Option<f32>,
+    /// Height of the impact over the firing point (m); 0 when unknown.
+    pub dh: f32,
+    /// Use the height-aware reach for the far limit.
+    pub real_max: bool,
+}
+
+impl ReverseOriginInput {
+    pub fn new(impact: (f32, f32), weapon: crate::session::DeployableKind) -> Self {
+        ReverseOriginInput { impact, weapon, bearing_deg: None, tol_deg: THUMP_TOL_DEG, gap_s: None, dh: 0.0, real_max: false }
+    }
+}
+
+/// How far from the impact the firing point may be, and in which direction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OriginBand {
+    pub weapon: &'static str,
+    pub min_range_m: f32,
+    pub likely_range_m: f32,
+    pub max_range_m: f32,
+    /// Map-plane angles (atan2(y, x); 0 = east, y south) of the sector's two edges, when a bearing was heard.
+    pub sector: Option<(f32, f32)>,
+    /// The likely-range arc as map points: the sector, or the whole circle with no bearing.
+    pub arc: Vec<(f32, f32)>,
+}
+
+/// Map-plane angle (atan2(y, x), y south) of a compass bearing (0 = north, clockwise).
+fn compass_to_angle(deg: f32) -> f32 {
+    let r = deg.to_radians();
+    (-r.cos()).atan2(r.sin())
+}
+
+/// Time (s) from the thump heard at the impact to the shell landing, for a firing point `d` m away.
+/// None when the weapon can't reach that far.
+fn gap_at(w: &Weapon, d: f32, dh: f32) -> Option<f32> {
+    let mils = elevation_mils_weapon(w, w.velocity, d, dh, w.arc)?;
+    let t = flight_time(w, w.velocity, mils, d)?;
+    Some(t - d / crate::acoustics::C_SOUND)
+}
+
+/// The range in `[lo, hi]` where the thump-to-impact gap is `dt`: the first crossing on a grid, refined
+/// by bisection; the closest grid point when the gap is outside what the weapon gives.
+fn range_for_gap(w: &Weapon, dt: f32, dh: f32, lo: f32, hi: f32) -> Option<f32> {
+    const N: usize = 200;
+    let step = (hi - lo) / N as f32;
+    let mut prev: Option<(f32, f32)> = None;
+    let mut best: Option<(f32, f32)> = None;
+    for k in 0..=N {
+        let d = lo + step * k as f32;
+        let Some(g) = gap_at(w, d, dh) else { continue };
+        if best.is_none_or(|b| (g - dt).abs() < (b.1 - dt).abs()) {
+            best = Some((d, g));
+        }
+        if let Some((pd, pg)) = prev {
+            if (pg - dt) * (g - dt) <= 0.0 {
+                let (mut a, mut b) = (pd, d);
+                for _ in 0..30 {
+                    let m = 0.5 * (a + b);
+                    match gap_at(w, m, dh) {
+                        Some(gm) if (gm - dt) * (pg - dt) > 0.0 => a = m,
+                        _ => b = m,
+                    }
+                }
+                return Some(0.5 * (a + b));
+            }
+        }
+        prev = Some((d, g));
+    }
+    best.map(|b| b.0)
+}
+
+/// Work back from an impact to the band the firing tube must be in (#506). An estimate: no drag, no wind,
+/// flat ground unless `dh` says otherwise. The range limits are the weapon's own; a timed gap narrows
+/// them, a heard bearing turns the ring into a sector.
+pub fn reverse_origin(inp: &ReverseOriginInput) -> Option<OriginBand> {
+    let name = weapon_for_deployable(inp.weapon)?;
+    let w = weapon(name);
+    let lim = range_limits(&w, w.velocity, inp.dh, inp.real_max);
+    if !lim.reachable() {
+        return None;
+    }
+    let (mut min_r, mut max_r) = (lim.min_m, lim.max_m);
+    let mut likely = 0.5 * (min_r + max_r);
+    if let Some(dt) = inp.gap_s.filter(|g| g.is_finite() && *g > 0.0) {
+        let d = range_for_gap(&w, dt, inp.dh, min_r, max_r)?;
+        // High-angle mortars have shorter flight time at longer range, so gap(d) decreases with d;
+        // low-angle rockets increase with d. Taking min/max of both tolerance bounds handles both.
+        let lo_r = range_for_gap(&w, (dt - GAP_TOL_S).max(0.0), inp.dh, min_r, max_r).unwrap_or(min_r);
+        let hi_r = range_for_gap(&w, dt + GAP_TOL_S, inp.dh, min_r, max_r).unwrap_or(max_r);
+        likely = d;
+        min_r = lo_r.min(hi_r).min(d).max(min_r);
+        max_r = lo_r.max(hi_r).max(d).min(max_r);
+    }
+    let bearing = inp.bearing_deg.filter(|b| b.is_finite());
+    let tol = inp.tol_deg.clamp(0.0, 180.0);
+    let sector = bearing.map(|b| (compass_to_angle(b - tol), compass_to_angle(b + tol)));
+    const STEPS: usize = 48;
+    let arc = (0..=STEPS)
+        .map(|k| {
+            let f = k as f32 / STEPS as f32;
+            let a = match bearing {
+                Some(b) => compass_to_angle(b - tol + 2.0 * tol * f),
+                None => f * 2.0 * PI,
+            };
+            (inp.impact.0 + likely * a.cos(), inp.impact.1 + likely * a.sin())
+        })
+        .collect();
+    Some(OriginBand { weapon: name, min_range_m: min_r, likely_range_m: likely, max_range_m: max_r, sector, arc })
+}
+
+/// Shortest signed angle difference, in (-pi, pi].
+fn wrap_pi(a: f32) -> f32 {
+    let mut a = a % (2.0 * PI);
+    if a > PI {
+        a -= 2.0 * PI;
+    } else if a <= -PI {
+        a += 2.0 * PI;
+    }
+    a
+}
+
+impl OriginBand {
+    /// Whether a map point lies inside the band: between the two ranges and inside the sector.
+    pub fn contains(&self, impact: (f32, f32), p: (f32, f32)) -> bool {
+        let (dx, dy) = (p.0 - impact.0, p.1 - impact.1);
+        let d = dx.hypot(dy);
+        if d < self.min_range_m || d > self.max_range_m {
+            return false;
+        }
+        match self.sector {
+            None => true,
+            Some((a0, a1)) => {
+                // the sector runs clockwise on the compass, which is a growing angle with y south
+                let width = wrap_pi(a1 - a0);
+                let mid = a0 + width * 0.5;
+                wrap_pi(dy.atan2(dx) - mid).abs() <= width.abs() * 0.5 + 1e-4
+            }
+        }
+    }
+}
+
+/// Candidate firing points inside the band on `step`-metre cells, kept only where `buildable(x, y)` says
+/// the enemy can set a tube up (not water, not a protection zone). Pass `emplacement::buildable` in it.
+pub fn origin_cells(band: &OriginBand, impact: (f32, f32), step: f32, buildable: impl Fn(f32, f32) -> bool) -> Vec<(f32, f32)> {
+    let step = step.max(1.0);
+    let n = (band.max_range_m / step).ceil() as i32;
+    let mut out = Vec::new();
+    for j in -n..=n {
+        for i in -n..=n {
+            let p = (impact.0 + i as f32 * step, impact.1 + j as f32 * step);
+            if band.contains(impact, p) && buildable(p.0, p.1) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Weight each candidate origin by a prior (the FOB-hunt search chances round a HAB, or the FOB model's
+/// presence), normalised to sum 1, best first. A zero prior everywhere gives equal weights.
+pub fn score_origins(cells: &[(f32, f32)], prior: impl Fn(f32, f32) -> f32) -> Vec<(f32, f32, f32)> {
+    let mut v: Vec<(f32, f32, f32)> = cells.iter().map(|c| (c.0, c.1, prior(c.0, c.1).max(0.0))).collect();
+    let sum: f32 = v.iter().map(|c| c.2).sum();
+    let n = v.len() as f32;
+    for c in &mut v {
+        c.2 = if sum > 0.0 { c.2 / sum } else { 1.0 / n.max(1.0) };
+    }
+    v.sort_by(|a, b| b.2.total_cmp(&a.2));
+    v
+}
+
+/// The FOB-hunt prior for `score_origins`: the chance a radio is within 50 m of the point, summed over
+/// the searches round the HABs we know about.
+pub fn fobhunt_prior(searches: &[crate::fobhunt::Search], x: f32, y: f32) -> f32 {
+    searches.iter().map(|s| s.within(x, y, 50.0)).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_origin_without_clues_is_the_weapons_limits() {
+        use crate::session::DeployableKind as D;
+        assert!(reverse_origin(&ReverseOriginInput::new((0.0, 0.0), D::Hmg)).is_none());
+        let b = reverse_origin(&ReverseOriginInput::new((100.0, 100.0), D::Mortar)).unwrap();
+        let w = weapon("Mortar");
+        let lim = range_limits(&w, w.velocity, 0.0, false);
+        assert_eq!((b.weapon, b.min_range_m, b.max_range_m), ("Mortar", lim.min_m, lim.max_m));
+        assert!(b.sector.is_none() && b.arc.len() > 8);
+        assert!(reverse_origin(&ReverseOriginInput::new((0.0, 0.0), D::RocketPod)).is_some_and(|b| b.weapon == "UB-32"));
+    }
+
+    #[test]
+    fn a_timed_gap_gives_back_the_range_it_came_from() {
+        use crate::session::DeployableKind as D;
+        let w = weapon("Mortar");
+        let d = 700.0;
+        let gap = gap_at(&w, d, 0.0).unwrap();
+        let mut inp = ReverseOriginInput::new((0.0, 0.0), D::Mortar);
+        inp.gap_s = Some(gap);
+        let b = reverse_origin(&inp).unwrap();
+        assert!((b.likely_range_m - d).abs() < 2.0, "{}", b.likely_range_m);
+        assert!(b.min_range_m < d && d < b.max_range_m);
+        assert!(b.max_range_m - b.min_range_m < 1000.0);
+    }
+
+    #[test]
+    fn a_bearing_makes_a_sector_pointing_that_way() {
+        use crate::session::DeployableKind as D;
+        let mut inp = ReverseOriginInput::new((1000.0, 1000.0), D::Mortar);
+        inp.bearing_deg = Some(90.0);
+        inp.tol_deg = 10.0;
+        let b = reverse_origin(&inp).unwrap();
+        let r = 0.5 * (b.min_range_m + b.max_range_m);
+        // due east is in, due west and due north are out
+        assert!(b.contains((1000.0, 1000.0), (1000.0 + r, 1000.0)));
+        assert!(!b.contains((1000.0, 1000.0), (1000.0 - r, 1000.0)));
+        assert!(!b.contains((1000.0, 1000.0), (1000.0, 1000.0 - r)));
+        // north-up: bearing 0 is towards smaller y
+        inp.bearing_deg = Some(0.0);
+        let n = reverse_origin(&inp).unwrap();
+        assert!(n.contains((1000.0, 1000.0), (1000.0, 1000.0 - r)));
+        assert!(n.arc.iter().all(|p| p.1 < 1000.0));
+    }
+
+    #[test]
+    fn origin_cells_skip_unbuildable_ground_and_scores_sum_to_one() {
+        use crate::session::DeployableKind as D;
+        let b = reverse_origin(&ReverseOriginInput::new((1500.0, 1500.0), D::Mortar)).unwrap();
+        let all = origin_cells(&b, (1500.0, 1500.0), 100.0, |_, _| true);
+        let dry = origin_cells(&b, (1500.0, 1500.0), 100.0, |x, _| x < 1500.0);
+        assert!(!dry.is_empty() && dry.len() < all.len());
+        assert!(dry.iter().all(|c| c.0 < 1500.0));
+        let s = score_origins(&dry, |x, _| if x < 1000.0 { 3.0 } else { 1.0 });
+        assert!((s.iter().map(|c| c.2).sum::<f32>() - 1.0).abs() < 1e-3);
+        assert!(s[0].2 >= s[s.len() - 1].2 && s[0].0 < 1000.0);
+        let flat = score_origins(&dry, |_, _| 0.0);
+        assert!((flat[0].2 - 1.0 / dry.len() as f32).abs() < 1e-6);
+    }
 
     #[test]
     fn flat_ground_maximum_is_forty_five_degrees() {

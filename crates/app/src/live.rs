@@ -1393,6 +1393,7 @@ impl Live {
                 }
             }
             MarkKind::Hab => self.hunt_ui(ui, &m),
+            MarkKind::Impact => self.impact_origin_card(ui, &mut e),
             MarkKind::Bearing => {
                 self.bearing_card(ui, &mut e);
                 if let Some(b) = e.bearing {
