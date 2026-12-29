@@ -194,6 +194,13 @@ impl Live {
         self.topo.drawn[l].as_ref().map(|d| (d.lines.clone(), line_color(d.look)))
     }
 
+    /// The index labels and hollow ticks to draw with the contour lines, and their colour; none when
+    /// either the lines or the labels are switched off (#507).
+    pub(super) fn contour_labels(&self, settings: &Settings) -> Option<(Arc<topo::Contours>, egui::Color32)> {
+        let l = look(settings).filter(|_| settings.show_contours && settings.show_contour_labels)?;
+        self.topo.drawn[l].as_ref().map(|d| (d.lines.clone(), line_color(d.look)))
+    }
+
     /// The contour lines to draw over the 2D map, and their colour; none when switched off.
     pub(super) fn contour_lines(&self, settings: &Settings) -> Option<(Arc<topo::Contours>, egui::Color32)> {
         let l = look(settings).filter(|_| settings.show_contours)?;
@@ -468,6 +475,47 @@ pub fn paint_spot_heights(painter: &egui::Painter, lines: &topo::Contours, colou
         }
         painter.circle_filled(p, 2.0, colour);
         painter.text(p + egui::vec2(4.0, -2.0), egui::Align2::LEFT_BOTTOM, spot_label(s.h), egui::FontId::proportional(10.5), colour);
+    }
+}
+
+/// Screen points per metre below which hollow ticks are left out: they would only be a haze.
+const TICKS_FROM_ZOOM: f32 = 0.1;
+/// Screen points per metre below which index labels are left out: they would crowd each other.
+const LABELS_FROM_ZOOM: f32 = 0.25;
+
+/// Tick the hollows and write the height along the index contour lines (#507). Only what is inside
+/// `clip` is drawn, and nothing at all when zoomed far out. `zoom` is points per metre.
+pub fn paint_contour_labels(painter: &egui::Painter, lines: &topo::Contours, colour: egui::Color32, zoom: f32, clip: egui::Rect, to_screen: impl Fn(f32, f32) -> egui::Pos2) {
+    let wide = clip.expand(40.0);
+    if zoom >= TICKS_FROM_ZOOM {
+        let stroke = egui::Stroke::new(0.9, colour.gamma_multiply(0.85));
+        for t in &lines.depressions {
+            let (a, b) = (to_screen(t[0], t[1]), to_screen(t[2], t[3]));
+            if wide.contains(a) || wide.contains(b) {
+                painter.line_segment([a, b], stroke);
+            }
+        }
+    }
+    if zoom < LABELS_FROM_ZOOM {
+        return;
+    }
+    let halo = if colour.r() as u32 + colour.g() as u32 + colour.b() as u32 > 384 { egui::Color32::from_black_alpha(180) } else { egui::Color32::from_white_alpha(190) };
+    for l in &lines.index_labels {
+        let p = to_screen(l.x, l.y);
+        if !wide.contains(p) {
+            continue;
+        }
+        let galley = painter.layout_no_wrap(spot_label(l.elev_m), egui::FontId::proportional(10.0), colour);
+        // text turns about its top left corner: put the middle of it on the line
+        let (s, c) = l.angle_rad.sin_cos();
+        let half = galley.size() * 0.5;
+        let at = p - egui::vec2(c * half.x - s * half.y, s * half.x + c * half.y);
+        for d in [egui::vec2(1.0, 0.0), egui::vec2(-1.0, 0.0), egui::vec2(0.0, 1.0), egui::vec2(0.0, -1.0)] {
+            let mut sh = egui::epaint::TextShape::new(at + d, galley.clone(), halo);
+            sh.override_text_color = Some(halo);
+            painter.add(sh.with_angle(l.angle_rad));
+        }
+        painter.add(egui::epaint::TextShape::new(at, galley, colour).with_angle(l.angle_rad));
     }
 }
 

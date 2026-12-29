@@ -2502,6 +2502,9 @@ impl Live {
                 painter.image(t.id(), hr, uv, Color32::WHITE);
             }
         }
+        if let Some((lines, col)) = self.contour_labels(settings) {
+            topomap::paint_contour_labels(&painter, &lines, col, self.view.zoom, rect, |x, y| self.to_screen(rect, x, y));
+        }
         if let Some((lines, col)) = self.spot_heights(settings) {
             topomap::paint_spot_heights(&painter, &lines, col, rect, |x, y| self.to_screen(rect, x, y));
         }

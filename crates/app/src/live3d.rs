@@ -110,6 +110,18 @@ impl Live {
         if settings.show_grid {
             Self::draw3d_grid_labels(&v3, &painter);
         }
+        if let Some((lines, col)) = self.contour_labels(settings) {
+            // labels sit on the ground at their line's height; drop any that would crowd one already placed
+            let mut placed: Vec<egui::Pos2> = Vec::new();
+            for l in &lines.index_labels {
+                let Some(p) = v3.project(v3.on_ground(l.x, l.y, 2.0)) else { continue };
+                if !rect.expand(20.0).contains(p) || placed.iter().any(|q| q.distance(p) < 90.0) {
+                    continue;
+                }
+                placed.push(p);
+                style::label(&painter, p, Align2::CENTER_CENTER, &topomap::spot_label(l.elev_m), 10.5, col);
+            }
+        }
         if let Some((lines, col)) = self.spot_heights(settings) {
             for s in &lines.peaks {
                 if let Some(p) = v3.project(v3.on_ground(s.x, s.y, 6.0)) {
