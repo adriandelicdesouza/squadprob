@@ -1362,7 +1362,7 @@ impl Live {
                 self.bearing_card(ui, &mut e);
                 if let Some(b) = e.bearing {
                     let seg = squadprob_core::profile::bearing_segment((e.x, e.y), b.deg, 800.0);
-                    let key = e.id.wrapping_mul(1009).wrapping_add((b.deg * 10.0) as u64);
+                    let key = bearing_profile_key(e.id, e.x, e.y, b.deg);
                     self.exp_profile_widget(ui, &seg, key);
                 }
             }
@@ -4316,9 +4316,27 @@ fn vehicle_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, 
     });
 }
 
+/// Cache key for a Bearing mark's elevation profile: changes when the mark moves or turns.
+fn bearing_profile_key(id: MarkId, x: f32, y: f32, deg: f32) -> u64 {
+    let mut h = (id as u64).wrapping_mul(1009).wrapping_add((deg * 10.0) as u64);
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(x.to_bits() as u64);
+    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(y.to_bits() as u64);
+    h ^ (h >> 29)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bearing_profile_key_changes_when_moved() {
+        let a = bearing_profile_key(7, 100.0, 200.0, 45.0);
+        assert_ne!(a, bearing_profile_key(7, 150.0, 200.0, 45.0));
+        assert_ne!(a, bearing_profile_key(7, 100.0, 250.0, 45.0));
+        assert_ne!(a, bearing_profile_key(7, 100.0, 200.0, 90.0));
+        assert_ne!(a, bearing_profile_key(8, 100.0, 200.0, 45.0));
+        assert_eq!(a, bearing_profile_key(7, 100.0, 200.0, 45.0));
+    }
 
     fn veh(name: &str, class: &str, tickets: f32, respawn: f32) -> Vehicle {
         serde_json::from_value(serde_json::json!({"type": name, "rawType": format!("BP_{name}"), "vehType": class, "tickets": tickets, "respawn": respawn})).unwrap()
