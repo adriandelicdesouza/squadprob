@@ -259,7 +259,8 @@ impl Live {
         }
 
         // RAAS per-point probabilities.
-        if settings.show_raas_probs || flags_open || intel_open {
+        let view_open = self.tab == Some(layout::Tab::View);
+        if settings.show_raas_probs || flags_open || intel_open || view_open {
             let rk = (self.session.revision, bucket);
             if self.exp.raas_key != Some(rk) {
                 let flags = self.flags_at(self.view_t);
