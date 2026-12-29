@@ -99,6 +99,8 @@ impl Live {
             toggle_row(ui, &mut settings.show_distances, "Distances", true, "Distances along lanes and for the mortar", "");
             let has_raas = !self.exp.raas_probs.is_empty() || settings.show_raas_probs;
             toggle_row(ui, &mut settings.show_raas_probs, "RAAS next-flag odds", has_raas, "Lane-based odds on capture zones not yet confirmed. An estimate.", "No unconfirmed multi-lane RAAS points left on this layer");
+            let has_probes = !self.exp.raas_probes.is_empty() || settings.show_raas_probes;
+            toggle_row(ui, &mut settings.show_raas_probes, "Best scout points", has_probes, "Where a look would narrow the possible RAAS lanes the most. An estimate.", "No scouting would narrow the lanes on this layer");
             let on3d = self.show_3d;
             toggle_row(ui, &mut settings.show3d_flag_order, "Flag order (3D)", on3d, "Number the flags in capture order in 3D", "Switch to 3D first");
         });

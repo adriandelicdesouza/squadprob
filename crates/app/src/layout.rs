@@ -707,6 +707,7 @@ impl Live {
         add(if settings.show_commander_strikes { "Hide Commander strike zones" } else { "Show Commander strike zones" }.into(), String::new(), Do::ToggleExp("strikes"));
         add(if settings.pin_commander_hud { "Unpin Commander asset timers" } else { "Pin Commander asset timers" }.into(), String::new(), Do::ToggleExp("cmd_hud"));
         add(if settings.show_raas_probs { "Hide RAAS next-flag probabilities" } else { "Show RAAS next-flag probabilities" }.into(), String::new(), Do::ToggleExp("raas_probs"));
+        add(if settings.show_raas_probes { "Hide best scout points" } else { "Show best scout points" }.into(), String::new(), Do::ToggleExp("raas_probes"));
         add(if settings.show_telemetry_strip { "Hide C2 telemetry strip" } else { "Show C2 telemetry strip" }.into(), String::new(), Do::ToggleExp("telemetry"));
         add(if settings.show_rollout { "Hide the opening rollout" } else { "Show the opening rollout (meet-line)" }.into(), String::new(), Do::ToggleExp("rollout"));
         for (i, m) in squadprob_core::rollout::RolloutMode::ALL.iter().enumerate() {
@@ -876,6 +877,7 @@ impl Live {
                 "strikes" => settings.show_commander_strikes = !settings.show_commander_strikes,
                 "cmd_hud" => settings.pin_commander_hud = !settings.pin_commander_hud,
                 "raas_probs" => settings.show_raas_probs = !settings.show_raas_probs,
+                "raas_probes" => settings.show_raas_probes = !settings.show_raas_probes,
                 "telemetry" => settings.show_telemetry_strip = !settings.show_telemetry_strip,
                 "rollout" => settings.show_rollout = !settings.show_rollout,
                 "lens" => settings.show_model_lens = !settings.show_model_lens,

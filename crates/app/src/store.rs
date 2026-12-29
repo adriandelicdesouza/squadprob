@@ -281,6 +281,9 @@ pub struct Settings {
     /// Show RAAS per-point probability percentages on unconfirmed capture flags.
     #[serde(default = "yes")]
     pub show_raas_probs: bool,
+    /// Show the best scout points (recon probes that narrow the RAAS lanes the most).
+    #[serde(default = "yes")]
+    pub show_raas_probes: bool,
     /// Compact C2 cursor telemetry strip (grid, elevation, slope, estimated presence).
     #[serde(default = "yes")]
     pub show_telemetry_strip: bool,
@@ -429,6 +432,7 @@ impl Default for Settings {
             show_commander_strikes: true,
             pin_commander_hud: false,
             show_raas_probs: true,
+            show_raas_probes: true,
             show_telemetry_strip: true,
             show_flags: true,
             show_mains: true,
@@ -834,6 +838,7 @@ mod settings_tests {
             "show_commander_strikes",
             "pin_commander_hud",
             "show_raas_probs",
+            "show_raas_probes",
             "show_telemetry_strip",
         ] {
             assert!(obj.remove(key).is_some(), "missing {key}");
@@ -841,7 +846,7 @@ mod settings_tests {
         let s: Settings = serde_json::from_value(old).unwrap();
         assert_eq!(s.heat_palette, HeatPalette::Classic);
         assert!(!s.show_recon_gaps && !s.show_threat_rings && !s.show_fob_advisor && !s.pin_commander_hud);
-        assert!(s.show_hab_proxy && s.show_commander_strikes && s.show_raas_probs && s.show_telemetry_strip);
+        assert!(s.show_hab_proxy && s.show_commander_strikes && s.show_raas_probs && s.show_raas_probes && s.show_telemetry_strip);
         assert!(!s.show_grid);
     }
 

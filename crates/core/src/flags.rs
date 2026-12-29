@@ -772,6 +772,10 @@ struct LaneOdds {
     /// Per zone: summed chance over the possible lanes that the picks hold and the zone is in play,
     /// and how many of those lanes can hold it.
     per_zone: Vec<(f64, usize)>,
+    /// Per lane (all lanes): the chance its clusters roll every pick the best lanes hold.
+    like: Vec<f64>,
+    /// Per zone, per lane: the part of `like` where the zone is in play. Empty for confirmed zones.
+    with: Vec<Vec<f64>>,
     /// Summed chance over the possible lanes that the picks hold.
     total: f64,
 }
@@ -828,6 +832,7 @@ fn lane_odds(layer: &Layer, flags: &BTreeMap<String, FlagState>) -> LaneOdds {
     let like: Vec<f64> = full.iter().map(hold).collect();
     let valid: Vec<usize> = (0..seqs.len()).filter(|&l| like[l] > 1e-12).collect();
     let total: f64 = valid.iter().map(|&l| like[l]).sum();
+    let mut with: Vec<Vec<f64>> = vec![Vec::new(); zones.len()];
     let per_zone: Vec<(f64, usize)> = zones
         .iter()
         .enumerate()
@@ -836,20 +841,22 @@ fn lane_odds(layer: &Layer, flags: &BTreeMap<String, FlagState>) -> LaneOdds {
                 return (0.0, 0);
             }
             let mut acc = (0.0, 0);
+            with[zi] = vec![0.0; seqs.len()];
             for &l in &valid {
                 if !z.iter().any(|&(s, _)| seqs[l].contains(&s)) {
                     continue;
                 }
-                let with = (like[l] - hold(&rolls(&seqs[l], Some(zi)))).max(0.0);
-                if with > 1e-12 {
-                    acc.0 += with;
+                let w = (like[l] - hold(&rolls(&seqs[l], Some(zi)))).max(0.0);
+                if w > 1e-12 {
+                    acc.0 += w;
                     acc.1 += 1;
+                    with[zi][l] = w;
                 }
             }
             acc
         })
         .collect();
-    LaneOdds { zones, confirmed, valid, per_zone, total }
+    LaneOdds { zones, confirmed, valid, per_zone, like, with, total }
 }
 
 /// The chance (0..=1) that each unconfirmed capture zone is in play, over every lane the confirmed
@@ -942,6 +949,105 @@ pub fn raas_narrowing_hint(layer: &Layer, flags: &BTreeMap<String, FlagState>, k
     })
 }
 
+/// One zone worth scouting: what learning whether it is in play would tell about the lanes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoutProbe {
+    pub key: String,
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    /// The zone's chance (0..=1) of being in play now.
+    pub prob: f32,
+    /// Lanes possible now, and after the zone turns out live or absent.
+    pub lanes_before: usize,
+    pub lanes_if_live: usize,
+    pub lanes_if_absent: usize,
+    /// Lanes left on average once the answer is known, and how many that removes.
+    pub expected_lanes_after: f32,
+    pub expected_lanes_eliminated: f32,
+    /// Entropy of the lane odds the answer removes, in bits (the mutual information).
+    pub entropy_gain: f32,
+    /// Seconds to reach the zone from the start point; 0 without one.
+    pub travel_time_s: f32,
+    /// Entropy gain per second of travel, or the gain itself without a start point.
+    pub score: f32,
+}
+
+impl ScoutProbe {
+    /// Short badge for the map, like "Scout: 4 -> 1.5 lanes".
+    pub fn badge_text(&self) -> String {
+        format!("Scout: {} -> {:.1} lanes", self.lanes_before, self.expected_lanes_after)
+    }
+}
+
+/// Shortest trip time used for the score, so a zone at the start point does not score infinity.
+const MIN_PROBE_TIME_S: f32 = 30.0;
+
+fn lane_entropy(w: impl Iterator<Item = f64>) -> f64 {
+    let w: Vec<f64> = w.filter(|&x| x > 1e-12).collect();
+    let t: f64 = w.iter().sum();
+    if t <= 0.0 {
+        return 0.0;
+    }
+    -w.iter().map(|&x| (x / t) * (x / t).log2()).sum::<f64>()
+}
+
+/// The unconfirmed zones on possible RAAS lanes, best to scout first. A zone scores by how much
+/// seeing whether it is in play shrinks the uncertainty over lanes (mutual information, using each
+/// lane's weight with and without the zone, so a lane that survives both answers keeps its weight
+/// in both). With `from_xy` the gain is divided by the travel time at `speed_m_s`.
+pub fn raas_probe_targets(layer: &Layer, flags: &BTreeMap<String, FlagState>, from_xy: Option<(f32, f32)>, speed_m_s: f32) -> Vec<ScoutProbe> {
+    let odds = lane_odds(layer, flags);
+    let seqs = lane_seqs(layer, 2);
+    if odds.valid.len() < 2 || odds.total <= 0.0 {
+        return Vec::new();
+    }
+    let h_before = lane_entropy(odds.valid.iter().map(|&l| odds.like[l]));
+    let mut out = Vec::new();
+    for (zi, z) in odds.zones.iter().enumerate() {
+        if odds.confirmed[zi] || odds.with[zi].is_empty() {
+            continue;
+        }
+        let live: Vec<f64> = odds.valid.iter().map(|&l| odds.with[zi][l]).collect();
+        let absent: Vec<f64> = odds.valid.iter().map(|&l| (odds.like[l] - odds.with[zi][l]).max(0.0)).collect();
+        let (wl, wa): (f64, f64) = (live.iter().sum(), absent.iter().sum());
+        if wl <= 1e-12 || wa <= 1e-12 {
+            continue; // the answer is already known: nothing to learn
+        }
+        let (pl, pa) = (wl / odds.total, wa / odds.total);
+        let (nl, na) = (live.iter().filter(|&&x| x > 1e-12).count(), absent.iter().filter(|&&x| x > 1e-12).count());
+        let h_after = pl * lane_entropy(live.iter().copied()) + pa * lane_entropy(absent.iter().copied());
+        let gain = (h_before - h_after).max(0.0) as f32;
+        let before = odds.valid.len();
+        let expected = (pl * nl as f64 + pa * na as f64) as f32;
+        let on_valid = |&&(s, _): &&(usize, usize)| odds.valid.iter().any(|&l| seqs[l].contains(&s));
+        let &(s, p) = z.iter().find(on_valid).unwrap_or(&z[0]);
+        let pt = &layer.slots[s].points[p];
+        let travel = match from_xy {
+            Some((fx, fy)) => (pt.x - fx).hypot(pt.y - fy) / speed_m_s.max(0.1),
+            None => 0.0,
+        };
+        let score = if from_xy.is_some() { gain / travel.max(MIN_PROBE_TIME_S) } else { gain };
+        out.push(ScoutProbe {
+            key: point_key(&layer.slots[s].id, &pt.name),
+            name: pt.name.clone(),
+            x: pt.x,
+            y: pt.y,
+            prob: (pl as f32).clamp(0.0, 1.0),
+            lanes_before: before,
+            lanes_if_live: nl,
+            lanes_if_absent: na,
+            expected_lanes_after: expected,
+            expected_lanes_eliminated: before as f32 - expected,
+            entropy_gain: gain,
+            travel_time_s: travel,
+            score,
+        });
+    }
+    out.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,6 +1092,39 @@ mod tests {
             units: Default::default(),
             default_units: Default::default(),
         }
+    }
+
+    #[test]
+    fn probe_gain_and_expected_lanes() {
+        let l = layer();
+        let probes = raas_probe_targets(&l, &BTreeMap::new(), None, 5.0);
+        let b = probes.iter().find(|p| p.name == "B1").unwrap();
+        // B is live on one lane only: either answer leaves exactly one lane
+        assert_eq!((b.lanes_before, b.lanes_if_live, b.lanes_if_absent), (2, 1, 1));
+        assert!((b.expected_lanes_after - 1.0).abs() < 1e-6);
+        assert!((b.expected_lanes_eliminated - 1.0).abs() < 1e-6);
+        assert!((b.entropy_gain - 1.0).abs() < 1e-4, "{}", b.entropy_gain);
+        assert_eq!(b.badge_text(), "Scout: 2 -> 1.0 lanes");
+        // A sits on both lanes, so either answer keeps both: nothing learned
+        for a in probes.iter().filter(|p| p.name.starts_with('A')) {
+            assert_eq!(a.lanes_if_live, 2);
+            assert_eq!(a.lanes_if_absent, 2);
+            assert!(a.entropy_gain < 1e-6);
+            assert!((a.expected_lanes_after - 2.0).abs() < 1e-6);
+        }
+        assert!(probes[0].entropy_gain > 0.9);
+    }
+
+    #[test]
+    fn probe_ties_break_on_travel_time() {
+        let l = layer();
+        let none = raas_probe_targets(&l, &BTreeMap::new(), None, 1.0);
+        assert_eq!(none[0].name, "B1"); // equal gain: name order
+        // standing next to C, at 1 m/s: C is 10 s away, B 60 s
+        let near_c = raas_probe_targets(&l, &BTreeMap::new(), Some((2060.0, 0.0)), 1.0);
+        assert_eq!(near_c[0].name, "C1");
+        assert!(near_c[0].travel_time_s < near_c[1].travel_time_s);
+        assert!(near_c[0].score > near_c[1].score);
     }
 
     #[test]
