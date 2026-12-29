@@ -406,6 +406,9 @@ impl Live {
                         ui.separator();
                         ui.label(RichText::new("Ambush and mine spots").strong());
                         self.ambush_section(ui, settings);
+                        ui.separator();
+                        ui.label(RichText::new("FOB supply").strong());
+                        self.fob_supply_section(ui, settings);
                         self.exp_intel_sections(ui, settings);
                     }
                     Tab::View => self.view_section(ui, settings),
@@ -619,6 +622,7 @@ impl Live {
                     });
                 });
                 self.mark_editor(ui, id);
+                self.fob_supply_card(ui, id);
             });
         });
     }
@@ -704,6 +708,7 @@ impl Live {
         add(if settings.show_hab_proxy { "Hide HAB overrun rings" } else { "Show HAB overrun rings" }.into(), String::new(), Do::ToggleExp("hab_proxy"));
         add(if settings.show_fob_advisor { "Hide friendly FOB advisor" } else { "Show friendly FOB advisor" }.into(), String::new(), Do::ToggleExp("fob_advisor"));
         add(if settings.show_rally_advisor { "Hide rally burn risk and pockets" } else { "Show rally burn risk and pockets" }.into(), String::new(), Do::ToggleExp("rally_advisor"));
+        add(if settings.show_fob_supply { "Hide FOB supply state" } else { "Show FOB supply state (starvation estimate)" }.into(), String::new(), Do::ToggleExp("fob_supply"));
         add(if settings.show_heli_lz { "Hide helicopter landing zones" } else { "Show helicopter landing zones (AA cover)" }.into(), String::new(), Do::ToggleExp("heli_lz"));
         add(if settings.show_commander_strikes { "Hide Commander strike zones" } else { "Show Commander strike zones" }.into(), String::new(), Do::ToggleExp("strikes"));
         add(if settings.pin_commander_hud { "Unpin Commander asset timers" } else { "Pin Commander asset timers" }.into(), String::new(), Do::ToggleExp("cmd_hud"));
@@ -875,6 +880,7 @@ impl Live {
                 "ambush" => settings.show_ambush_spots = !settings.show_ambush_spots,
                 "fob_advisor" => settings.show_fob_advisor = !settings.show_fob_advisor,
                 "rally_advisor" => settings.show_rally_advisor = !settings.show_rally_advisor,
+                "fob_supply" => settings.show_fob_supply = !settings.show_fob_supply,
                 "heli_lz" => settings.show_heli_lz = !settings.show_heli_lz,
                 "strikes" => settings.show_commander_strikes = !settings.show_commander_strikes,
                 "cmd_hud" => settings.pin_commander_hud = !settings.pin_commander_hud,

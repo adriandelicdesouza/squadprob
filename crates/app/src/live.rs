@@ -40,6 +40,8 @@ mod fobspots;
 mod supplyroads;
 #[path = "ambushspots.rs"]
 mod ambushspots;
+#[path = "fobsupply.rs"]
+mod fobsupply;
 #[path = "coordtip.rs"]
 mod coordtip;
 #[path = "flagframe.rs"]
@@ -435,6 +437,8 @@ pub struct Live {
     /// The roads logistics trucks use, and where to stop them (#364).
     supply: supplyroads::SupplyRoads,
     ambush: ambushspots::AmbushSpots,
+    /// Whether each FOB's trucks are probably getting through (#490).
+    fob_supply: fobsupply::FobSupply,
     /// Search areas for the radios of enemy HABs with no FOB mark in range (#157).
     hunts: Vec<squadprob_core::fobhunt::Search>,
     hunt_key: Option<(u64, i64, u64)>,
@@ -609,6 +613,7 @@ impl Live {
             fobs: fobspots::FobSpots::default(),
             supply: Default::default(),
             ambush: Default::default(),
+            fob_supply: Default::default(),
             hunts: Vec::new(),
             hunt_key: None,
             show_hunts: true,
@@ -1190,6 +1195,7 @@ impl Live {
         self.update_fobs(&ctx);
         self.update_supply(&ctx, settings.supply_roads);
         self.update_ambush(&ctx, settings.show_ambush_spots);
+        self.update_fob_supply(&ctx, settings.show_fob_supply);
         self.update_plan_scores(&ctx);
         self.start_scenery(&ctx);
         self.poll_scenery_job();
@@ -2523,6 +2529,7 @@ impl Live {
         };
         self.draw_supply(&painter, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()], ring);
         self.draw_ambush(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()], ring);
+        self.draw_fob_supply(&painter, at);
         self.draw_fobs(&painter, at, ring);
         self.draw_hunts(&painter, at, ring);
         self.draw_route(&painter, at, |l| vec![l.iter().map(|p| self.to_screen(rect, p.0, p.1)).collect()]);

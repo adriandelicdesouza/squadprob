@@ -15,7 +15,8 @@ use crate::fobmodel::{Context, Live, Located, Model};
 use crate::grid::{point_in_poly, Grid, Mobility};
 use crate::roads::{RoadKind, Roads};
 use crate::rules::Config;
-use crate::session::EditState;
+use crate::emplacement::FOB_RADIUS;
+use crate::session::{DeployableKind, EditState, FriendlyKind, Mark, MarkId, MarkKind};
 use crate::stamina::sprint_time;
 use rayon::prelude::*;
 
@@ -447,6 +448,123 @@ pub fn soonest(g: &Grid, cfg: &Config, units: &[Unit], x: f32, y: f32) -> Option
     units.iter().map(time).enumerate().filter(|(_, t)| t.is_finite()).min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
+// ---- FOB supply starvation (#490) ----
+
+/// Drivers per FOB for the starvation estimate. Fewer than `DRIVERS`: it runs once per FOB.
+const FOB_DRIVERS: u32 = 8;
+/// Least share of the trips to a FOB that must pass a waiting unit for the FOB to count as pressured. A guess.
+pub const PRESSURED_SHARE: f32 = 0.25;
+/// Share of the trips that must be cut for a FOB to run dry. A guess.
+pub const DRY_SHARE: f32 = 0.5;
+/// Seconds a road must stay cut before a FOB probably runs dry (a guess), and the shorter wait when it has
+/// emplacements that burn through ammunition quickly.
+pub const DRY_AFTER: f32 = 600.0;
+pub const DRY_AFTER_BURN: f32 = 240.0;
+
+/// How well a FOB is probably supplied. An estimate: nobody sees a FOB's real ammunition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupplyState {
+    Fresh,
+    Pressured,
+    LikelyDry,
+}
+
+impl SupplyState {
+    pub fn label(self) -> &'static str {
+        match self {
+            SupplyState::Fresh => "Fresh",
+            SupplyState::Pressured => "Pressured",
+            SupplyState::LikelyDry => "Likely dry",
+        }
+    }
+}
+
+/// The supply picture of one FOB, or of a HAB with no FOB near it (its radio is near).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FobSupplyEstimate {
+    pub mark_id: MarkId,
+    pub x: f32,
+    pub y: f32,
+    /// One of our FOBs (the enemy cutting our trucks), else the enemy's.
+    pub ours: bool,
+    pub state: SupplyState,
+    /// Share of the simulated trips to it that pass someone waiting on the road.
+    pub cut_share: f32,
+    /// Seconds the road has been cut by `t`.
+    pub cut_s: f32,
+    /// Emplacements within `FOB_RADIUS` that burn ammunition quickly (Mortar, RocketPod, Tow), each once.
+    pub burners: Vec<DeployableKind>,
+}
+
+fn is_burner(d: DeployableKind) -> bool {
+    matches!(d, DeployableKind::Mortar | DeployableKind::RocketPod | DeployableKind::Tow)
+}
+
+/// The estimate for every active FOB, and every active HAB with no FOB of its side within `FOB_RADIUS`,
+/// of both sides at match time `t`. Who cuts the road: for an enemy FOB, our units that move; for ours,
+/// the enemy contacts and weapons. Shares are of simulated trips.
+pub fn estimate_fob_supply(g: &Grid, layer: &Layer, marks: &[Mark], my_team: u8, t: f32) -> Vec<FobSupplyEstimate> {
+    let active: Vec<&Mark> = marks.iter().filter(|m| m.active_at(t)).collect();
+    let mut out = Vec::new();
+    for ours in [false, true] {
+        let team = if ours { my_team } else if my_team == 1 { 2 } else { 1 };
+        let Some(main) = layer.main_of(team) else { continue };
+        let is_fob = |m: &&Mark| match (m.kind, m.friendly) {
+            (MarkKind::Fob, _) => !ours,
+            (MarkKind::Friendly, Some(FriendlyKind::Fob)) => ours,
+            _ => false,
+        };
+        let is_hab = |m: &&Mark| match (m.kind, m.friendly) {
+            (MarkKind::Hab, _) => !ours,
+            (MarkKind::Friendly, Some(FriendlyKind::Hab)) => ours,
+            _ => false,
+        };
+        let mut sites: Vec<&Mark> = active.iter().filter(|m| is_fob(m)).copied().collect();
+        for h in active.iter().filter(|m| is_hab(m)) {
+            if !sites.iter().any(|f| (f.x - h.x).hypot(f.y - h.y) <= FOB_RADIUS) {
+                sites.push(h);
+            }
+        }
+        // who waits for these trucks
+        let cutters: Vec<&Mark> = active
+            .iter()
+            .filter(|m| match (m.kind, m.friendly) {
+                (MarkKind::Friendly, Some(k)) => !ours && k.moves(),
+                (MarkKind::Seen | MarkKind::Vehicle | MarkKind::Weapon, _) => ours,
+                _ => false,
+            })
+            .copied()
+            .collect();
+        // emplacements of this side: the enemy's are Weapon marks, ours Friendly marks
+        let kind = if ours { MarkKind::Friendly } else { MarkKind::Weapon };
+        let emplacements: Vec<&Mark> = active.iter().filter(|m| m.kind == kind && m.deployable.is_some()).copied().collect();
+        for site in sites {
+            let mut burners: Vec<DeployableKind> = Vec::new();
+            for e in &emplacements {
+                let d = e.deployable.unwrap();
+                if is_burner(d) && (e.x - site.x).hypot(e.y - site.y) <= FOB_RADIUS && !burners.contains(&d) {
+                    burners.push(d);
+                }
+            }
+            let trips = trips(g, (main.x, main.y), &[(site.x, site.y, 1.0)], 0..FOB_DRIVERS, TASTE);
+            let spots: Vec<(f32, f32)> = cutters.iter().map(|m| (m.x, m.y)).collect();
+            let cut_share = if trips.is_empty() { 0.0 } else { caught(g, &trips, &spots) };
+            let since = cutters.iter().filter(|m| caught(g, &trips, &[(m.x, m.y)]) > 0.0).map(|m| m.t).fold(f32::INFINITY, f32::min);
+            let cut_s = if since.is_finite() { (t - since.max(site.t)).max(0.0) } else { 0.0 };
+            let wait = if burners.is_empty() { DRY_AFTER } else { DRY_AFTER_BURN };
+            let state = if cut_share < PRESSURED_SHARE {
+                SupplyState::Fresh
+            } else if cut_share >= DRY_SHARE && cut_s >= wait {
+                SupplyState::LikelyDry
+            } else {
+                SupplyState::Pressured
+            };
+            out.push(FobSupplyEstimate { mark_id: site.id, x: site.x, y: site.y, ours, state, cut_share, cut_s, burners });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,5 +717,60 @@ mod tests {
         let (who, t) = soonest(&g, &cfg, &[truck, foot(2100.0)], 1200.0, 700.0).unwrap();
         assert!(who == 0 && (t - (45.0 + 1100.0 / 18.0)).abs() < 4.0, "{t}");
         assert_eq!(soonest(&g, &cfg, &[], 1200.0, 700.0), None);
+    }
+
+    fn at(kind: MarkKind, x: f32, y: f32, t: f32) -> Mark {
+        Mark::new(0, kind, x, y, t)
+    }
+
+    fn friendly(k: FriendlyKind, x: f32, y: f32, t: f32) -> Mark {
+        Mark { friendly: Some(k), ..at(MarkKind::Friendly, x, y, t) }
+    }
+
+    /// One road across the map; the enemy (team 2) main is east, so their FOB at x 700 is fed along it.
+    fn supply_case(extra: Vec<Mark>, t: f32) -> Vec<FobSupplyEstimate> {
+        let (g, _, layer) = lake(&[&[(100.0, 1280.0), (2460.0, 1280.0)]]);
+        let mut marks = vec![Mark { id: 1, ..at(MarkKind::Fob, 700.0, 1280.0, 0.0) }];
+        marks.extend(extra);
+        estimate_fob_supply(&g, &layer, &marks, 1, t)
+    }
+
+    #[test]
+    fn an_unblocked_fob_is_fresh() {
+        let e = supply_case(vec![], 900.0);
+        assert_eq!(e.len(), 1);
+        assert_eq!((e[0].state, e[0].cut_s, e[0].ours), (SupplyState::Fresh, 0.0, false));
+    }
+
+    #[test]
+    fn a_recent_road_cut_is_pressured() {
+        let e = supply_case(vec![friendly(FriendlyKind::Squad, 1500.0, 1280.0, 800.0)], 900.0);
+        assert_eq!(e[0].state, SupplyState::Pressured, "{:?}", e[0]);
+        assert!(e[0].cut_share >= DRY_SHARE && (e[0].cut_s - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_long_cut_with_a_mortar_runs_dry() {
+        let mut mortar = at(MarkKind::Weapon, 760.0, 1280.0, 0.0);
+        mortar.deployable = Some(DeployableKind::Mortar);
+        let cut = friendly(FriendlyKind::Squad, 1500.0, 1280.0, 500.0);
+        let e = supply_case(vec![mortar.clone(), cut.clone()], 900.0);
+        assert_eq!((e[0].state, e[0].burners.clone()), (SupplyState::LikelyDry, vec![DeployableKind::Mortar]));
+        // the same 400 s cut with nothing burning ammunition is only pressured
+        assert_eq!(supply_case(vec![cut], 900.0)[0].state, SupplyState::Pressured);
+        // a mortar alone, uncut, stays fresh
+        assert_eq!(supply_case(vec![mortar], 900.0)[0].state, SupplyState::Fresh);
+    }
+
+    #[test]
+    fn our_mortar_fob_is_warned_when_the_enemy_sits_on_its_road() {
+        let (g, _, layer) = lake(&[&[(100.0, 1280.0), (2460.0, 1280.0)]]);
+        let mut mortar = friendly(FriendlyKind::Deployable, 1850.0, 1280.0, 0.0);
+        mortar.deployable = Some(DeployableKind::Mortar);
+        // our main is west (team 1), so the enemy waits on the road between
+        let marks = vec![Mark { id: 1, ..friendly(FriendlyKind::Fob, 1900.0, 1280.0, 0.0) }, mortar, at(MarkKind::Seen, 1000.0, 1280.0, 100.0)];
+        let e = estimate_fob_supply(&g, &layer, &marks, 1, 900.0);
+        assert_eq!(e.len(), 1);
+        assert!(e[0].ours && e[0].state == SupplyState::LikelyDry && e[0].burners == vec![DeployableKind::Mortar], "{:?}", e[0]);
     }
 }
