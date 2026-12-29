@@ -268,7 +268,7 @@ impl Live {
     /// loaded, the 3D terrain alone when the map has none. None while they are still loading.
     pub(super) fn sight_surface(&mut self) -> Option<Arc<Surface>> {
         if self.exposure.surface.is_none() {
-            if self.scenery_job.is_some() {
+            if self.scenery_job.is_some() || self.scenery_note.is_none() {
                 return None;
             }
             let m = &self.data.meta;
@@ -403,4 +403,18 @@ fn draw_ref_point(painter: &egui::Painter, c: Pos2, col: Color32) {
     painter.circle_filled(c, 6.5, Color32::from_black_alpha(170));
     painter.circle_stroke(c, 6.5, Stroke::new(2.0, col));
     painter.circle_filled(c, 2.5, col);
+}
+
+#[cfg(test)]
+mod sight_surface_tests {
+    use super::super::testlive;
+
+    /// No terrain-only surface is built before the scenery load has been started (#514).
+    #[test]
+    fn sight_surface_waits_for_scenery_start() {
+        let (mut l, ctx) = testlive::live();
+        assert!(l.sight_surface().is_none());
+        l.start_scenery(&ctx);
+        assert!(l.sight_surface().is_some());
+    }
 }
