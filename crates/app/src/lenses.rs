@@ -18,6 +18,7 @@ pub(super) struct Bundle {
     pub fob_advisor: bool,
     pub rally_advisor: bool,
     pub heli_lz: bool,
+    pub fob_supply: bool,
     pub strikes: bool,
     pub cmd_hud: bool,
     pub telemetry: bool,
@@ -37,10 +38,10 @@ pub(super) fn bundle(l: Lens) -> Bundle {
     let none = Bundle::default();
     match l {
         Lens::SquadLeader => Bundle { rollout: true, rally_advisor: true, flags: true, lanes: true, next_chances: true, mains: true, telemetry: true, raas_probes: true, ..none },
-        Lens::Commander => Bundle { flags: true, lanes: true, next_chances: true, mains: true, recon: true, strikes: true, cmd_hud: true, fob_advisor: true, heli_lz: true, telemetry: true, raas_probes: true, ..none },
+        Lens::Commander => Bundle { flags: true, lanes: true, next_chances: true, mains: true, recon: true, strikes: true, cmd_hud: true, fob_advisor: true, heli_lz: true, fob_supply: true, telemetry: true, raas_probes: true, ..none },
         Lens::Mortar => Bundle { flags: true, mortar_ranges: true, mortar_cone: true, mortar_open: true, telemetry: true, ..none },
         Lens::Armor => Bundle { flags: true, threats: true, emplacement_reach: true, defilade: true, heli_lz: true, pin_vehicles: true, telemetry: true, ..none },
-        Lens::FobHunt => Bundle { flags: true, mains: true, recon: true, hab_proxy: true, hunts: true, model_lens: true, ..none },
+        Lens::FobHunt => Bundle { flags: true, mains: true, recon: true, hab_proxy: true, fob_supply: true, hunts: true, model_lens: true, ..none },
         Lens::Model => Bundle { flags: true, model_lens: true, explain: true, telemetry: true, ..none },
     }
 }
@@ -60,6 +61,7 @@ impl Live {
         settings.show_fob_advisor = b.fob_advisor;
         settings.show_rally_advisor = b.rally_advisor;
         settings.show_heli_lz = b.heli_lz;
+        settings.show_fob_supply = b.fob_supply;
         settings.show_commander_strikes = b.strikes;
         settings.pin_commander_hud = b.cmd_hud;
         settings.show_telemetry_strip = b.telemetry;
@@ -129,6 +131,12 @@ mod tests {
     fn only_the_squad_leader_lens_shows_the_rally_advisor() {
         assert!(bundle(Lens::SquadLeader).rally_advisor);
         assert_eq!(Lens::ALL.iter().filter(|l| bundle(**l).rally_advisor).count(), 1);
+    }
+
+    #[test]
+    fn commander_and_fob_hunt_lenses_show_fob_supply() {
+        assert!(bundle(Lens::Commander).fob_supply && bundle(Lens::FobHunt).fob_supply);
+        assert!(!bundle(Lens::SquadLeader).fob_supply && !bundle(Lens::Armor).fob_supply);
     }
 
     #[test]
