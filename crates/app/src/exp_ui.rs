@@ -23,7 +23,7 @@ use crate::rollout_overlay::{self, RolloutKey, RolloutOverlay};
 use crate::search_overlay::{self, CircleLegendItem};
 use squadprob_core::acoustics::{self, SoundClass};
 use squadprob_core::field::Field;
-use squadprob_core::flags::{raas_narrowing_hint, raas_point_probabilities, ZoneProb};
+use squadprob_core::flags::{raas_narrowing_hint, raas_point_probabilities, raas_probe_targets, ScoutProbe, ZoneProb};
 use squadprob_core::fob_advisor::{self, Advice, AdvisorInputs, HabProxyRisk, ThreatRing};
 use squadprob_core::montecarlo::{SimConfig, SimWorld};
 use squadprob_core::mortar;
@@ -131,6 +131,8 @@ pub(super) struct ExpState {
     pub threat_rings: Vec<ThreatRing>,
     threats: Bg<RingKey, (Vec<ThreatRing>, Vec<HabProxyRisk>)>,
     pub raas_probs: Vec<ZoneProb>,
+    /// Best places to scout to narrow the RAAS lanes, best first.
+    pub raas_probes: Vec<ScoutProbe>,
     raas_key: Option<(u64, i64)>,
     intel: Option<(IntelKey, IntelReadouts)>,
     pub armor_card: crate::armor_ui::ArmorCard,
@@ -183,6 +185,7 @@ impl Default for ExpState {
             threat_rings: Vec::new(),
             threats: Bg::default(),
             raas_probs: Vec::new(),
+            raas_probes: Vec::new(),
             raas_key: None,
             intel: None,
             armor_card: crate::armor_ui::ArmorCard::default(),
@@ -260,11 +263,15 @@ impl Live {
 
         // RAAS per-point probabilities.
         let view_open = self.tab == Some(layout::Tab::View);
-        if settings.show_raas_probs || flags_open || intel_open || view_open {
+        if settings.show_raas_probs || settings.show_raas_probes || flags_open || intel_open || view_open {
             let rk = (self.session.revision, bucket);
             if self.exp.raas_key != Some(rk) {
                 let flags = self.flags_at(self.view_t);
                 self.exp.raas_probs = raas_point_probabilities(&self.data.layer, &flags);
+                // scout from our own main; a walking-to-driving pace of 6 m/s
+                let my = self.session.my_team;
+                let from = self.data.layer.slots.iter().find(|s| s.team == Some(my)).map(|s| (s.x, s.y));
+                self.exp.raas_probes = raas_probe_targets(&self.data.layer, &flags, from, 6.0);
                 self.exp.raas_key = Some(rk);
             }
         }
@@ -552,6 +559,9 @@ impl Live {
         if settings.show_raas_probs && settings.show_flags && !self.exp.raas_probs.is_empty() {
             self.draw_raas_badges(painter, at);
         }
+        if settings.show_raas_probes && settings.show_flags {
+            self.draw_probe_badges(painter, &at);
+        }
         self.draw_selected_weapon_rings(painter, settings, at, line);
         self.draw_model_lens(painter, settings, at);
         search_overlay::draw_circle_legend(painter, self.legend_rect(rect), &self.circle_legend_items(settings));
@@ -605,9 +615,21 @@ impl Live {
         if settings.show_raas_probs && settings.show_flags && !this.exp.raas_probs.is_empty() {
             this.draw_raas_badges(painter, at);
         }
+        if settings.show_raas_probes && settings.show_flags {
+            this.draw_probe_badges(painter, &at);
+        }
         this.draw_selected_weapon_rings(painter, settings, at, line);
         this.draw_model_lens(painter, settings, at);
         search_overlay::draw_circle_legend(painter, this.legend_rect(rect), &this.circle_legend_items(settings));
+    }
+
+    /// A subtle badge under each of the top two scout points; only zones that would narrow the lanes.
+    fn draw_probe_badges(&self, painter: &egui::Painter, at: &impl Fn(f32, f32) -> Option<Pos2>) {
+        for (i, pr) in self.exp.raas_probes.iter().filter(|p| p.expected_lanes_eliminated > 0.0).take(2).enumerate() {
+            let Some(p) = at(pr.x, pr.y) else { continue };
+            let col = if i == 0 { style::ACTIVE } else { style::TEXT_DIM };
+            style::label(painter, p + Vec2::new(0.0, 26.0), Align2::CENTER_TOP, &pr.badge_text(), 10.0, col);
+        }
     }
 
     fn draw_raas_badges(&self, painter: &egui::Painter, at: impl Fn(f32, f32) -> Option<Pos2>) {
@@ -998,6 +1020,15 @@ impl Live {
             return;
         }
         let flags = self.flags_at(self.view_t);
+        let best: Vec<&ScoutProbe> = self.exp.raas_probes.iter().filter(|p| p.expected_lanes_eliminated > 0.0).take(2).collect();
+        if !best.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("Best scout points").size(11.0).strong()).on_hover_text("Where seeing whether a zone is in play narrows the possible lanes the most, per second of travel from your main. An estimate.");
+            for p in best {
+                let eta = if p.travel_time_s > 0.0 { format!(", {:.0} s away", p.travel_time_s) } else { String::new() };
+                ui.label(RichText::new(format!("  {}: {} -> {:.1} lanes{eta}", p.name, p.lanes_before, p.expected_lanes_after)).size(11.5).color(style::TEXT_DIM));
+            }
+        }
         ui.separator();
         ui.label(RichText::new("RAAS zone odds (estimate)").size(11.0).strong());
         for zp in self.exp.raas_probs.iter().take(8) {
