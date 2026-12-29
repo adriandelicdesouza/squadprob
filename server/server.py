@@ -135,7 +135,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def static(self, root: Path, rel: str, cache: str):
         p = (root / rel).resolve()
-        if not str(p).startswith(str(root.resolve())) or not p.is_file():
+        if not p.is_relative_to(root.resolve()) or not p.is_file():
             return False
         self.send_file(p, cache)
         return True
@@ -376,7 +376,13 @@ class Handler(BaseHTTPRequestHandler):
             res = 64
         spawns, contacts, fobs, matches = [], [], [], 0
         for m in self.played_matches():
-            if m.get("layer") != rec["raw_name"] or str(3 - int(m.get("my_team") or 0)) != enemy_team:
+            if m.get("layer") != rec["raw_name"]:
+                continue
+            try:
+                my_team = int(m.get("my_team") or 0)
+            except (ValueError, TypeError):
+                continue
+            if str(3 - my_team) != enemy_team:
                 continue
             matches += 1
             for k in m.get("marks", []):
