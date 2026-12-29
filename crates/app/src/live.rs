@@ -1317,6 +1317,15 @@ impl Live {
                 ui.add(egui::DragValue::new(&mut e.count).range(1..=60));
             }
         });
+        // the burn estimate for one of our rallies standing now
+        if let Some(r) = (m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Rally)).then(|| self.exp.rally_risks.iter().find(|r| r.rally_id == id)).flatten() {
+            let p = r.burn_probability;
+            let col = if p >= 0.5 { crate::threat_overlay::HAZARD_CRIMSON } else if p >= 0.15 { crate::threat_overlay::HAZARD_AMBER } else { style::FRIEND_TEXT };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(crate::threat_overlay::burn_label(p)).strong().color(col)).on_hover_text("Estimated chance an enemy is within 30 m, which burns a rally");
+                ui.label(RichText::new(&r.status_label).size(11.0).color(style::TEXT_DIM));
+            });
+        }
         match m.kind {
             MarkKind::Friendly => {
                 ui.horizontal(|ui| {
