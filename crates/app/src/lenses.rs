@@ -27,6 +27,7 @@ pub(super) struct Bundle {
     pub model_lens: bool,
     pub mortar_ranges: bool,
     pub mortar_cone: bool,
+    pub counter_battery: bool,
     pub hunts: bool,
     pub mortar_open: bool,
     pub explain: bool,
@@ -38,8 +39,8 @@ pub(super) fn bundle(l: Lens) -> Bundle {
     let none = Bundle::default();
     match l {
         Lens::SquadLeader => Bundle { rollout: true, rally_advisor: true, flags: true, lanes: true, next_chances: true, mains: true, telemetry: true, raas_probes: true, ..none },
-        Lens::Commander => Bundle { flags: true, lanes: true, next_chances: true, mains: true, recon: true, strikes: true, cmd_hud: true, fob_advisor: true, heli_lz: true, fob_supply: true, telemetry: true, raas_probes: true, ..none },
-        Lens::Mortar => Bundle { flags: true, mortar_ranges: true, mortar_cone: true, mortar_open: true, telemetry: true, ..none },
+        Lens::Commander => Bundle { flags: true, lanes: true, next_chances: true, mains: true, recon: true, strikes: true, cmd_hud: true, counter_battery: true, fob_advisor: true, heli_lz: true, fob_supply: true, telemetry: true, raas_probes: true, ..none },
+        Lens::Mortar => Bundle { flags: true, mortar_ranges: true, mortar_cone: true, counter_battery: true, mortar_open: true, telemetry: true, ..none },
         Lens::Armor => Bundle { flags: true, threats: true, emplacement_reach: true, defilade: true, heli_lz: true, pin_vehicles: true, telemetry: true, ..none },
         Lens::FobHunt => Bundle { flags: true, mains: true, recon: true, hab_proxy: true, fob_supply: true, hunts: true, model_lens: true, ..none },
         Lens::Model => Bundle { flags: true, model_lens: true, explain: true, telemetry: true, ..none },
@@ -70,6 +71,7 @@ impl Live {
         settings.show_model_lens = b.model_lens;
         settings.mortar_show_ranges = b.mortar_ranges;
         settings.mortar_show_cone = b.mortar_cone;
+        settings.show_counter_battery = b.counter_battery;
         settings.pin_vehicles = b.pin_vehicles;
         settings.show_raas_probes = b.raas_probes;
         self.show_hunts = b.hunts;
@@ -144,5 +146,11 @@ mod tests {
         let b = bundle(Lens::Mortar);
         assert!(b.mortar_open && b.mortar_ranges && b.mortar_cone);
         assert!(!bundle(Lens::SquadLeader).mortar_open);
+    }
+
+    #[test]
+    fn the_mortar_and_commander_lenses_show_counter_battery_origins() {
+        assert!(bundle(Lens::Mortar).counter_battery && bundle(Lens::Commander).counter_battery);
+        assert!(!bundle(Lens::Armor).counter_battery && !bundle(Lens::Model).counter_battery);
     }
 }

@@ -169,6 +169,8 @@ pub(super) struct ExpState {
     pub defilade_why: Option<&'static str>,
     /// The mortar's flightpath spread (#430), kept until the shot or the sight surface changes.
     pub cone: Option<(super::mortar_overlay::ConeKey, Option<mortar::FlightCone>)>,
+    /// The counter-battery origin bands of the active Impact marks (#506), kept until a mark or its clues change.
+    pub cb: Option<(super::mortar_overlay::CbKey, Vec<super::mortar_overlay::CbEntry>)>,
 }
 
 impl Default for ExpState {
@@ -219,6 +221,7 @@ impl Default for ExpState {
             defilade_range: 1200.0,
             defilade_why: None,
             cone: None,
+            cb: None,
         }
     }
 }
@@ -410,6 +413,7 @@ impl Live {
         self.exp.rollout.sync(ctx, &self.data.grid, &self.data.layer, want);
         self.update_defilade(ctx, settings);
         self.update_mortar_cone(settings);
+        self.update_counter_battery(settings);
         // the scrim playbook (#491): the matches are read in the background, the sum reworked only on a change
         self.exp.playbook.sync(ctx, &self.session.layer, &self.data.layer, self.session.my_team, settings.show_playbook || intel_open);
     }
@@ -626,6 +630,7 @@ impl Live {
             self.draw_probe_badges(painter, &at);
         }
         self.draw_selected_weapon_rings(painter, settings, at, line);
+        self.draw_counter_battery(painter, at, line);
         self.draw_model_lens(painter, settings, at);
         search_overlay::draw_circle_legend(painter, self.legend_rect(rect), &self.circle_legend_items(settings));
     }
@@ -690,6 +695,7 @@ impl Live {
             this.draw_probe_badges(painter, &at);
         }
         this.draw_selected_weapon_rings(painter, settings, at, line);
+        this.draw_counter_battery(painter, at, line);
         this.draw_model_lens(painter, settings, at);
         search_overlay::draw_circle_legend(painter, this.legend_rect(rect), &this.circle_legend_items(settings));
     }

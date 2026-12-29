@@ -732,6 +732,7 @@ impl Live {
         add(if settings.show_defilade { "Hide hull-down defilade" } else { "Show hull-down defilade" }.into(), String::new(), Do::ToggleExp("defilade"));
         add(if settings.mortar_show_ranges { "Hide mortar range circles" } else { "Show mortar range circles" }.into(), String::new(), Do::ToggleExp("mortar_ranges"));
         add(if settings.mortar_show_cone { "Hide mortar flightpath cone" } else { "Show mortar flightpath cone" }.into(), String::new(), Do::ToggleExp("mortar_cone"));
+        add(if settings.show_counter_battery { "Hide counter-battery origins" } else { "Show counter-battery origins" }.into(), String::new(), Do::ToggleExp("counter_battery"));
         add(if self.session.excluded { "Count this match again" } else { "Mark as test match (exclude from learning)" }.into(), String::new(), Do::TestMatch);
         add(if self.exp.zen_mode { "Exit Zen mode" } else { "Enter Zen mode (hide panels)" }.into(), String::new(), Do::Zen);
         if self.no_supply_reason().is_none() {
@@ -907,6 +908,7 @@ impl Live {
                 }
                 "mortar_ranges" => settings.mortar_show_ranges = !settings.mortar_show_ranges,
                 "mortar_cone" => settings.mortar_show_cone = !settings.mortar_show_cone,
+                "counter_battery" => settings.show_counter_battery = !settings.show_counter_battery,
                 "3d_fx" => settings.show3d_fx = !settings.show3d_fx,
                 "spot_heights" => settings.show_spot_heights = !settings.show_spot_heights,
                 "contour_labels" => settings.show_contour_labels = !settings.show_contour_labels,

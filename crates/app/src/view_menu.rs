@@ -198,6 +198,9 @@ impl Live {
             toggle_row(ui, &mut self.mortar_open, "Mortar calculator", true, "The mortar window: firing point, target and the solution", "");
             toggle_row(ui, &mut settings.mortar_show_ranges, "Mortar range circles", true, "The close and far circles round the firing point and a selected mortar or rocket mark", "");
             toggle_row(ui, &mut settings.mortar_show_cone, "Mortar flightpath cone", true, "The spread of the shells along the flightpath and where it clips cover. An estimate.", "");
+            // a switch that is on stays usable, so it can always be turned off
+            let has_impacts = self.has_active_impacts() || settings.show_counter_battery;
+            toggle_row(ui, &mut settings.show_counter_battery, "Counter-battery origins", has_impacts, "Where the tube that fired each impact may be, from its range, the thump you heard and its timing, on ground the enemy can build. An estimate.", "Mark an impact first");
             toggle_row(ui, &mut settings.show_coord_tip, "Cursor tooltip", true, "Grid, height, heat, zone and mortar data at the cursor", "");
             toggle_row(ui, &mut settings.show_telemetry_strip, "C2 telemetry strip", true, "Grid, height, slope and estimated presence in the bottom-right corner", "");
             toggle_row(ui, &mut settings.pin_commander_hud, "Pin Commander asset timers", true, "Keep the friendly and enemy Commander cooldowns over the map", "");

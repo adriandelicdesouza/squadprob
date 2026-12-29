@@ -360,6 +360,15 @@ pub struct Mark {
     /// Match time of that drag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_at: Option<f32>,
+    /// On an Impact mark (#506): the weapon that fired it, a mortar or a rocket pod. None = a mortar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_weapon: Option<DeployableKind>,
+    /// On an Impact mark: compass degrees from the impact towards the heard tube thump.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thump_bearing: Option<f32>,
+    /// On an Impact mark: seconds between the thump of the shot and the shell landing, as timed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thump_gap: Option<f32>,
 }
 
 /// Callsign presets for a friendly mark (#488): the compact selector offers these (nine or fewer).
@@ -437,6 +446,9 @@ impl Mark {
             callsign: None,
             moved_from: None,
             moved_at: None,
+            origin_weapon: None,
+            thump_bearing: None,
+            thump_gap: None,
         }
     }
     /// Drag the mark by `d` at match time `t`, remembering where it was (#473). Any kind.
@@ -1175,6 +1187,16 @@ mod tests {
         let mut l = Mark::new(6, MarkKind::Friendly, 0.0, 0.0, 0.0);
         l.label = "SQ3".into();
         assert!(l.answers_to("s3") && l.answers_to("3"));
+    }
+
+    #[test]
+    fn impact_thump_fields_round_trip_and_old_marks_open() {
+        let old: Mark = serde_json::from_str(r#"{"id":4,"kind":"impact","x":10.0,"y":20.0,"t":30.0}"#).unwrap();
+        assert_eq!((old.origin_weapon, old.thump_bearing, old.thump_gap), (None, None, None));
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("thump") && !json.contains("origin_weapon"));
+        let m = Mark { origin_weapon: Some(DeployableKind::RocketPod), thump_bearing: Some(212.0), thump_gap: Some(3.5), ..old };
+        assert_eq!(serde_json::from_str::<Mark>(&serde_json::to_string(&m).unwrap()).unwrap(), m);
     }
 
     #[test]
