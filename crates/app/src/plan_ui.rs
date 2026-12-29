@@ -422,9 +422,11 @@ mod tests {
             l.plan_placing = Some(PlanKind::Hab);
             assert!(l.plan_click((x, 500.0)));
         }
-        assert_eq!(l.units3d().iter().map(|u| u.x).collect::<Vec<_>>(), [1600.0]);
+        assert_eq!(l.units3d(true).iter().map(|u| u.x).collect::<Vec<_>>(), [1600.0]);
+        // plan units stay when the 3D marks are hidden (#511)
+        assert_eq!(l.units3d(false).iter().map(|u| u.x).collect::<Vec<_>>(), [1600.0]);
         l.plan_view = None;
-        assert!(l.units3d().is_empty());
+        assert!(l.units3d(true).is_empty());
     }
 
     #[test]
