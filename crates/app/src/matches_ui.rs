@@ -175,6 +175,18 @@ impl MatchesState {
     }
 }
 
+/// The layers with enough played matches for a playbook, with how many each has, in the list's order.
+pub fn playbook_layers(sessions: &[Session]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for s in sessions.iter().filter(|s| s.is_real()) {
+        if !out.iter().any(|(l, _)| *l == s.layer) {
+            out.push((s.layer.clone(), squadprob_core::playbook::real_count(sessions, &s.layer)));
+        }
+    }
+    out.retain(|(_, n)| *n >= squadprob_core::playbook::MIN_MATCHES);
+    out
+}
+
 /// A match's name for the list: its own name, else the layer.
 fn title(s: &Session) -> String {
     if s.name.trim().is_empty() { s.layer.clone() } else { s.name.clone() }
@@ -208,6 +220,30 @@ pub fn ui(ui: &mut egui::Ui, state: &mut MatchesState, paths: &Paths, sync: &Syn
     });
     if let Some(n) = &state.note {
         ui.label(RichText::new(n).size(11.5).color(style::ACTIVE));
+    }
+    // a scrim playbook (#491) for each layer with two or more played matches
+    let layers = playbook_layers(&state.sessions);
+    let mut export: Option<String> = None;
+    if !layers.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Stratbook").size(11.5).color(style::TEXT_DIM));
+            for (layer, n) in &layers {
+                if ui.small_button(format!("Copy {layer} ({n})")).on_hover_text("Copy the openings, FOBs, HABs and first contacts of these matches as Markdown").clicked() {
+                    export = Some(layer.clone());
+                }
+            }
+        });
+    }
+    if let Some(layer) = export {
+        // the newest match on the layer says which side is "ours"; the map data isn't loaded here, so openings read as unknown
+        let team = state.sessions.iter().find(|s| s.layer == layer && s.is_real()).map_or(1, |s| s.my_team);
+        match crate::playbook_ui::export_markdown(&state.sessions, &layer, [None, None], team) {
+            Some(md) => {
+                ctx.copy_text(md);
+                state.note = Some(format!("Copied the {layer} playbook."));
+            }
+            None => state.note = Some(format!("{layer} needs two played matches.")),
+        }
     }
     ui.separator();
     if state.loading.is_some() && state.sessions.is_empty() {
@@ -302,6 +338,16 @@ mod tests {
         assert_eq!(status(&all[0]).0, "Counted");
         assert_eq!(status(&all[1]).0, "Test match, not counted");
         assert_eq!(status(&all[2]).0, "Scenario run, not counted");
+    }
+
+    #[test]
+    fn a_playbook_needs_two_played_matches_on_a_layer() {
+        let mut other = session("d", Origin::Match, false);
+        other.layer = "Other_RAAS_v1".into();
+        let all = [session("a", Origin::Match, false), session("b", Origin::Match, true), session("c", Origin::Match, false), other, session("e", Origin::Scenario, false)];
+        // b is a test match and e a scenario, so Gorodok has two and Other has one
+        assert_eq!(playbook_layers(&all), vec![("Gorodok_RAAS_v1".to_string(), 2)]);
+        assert!(playbook_layers(&all[..1]).is_empty());
     }
 
     #[test]

@@ -23,6 +23,7 @@ pub mod montecarlo;
 pub mod mortar;
 pub mod navmesh;
 pub mod plan;
+pub mod playbook;
 pub mod precomputed;
 pub mod profile;
 pub mod heli_lz;
@@ -46,3 +47,5 @@ pub mod topo;
 pub mod vehicles;
 pub mod viewshed;
 pub mod water;
+
+pub use playbook::{format_playbook_markdown, OutcomeFilter, PlaybookSummary, TimeWindow};

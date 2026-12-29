@@ -260,6 +260,9 @@ pub struct Settings {
     /// Mark the road spots where a mine or an ambush would catch the enemy's trucks (#462). Off by default.
     #[serde(default)]
     pub show_ambush_spots: bool,
+    /// Draw the scrim playbook (#491): opening FOBs, HABs and first contacts of the played matches on this layer. Off by default.
+    #[serde(default)]
+    pub show_playbook: bool,
     /// Heatmap colour ramp (Classic, Inferno, Viridis, NVG).
     #[serde(default)]
     pub heat_palette: HeatPalette,
@@ -434,6 +437,7 @@ impl Default for Settings {
             show_emplacement_reach: false,
             supply_roads: SupplyView::Off,
             show_ambush_spots: false,
+            show_playbook: false,
             heat_palette: HeatPalette::Classic,
             show_recon_gaps: false,
             show_threat_rings: false,
@@ -846,6 +850,18 @@ mod settings_tests {
         let on = Settings { show_ambush_spots: true, ..s };
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
         assert!(back.show_ambush_spots);
+    }
+
+    /// Settings files from before the scrim playbook (#491) still load, with it off.
+    #[test]
+    fn older_settings_load_without_playbook() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("show_playbook").is_some());
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert!(!s.show_playbook && !s.show_grid);
+        let on = Settings { show_playbook: true, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
+        assert!(back.show_playbook);
     }
 
     /// Settings files from before the v6.1 experimental toggles still load with their defaults.
