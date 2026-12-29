@@ -122,6 +122,10 @@ impl Live {
             let has_habs = has_habs || settings.show_hab_proxy;
             toggle_row(ui, &mut settings.show_hab_proxy, "HAB overrun rings", has_habs, "HAB proxy risk with 20, 50 and 80 m overrun rings. An estimate.", "Mark a HAB of ours or the enemy's first");
             toggle_row(ui, &mut settings.show_fob_advisor, "Our FOB spots (advisor)", true, "The best 5 places for our next FOB near the flags in play, 400 m apart and clear of the mains. An estimate.", "");
+            // a switch that is on stays usable, so it can always be turned off
+            let has_rallies = self.session.state.marks.iter().any(|m| m.active_at(self.view_t) && m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Rally));
+            let can_rally = has_rallies || !self.exp.rally_pockets.is_empty() || settings.show_rally_advisor;
+            toggle_row(ui, &mut settings.show_rally_advisor, "Rally burn risk and pockets", can_rally, "A 30 m burn ring and risk on our rallies, and the best 3 hidden spots for the next one near the flags in play. An estimate.", "Place a friendly rally, or wait for the flags and map to load");
             toggle_row(ui, &mut settings.show_commander_strikes, "Commander strike zones", true, "Active and inbound artillery, creeping barrage and air strike footprints", "");
             toggle_row(ui, &mut settings.show_heli_lz, "Helicopter landing zones", true, "Flat, clear 25 m spots 150 to 400 m from the flags in play, hidden from our positions, and whether enemy AA marks cover them. An estimate.", "");
             toggle_row(ui, &mut settings.show_rollout, "Opening rollout (meet-line)", true, "Who reaches each spot first from the mains: green us, amber the meet-line, red the enemy. An estimate.", "");

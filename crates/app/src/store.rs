@@ -272,6 +272,9 @@ pub struct Settings {
     /// Ranked friendly FOB placement advisor spots around active objectives (2D and 3D).
     #[serde(default)]
     pub show_fob_advisor: bool,
+    /// Burn-risk rings on our rallies and concealed rally pockets near the flags (2D and 3D).
+    #[serde(default)]
+    pub show_rally_advisor: bool,
     /// Active Commander artillery / creeping barrage / CAS danger zones (2D and 3D).
     #[serde(default = "yes")]
     pub show_commander_strikes: bool,
@@ -429,6 +432,7 @@ impl Default for Settings {
             show_threat_rings: false,
             show_hab_proxy: true,
             show_fob_advisor: false,
+            show_rally_advisor: false,
             show_commander_strikes: true,
             pin_commander_hud: false,
             show_raas_probs: true,
@@ -835,6 +839,7 @@ mod settings_tests {
             "show_threat_rings",
             "show_hab_proxy",
             "show_fob_advisor",
+            "show_rally_advisor",
             "show_commander_strikes",
             "pin_commander_hud",
             "show_raas_probs",
@@ -845,7 +850,7 @@ mod settings_tests {
         }
         let s: Settings = serde_json::from_value(old).unwrap();
         assert_eq!(s.heat_palette, HeatPalette::Classic);
-        assert!(!s.show_recon_gaps && !s.show_threat_rings && !s.show_fob_advisor && !s.pin_commander_hud);
+        assert!(!s.show_recon_gaps && !s.show_threat_rings && !s.show_fob_advisor && !s.show_rally_advisor && !s.pin_commander_hud);
         assert!(s.show_hab_proxy && s.show_commander_strikes && s.show_raas_probs && s.show_raas_probes && s.show_telemetry_strip);
         assert!(!s.show_grid);
     }

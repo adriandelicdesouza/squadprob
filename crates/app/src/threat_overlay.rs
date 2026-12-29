@@ -15,7 +15,8 @@ use crate::style;
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Shape, Stroke, Vec2};
 use squadprob_core::emplacement::FOB_RADIUS;
 use squadprob_core::fob_advisor::{
-    Advice, HabProxyRisk, ThreatKind, ThreatRing, MAIN_CLEARANCE_M, OVERRUN_FAR_M, OVERRUN_NEAR_M, OVERRUN_RECOVERY_S, REACH_BEST,
+    Advice, HabProxyRisk, RallyBurnRisk, RallyPocket, ThreatKind, ThreatRing, MAIN_CLEARANCE_M, OVERRUN_FAR_M, OVERRUN_NEAR_M, OVERRUN_RECOVERY_S, RALLY_BURN_RADIUS_M,
+    REACH_BEST,
 };
 
 /// Our advisor's spots: cyan, apart from the darker blue of our marks.
@@ -250,6 +251,66 @@ pub fn draw_fob_advisor_spots(painter: &egui::Painter, advice: &Advice, selected
         tower_badge(painter, p, half, col);
         style::label(painter, p + Vec2::new(0.0, half + 3.0), Align2::CENTER_TOP, &fob_spot_label(n, s.score), 11.5, col);
     }
+}
+
+/// Pockets for our next rally: green, apart from the cyan FOB spots.
+const POCKET: Color32 = Color32::from_rgb(120, 220, 120);
+
+/// "Burn 35%" for the badge on a rally's ring.
+pub fn burn_label(p: f32) -> String {
+    format!("Burn {}%", pct(p))
+}
+
+/// Our rallies' 30 m burn rings with a risk badge (amber from 15%, crimson from 50%), and the
+/// concealed pockets for the next rally, numbered best first. Estimates.
+pub fn draw_rally_advisor(painter: &egui::Painter, risks: &[RallyBurnRisk], pockets: &[RallyPocket], at: impl Fn(f32, f32) -> Option<Pos2>) {
+    for r in risks {
+        let p = r.burn_probability;
+        let col = if p >= 0.5 { HAZARD_CRIMSON } else if p >= 0.15 { HAZARD_AMBER } else { with_alpha(style::FRIEND_TEXT, 200) };
+        dashed(painter, &ring_runs((r.x, r.y), RALLY_BURN_RADIUS_M, &at), at(r.x, r.y - RALLY_BURN_RADIUS_M), col, 1.6, None);
+        if let Some(c) = at(r.x, r.y - RALLY_BURN_RADIUS_M) {
+            text_badge(painter, c - Vec2::new(0.0, 3.0), Align2::CENTER_BOTTOM, &burn_label(p), with_alpha(style::FRIEND_DARK, 230), col);
+        }
+    }
+    for (n, s) in pockets.iter().enumerate() {
+        solid_runs(painter, ring_runs((s.x, s.y), RALLY_BURN_RADIUS_M, &at), with_alpha(POCKET, 170), 1.4);
+        let Some(p) = at(s.x, s.y) else { continue };
+        painter.circle_filled(p, 4.0, POCKET);
+        style::label(painter, p + Vec2::new(0.0, 7.0), Align2::CENTER_TOP, &format!("Pocket #{} · {}%", n + 1, pct(s.score)), 11.5, POCKET);
+    }
+}
+
+/// The rally part of the Intel panel: burn risk per rally and the best hidden pockets. Returns where
+/// to go when a row is clicked.
+pub fn rally_advisor_section(ui: &mut egui::Ui, risks: &[RallyBurnRisk], pockets: &[RallyPocket], busy: bool) -> Option<(f32, f32)> {
+    let dim = |s: String| RichText::new(s).size(11.0).color(style::TEXT_DIM);
+    let mut go = None;
+    if risks.is_empty() && pockets.is_empty() {
+        ui.label(dim(if busy { "Working out rally spots…".into() } else { "Place a friendly rally or mark the flags to see rally advice".into() }));
+        return None;
+    }
+    for r in risks {
+        let t = format!("Our rally {}  {}", style::grid_ref(r.x, r.y), burn_label(r.burn_probability));
+        if ui.add(egui::Button::new(RichText::new(t).strong().color(style::FRIEND_TEXT)).frame(false)).on_hover_text("Go to this rally").clicked() {
+            go = Some((r.x, r.y));
+        }
+        ui.label(dim(format!("{} · about {:.1} enemies within {RALLY_BURN_RADIUS_M:.0} m, {:.0} marked walking in", r.status_label, r.expected_enemies, r.contacts)));
+    }
+    for (n, s) in pockets.iter().enumerate() {
+        let t = format!("Pocket #{}  {}  {}%", n + 1, style::grid_ref(s.x, s.y), pct(s.score));
+        if ui.add(egui::Button::new(RichText::new(t).strong().color(POCKET)).frame(false)).on_hover_text("Go to this spot").clicked() {
+            go = Some((s.x, s.y));
+        }
+        ui.label(dim(s.summary.clone())).on_hover_text(format!(
+            "Cover {} · few enemies {} · off the roads {} · quick sprint back {} (out of 100)",
+            pct(s.concealment),
+            pct(s.low_enemy),
+            pct(s.road),
+            pct(s.sprint)
+        ));
+    }
+    ui.label(dim(format!("Estimates. An enemy within {RALLY_BURN_RADIUS_M:.0} m burns a rally. Pockets are 120 to 300 m from the flags in play.")));
+    go
 }
 
 fn pct(v: f32) -> String {

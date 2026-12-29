@@ -24,7 +24,7 @@ use crate::search_overlay::{self, CircleLegendItem};
 use squadprob_core::acoustics::{self, SoundClass};
 use squadprob_core::field::Field;
 use squadprob_core::flags::{raas_narrowing_hint, raas_point_probabilities, raas_probe_targets, ScoutProbe, ZoneProb};
-use squadprob_core::fob_advisor::{self, Advice, AdvisorInputs, HabProxyRisk, ThreatRing};
+use squadprob_core::fob_advisor::{self, Advice, AdvisorInputs, HabProxyRisk, RallyBurnRisk, RallyPocket, ThreatRing};
 use squadprob_core::montecarlo::{SimConfig, SimWorld};
 use squadprob_core::mortar;
 use squadprob_core::profile::{self, Profile, ProfileParams};
@@ -130,7 +130,10 @@ pub(super) struct ExpState {
     heli: Bg<LzKey, (Vec<squadprob_core::heli_lz::Lz>, bool)>,
     pub hab_risks: Vec<HabProxyRisk>,
     pub threat_rings: Vec<ThreatRing>,
-    threats: Bg<RingKey, (Vec<ThreatRing>, Vec<HabProxyRisk>)>,
+    pub rally_risks: Vec<RallyBurnRisk>,
+    threats: Bg<RingKey, (Vec<ThreatRing>, Vec<HabProxyRisk>, Vec<RallyBurnRisk>)>,
+    pub rally_pockets: Vec<RallyPocket>,
+    rally: Bg<FobKey, Vec<RallyPocket>>,
     pub raas_probs: Vec<ZoneProb>,
     /// Best places to scout to narrow the RAAS lanes, best first.
     pub raas_probes: Vec<ScoutProbe>,
@@ -184,7 +187,10 @@ impl Default for ExpState {
             heli: Bg::default(),
             hab_risks: Vec::new(),
             threat_rings: Vec::new(),
+            rally_risks: Vec::new(),
             threats: Bg::default(),
+            rally_pockets: Vec::new(),
+            rally: Bg::default(),
             raas_probs: Vec::new(),
             raas_probes: Vec::new(),
             raas_key: None,
@@ -282,21 +288,29 @@ impl Live {
             self.exp.search_map = m;
             self.exp.search_rev += 1;
         }
-        if let Some((rings, habs)) = self.exp.threats.landed() {
+        if let Some((rings, habs, rallies)) = self.exp.threats.landed() {
             self.exp.threat_rings = rings;
             self.exp.hab_risks = habs;
+            self.exp.rally_risks = rallies;
+        }
+        if let Some(p) = self.exp.rally.landed() {
+            self.exp.rally_pockets = p;
         }
         if let Some(a) = self.exp.fob.landed() {
             self.exp.fob_advice = Some(a);
         }
 
         let want_search = (settings.show_recon_gaps || intel_open).then_some((self.input_rev, bucket, self.exp.search_uav, self.sight_rev));
-        let want_rings = (settings.show_hab_proxy || settings.show_threat_rings || intel_open).then_some((self.input_rev, bucket, self.sight_rev));
+        let rally_armed = self.tool == Tool::Place(MarkKind::Rally) || (self.tool == Tool::Place(MarkKind::Friendly) && self.friendly_kind == FriendlyKind::Rally);
+        let rally_open = settings.show_rally_advisor || intel_open || view_open || rally_armed;
+        let want_rally = rally_open.then_some((self.input_rev, self.session.revision, bucket, self.sight_rev));
+        let rally_due = want_rally.filter(|k| self.exp.rally.due(*k));
+        let want_rings = (settings.show_hab_proxy || settings.show_threat_rings || rally_open || intel_open).then_some((self.input_rev, bucket, self.sight_rev));
         let want_fob = (settings.show_fob_advisor || intel_open).then_some((self.input_rev, self.session.revision, bucket, self.sight_rev));
         let search_due = want_search.filter(|k| self.exp.search.due(*k));
         let rings_due = want_rings.filter(|k| self.exp.threats.due(*k));
         let fob_due = want_fob.filter(|k| self.exp.fob.due(*k));
-        if search_due.is_some() || rings_due.is_some() || fob_due.is_some() {
+        if search_due.is_some() || rings_due.is_some() || fob_due.is_some() || rally_due.is_some() {
             // the one blend of the presence field all three share
             let field = self.sampled_field(self.view_t).map(Arc::new);
             let t = self.view_t;
@@ -325,8 +339,9 @@ impl Live {
                 let (marks, sight, f) = (marks.clone(), sight.clone(), field.clone());
                 self.exp.threats.start(k, "threat-rings", ctx, move || {
                     let rings = fob_advisor::threat_rings(&marks, t, spacing, sight.as_deref());
-                    let habs = f.map(|f| fob_advisor::hab_proxy_risks(&marks, t, &f)).unwrap_or_default();
-                    Ok((rings, habs))
+                    let habs = f.as_ref().map(|f| fob_advisor::hab_proxy_risks(&marks, t, f)).unwrap_or_default();
+                    let rallies = f.as_ref().map(|f| fob_advisor::rally_burn_risks(&marks, t, f)).unwrap_or_default();
+                    Ok((rings, habs, rallies))
                 });
             }
             if let Some(k) = fob_due {
@@ -334,6 +349,7 @@ impl Live {
                 let objs = fob_advisor::objectives(&self.data.layer, &flags, self.session.my_team);
                 let (layer, roads, grid, f) = (self.data.layer.clone(), self.data.roads.clone(), self.data.grid.clone(), field.clone());
                 let (width, height, my_team) = (self.data.meta.width, self.data.meta.height, self.session.my_team);
+                let (marks, sight) = (marks.clone(), sight.clone());
                 self.exp.fob.start(k, "fob-advisor", ctx, move || {
                     let g = &*grid;
                     let inp = AdvisorInputs {
@@ -351,8 +367,36 @@ impl Live {
                         exposure: None,
                         blocked: Some((&g.water, g.w, g.h, g.cell)),
                         walk: Some((&g.speed_inf, g.w, g.h, g.cell)),
+                        grid: None,
                     };
                     Ok(fob_advisor::advise(&inp))
+                });
+            }
+            if let Some(k) = rally_due {
+                let flags = self.flags_at(t);
+                let objs = fob_advisor::objectives(&self.data.layer, &flags, self.session.my_team);
+                let (layer, roads, grid, f) = (self.data.layer.clone(), self.data.roads.clone(), self.data.grid.clone(), field.clone());
+                let (width, height, my_team) = (self.data.meta.width, self.data.meta.height, self.session.my_team);
+                self.exp.rally.start(k, "rally-pockets", ctx, move || {
+                    let g = &*grid;
+                    let inp = AdvisorInputs {
+                        layer: &layer,
+                        width,
+                        height,
+                        my_team,
+                        t,
+                        marks: &marks,
+                        fob_spacing: spacing,
+                        objectives: &objs,
+                        field: f.as_deref(),
+                        roads: Some(&*roads),
+                        sight: sight.as_deref(),
+                        exposure: None,
+                        blocked: Some((&g.water, g.w, g.h, g.cell)),
+                        walk: Some((&g.speed_inf, g.w, g.h, g.cell)),
+                        grid: Some(g),
+                    };
+                    Ok(fob_advisor::rally_pockets(&inp))
                 });
             }
         }
@@ -543,6 +587,9 @@ impl Live {
                 crate::threat_overlay::draw_fob_advisor_spots(painter, adv, None, at);
             }
         }
+        if settings.show_rally_advisor {
+            crate::threat_overlay::draw_rally_advisor(painter, &self.exp.rally_risks, &self.exp.rally_pockets, at);
+        }
         if settings.show_heli_lz {
             crate::heli_lz_overlay::draw(painter, &self.exp.heli_lz, self.exp.heli_guns, at);
         }
@@ -598,6 +645,9 @@ impl Live {
             if let Some(adv) = &this.exp.fob_advice {
                 crate::threat_overlay::draw_fob_advisor_spots(painter, adv, None, at);
             }
+        }
+        if settings.show_rally_advisor {
+            crate::threat_overlay::draw_rally_advisor(painter, &this.exp.rally_risks, &this.exp.rally_pockets, at);
         }
         if settings.show_heli_lz {
             crate::heli_lz_overlay::draw(painter, &this.exp.heli_lz, this.exp.heli_guns, at);
@@ -894,6 +944,20 @@ impl Live {
                 }
             });
             if let Some((x, y)) = crate::threat_overlay::fob_advisor_section(ui, self.exp.fob_advice.as_ref(), &self.exp.hab_risks, false) {
+                self.go_to(x, y);
+            }
+        });
+
+        // 3b. Rally burn risk and concealed pockets
+        ui.separator();
+        egui::CollapsingHeader::new(RichText::new("Rally burn risk & pockets").strong()).id_salt("exp-rally-advisor").default_open(false).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut settings.show_rally_advisor, "Show on map");
+                if self.exp.rally.busy() {
+                    ui.spinner();
+                }
+            });
+            if let Some((x, y)) = crate::threat_overlay::rally_advisor_section(ui, &self.exp.rally_risks, &self.exp.rally_pockets, self.exp.rally.busy()) {
                 self.go_to(x, y);
             }
         });

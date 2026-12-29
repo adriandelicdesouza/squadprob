@@ -16,7 +16,8 @@ use crate::data::{Layer, Shape};
 use crate::emplacement::{buildable, FOB_RADIUS};
 use crate::field::Field;
 use crate::flags::situation;
-use crate::grid::point_in_poly;
+use crate::grid::{point_in_poly, Grid, Mobility};
+use crate::stamina::sprint_time;
 use crate::roads::Roads;
 use crate::session::{DeployableKind, FlagState, FriendlyKind, Mark, MarkId, MarkKind};
 use crate::sight::Sight;
@@ -185,6 +186,203 @@ pub fn hab_proxy_risks(marks: &[Mark], t: f32, field: &Field) -> Vec<HabProxyRis
             })
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rally burn risk and concealed pockets
+// ---------------------------------------------------------------------------------------------
+
+/// An enemy within this distance burns a rally (AGENTS.md, "Game rules used by the app": "An enemy
+/// within 30 m burns one").
+pub const RALLY_BURN_RADIUS_M: f32 = 30.0;
+/// A moving enemy contact counts when its track comes within the burn radius in this many seconds.
+const CONTACT_LOOKAHEAD_S: f32 = 20.0;
+/// Pockets are tried on rings this far from a primary objective (m).
+const POCKET_MIN: f32 = 120.0;
+const POCKET_MAX: f32 = 300.0;
+const POCKET_STEP: f32 = 30.0;
+/// Enemies are counted this far round a pocket (m): twice the burn radius, for some margin.
+const POCKET_ENEMY_R: f32 = 2.0 * RALLY_BURN_RADIUS_M;
+/// A road closer than this puts a pocket in the traffic (m); the score is full from `POCKET_ROAD_FAR`.
+const POCKET_ROAD_NEAR: f32 = 30.0;
+const POCKET_ROAD_FAR: f32 = 100.0;
+/// A sprint back to the flag longer than this scores nothing (s). A guess.
+const POCKET_SPRINT_MAX_S: f32 = 45.0;
+/// Pockets closer than this to a better one are left out (m).
+const POCKET_SPREAD_M: f32 = 100.0;
+const POCKET_COUNT: usize = 3;
+const W_P_CONCEAL: f32 = 0.3;
+const W_P_ENEMY: f32 = 0.3;
+const W_P_ROAD: f32 = 0.15;
+const W_P_SPRINT: f32 = 0.25;
+
+/// The burn estimate for one of our rallies.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RallyBurnRisk {
+    pub rally_id: MarkId,
+    pub x: f32,
+    pub y: f32,
+    /// Expected enemy infantry within 30 m, from the presence field.
+    pub expected_enemies: f32,
+    /// Marked enemies that reach 30 m of the rally within 20 s.
+    pub contacts: f32,
+    /// Estimated chance an enemy is within 30 m (0..1).
+    pub burn_probability: f32,
+    pub status_label: String,
+}
+
+fn burn_status(p: f32) -> String {
+    if p < RISK_LOW {
+        "Likely safe".into()
+    } else if p < RISK_HIGH {
+        "At risk of a burn".into()
+    } else {
+        "Likely burned".into()
+    }
+}
+
+/// Whether a marked enemy, standing or walking on its heading, comes within `r` of (x, y) inside
+/// `CONTACT_LOOKAHEAD_S`.
+fn reaches(m: &Mark, x: f32, y: f32, r: f32) -> bool {
+    let (dx, dy) = (x - m.x, y - m.y);
+    let v = m.speed.unwrap_or(0.0).max(0.0);
+    let Some(h) = m.heading.filter(|_| v > 0.2) else { return dx.hypot(dy) <= r };
+    let (ux, uy) = (h.cos(), h.sin());
+    let along = (dx * ux + dy * uy).clamp(0.0, v * CONTACT_LOOKAHEAD_S);
+    (dx - ux * along).hypot(dy - uy * along) <= r
+}
+
+/// Burn estimate for every friendly rally standing at `t`: the presence field within 30 m plus the
+/// marked enemy contacts that walk to within 30 m soon. An estimate.
+pub fn rally_burn_risks(marks: &[Mark], t: f32, field: &Field) -> Vec<RallyBurnRisk> {
+    let foes: Vec<&Mark> = marks.iter().filter(|m| matches!(m.kind, MarkKind::Seen | MarkKind::Sound | MarkKind::Vehicle) && m.active_at(t)).collect();
+    marks
+        .iter()
+        .filter(|m| is_our(m, FriendlyKind::Rally) && m.active_at(t))
+        .map(|m| {
+            let expected_enemies = field_within(field, m.x, m.y, RALLY_BURN_RADIUS_M);
+            let contacts: f32 = foes.iter().filter(|f| reaches(f, m.x, m.y, RALLY_BURN_RADIUS_M)).map(|f| f.alive(t).max(1) as f32).sum();
+            let p = (1.0 - (-(expected_enemies + contacts)).exp()).clamp(0.0, 1.0);
+            RallyBurnRisk { rally_id: m.id, x: m.x, y: m.y, expected_enemies, contacts, burn_probability: p, status_label: burn_status(p) }
+        })
+        .collect()
+}
+
+/// A place to put a rally that is hard to find and quick to get back from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RallyPocket {
+    pub x: f32,
+    pub y: f32,
+    /// Weighted total (0..1).
+    pub score: f32,
+    pub concealment: f32,
+    pub low_enemy: f32,
+    /// 1 well clear of roads.
+    pub road: f32,
+    /// 1 for a quick sprint back to the flag.
+    pub sprint: f32,
+    pub sprint_s: f32,
+    pub objective: String,
+    pub objective_m: f32,
+    pub enemies: Option<f32>,
+    pub summary: String,
+}
+
+/// Up to three concealed rally spots 120..300 m from the main objectives, apart from each other. An
+/// estimate; heavy with line of sight loaded, so run it off the UI thread.
+pub fn rally_pockets(inp: &AdvisorInputs) -> Vec<RallyPocket> {
+    if inp.objectives.is_empty() {
+        return Vec::new();
+    }
+    let wmax = inp.objectives.iter().map(|o| o.w).fold(0.0f32, f32::max);
+    let mut cands: Vec<RallyPocket> = Vec::new();
+    for o in inp.objectives.iter().filter(|o| o.w >= 0.5 * wmax) {
+        let geo = inp.grid.map(|g| g.geodesic(o.x, o.y, Mobility::Infantry));
+        let mut r = POCKET_MIN;
+        while r <= POCKET_MAX + 0.1 {
+            let n = ((std::f32::consts::TAU * r / POCKET_STEP).ceil() as usize).max(8);
+            for k in 0..n {
+                let a = k as f32 / n as f32 * std::f32::consts::TAU;
+                let (x, y) = (o.x + r * a.cos(), o.y + r * a.sin());
+                if x < 0.0 || y < 0.0 || x > inp.width || y > inp.height {
+                    continue;
+                }
+                if inp.layer.border.len() >= 3 && !point_in_poly(x, y, &inp.layer.border) {
+                    continue;
+                }
+                if inp.blocked.and_then(|g| grid_at(g, x, y)).is_some_and(|v| v != 0) {
+                    continue;
+                }
+                if inp.walk.and_then(|g| grid_at(g, x, y)).is_some_and(|v| v <= 0.0) {
+                    continue;
+                }
+                let enemies = inp.field.map(|f| field_within(f, x, y, POCKET_ENEMY_R));
+                let low_enemy = enemies.map_or(0.5, |e| (-e / 1.5).exp());
+                let road = match inp.roads {
+                    None => 0.5,
+                    Some(rd) => rd.nearest(x, y, POCKET_ROAD_FAR).map_or(1.0, |p| ((p.0 - x).hypot(p.1 - y) - POCKET_ROAD_NEAR) / (POCKET_ROAD_FAR - POCKET_ROAD_NEAR)).clamp(0.0, 1.0),
+                };
+                // travel distance back to the flag: over the ground when the grid is there, else straight
+                let dist = match (&geo, inp.grid) {
+                    (Some(d), Some(g)) => d.get(g.cell_of(x, y)).copied().filter(|v| v.is_finite()).unwrap_or(f32::INFINITY),
+                    _ => r,
+                };
+                let sprint_s = if dist.is_finite() { sprint_time(dist) } else { f32::INFINITY };
+                let sprint = if sprint_s.is_finite() { (1.0 - sprint_s / POCKET_SPRINT_MAX_S).clamp(0.0, 1.0) } else { 0.0 };
+                let mut c = RallyPocket { x, y, score: 0.0, concealment: 0.5, low_enemy, road, sprint, sprint_s, objective: o.name.clone(), objective_m: r, enemies, summary: String::new() };
+                c.score = pocket_total(&c);
+                cands.push(c);
+            }
+            r += POCKET_STEP;
+        }
+    }
+    cands.sort_by(|a, b| b.score.total_cmp(&a.score));
+    if let Some(s) = inp.sight {
+        // only the most promising get the line-of-sight check: how much of the ground around a spot
+        // can see it (terrain, buildings and trees are in the surface)
+        cands.truncate(SIGHT_CHECKS);
+        for c in cands.iter_mut() {
+            c.concealment = 1.0 - s.from(c.x, c.y, CONCEAL_RANGE).share();
+            c.score = pocket_total(c);
+        }
+        cands.sort_by(|a, b| b.score.total_cmp(&a.score));
+    }
+    let mut out: Vec<RallyPocket> = Vec::new();
+    for c in cands {
+        if out.len() >= POCKET_COUNT {
+            break;
+        }
+        if out.iter().any(|s| (s.x - c.x).hypot(s.y - c.y) < POCKET_SPREAD_M) {
+            continue;
+        }
+        out.push(c);
+    }
+    let seen = inp.sight.is_some();
+    for c in &mut out {
+        c.summary = pocket_summary(c, seen);
+    }
+    out
+}
+
+fn pocket_total(c: &RallyPocket) -> f32 {
+    W_P_CONCEAL * c.concealment + W_P_ENEMY * c.low_enemy + W_P_ROAD * c.road + W_P_SPRINT * c.sprint
+}
+
+fn pocket_summary(c: &RallyPocket, seen: bool) -> String {
+    let mut out = vec![format!("{:.0} m from {}", c.objective_m, c.objective)];
+    if seen {
+        out.push(if c.concealment >= 0.7 { "well hidden" } else if c.concealment >= 0.4 { "some cover" } else { "easy to see" }.into());
+    }
+    if c.sprint_s.is_finite() {
+        out.push(format!("about {:.0} s sprint back", c.sprint_s));
+    }
+    if c.road < 0.3 {
+        out.push("near a road".into());
+    }
+    if let Some(e) = c.enemies {
+        out.push(if e < 0.5 { "few enemies expected".into() } else { format!("about {e:.0} enemies expected nearby") });
+    }
+    out.join(", ")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -444,6 +642,8 @@ pub struct AdvisorInputs<'a> {
     pub blocked: Option<CellGrid<'a, u8>>,
     /// Infantry speed factor, 0 where nobody can walk: `Grid::speed_inf`.
     pub walk: Option<CellGrid<'a, f32>>,
+    /// The travel grid, for the sprint back from a rally pocket. None: straight-line distance.
+    pub grid: Option<&'a Grid>,
 }
 
 /// One place our next FOB radio could go. Each part is 0..1, higher is better.
@@ -888,7 +1088,57 @@ mod tests {
             exposure: None,
             blocked: None,
             walk: None,
+            grid: None,
         }
+    }
+
+    #[test]
+    fn a_rally_with_enemies_around_reads_burned() {
+        let mut f = field(10.0, 400.0);
+        let marks = [ours(1, FriendlyKind::Rally, 200.0, 200.0), ours(2, FriendlyKind::Hab, 100.0, 100.0)];
+        let calm = rally_burn_risks(&marks, 10.0, &f);
+        assert_eq!(calm.len(), 1);
+        assert_eq!((calm[0].burn_probability, calm[0].status_label.as_str()), (0.0, "Likely safe"));
+        f.expected.iter_mut().for_each(|v| *v = 2.0);
+        let hot = &rally_burn_risks(&marks, 10.0, &f)[0];
+        assert!(hot.burn_probability > 0.95 && hot.status_label == "Likely burned");
+    }
+
+    #[test]
+    fn a_walking_contact_burns_a_rally_it_heads_for() {
+        let f = field(10.0, 400.0);
+        let mut foe = Mark::new(5, MarkKind::Seen, 100.0, 200.0, 0.0);
+        foe.heading = Some(0.0);
+        foe.speed = Some(4.0);
+        let marks = [ours(1, FriendlyKind::Rally, 200.0, 200.0), foe.clone()];
+        assert_eq!(rally_burn_risks(&marks, 10.0, &f)[0].contacts, 1.0);
+        foe.heading = Some(std::f32::consts::PI);
+        let marks = [ours(1, FriendlyKind::Rally, 200.0, 200.0), foe];
+        assert_eq!(rally_burn_risks(&marks, 10.0, &f)[0].contacts, 0.0);
+    }
+
+    #[test]
+    fn rally_pockets_keep_clear_of_enemies_and_apart() {
+        let l = layer();
+        let o = obj(2000.0, 2000.0);
+        let mut f = field(100.0, 4000.0);
+        // enemies pile up east of the flag
+        for j in 0..40 {
+            for i in 21..30 {
+                f.expected[j * 40 + i] = 2.0;
+            }
+        }
+        let mut inp = inputs(&l, &[], &o);
+        inp.field = Some(&f);
+        let p = rally_pockets(&inp);
+        assert_eq!(p.len(), 3);
+        assert!(p.iter().all(|c| (119.9..=300.1).contains(&(c.x - 2000.0).hypot(c.y - 2000.0))));
+        assert!(p.iter().all(|c| c.x < 2100.0), "{p:?}");
+        for (i, a) in p.iter().enumerate() {
+            assert!(p[i + 1..].iter().all(|b| (a.x - b.x).hypot(a.y - b.y) >= POCKET_SPREAD_M));
+        }
+        assert!(p.windows(2).all(|w| w[0].score >= w[1].score));
+        assert!(rally_pockets(&inputs(&l, &[], &[])).is_empty());
     }
 
     #[test]
