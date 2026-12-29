@@ -375,6 +375,146 @@ pub struct Contours {
     pub major: Vec<[f32; 4]>,
     /// Summit spot heights, labelled on the map when asked for.
     pub peaks: Vec<Spot>,
+    /// Where to write the height on the heavier (index) lines, spaced well apart.
+    pub index_labels: Vec<ContourLabel>,
+    /// Short ticks on closed contours round hollows, pointing downhill into them: x0, y0, x1, y1.
+    pub depressions: Vec<[f32; 4]>,
+}
+
+/// An index contour's height, written along the line: where (metres), the height (metres), and the
+/// reading angle of the text (clockwise from east, kept within a quarter turn either way so it
+/// never runs upside down).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContourLabel {
+    pub x: f32,
+    pub y: f32,
+    pub elev_m: f32,
+    pub angle_rad: f32,
+}
+
+/// One traced contour segment, kept to join into lines.
+struct RawSeg {
+    level: i64,
+    /// Ids of the grid edges its ends sit on, so neighbouring cells join exactly.
+    ka: u64,
+    kb: u64,
+    a: (f32, f32),
+    b: (f32, f32),
+    /// Unit normal pointing downhill.
+    n: (f32, f32),
+}
+
+/// Metres between index labels on one map, at least.
+const LABEL_APART: f32 = 260.0;
+/// Most labels and depression ticks one map gets.
+const MAX_LABELS: usize = 300;
+const MAX_TICKS: usize = 8000;
+
+/// Join segments into lines by the grid edges they share, then set the index labels and the
+/// depression ticks. `step` is the contour step, `cell` the grid cell in metres.
+fn decorate_contours(segs: &[RawSeg], step: f32, cell: f32, peaks: &[Spot], out: &mut Contours) {
+    use std::collections::HashMap;
+    let mut at: HashMap<(i64, u64), Vec<usize>> = HashMap::with_capacity(segs.len() * 2);
+    for (i, s) in segs.iter().enumerate() {
+        at.entry((s.level, s.ka)).or_default().push(i);
+        at.entry((s.level, s.kb)).or_default().push(i);
+    }
+    let tick_len = (cell * 1.5).max(6.0);
+    let gap = tick_len * 5.0;
+    let mut seen = vec![false; segs.len()];
+    for s0 in 0..segs.len() {
+        if seen[s0] {
+            continue;
+        }
+        seen[s0] = true;
+        // (segment, runs from b to a)
+        let mut chain = vec![(s0, false)];
+        let level = segs[s0].level;
+        let mut end = segs[s0].kb;
+        let closed;
+        loop {
+            let near = &at[&(level, end)];
+            let Some(&nx) = near.iter().find(|&&i| !seen[i]) else {
+                closed = chain.len() >= 3 && near.contains(&s0);
+                break;
+            };
+            seen[nx] = true;
+            let rev = segs[nx].ka != end;
+            end = if rev { segs[nx].ka } else { segs[nx].kb };
+            chain.push((nx, rev));
+        }
+        // the line as points, and the length up to each
+        let ends = |&(i, rev): &(usize, bool)| if rev { (segs[i].b, segs[i].a) } else { (segs[i].a, segs[i].b) };
+        let mut pts: Vec<(f32, f32)> = chain.iter().map(|c| ends(c).0).collect();
+        pts.push(ends(chain.last().unwrap()).1);
+        let mut cum = vec![0f32];
+        for w in pts.windows(2) {
+            cum.push(cum.last().unwrap() + (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1));
+        }
+        let total = *cum.last().unwrap();
+
+        // a closed line with the ground falling to its inside is a hollow
+        if closed && total >= tick_len * 4.0 && out.depressions.len() < MAX_TICKS {
+            let (mut inward, mut area) = (0f32, 0f32);
+            for (c, w) in chain.iter().zip(pts.windows(2)) {
+                let (t, n) = ((w[1].0 - w[0].0, w[1].1 - w[0].1), segs[c.0].n);
+                inward += n.0 * -t.1 + n.1 * t.0;
+                area += w[0].0 * w[1].1 - w[1].0 * w[0].1;
+            }
+            if inward * area > 0.0 {
+                let mut next = gap * 0.5;
+                for (c, w) in chain.iter().zip(pts.windows(2)).enumerate().map(|(k, (c, w))| (c, (w, cum[k]))) {
+                    let (w, from) = w;
+                    let l = w[1].0 - w[0].0;
+                    let m = w[1].1 - w[0].1;
+                    let len = l.hypot(m);
+                    while len > 0.0 && next < from + len {
+                        let f = (next - from) / len;
+                        let (x, y) = (w[0].0 + l * f, w[0].1 + m * f);
+                        let n = segs[c.0].n;
+                        out.depressions.push([x, y, x + n.0 * tick_len, y + n.1 * tick_len]);
+                        next += gap;
+                    }
+                }
+            }
+        }
+
+        // index lines get their height written along them, where the line runs straight
+        if (level % 5 == 0) && out.index_labels.len() < MAX_LABELS && total >= LABEL_APART * 0.4 {
+            let mut since = LABEL_APART * 0.5;
+            for k in 0..chain.len() {
+                if k > 0 {
+                    since += cum[k] - cum[k - 1];
+                }
+                if since < LABEL_APART * 0.5 {
+                    continue;
+                }
+                let (lo, hi) = (k.saturating_sub(4), (k + 5).min(pts.len() - 1));
+                let path = cum[hi] - cum[lo];
+                let chord = (pts[hi].0 - pts[lo].0).hypot(pts[hi].1 - pts[lo].1);
+                if path < cell * 4.0 || chord < path * 0.93 {
+                    continue;
+                }
+                let (x, y) = pts[k];
+                let elev = level as f32 * step;
+                let clear = out.index_labels.iter().all(|o| (o.x - x).hypot(o.y - y) >= LABEL_APART) && peaks.iter().all(|p| (p.x - x).hypot(p.y - y) >= 40.0);
+                if !clear {
+                    continue;
+                }
+                let mut a = (pts[hi].1 - pts[lo].1).atan2(pts[hi].0 - pts[lo].0);
+                if a > std::f32::consts::FRAC_PI_2 {
+                    a -= std::f32::consts::PI;
+                } else if a <= -std::f32::consts::FRAC_PI_2 {
+                    a += std::f32::consts::PI;
+                }
+                out.index_labels.push(ContourLabel { x, y, elev_m: elev, angle_rad: a });
+                since = 0.0;
+                if out.index_labels.len() >= MAX_LABELS {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Largest height-grid side used for marching-squares contour tracing (#432). Downsampling 1 m
@@ -454,6 +594,7 @@ pub fn contour_lines(scene: &Scene) -> Contours {
         })
     };
     let mut out = Contours { peaks: spot_heights(scene, (step * 2.0).max(8.0), 120.0, 400.0, 12), ..Default::default() };
+    let mut raw: Vec<RawSeg> = Vec::new();
     for j in 0..ht - 1 {
         let y0 = j as f32 * dy;
         let cy = y0 + dy * 0.5;
@@ -474,6 +615,10 @@ pub fn contour_lines(scene: &Scene) -> Contours {
             if wet(cx, cy) {
                 continue;
             }
+            // the way the ground falls across the cell: a unit vector, or none on level ground
+            let (gx, gy) = (((z[1] + z[2]) - (z[0] + z[3])) / dx, ((z[3] + z[2]) - (z[0] + z[1])) / dy);
+            let gl = gx.hypot(gy).max(1e-9);
+            let down = (-gx / gl, -gy / gl);
             let p = [(x0, y0), (x0 + dx, y0), (x0 + dx, y0 + dy), (x0, y0 + dy)];
             for n in (zmin / step).floor() as i64 + 1..=(zmax / step).floor() as i64 {
                 let level = n as f32 * step;
@@ -487,12 +632,29 @@ pub fn contour_lines(scene: &Scene) -> Contours {
                     if (a < level) != (b < level) {
                         let t = (level - a) / (b - a);
                         let (pa, pb) = (p[e], p[(e + 1) % 4]);
-                        hits.push((pa.0 + (pb.0 - pa.0) * t, pa.1 + (pb.1 - pa.1) * t));
+                        // the grid edge it sits on, the same from either cell: horizontal or vertical, and where
+                        let id = match e {
+                            0 => (i, j),
+                            1 => (1 << 30 | (i + 1), j),
+                            2 => (i, j + 1),
+                            _ => (1 << 30 | i, j),
+                        };
+                        hits.push((pa.0 + (pb.0 - pa.0) * t, pa.1 + (pb.1 - pa.1) * t, (id.0 as u64) << 32 | id.1 as u64));
                     }
                 }
-                let mut seg = |a: (f32, f32), b: (f32, f32)| {
+                let mut seg = |a: (f32, f32, u64), b: (f32, f32, u64)| {
                     let line = [a.0, a.1, b.0, b.1];
                     if n % 5 == 0 { out.major.push(line) } else { out.minor.push(line) }
+                    let (tx, ty) = (b.0 - a.0, b.1 - a.1);
+                    let tl = tx.hypot(ty);
+                    if tl > 1e-4 && gl > 1e-6 {
+                        // normal to the line, on the side the ground falls to
+                        let mut nrm = (-ty / tl, tx / tl);
+                        if nrm.0 * down.0 + nrm.1 * down.1 < 0.0 {
+                            nrm = (-nrm.0, -nrm.1);
+                        }
+                        raw.push(RawSeg { level: n, ka: a.2, kb: b.2, a: (a.0, a.1), b: (b.0, b.1), n: nrm });
+                    }
                 };
                 match hits[..] {
                     [a, b] => seg(a, b),
@@ -513,6 +675,8 @@ pub fn contour_lines(scene: &Scene) -> Contours {
             }
         }
     }
+    let peaks = out.peaks.clone();
+    decorate_contours(&raw, step, dx.max(dy), &peaks, &mut out);
     out
 }
 
@@ -813,6 +977,20 @@ fn to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     let l = dx * dx + dy * dy;
     let t = if l > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l).clamp(0.0, 1.0) } else { 0.0 };
     (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+}
+
+/// Widest a wall or fence can be, metres: a roof triangle narrower than this across (its shortest
+/// height) is a thin prop, not a building footprint. Compound walls come as slivers about a metre wide.
+const THIN_PROP: f32 = 2.0;
+
+/// Whether a building triangle is a thin linear prop (a wall or barrier) rather than part of a roof:
+/// its shortest altitude, twice its area over its longest edge, is under `THIN_PROP` and it is long
+/// enough to be a line, not a speck.
+fn is_thin_prop(t: &[[f32; 2]; 3]) -> bool {
+    let e = |a: usize, b: usize| (t[a][0] - t[b][0]).hypot(t[a][1] - t[b][1]);
+    let longest = e(0, 1).max(e(1, 2)).max(e(2, 0));
+    let area2 = ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1])).abs();
+    longest >= THIN_PROP * 2.0 && area2 / longest < THIN_PROP
 }
 
 /// Fill a triangle on a point grid.
@@ -1202,10 +1380,19 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
             if !buildings[ti].is_empty() {
                 let m = n * SUB;
                 let mut bits = vec![false; m * m];
+                let mut wall_bits = vec![false; m * m];
+                let mut any_wall = false;
                 let s = SUB as f32;
                 for &b in &buildings[ti] {
-                    let t = scene.buildings[b as usize].map(|[x, y]| [(x * k - ox as f32) * s - 0.5, (y * k - oy as f32) * s - 0.5]);
-                    fill(&mut bits, m, m, t);
+                    let tri = &scene.buildings[b as usize];
+                    let t = tri.map(|[x, y]| [(x * k - ox as f32) * s - 0.5, (y * k - oy as f32) * s - 0.5]);
+                    // thin props (compound walls, fences) stay out of the blurred footprints
+                    if is_thin_prop(tri) {
+                        any_wall = true;
+                        fill(&mut wall_bits, m, m, t);
+                    } else {
+                        fill(&mut bits, m, m, t);
+                    }
                 }
                 let mut cover = vec![0f32; n * n];
                 for (i, _) in bits.iter().enumerate().filter(|b| *b.1) {
@@ -1217,6 +1404,18 @@ pub fn render(scene: &Scene, side: usize, theme: &Theme) -> (Vec<u8>, usize, usi
                     mix(&mut px[i], theme.outline, (edge[i] * 2.2).min(1.0));
                     // a pixel ringed by building is roof; the rest is its outline
                     mix(&mut px[i], theme.building, smoothstep(0.7, 1.0, edge[i]));
+                }
+                if any_wall {
+                    // walls are drawn as crisp dark lines: coverage straight to the outline, no blur
+                    let mut wall = vec![0f32; n * n];
+                    for (i, _) in wall_bits.iter().enumerate().filter(|b| *b.1) {
+                        wall[i / m / SUB * n + i % m / SUB] += 1.0 / (SUB * SUB) as f32;
+                    }
+                    for i in 0..n * n {
+                        if wall[i] > 0.0 {
+                            mix(&mut px[i], theme.outline, (wall[i] * 3.0).min(1.0));
+                        }
+                    }
                 }
             }
 
@@ -1657,5 +1856,75 @@ mod tests {
         // a flat map has none
         let flat = vec![50.0; n * n];
         assert!(spot_heights(&Scene { heights: Some((&flat, n, n)), ..s }, 10.0, 120.0, 300.0, 5).is_empty());
+    }
+
+    #[test]
+    fn index_labels_sit_on_major_lines_well_apart() {
+        // a plane rising 100 m west to east over 1000 m: 5 m lines, so index lines every 25 m (250 m apart)
+        let h: Vec<f32> = (0..101 * 101).map(|i| (i % 101) as f32).collect();
+        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&h, 101, 101)), ..Default::default() };
+        let c = contour_lines(&s);
+        assert!(!c.index_labels.is_empty());
+        for l in &c.index_labels {
+            assert!((l.elev_m / 25.0 - (l.elev_m / 25.0).round()).abs() < 1e-3, "not an index height: {l:?}");
+            // the height is the line's own: the ground at x metres is x / 10
+            assert!((l.x / 10.0 - l.elev_m).abs() < 1.0, "label off its line: {l:?}");
+            // vertical lines read sideways, never upside down
+            assert!(l.angle_rad.abs() <= std::f32::consts::FRAC_PI_2 + 1e-3);
+        }
+        for (a, i) in c.index_labels.iter().zip(0..) {
+            for b in &c.index_labels[i + 1..] {
+                assert!((a.x - b.x).hypot(a.y - b.y) >= LABEL_APART - 1.0, "crowded: {a:?} {b:?}");
+            }
+        }
+        // level ground has none
+        let flat = vec![50.0; 101 * 101];
+        assert!(contour_lines(&Scene { heights: Some((&flat, 101, 101)), ..s }).index_labels.is_empty());
+    }
+
+    #[test]
+    fn depression_ticks_point_down_into_a_bowl_only() {
+        // a bowl: the ground rises 0.5 m per 10 m cell away from (500, 500)
+        let bowl: Vec<f32> = (0..101 * 101).map(|i| 0.5 * ((i % 101) as f32 - 50.0).hypot((i / 101) as f32 - 50.0)).collect();
+        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&bowl, 101, 101)), ..Default::default() };
+        let c = contour_lines(&s);
+        assert!(c.depressions.len() > 8, "{}", c.depressions.len());
+        for t in &c.depressions {
+            let (d0, d1) = ((t[0] - 500.0).hypot(t[1] - 500.0), (t[2] - 500.0).hypot(t[3] - 500.0));
+            assert!(d1 < d0 - 5.0, "tick points out of the bowl: {t:?}");
+        }
+        // a hill of the same shape upside down has closed rings but no hollow
+        let hill: Vec<f32> = bowl.iter().map(|v| 40.0 - v).collect();
+        let c = contour_lines(&Scene { heights: Some((&hill, 101, 101)), ..s });
+        assert!(!c.major.is_empty() && c.depressions.is_empty());
+        // and a slope has no closed lines at all
+        let ramp: Vec<f32> = (0..101 * 101).map(|i| (i % 101) as f32).collect();
+        assert!(contour_lines(&Scene { heights: Some((&ramp, 101, 101)), ..s }).depressions.is_empty());
+    }
+
+    #[test]
+    fn thin_walls_stay_sharp_and_buildings_stay_filled() {
+        // a 100 m long, 1 m thick wall at y = 500, and a 40 x 20 m building at (600, 500)
+        let b = [
+            [[300.0, 500.0], [400.0, 500.0], [400.0, 501.0]],
+            [[300.0, 500.0], [400.0, 501.0], [300.0, 501.0]],
+            [[600.0, 500.0], [640.0, 500.0], [640.0, 520.0]],
+            [[600.0, 500.0], [640.0, 520.0], [600.0, 520.0]],
+        ];
+        assert!(is_thin_prop(&b[0]) && is_thin_prop(&b[1]) && !is_thin_prop(&b[2]) && !is_thin_prop(&b[3]));
+        let s = Scene { width: 1000.0, height: 1000.0, buildings: &b, ..Default::default() };
+        let img = render(&s, 1000, &DAY);
+        let dark = |x, y| px(&img, x, y)[0] < 120;
+        // the wall is a dark line along its length
+        assert!((499..=501).any(|y| dark(350, y)) && (499..=501).any(|y| dark(310, y)) && (499..=501).any(|y| dark(390, y)));
+        // blurring would have spread it a few pixels either side; it hasn't
+        let bg = px(&img, 350, 300);
+        assert_eq!(px(&img, 350, 496), bg);
+        assert_eq!(px(&img, 350, 504), bg);
+        // no blob: a thin line's worth of dark pixels along the wall
+        let dark_near_wall = (300..400).flat_map(|x| (490..510).map(move |y| (x, y))).filter(|&(x, y)| dark(x, y)).count();
+        assert!(dark_near_wall <= 100 * 3, "{dark_near_wall}");
+        // the building is still a filled footprint
+        assert!(dark(620, 510) && dark(603, 503) && dark(637, 517));
     }
 }

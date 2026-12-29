@@ -211,6 +211,9 @@ pub struct Settings {
     /// Label the major summits with their height on the topographic map (#460).
     #[serde(default = "yes")]
     pub show_spot_heights: bool,
+    /// Write the height along the index contour lines, and tick the hollows (#507).
+    #[serde(default = "yes")]
+    pub show_contour_labels: bool,
     /// Draw the no-deploy zones (#30). Off by default: they may only apply until a phase starts.
     #[serde(default)]
     pub show_no_deploy: bool,
@@ -408,6 +411,7 @@ impl Default for Settings {
             view_3d: false,
             show_contours: true,
             show_spot_heights: true,
+            show_contour_labels: true,
             show_no_deploy: false,
             show_buildings: true,
             show_trees: true,
@@ -779,12 +783,24 @@ mod settings_tests {
     }
 
     #[test]
+    fn old_settings_without_contour_labels_default_on() {
+        // files from before the contour labels (#507) have no such switch
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.show_contour_labels);
+        let s: Settings = serde_json::from_str(r#"{"show_contour_labels":false}"#).unwrap();
+        assert!(!s.show_contour_labels);
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(!back.show_contour_labels);
+    }
+
+    #[test]
     fn view_options_changed_in_a_match_are_kept() {
         let mut s = Settings::default();
         let before = s.clone();
         let mut view = before.clone();
         view.show_contours = !view.show_contours;
         view.show_spot_heights = !view.show_spot_heights;
+        view.show_contour_labels = !view.show_contour_labels;
         view.show_no_deploy = !view.show_no_deploy;
         view.show_coord_tip = !view.show_coord_tip;
         assert!(s.merge_changes(&before, &view));

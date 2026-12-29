@@ -458,6 +458,9 @@ impl ScenarioMap {
         if let (Some(look), true, Some((_, lines, _, _))) = (topomap::look(settings), settings.show_contours, m.topo.as_ref()) {
             topomap::paint_contours(painter, lines, topomap::line_color(look), view.zoom, rect, |x, y| view.to_screen(rect, x, y));
         }
+        if let (Some(look), true, Some((_, lines, _, _))) = (topomap::look(settings), settings.show_contours && settings.show_contour_labels, m.topo.as_ref()) {
+            topomap::paint_contour_labels(painter, lines, topomap::line_color(look), view.zoom, rect, |x, y| view.to_screen(rect, x, y));
+        }
         if let (Some(look), true, Some((_, lines, _, _))) = (topomap::look(settings), settings.show_spot_heights, m.topo.as_ref()) {
             topomap::paint_spot_heights(painter, lines, topomap::line_color(look), rect, |x, y| view.to_screen(rect, x, y));
         }
