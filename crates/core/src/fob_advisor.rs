@@ -261,7 +261,7 @@ pub fn rally_burn_risks(marks: &[Mark], t: f32, field: &Field) -> Vec<RallyBurnR
         .filter(|m| is_our(m, FriendlyKind::Rally) && m.active_at(t))
         .map(|m| {
             let expected_enemies = field_within(field, m.x, m.y, RALLY_BURN_RADIUS_M);
-            let contacts: f32 = foes.iter().filter(|f| reaches(f, m.x, m.y, RALLY_BURN_RADIUS_M)).map(|f| f.alive(t).max(1) as f32).sum();
+            let contacts: f32 = foes.iter().filter(|f| reaches(f, m.x, m.y, RALLY_BURN_RADIUS_M)).map(|f| f.alive(t) as f32).sum();
             let p = (1.0 - (-(expected_enemies + contacts)).exp()).clamp(0.0, 1.0);
             RallyBurnRisk { rally_id: m.id, x: m.x, y: m.y, expected_enemies, contacts, burn_probability: p, status_label: burn_status(p) }
         })
@@ -1115,8 +1115,16 @@ mod tests {
         let marks = [ours(1, FriendlyKind::Rally, 200.0, 200.0), foe.clone()];
         assert_eq!(rally_burn_risks(&marks, 10.0, &f)[0].contacts, 1.0);
         foe.heading = Some(std::f32::consts::PI);
-        let marks = [ours(1, FriendlyKind::Rally, 200.0, 200.0), foe];
+        let marks = [ours(1, FriendlyKind::Rally, 200.0, 200.0), foe.clone()];
         assert_eq!(rally_burn_risks(&marks, 10.0, &f)[0].contacts, 0.0);
+        // Killed enemy infantry marks (alive == 0 while still active_at(t)) contribute zero burn risk.
+        let mut dead = Mark::new(6, MarkKind::Seen, 200.0, 200.0, 0.0);
+        dead.count = 1;
+        dead.kills.push(crate::session::Kill { t: 5.0, n: 1 });
+        assert!(dead.active_at(10.0) && dead.alive(10.0) == 0);
+        let marks = [ours(1, FriendlyKind::Rally, 200.0, 200.0), dead];
+        let r = &rally_burn_risks(&marks, 10.0, &f)[0];
+        assert_eq!((r.contacts, r.burn_probability), (0.0, 0.0));
     }
 
     #[test]
