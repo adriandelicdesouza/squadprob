@@ -70,6 +70,8 @@ pub struct Picker {
     pub stats: Vec<StatEntry>,
     /// The setup card each team's list is hovered over this frame (a candidate against the other side).
     hover_unit: [Option<String>; 2],
+    /// Whether the kit counter-pick advisor details in the matchup strip are expanded.
+    advisor_open: bool,
 }
 
 fn mode_rank(m: &str) -> u8 {
@@ -116,6 +118,7 @@ impl Picker {
             server_next: false,
             stats: Vec::new(),
             hover_unit: [None, None],
+            advisor_open: false,
         }
     }
 
@@ -425,7 +428,7 @@ impl Picker {
 
     /// The Matchup Comparison strip (#463): shown when both sides are known, taking a hovered
     /// candidate in place of the chosen setup on its side.
-    fn matchup_strip(&self, ui: &mut egui::Ui, cat: &Catalog, width: f32, mode: &str) {
+    fn matchup_strip(&mut self, ui: &mut egui::Ui, cat: &Catalog, width: f32, map_name: &str, mode: &str) {
         let side = |k: usize| self.hover_unit[k].as_ref().or(self.units[k].as_ref()).and_then(|id| cat.units.get(id));
         let (Some(a), Some(b)) = (side(0), side(1)) else { return };
         let hovering = self.hover_unit.iter().any(|h| h.is_some());
@@ -436,6 +439,12 @@ impl Picker {
             (Some(f), Some(e)) => matchup_record(&self.stats, f, e, Some(mode)),
             _ => None,
         };
+        let advice = stats::advise_kits(
+            &self.stats,
+            map_name,
+            theirs.faction.as_deref().unwrap_or(""),
+            Some(&gap),
+        );
         egui::Frame::new().fill(style::PANEL_2).corner_radius(2.0).inner_margin(10.0).show(ui, |ui| {
             ui.set_width(width - 20.0);
             ui.horizontal_wrapped(|ui| {
@@ -486,6 +495,63 @@ impl Picker {
                 None => "No logged matches for this faction matchup".to_string(),
             };
             ui.label(RichText::new(line).size(10.5).color(style::TEXT_DIM));
+            if let Some(advice) = advice {
+                ui.add_space(2.0);
+                let cue_col = if advice.early_enemy_armor.is_some() { style::ACTIVE } else { style::FRIEND_TEXT };
+                let has_details = !advice.kits.is_empty();
+                ui.horizontal_wrapped(|ui| {
+                    if has_details {
+                        let arrow = if self.advisor_open { "-" } else { "+" };
+                        if ui
+                            .add(egui::Button::new(RichText::new(format!("{arrow} Kit cue")).size(10.5).color(cue_col)).frame(false))
+                            .on_hover_text("Click to toggle personal kit stats for this matchup")
+                            .clicked()
+                        {
+                            self.advisor_open = !self.advisor_open;
+                        }
+                    } else {
+                        ui.label(RichText::new("Kit cue").size(10.5).color(cue_col));
+                    }
+                    ui.label(RichText::new(advice.summary_line()).size(10.5).color(style::TEXT));
+                });
+                if self.advisor_open && has_details {
+                    let plural = if advice.scope_matches == 1 { "" } else { "es" };
+                    let scope_note = match advice.scope {
+                        Some(stats::AdvisorScope::MapAndEnemy) => format!(
+                            "Based on {} logged match{} on {} vs {}",
+                            advice.scope_matches, plural, advice.map_label, advice.enemy_label
+                        ),
+                        Some(stats::AdvisorScope::EnemyOnly) => format!(
+                            "Small map sample; showing {} match{} vs {} across all maps",
+                            advice.scope_matches, plural, advice.enemy_label
+                        ),
+                        Some(stats::AdvisorScope::MapOnly) => format!(
+                            "Small matchup sample; showing {} match{} on {} across all factions",
+                            advice.scope_matches, plural, advice.map_label
+                        ),
+                        None => String::new(),
+                    };
+                    if !scope_note.is_empty() {
+                        ui.label(RichText::new(scope_note).size(10.0).color(style::TEXT_DIM));
+                    }
+                    for k in advice.kits.iter().take(5) {
+                        let wr = k.win_rate.map_or("no W/L".to_string(), |w| format!("{:.0}% W", w * 100.0));
+                        let tag = if k.anti_armor_fit { " · anti-armor fit" } else { "" };
+                        let row = format!(
+                            "  {} · {} match{} · {} · {:.2} K/D · {:+.0} ticket impact{}",
+                            k.kit.label(),
+                            k.matches,
+                            if k.matches == 1 { "" } else { "es" },
+                            wr,
+                            k.avg_kd,
+                            k.avg_ticket_impact,
+                            tag,
+                        );
+                        let col = if k.anti_armor_fit { style::ACTIVE } else { style::TEXT_DIM };
+                        ui.label(RichText::new(row).size(10.0).color(col));
+                    }
+                }
+            }
         });
     }
 
@@ -858,7 +924,8 @@ impl Picker {
                         });
                     });
                     ui.add_space(8.0);
-                    self.matchup_strip(ui, cat, width, &ld.gamemode);
+                    let map_label = self.map.as_ref().map(|m| m.map_name.clone()).unwrap_or_else(|| ld.name.clone());
+                    self.matchup_strip(ui, cat, width, &map_label, &ld.gamemode);
                     ui.add_space(8.0);
                     // the rosters, mirrored like SquadCalc's
                                         ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
@@ -1075,6 +1142,20 @@ pub fn matchup_record(entries: &[StatEntry], mine: &str, theirs: &str, mode: Opt
     stats::breakdown_by_matchup(&hits).into_iter().next()
 }
 
+/// Kit counter-pick cue for the pre-match matchup strip (#534), combining Stat Tracker
+/// history for `map_name` vs `theirs` with the armor spawn-gap timeline against `mine`.
+/// Returns `None` when no Stat Tracker matches are logged or no meaningful cue exists.
+pub fn matchup_kit_cue(
+    entries: &[StatEntry],
+    map_name: &str,
+    mine: &squadprob_core::data::Unit,
+    theirs: &squadprob_core::data::Unit,
+) -> Option<stats::KitAdvice> {
+    let gap = veh::spawn_gap(&mine.vehicles, &theirs.vehicles);
+    let enemy = theirs.faction.as_deref().unwrap_or("");
+    stats::advise_kits(entries, map_name, enemy, Some(&gap))
+}
+
 impl Picker {
     /// Whether the Stat Tracker entries are needed this frame (only the Teams step shows them).
     pub fn wants_stats(&self) -> bool {
@@ -1098,6 +1179,46 @@ mod matchup_tests {
         assert!((b.win_rate.unwrap() - 2.0 / 3.0).abs() < 1e-6);
         assert!((b.avg_ticket_diff.unwrap() - 80.0 / 3.0).abs() < 1e-4);
         assert!(matchup_record(&log, "CAF", "RGF", None).is_none());
+    }
+
+    fn unit_with_vehicles(id: &str, faction: &str, vehicles: Vec<serde_json::Value>) -> squadprob_core::data::Unit {
+        serde_json::from_value(serde_json::json!({"id": id, "faction": faction, "vehicles": vehicles})).unwrap()
+    }
+
+    fn veh(class: &str, delay: f32) -> serde_json::Value {
+        serde_json::json!({"type": class, "rawType": format!("BP_{class}"), "vehType": class, "count": 1, "delay": delay})
+    }
+
+    #[test]
+    fn kit_cue_hides_when_no_stats_logged_even_with_armor_gap() {
+        let mine = unit_with_vehicles("USA_INF", "USA", vec![veh("APC", 0.0)]);
+        let theirs = unit_with_vehicles("RGF_ARM", "RGF", vec![veh("MBT", 0.0)]);
+        assert!(matchup_kit_cue(&[], "Gorodok", &mine, &theirs).is_none());
+    }
+
+    #[test]
+    fn kit_cue_ranks_kits_and_flags_early_enemy_armor() {
+        let log = [
+            StatEntry { layer: "Gorodok_RAAS_v1".into(), enemy_faction: "RGF".into(), kit: stats::KitRole::HeavyAntiTank, kills: 6, deaths: 2, mbt: 1, win: Some(true), ..Default::default() },
+            StatEntry { layer: "Gorodok_RAAS_v1".into(), enemy_faction: "RGF".into(), kit: stats::KitRole::HeavyAntiTank, kills: 5, deaths: 3, ifv: 1, win: Some(true), ..Default::default() },
+            StatEntry { layer: "Gorodok_AAS_v1".into(), enemy_faction: "RGF".into(), kit: stats::KitRole::SquadLeader, kills: 4, deaths: 3, win: Some(false), ..Default::default() },
+        ];
+        // Enemy gets MBT at 0 min while our first IFV spawns at 8 min.
+        let mine = unit_with_vehicles("USA_MEC", "USA", vec![veh("IFV", 8.0)]);
+        let theirs = unit_with_vehicles("RGF_ARM", "RGF", vec![veh("MBT", 0.0)]);
+        let advice = matchup_kit_cue(&log, "Gorodok", &mine, &theirs).unwrap();
+        assert_eq!(advice.kits[0].kit, stats::KitRole::HeavyAntiTank);
+        assert!(advice.kits[0].anti_armor_fit);
+        assert_eq!(advice.early_enemy_armor, Some((0.0, 8.0)));
+        assert!(advice.summary_line().contains("HAT 100% W"));
+        assert!(advice.summary_line().contains("Early enemy armor (0-8 min): HAT or Combat Engineer"));
+
+        // When our unit fields heavy armor at the same minute or earlier, no armor warning is flagged.
+        let mine_fast = unit_with_vehicles("USA_ARM", "USA", vec![veh("MBT", 0.0)]);
+        let balanced = matchup_kit_cue(&log, "Gorodok", &mine_fast, &theirs).unwrap();
+        assert_eq!(balanced.early_enemy_armor, None);
+        assert!(!balanced.kits[0].anti_armor_fit);
+        assert!(!balanced.summary_line().contains("Early enemy armor"));
     }
 }
 
