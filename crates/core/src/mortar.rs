@@ -944,6 +944,19 @@ fn range_for_gap(w: &Weapon, dt: f32, dh: f32, lo: f32, hi: f32) -> Option<f32> 
     best.map(|b| b.0)
 }
 
+/// Smallest and largest thump-to-impact gap (s) the weapon achieves over `[lo, hi]`, or None if unreachable.
+fn gap_span(w: &Weapon, dh: f32, lo: f32, hi: f32) -> Option<(f32, f32)> {
+    const N: usize = 200;
+    let step = (hi - lo) / N as f32;
+    let mut span: Option<(f32, f32)> = None;
+    for k in 0..=N {
+        if let Some(g) = gap_at(w, lo + step * k as f32, dh) {
+            span = Some(span.map_or((g, g), |(a, b)| (a.min(g), b.max(g))));
+        }
+    }
+    span
+}
+
 /// Work back from an impact to the band the firing tube must be in (#506). An estimate: no drag, no wind,
 /// flat ground unless `dh` says otherwise. The range limits are the weapon's own; a timed gap narrows
 /// them, a heard bearing turns the ring into a sector.
@@ -957,6 +970,11 @@ pub fn reverse_origin(inp: &ReverseOriginInput) -> Option<OriginBand> {
     let (mut min_r, mut max_r) = (lim.min_m, lim.max_m);
     let mut likely = 0.5 * (min_r + max_r);
     if let Some(dt) = inp.gap_s.filter(|g| g.is_finite() && *g > 0.0) {
+        // Out-of-range gap clues should yield None rather than collapsing to a zero-width ring.
+        let (g_lo, g_hi) = gap_span(&w, inp.dh, min_r, max_r)?;
+        if dt + GAP_TOL_S < g_lo || dt - GAP_TOL_S > g_hi {
+            return None;
+        }
         let d = range_for_gap(&w, dt, inp.dh, min_r, max_r)?;
         // High-angle mortars have shorter flight time at longer range, so gap(d) decreases with d;
         // low-angle rockets increase with d. Taking min/max of both tolerance bounds handles both.
@@ -967,7 +985,9 @@ pub fn reverse_origin(inp: &ReverseOriginInput) -> Option<OriginBand> {
         max_r = lo_r.max(hi_r).max(d).min(max_r);
     }
     let bearing = inp.bearing_deg.filter(|b| b.is_finite());
-    let tol = inp.tol_deg.clamp(0.0, 180.0);
+    let tol = if inp.tol_deg.is_nan() { 0.0 } else { inp.tol_deg.clamp(0.0, 180.0) };
+    // 180 deg tolerance covers the full circle rather than an inverted or empty sector.
+    let bearing = bearing.filter(|_| tol < 180.0);
     let sector = bearing.map(|b| (compass_to_angle(b - tol), compass_to_angle(b + tol)));
     const STEPS: usize = 48;
     let arc = (0..=STEPS)
@@ -1006,9 +1026,9 @@ impl OriginBand {
             None => true,
             Some((a0, a1)) => {
                 // the sector runs clockwise on the compass, which is a growing angle with y south
-                let width = wrap_pi(a1 - a0);
+                let width = (a1 - a0).rem_euclid(2.0 * PI);
                 let mid = a0 + width * 0.5;
-                wrap_pi(dy.atan2(dx) - mid).abs() <= width.abs() * 0.5 + 1e-4
+                wrap_pi(dy.atan2(dx) - mid).abs() <= width * 0.5 + 1e-4
             }
         }
     }
@@ -1097,6 +1117,39 @@ mod tests {
         let n = reverse_origin(&inp).unwrap();
         assert!(n.contains((1000.0, 1000.0), (1000.0, 1000.0 - r)));
         assert!(n.arc.iter().all(|p| p.1 < 1000.0));
+    }
+
+    #[test]
+    fn out_of_range_thump_gap_returns_none() {
+        use crate::session::DeployableKind as D;
+        for kind in [D::Mortar, D::RocketPod] {
+            let mut too_high = ReverseOriginInput::new((0.0, 0.0), kind);
+            too_high.gap_s = Some(500.0);
+            assert!(reverse_origin(&too_high).is_none());
+        }
+        let mut too_low_mortar = ReverseOriginInput::new((0.0, 0.0), D::Mortar);
+        too_low_mortar.gap_s = Some(8.0);
+        assert!(reverse_origin(&too_low_mortar).is_none());
+    }
+
+    #[test]
+    fn wide_sector_tolerance_and_full_circle_behave_accurately() {
+        use crate::session::DeployableKind as D;
+        let c = (1000.0, 1000.0);
+        let mut inp = ReverseOriginInput::new(c, D::Mortar);
+        inp.bearing_deg = Some(90.0);
+        inp.tol_deg = 120.0;
+        let b = reverse_origin(&inp).unwrap();
+        let r = 0.5 * (b.min_range_m + b.max_range_m);
+        assert!(b.contains(c, (c.0 + r, c.1)));
+        assert!(b.contains(c, (c.0, c.1 + r)));
+        assert!(b.contains(c, (c.0, c.1 - r)));
+        assert!(!b.contains(c, (c.0 - r, c.1)));
+
+        inp.tol_deg = 180.0;
+        let full = reverse_origin(&inp).unwrap();
+        assert!(full.sector.is_none());
+        assert!(full.contains(c, (c.0 - r, c.1)));
     }
 
     #[test]
