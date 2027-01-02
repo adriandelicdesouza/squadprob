@@ -73,6 +73,8 @@ impl Live {
             self.fob_supply.now = r.ok().or(self.fob_supply.now.take());
         }
         if !on || self.no_fob_supply_reason().is_some() {
+            self.fob_supply.now = None;
+            self.fob_supply.job = None;
             return;
         }
         let key = Key { revision: self.session.revision, bucket: (self.view_t / 10.0).floor() as i64 };
@@ -123,7 +125,15 @@ impl Live {
 
     /// One line on why a FOB has its state.
     fn fob_supply_detail(e: &FobSupplyEstimate) -> String {
-        let mut s = if e.cut_s > 0.0 { format!("~{:.0}% of trips cut for {}.", e.cut_share * 100.0, minutes(e.cut_s)) } else { "No road cut marked.".to_string() };
+        let mut s = if e.cut_share > 0.0 {
+            if e.cut_s > 0.0 {
+                format!("~{:.0}% of trips cut for {}.", e.cut_share * 100.0, minutes(e.cut_s))
+            } else {
+                format!("~{:.0}% of trips cut now.", e.cut_share * 100.0)
+            }
+        } else {
+            "No road cut marked.".to_string()
+        };
         if !e.burners.is_empty() {
             let names: Vec<&str> = e.burners.iter().map(|d| d.label()).collect();
             s += &format!(" High ammo use: {}.", names.join(", "));
@@ -150,5 +160,63 @@ impl Live {
                 style::label(painter, p + Vec2::new(0.0, 14.0), Align2::CENTER_TOP, &text, 11.0, color(e.state));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_last_fob_drops_cached_badges_and_job() {
+        let (mut l, ctx) = testlive::live();
+        Arc::make_mut(&mut l.data.roads).lines.push(vec![(0.0, 0.0), (500.0, 0.0)]);
+        l.view_t = 60.0;
+        let fob = Mark::new(1, MarkKind::Fob, 400.0, 0.0, 10.0);
+        l.session.state.marks.push(fob);
+
+        let key = Key { revision: l.session.revision, bucket: 6 };
+        let est = FobSupplyEstimate {
+            mark_id: 1,
+            x: 400.0,
+            y: 0.0,
+            ours: false,
+            state: SupplyState::Fresh,
+            cut_share: 0.0,
+            cut_s: 0.0,
+            burners: Vec::new(),
+        };
+        l.fob_supply = FobSupply {
+            on: true,
+            now: Some(Estimates { key: key.clone(), list: vec![est] }),
+            job: Some((key, crate::assets::Job::spawn("test-fob-supply", &ctx, || Ok(Estimates { key: Key { revision: 0, bucket: 0 }, list: Vec::new() })))),
+        };
+
+        // Deleting the last FOB or scrubbing before it placed clears cached estimates and drops in-flight job.
+        l.session.state.marks.clear();
+        l.update_fob_supply(&ctx, true);
+        assert!(l.fob_supply.now.is_none());
+        assert!(l.fob_supply.job.is_none());
+    }
+
+    #[test]
+    fn fob_supply_detail_handles_zero_cut_duration() {
+        let base = FobSupplyEstimate {
+            mark_id: 1,
+            x: 0.0,
+            y: 0.0,
+            ours: true,
+            state: SupplyState::Pressured,
+            cut_share: 0.5,
+            cut_s: 0.0,
+            burners: Vec::new(),
+        };
+        assert_eq!(Live::fob_supply_detail(&base), "~50% of trips cut now.");
+
+        let timed = FobSupplyEstimate { cut_s: 120.0, ..base.clone() };
+        assert_eq!(Live::fob_supply_detail(&timed), "~50% of trips cut for 2:00.");
+
+        let uncut = FobSupplyEstimate { cut_share: 0.0, state: SupplyState::Fresh, ..base };
+        assert_eq!(Live::fob_supply_detail(&uncut), "No road cut marked.");
     }
 }
