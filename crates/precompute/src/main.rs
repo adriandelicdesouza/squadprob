@@ -123,6 +123,13 @@ fn roads(a: &Args, meta: &VariantMeta, hs: Option<(&[f32], usize, usize)>, out: 
         .to_rgb8();
     let water_ref = wet.as_deref().map(|m| (m, squadprob_core::water::RES));
     let r = detect::detect(rgb.as_raw(), (w, h), (meta.width, meta.height), &borders, colours, traced::traced(&meta.map_id), water_ref);
+    let qa = squadprob_core::water::hydrology::check_map_qa(&r.lines, water_ref, hs, meta.width, meta.height);
+    if qa.disconnected_road_islands > 0 || qa.unmapped_basins > 0 || qa.anomalous_bridge_jumps > 0 {
+        eprintln!(
+            "  qa {}: {} disconnected road islands, {} unmapped hydrology basins, {} bridge slope jumps",
+            meta.id, qa.disconnected_road_islands, qa.unmapped_basins, qa.anomalous_bridge_jumps
+        );
+    }
     write(&out.join("roads.json"), &r.encode())?;
     m.roads = Some("roads.json".into());
     m.roads_inputs = inputs;
