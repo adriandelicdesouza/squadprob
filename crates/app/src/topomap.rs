@@ -466,15 +466,43 @@ pub fn spot_label(h: f32) -> String {
     format!("{} m", h.round() as i32)
 }
 
-/// Label the major summits with a dot and their height (#460). Only those inside `clip` are drawn.
+/// The label of a saddle or pass spot height: whole metres with a pass glyph (#535).
+pub fn saddle_label(h: f32) -> String {
+    format!(")( {}", spot_label(h))
+}
+
+/// Draws a small `)(` pass glyph centred on `p` (#535).
+pub fn paint_pass_glyph(painter: &egui::Painter, p: egui::Pos2, colour: egui::Color32) {
+    let stroke = egui::Stroke::new(1.2, colour);
+    for side in [-1.0f32, 1.0] {
+        let pts = [
+            p + egui::vec2(side * 3.0, -3.5),
+            p + egui::vec2(side * 1.3, 0.0),
+            p + egui::vec2(side * 3.0, 3.5),
+        ];
+        painter.add(egui::Shape::line(pts.to_vec(), stroke));
+    }
+}
+
+/// Label the major summits with a dot and their height (#460), and major saddles/passes with a
+/// pass glyph and their height (#535). Only those inside `clip` are drawn.
 pub fn paint_spot_heights(painter: &egui::Painter, lines: &topo::Contours, colour: egui::Color32, clip: egui::Rect, to_screen: impl Fn(f32, f32) -> egui::Pos2) {
+    let wide = clip.expand(40.0);
     for s in &lines.peaks {
         let p = to_screen(s.x, s.y);
-        if !clip.expand(40.0).contains(p) {
+        if !wide.contains(p) {
             continue;
         }
         painter.circle_filled(p, 2.0, colour);
         painter.text(p + egui::vec2(4.0, -2.0), egui::Align2::LEFT_BOTTOM, spot_label(s.h), egui::FontId::proportional(10.5), colour);
+    }
+    for s in &lines.saddles {
+        let p = to_screen(s.x, s.y);
+        if !wide.contains(p) {
+            continue;
+        }
+        paint_pass_glyph(painter, p, colour);
+        painter.text(p + egui::vec2(5.0, -2.0), egui::Align2::LEFT_BOTTOM, spot_label(s.h), egui::FontId::proportional(10.5), colour);
     }
 }
 
@@ -659,6 +687,23 @@ mod tests {
     fn spot_heights_read_in_whole_metres() {
         assert_eq!(super::spot_label(141.6), "142 m");
         assert_eq!(super::spot_label(98.2), "98 m");
+        assert_eq!(super::saddle_label(112.4), ")( 112 m");
+    }
+
+    #[test]
+    fn paint_spot_heights_draws_peaks_and_saddles() {
+        let ctx = egui::Context::default();
+        let lines = squadprob_core::topo::Contours {
+            peaks: vec![squadprob_core::topo::Spot { x: 100.0, y: 100.0, h: 142.0 }],
+            saddles: vec![squadprob_core::topo::Spot { x: 200.0, y: 150.0, h: 112.0 }],
+            ..Default::default()
+        };
+        let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(400.0, 400.0));
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            super::paint_spot_heights(ui.painter(), &lines, egui::Color32::WHITE, clip, |x, y| egui::Pos2::new(x, y));
+        });
+        assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
     }
 
     #[test]

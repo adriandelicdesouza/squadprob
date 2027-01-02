@@ -129,6 +129,12 @@ impl Live {
                     style::label(&painter, p + egui::vec2(0.0, -8.0), Align2::CENTER_BOTTOM, &topomap::spot_label(s.h), 11.0, col);
                 }
             }
+            for s in &lines.saddles {
+                if let Some(p) = v3.project(v3.on_ground(s.x, s.y, 6.0)) {
+                    painter.circle_filled(p, 1.5, col);
+                    style::label(&painter, p + egui::vec2(0.0, -8.0), Align2::CENTER_BOTTOM, &topomap::saddle_label(s.h), 10.5, col);
+                }
+            }
         }
         self.draw3d_layer(&v3, &painter, settings.show3d_flag_order);
         self.draw3d_exposure(&v3, &painter);
