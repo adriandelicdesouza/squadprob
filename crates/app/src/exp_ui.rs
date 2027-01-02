@@ -1498,13 +1498,21 @@ mod tests {
         set.show_fob_advisor = true;
         set.show_rally_advisor = true;
 
+        // Let initial FrameCache work settle so background frame completions don't race v0.
+        l.cache.set_focus(0.0, 0.0, 0.0);
+        testlive::wait("initial frame cache", || {
+            let (ready, wanted) = l.cache.progress();
+            wanted > 0 && ready == wanted
+        });
+
         l.update_exp_state(&ctx, &set);
         let v0 = l.cache.version();
         testlive::wait("initial overlay jobs", || {
+            let _ = l.exp.search.landed();
             let _ = l.exp.threats.landed();
             let _ = l.exp.fob.landed();
             let _ = l.exp.rally.landed();
-            !l.exp.threats.busy() && !l.exp.fob.busy() && !l.exp.rally.busy()
+            !l.exp.search.busy() && !l.exp.threats.busy() && !l.exp.fob.busy() && !l.exp.rally.busy()
         });
         let _ = l.intel_readouts();
         let intel0 = l.exp.intel.as_ref().unwrap().0;
@@ -1514,12 +1522,14 @@ mod tests {
         assert!(!l.exp.fob.due((l.input_rev, l.session.revision, bucket, l.sight_rev, v0)));
         assert!(!l.exp.rally.due((l.input_rev, l.session.revision, bucket, l.sight_rev, v0)));
 
-        // Wait for FrameCache to produce frames from its input, bumping cache.version() without input_rev changing.
+        // Trigger FrameCache recomputation and settle, bumping cache.version() without input_rev changing.
         l.cache.set_input(Arc::new(l.model_input()), None);
-        l.cache.set_focus(0.0, 0.0, 60.0);
-        assert!(l.cache.wait_for(0.0, std::time::Duration::from_secs(10)));
+        testlive::wait("updated frame cache", || {
+            let (ready, wanted) = l.cache.progress();
+            wanted > 0 && ready == wanted
+        });
         let v1 = l.cache.version();
-        assert_ne!(v1, v0);
+        assert!(v1 > v0);
 
         assert!(l.exp.search.due((l.input_rev, bucket, l.exp.search_uav, l.sight_rev, v1)));
         assert!(l.exp.threats.due((l.input_rev, bucket, l.sight_rev, v1)));
