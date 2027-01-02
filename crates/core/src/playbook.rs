@@ -235,10 +235,6 @@ impl PlaybookSummary {
     }
 }
 
-fn live(m: &Mark) -> bool {
-    !m.removed
-}
-
 /// (is a FOB, is a HAB, owner) for the marks that stand for a spawn.
 fn spawn_of(m: &Mark, s: &Session) -> Option<(bool, u8)> {
     match (m.kind, m.friendly) {
@@ -255,7 +251,7 @@ pub fn first_contact(s: &Session) -> Option<Spot> {
     s.state
         .marks
         .iter()
-        .filter(|m| live(m) && m.kind.is_contact())
+        .filter(|m| m.kind.is_contact())
         .min_by(|a, b| a.t.total_cmp(&b.t))
         .map(|m| Spot { x: m.x, y: m.y, t: m.t, team: s.enemy_team() })
 }
@@ -269,7 +265,7 @@ pub fn opening_of(s: &Session, mains: [Option<(f32, f32)>; 2]) -> Opening {
         .state
         .marks
         .iter()
-        .filter(|m| live(m) && m.t < OPENING_END && m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Fob))
+        .filter(|m| m.t < OPENING_END && m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Fob))
         .min_by(|a, b| a.t.total_cmp(&b.t));
     match first {
         Some(m) => Opening::Fob(Dir8::of(mx, my, m.x, m.y)),
@@ -293,7 +289,7 @@ pub fn aggregate(sessions: &[Session], layer: &str, mains: [Option<(f32, f32)>; 
             Some(false) => out.losses += 1,
             None => {}
         }
-        for m in s.state.marks.iter().filter(|m| live(m) && window.contains(m.t)) {
+        for m in s.state.marks.iter().filter(|m| window.contains(m.t)) {
             if let Some((fob, team)) = spawn_of(m, s) {
                 let spot = Spot { x: m.x, y: m.y, t: m.t, team };
                 if fob {
@@ -416,7 +412,8 @@ pub fn format_playbook_markdown(p: &PlaybookSummary) -> String {
     section(&mut o, "Enemy FOBs", by(&p.fobs, false));
     section(&mut o, "Our HABs", by(&p.habs, true));
     section(&mut o, "Enemy HABs", by(&p.habs, false));
-    section(&mut o, "Enemy contacts", p.contacts.clone());
+    section(&mut o, "Our contacts", by(&p.contacts, true));
+    section(&mut o, "Enemy contacts", by(&p.contacts, false));
     section(&mut o, "First contacts", p.first_contacts.clone());
     o.push_str("\nPositions are metres from the map's north-west corner (x east, y south). Spots are binned in 150 m cells.\n");
     o
@@ -572,12 +569,29 @@ mod tests {
     }
 
     #[test]
-    fn removed_marks_are_ignored() {
+    fn dug_down_or_relocated_marks_are_kept() {
         let mut gone = our_fob(1, 1000.0, 400.0, 100.0);
         gone.removed = true;
         let v = vec![played("a", Some(true), vec![gone]), played("b", Some(true), vec![])];
         let p = aggregate(&v, "Layer_A", MAINS, TimeWindow::Opening, OutcomeFilter::All, 1);
-        assert!(p.fobs.is_empty());
+        assert_eq!(p.fobs.len(), 1);
+        assert!(p.patterns.iter().any(|pat| pat.opening == Opening::Fob(Dir8::N)));
+        let md = format_playbook_markdown(&p);
+        assert!(md.contains("## Our FOBs\n\n- (1000, 400) m: 1\n"));
+    }
+
+    #[test]
+    fn opposite_team_contacts_are_separated_by_ours_in_markdown() {
+        let mut s1 = played("a", Some(true), vec![mark(1, MarkKind::Seen, 1200.0, 800.0, 100.0)]);
+        s1.my_team = 1;
+        let mut s2 = played("b", Some(false), vec![mark(1, MarkKind::Seen, 2200.0, 800.0, 100.0)]);
+        s2.my_team = 2;
+        let v = vec![s1, s2];
+        // Viewing as team 1: s2's enemy contact (team 1) is ours; s1's enemy contact (team 2) is enemy.
+        let p = aggregate(&v, "Layer_A", MAINS, TimeWindow::Opening, OutcomeFilter::All, 1);
+        let md = format_playbook_markdown(&p);
+        assert!(md.contains("## Our contacts\n\n- (2200, 800) m: 1\n"), "{md}");
+        assert!(md.contains("## Enemy contacts\n\n- (1200, 800) m: 1\n"), "{md}");
     }
 
     #[test]
