@@ -279,11 +279,34 @@ pub(super) struct CbEntry {
 }
 
 /// What the counter-battery picture was worked out for.
-pub(super) type CbKey = Vec<[u32; 8]>;
+pub(super) type CbKey = (Option<(u64, i64, u64)>, u8, Vec<[u32; 7]>);
 
 /// The weapons an Impact mark can be fired from, as the card offers them.
 const CB_WEAPONS: [(squadprob_core::session::DeployableKind, &str); 2] =
     [(squadprob_core::session::DeployableKind::Mortar, "Mortar"), (squadprob_core::session::DeployableKind::RocketPod, "UB-32")];
+
+/// Default thump-to-impact gap (s) inside the weapon's valid gap range.
+pub(super) fn default_thump_gap(w: squadprob_core::session::DeployableKind) -> f32 {
+    if w == squadprob_core::session::DeployableKind::RocketPod { 3.0 } else { 17.0 }
+}
+
+/// Keeps `g` when switching weapon if it falls inside the new weapon's valid band; otherwise resets.
+pub(super) fn gap_for_weapon(w: squadprob_core::session::DeployableKind, g: f32) -> f32 {
+    let mut inp = mortar::ReverseOriginInput::new((0.0, 0.0), w);
+    inp.gap_s = Some(g);
+    if mortar::reverse_origin(&inp).is_some() { g } else { default_thump_gap(w) }
+}
+
+/// Whether a candidate origin cell sits inside the map bounds and playable border polygon.
+pub(super) fn cb_in_play(width: f32, height: f32, border: &[(f32, f32)], x: f32, y: f32) -> bool {
+    (0.0..=width).contains(&x) && (0.0..=height).contains(&y) && (border.len() < 3 || squadprob_core::grid::point_in_poly(x, y, border))
+}
+
+/// Anchor point for the counter-battery range label: sector arc midpoint if sectored, else due north.
+pub(super) fn cb_label_anchor(impact: (f32, f32), b: &mortar::OriginBand) -> (f32, f32) {
+    let north = (impact.0, impact.1 - b.likely_range_m);
+    if b.sector.is_some() { b.arc.get(b.arc.len() / 2).copied().unwrap_or(north) } else { north }
+}
 
 /// The reverse-origin input an Impact mark stands for.
 pub(super) fn cb_input(m: &Mark) -> mortar::ReverseOriginInput {
@@ -293,7 +316,7 @@ pub(super) fn cb_input(m: &Mark) -> mortar::ReverseOriginInput {
     inp
 }
 
-fn cb_key(m: &Mark, hunts: u32) -> [u32; 8] {
+fn cb_key(m: &Mark) -> [u32; 7] {
     let w = m.origin_weapon.unwrap_or(squadprob_core::session::DeployableKind::Mortar);
     [
         m.id as u32,
@@ -303,7 +326,6 @@ fn cb_key(m: &Mark, hunts: u32) -> [u32; 8] {
         m.thump_bearing.map_or(u32::MAX, f32::to_bits),
         m.thump_gap.map_or(u32::MAX, f32::to_bits),
         m.t.to_bits(),
-        hunts,
     ]
 }
 
@@ -327,20 +349,23 @@ impl Live {
             self.exp.cb = None;
             return;
         }
-        let key: CbKey = marks.iter().map(|m| cb_key(m, self.hunts.len() as u32)).collect();
+        let key: CbKey = (self.hunt_key, self.session.my_team, marks.iter().map(|m| cb_key(m)).collect());
         if self.exp.cb.as_ref().is_some_and(|c| c.0 == key) {
             return;
         }
         let g = &self.data.grid;
         let blocked = Some((g.water.as_slice(), g.w, g.h, g.cell));
-        let (layer, enemy) = (&self.data.layer, if self.session.my_team == 1 { 2 } else { 1 });
+        let (layer, my_team) = (&self.data.layer, self.session.my_team);
+        let (width, height) = (self.data.meta.width, self.data.meta.height);
         let entries = marks
             .iter()
             .filter_map(|m| {
                 let inp = cb_input(m);
                 let band = mortar::reverse_origin(&inp)?;
                 let step = (band.max_range_m / 60.0).max(25.0);
-                let cells = mortar::origin_cells(&band, inp.impact, step, |x, y| squadprob_core::emplacement::buildable(layer, enemy, blocked, x, y));
+                let cells = mortar::origin_cells(&band, inp.impact, step, |x, y| {
+                    cb_in_play(width, height, &layer.border, x, y) && squadprob_core::emplacement::buildable(layer, my_team, blocked, x, y)
+                });
                 let cells = mortar::score_origins(&cells, |x, y| mortar::fobhunt_prior(&self.hunts, x, y));
                 Some(CbEntry { id: m.id, impact: inp.impact, band, cells, step })
             })
@@ -405,7 +430,8 @@ impl Live {
                     painter.circle_filled(p, 2.2, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), a));
                 }
             }
-            if let Some(p) = at(e.impact.0, e.impact.1 - b.likely_range_m) {
+            let anchor = cb_label_anchor(e.impact, b);
+            if let Some(p) = at(anchor.0, anchor.1) {
                 let txt = format!("Origin estimate {:.0} to {:.0} m · {}", b.min_range_m, b.max_range_m, b.weapon);
                 style::label(painter, p - Vec2::new(0.0, 4.0), Align2::CENTER_BOTTOM, &txt, 11.5, col);
             }
@@ -421,6 +447,9 @@ impl Live {
             for (k, name) in CB_WEAPONS {
                 if ui.selectable_label(cur == k, name).clicked() {
                     e.origin_weapon = Some(k);
+                    if let Some(g) = &mut e.thump_gap {
+                        *g = gap_for_weapon(k, *g);
+                    }
                 }
             }
         });
@@ -438,7 +467,7 @@ impl Live {
         ui.horizontal(|ui| {
             let mut timed = e.thump_gap.is_some();
             if ui.checkbox(&mut timed, "Thump to impact").on_hover_text("Seconds from hearing the shot to the shell landing").changed() {
-                e.thump_gap = timed.then_some(8.0);
+                e.thump_gap = timed.then_some(default_thump_gap(cur));
             }
             if let Some(g) = &mut e.thump_gap {
                 ui.add(egui::DragValue::new(g).speed(0.1).range(0.5..=60.0).max_decimals(1).suffix(" s"));
@@ -520,5 +549,54 @@ mod tests {
         let off = Settings { mortar_show_cone: false, ..Settings::default() };
         l.update_mortar_cone(&off);
         assert!(l.mortar_cone().is_none());
+    }
+
+    #[test]
+    fn counter_battery_defaults_bounds_polarity_anchor_and_cache_key() {
+        use squadprob_core::data::ProtectionZone;
+        for w in [DeployableKind::Mortar, DeployableKind::RocketPod] {
+            let mut inp = mortar::ReverseOriginInput::new((1000.0, 1000.0), w);
+            inp.gap_s = Some(default_thump_gap(w));
+            assert!(mortar::reverse_origin(&inp).is_some(), "default gap failed for {w:?}");
+        }
+        assert_eq!(gap_for_weapon(DeployableKind::RocketPod, 17.0), 3.0);
+        assert_eq!(gap_for_weapon(DeployableKind::Mortar, 3.0), 17.0);
+
+        let mut sectored_inp = mortar::ReverseOriginInput::new((1000.0, 1000.0), DeployableKind::Mortar);
+        sectored_inp.bearing_deg = Some(180.0);
+        let sectored = mortar::reverse_origin(&sectored_inp).unwrap();
+        let anchor = cb_label_anchor((1000.0, 1000.0), &sectored);
+        assert!(anchor.1 > 1000.0, "expected south anchor near arc midpoint, got {anchor:?}");
+
+        let (mut l, _ctx) = testlive::live();
+        l.data.meta.width = 2000.0;
+        l.data.meta.height = 2000.0;
+        let layer = Arc::make_mut(&mut l.data.layer);
+        layer.border = vec![(100.0, 100.0), (1900.0, 100.0), (1900.0, 1900.0), (100.0, 1900.0)];
+        // Friendly protection zone (team 1) gets lock_distance padding against enemy mortars; enemy zone (team 2) does not.
+        layer.protection_zones = vec![
+            ProtectionZone { team: 1, x: 500.0, y: 1000.0, r: 200.0, shapes: Vec::new(), lock_distance: 200.0 },
+            ProtectionZone { team: 2, x: 1500.0, y: 1000.0, r: 200.0, shapes: Vec::new(), lock_distance: 200.0 },
+        ];
+        l.session.my_team = 1;
+        l.view_t = 10.0;
+        let m = Mark::new(1, MarkKind::Impact, 1000.0, 1000.0, 10.0);
+        l.session.state.marks.push(m);
+        l.hunt_key = Some((1, 0, 1));
+        let mut s = Settings::default();
+        s.show_counter_battery = true;
+        l.update_counter_battery(&s);
+        let (k1, entries) = l.exp.cb.as_ref().unwrap();
+        let cells = &entries[0].cells;
+        assert!(!cells.is_empty());
+        assert!(cells.iter().all(|&(x, y, _)| cb_in_play(2000.0, 2000.0, &l.data.layer.border, x, y)));
+        assert!(cells.iter().all(|&(x, y, _)| (x - 500.0).hypot(y - 1000.0) > 400.0));
+        assert!(cells.iter().any(|&(x, y, _)| (x - 1500.0).hypot(y - 1000.0) < 400.0));
+        let k1 = k1.clone();
+
+        // Updating hunt_key must invalidate CbKey even if hunts.len() stays 0.
+        l.hunt_key = Some((1, 0, 2));
+        l.update_counter_battery(&s);
+        assert_ne!(l.exp.cb.as_ref().unwrap().0, k1);
     }
 }
