@@ -42,8 +42,6 @@ const PATCH_M: f32 = 250.0;
 /// Trucks unload within the build radius of a radio, so a FOB they can't drive right up to counts as
 /// reached from this far (m).
 const UNLOAD_R: f32 = 150.0;
-/// Wider protection zones (m) than any real one are not believed. The widest real ones are a few hundred metres.
-const WIDEST_ZONE: f32 = 5000.0;
 /// Spots this close to the best one (as a share of it) are as good.
 const AS_GOOD: f32 = 0.95;
 
@@ -99,7 +97,7 @@ pub fn zone_dist(z: &ProtectionZone, x: f32, y: f32) -> f32 {
 /// without zones.
 fn main_dist(layer: &Layer, x: f32, y: f32) -> f32 {
     // three Goose Bay layers have a zone thousands of kilometres wide: a fault in the game's data
-    let zones = layer.protection_zones.iter().filter(|z| z.r < WIDEST_ZONE).map(|z| zone_dist(z, x, y));
+    let zones = layer.protection_zones.iter().filter(|z| z.is_valid()).map(|z| zone_dist(z, x, y));
     let mains = layer.slots.iter().filter(|s| s.team.is_some()).map(|s| (x - s.x).hypot(y - s.y));
     zones.chain(mains).fold(f32::INFINITY, f32::min)
 }
