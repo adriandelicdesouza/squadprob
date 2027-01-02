@@ -85,25 +85,30 @@ fn alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
+/// Side colour for a playbook spot: blue for our team, red for the enemy.
+fn spot_colour(p: &PlaybookSummary, s: &playbook::Spot) -> Color32 {
+    if p.ours(s) { style::FRIEND } else { style::ENEMY }
+}
+
 /// Draw the playbook on the map, through `at` (2D or 3D). Blue is our side, red the enemy's.
 pub fn draw(painter: &egui::Painter, p: &PlaybookSummary, at: impl Fn(f32, f32) -> Option<Pos2>) {
-    let side = |ours: bool| if ours { style::FRIEND } else { style::ENEMY };
     // contacts: a faint trail, so busy ground builds up
     for s in &p.contacts {
         if let Some(c) = at(s.x, s.y) {
-            painter.circle_filled(c, 4.0, alpha(style::ENEMY, 55));
+            let col = spot_colour(p, s);
+            painter.circle_filled(c, 4.0, alpha(col, 55));
         }
     }
     for s in &p.habs {
         if let Some(c) = at(s.x, s.y) {
-            let col = side(p.ours(s));
+            let col = spot_colour(p, s);
             painter.circle_filled(c, 5.0, alpha(col, 170));
             painter.circle_stroke(c, 5.0, Stroke::new(1.0, Color32::from_black_alpha(160)));
         }
     }
     for s in &p.fobs {
         if let Some(c) = at(s.x, s.y) {
-            let col = side(p.ours(s));
+            let col = spot_colour(p, s);
             painter.circle_filled(c, 8.0, alpha(col, 190));
             painter.circle_stroke(c, 8.0, Stroke::new(1.5, Color32::WHITE));
         }
@@ -210,5 +215,14 @@ mod tests {
         let ctx = egui::Context::default();
         let painter = egui::Painter::new(ctx, egui::LayerId::background(), egui::Rect::EVERYTHING);
         draw(&painter, &PlaybookSummary::default(), |x, y| Some(Pos2::new(x, y)));
+    }
+
+    #[test]
+    fn contacts_follow_team_polarity() {
+        let p = PlaybookSummary { my_team: 1, ..Default::default() };
+        let ours = squadprob_core::playbook::Spot { x: 10.0, y: 20.0, t: 5.0, team: 1 };
+        let theirs = squadprob_core::playbook::Spot { x: 30.0, y: 40.0, t: 5.0, team: 2 };
+        assert_eq!(spot_colour(&p, &ours), style::FRIEND);
+        assert_eq!(spot_colour(&p, &theirs), style::ENEMY);
     }
 }
