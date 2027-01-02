@@ -78,11 +78,11 @@ fn s_of_t(w: &Weapon, v: f32, t: f32) -> f32 {
 
 /// Inverse of `s_of_t`: the time (s) at which the shell has travelled `s` m along the barrel line.
 fn t_of_s(w: &Weapon, v: f32, s: f32) -> Option<f32> {
-    if s < 0.0 {
+    if s < 0.0 || v <= 0.0 {
         return None;
     }
     if w.decel <= 0.0 || w.decel_time <= 0.0 {
-        return if v > 0.0 { Some(s / v) } else { None };
+        return Some(s / v);
     }
     let s_end = s_of_t(w, v, w.decel_time);
     if s <= s_end {
@@ -90,7 +90,8 @@ fn t_of_s(w: &Weapon, v: f32, s: f32) -> Option<f32> {
         if disc < 0.0 {
             return None;
         }
-        Some((v - disc.sqrt()) / w.decel)
+        // Rationalized quadratic avoids catastrophic f32 cancellation in `v - sqrt(v^2 - 2*a*s)` for small s.
+        Some(2.0 * s / (v + disc.sqrt()))
     } else {
         let vf = v - w.decel * w.decel_time;
         if vf <= 1e-3 { None } else { Some(w.decel_time + (s - s_end) / vf) }
@@ -193,6 +194,9 @@ pub fn distance_for_elevation(w: &Weapon, v: f32, mils: f32, dh: f32) -> Option<
         return if d > 0.0 { Some(d) } else { None };
     }
     let theta = mils / MILS_PER_RAD;
+    if theta <= 0.0 && dh >= 0.0 {
+        return None;
+    }
     let y = |d: f32| height_at(w, v, theta, d);
     let mut dmax = 100.0;
     while y(dmax) >= dh {
@@ -202,8 +206,12 @@ pub fn distance_for_elevation(w: &Weapon, v: f32, mils: f32, dh: f32) -> Option<
         }
     }
     let peak = argmax(y, 0.0, dmax);
-    if y(peak) < dh {
+    let yp = y(peak);
+    if yp < dh {
         return None;
+    }
+    if yp == dh {
+        return (peak > 0.0).then_some(peak);
     }
     let d = bisect(|d| y(d) - dh, peak, dmax);
     if d > 0.0 { Some(d) } else { None }
@@ -1518,6 +1526,17 @@ mod tests {
         let r = range_limits(&u, u.velocity, 0.0, false);
         assert_eq!(r.min_m, 0.0);
         assert!((r.max_m - 2082.0).abs() < 8.0, "{}", r.max_m);
+
+        // Technical UB-32 (min_elev = 0.0, decel = 50.0) has no dead zone on flat ground (#549).
+        let tu = weapon("Technical UB-32");
+        let rt = range_limits(&tu, tu.velocity, 0.0, false);
+        assert_eq!(rt.min_m, 0.0);
+        assert!(rt.contains(50.0));
+        assert!(aim(&tu, tu.velocity, 50.0, 0.0).is_ok());
+        assert!(distance_for_elevation(&tu, tu.velocity, 0.0, 0.0).is_none());
+        // Small-s flight time avoids f32 cancellation in t_of_s.
+        let t_small = t_of_s(&tu, 300.0, 1e-4).unwrap();
+        assert!((t_small - 1e-4 / 300.0).abs() < 1e-9, "{t_small}");
     }
 
     #[test]
