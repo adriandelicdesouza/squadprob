@@ -34,7 +34,8 @@ use squadprob_core::session::Bearing;
 use squadprob_core::sitrep::{self, ParsedCallout, Sitrep, SitrepInput};
 use squadprob_core::stats::StatEntry;
 use squadprob_core::tactics::{
-    self, bleeds_in, double_neutral, CaptureRace, CommanderAsset, Owner, RaceResult, Squad, TicketEstimate, TicketInputs,
+    self, bleeds_in, double_neutral, ActiveFlagInput, CaptureRace, CommanderAsset, EndgameForecast, ForecastInputs, Owner, RaceResult, Squad,
+    TicketEstimate, TicketInputs,
 };
 
 /// A result worked out on another thread, and the inputs it was worked out for (#423).
@@ -91,6 +92,7 @@ pub(super) struct IntelReadouts {
     tickets: TicketEstimate,
     races: Vec<(String, RaceResult)>,
     double: Option<tactics::DoubleNeutral>,
+    forecast: EndgameForecast,
 }
 
 /// Where the defilade map's threat comes from (#420).
@@ -789,14 +791,37 @@ impl Live {
                 armor: board_rows.as_deref(),
             });
             let rosters = if self.session.my_team == 1 { [self.my_vehicles.as_slice(), enemy_roster.as_slice()] } else { [enemy_roster.as_slice(), self.my_vehicles.as_slice()] };
-            let tickets = TicketEstimate::compute(
-                &TicketInputs { session: &self.session, layer: Some(&self.data.layer), rosters, start: [300.0, 300.0], bleeds: bleeds_in(&self.data.layer.gamemode) },
+            let start = [self.data.layer.team1.tickets.unwrap_or(300.0), self.data.layer.team2.tickets.unwrap_or(300.0)];
+            let (ours_sq, theirs_sq) = self.exp_squad_lists();
+            let active_flag = self.exp_active_flag_input(&flags, &ours_sq, &theirs_sq);
+            let forecast = EndgameForecast::compute(
+                &ForecastInputs {
+                    tickets: TicketInputs { session: &self.session, layer: Some(&self.data.layer), rosters, start, bleeds: bleeds_in(&self.data.layer.gamemode) },
+                    active_flag,
+                    cfg: &self.cfg,
+                },
                 self.view_t,
             );
-            let (races, double) = self.exp_capture_races();
-            self.exp.intel = Some((key, IntelReadouts { sitrep, tickets, races, double }));
+            let tickets = forecast.current;
+            let (races, double) = self.exp_capture_races_with(&flags, &ours_sq, &theirs_sq);
+            self.exp.intel = Some((key, IntelReadouts { sitrep, tickets, races, double, forecast }));
         }
         &self.exp.intel.as_ref().expect("just set").1
+    }
+
+    /// Two-line 5-15 minute endgame forecast strip over the map when enabled (CMD and SL lenses).
+    pub(super) fn forecast_hud(&mut self, ctx: &egui::Context, settings: &Settings) {
+        if !settings.show_ticket_forecast {
+            return;
+        }
+        let rect = self.map_rect;
+        let left = self.chrome_left(rect).max(rect.left() + layout::GAP);
+        let mut top = self.chrome_top(rect);
+        if settings.pin_vehicles {
+            top += (rect.height() * 0.45).max(120.0) + 46.0;
+        }
+        let forecast = self.intel_readouts().forecast.clone();
+        crate::tactics_ui::forecast_hud_strip(ctx, Pos2::new(left, top), rect, &forecast);
     }
 
     /// A Stat Tracker entry from this match (#421): server, layer, mode, both factions and the last
@@ -996,6 +1021,7 @@ impl Live {
             {
                 let r = self.intel_readouts();
                 crate::tactics_ui::tactics_intel_section(ui, &r.tickets, &r.races, r.double.as_ref());
+                crate::tactics_ui::forecast_intel_section(ui, &r.forecast);
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -1066,8 +1092,7 @@ impl Live {
         });
     }
 
-    fn exp_capture_races(&self) -> (Vec<(String, RaceResult)>, Option<tactics::DoubleNeutral>) {
-        let flags = self.flags_at(self.view_t);
+    fn exp_squad_lists(&self) -> (Vec<Squad>, Vec<Squad>) {
         let t = self.view_t;
         let ours: Vec<Squad> = self.session.state.marks.iter()
             .filter(|m| m.active_at(t) && m.kind == MarkKind::Friendly && m.friendly.is_some_and(|f| f.moves()))
@@ -1077,13 +1102,43 @@ impl Live {
             .filter(|m| m.active_at(t) && matches!(m.kind, MarkKind::Seen | MarkKind::Vehicle | MarkKind::Sound))
             .map(|m| Squad { x: m.x, y: m.y, speed: if m.kind == MarkKind::Vehicle { self.cfg.drive_speed } else { self.cfg.foot_speed }, players: m.alive(t) })
             .collect();
+        (ours, theirs)
+    }
+
+    fn exp_active_flag_input(&self, flags: &std::collections::BTreeMap<String, FlagState>, ours: &[Squad], theirs: &[Squad]) -> Option<ActiveFlagInput> {
+        let zones = self.zones(flags);
+        let z = zones
+            .iter()
+            .find(|z| z.open && z.state == FlagState::Active)
+            .or_else(|| zones.iter().find(|z| z.open && z.state == FlagState::ConfirmedNeutral))?;
+        let slot = &self.data.layer.slots[z.slot];
+        let p = &slot.points[z.point];
+        let key = squadprob_core::session::point_key(&slot.id, &p.name);
+        let owner = if z.state == FlagState::ConfirmedNeutral {
+            Owner::Neutral
+        } else {
+            tactics::zone_owner_at(Some(&self.data.layer), &self.session.state.flag_events, &key, self.view_t)
+        };
+        let fe = tactics::side_eta(ours, (p.x, p.y));
+        let ee = tactics::side_eta(theirs, (p.x, p.y));
+        let race = (fe.is_some() || ee.is_some()).then(|| CaptureRace {
+            owner,
+            friendly_eta: fe.map(|v| v.0),
+            enemy_eta: ee.map(|v| v.0),
+            friendly_players: fe.map_or(0, |v| v.1),
+            enemy_players: ee.map_or(0, |v| v.1),
+        });
+        Some(ActiveFlagInput { name: p.name.clone(), owner, race })
+    }
+
+    fn exp_capture_races_with(&self, flags: &std::collections::BTreeMap<String, FlagState>, ours: &[Squad], theirs: &[Squad]) -> (Vec<(String, RaceResult)>, Option<tactics::DoubleNeutral>) {
         let mut races = Vec::new();
         let mut best_our_attack: Option<f32> = None;
         let mut best_enemy_attack: Option<f32> = None;
-        for z in self.zones(&flags).into_iter().filter(|z| z.open && matches!(z.state, FlagState::Active | FlagState::Neutral | FlagState::ConfirmedNeutral)) {
+        for z in self.zones(flags).into_iter().filter(|z| z.open && matches!(z.state, FlagState::Active | FlagState::Neutral | FlagState::ConfirmedNeutral)) {
             let p = &self.data.layer.slots[z.slot].points[z.point];
-            let fe = tactics::side_eta(&ours, (p.x, p.y));
-            let ee = tactics::side_eta(&theirs, (p.x, p.y));
+            let fe = tactics::side_eta(ours, (p.x, p.y));
+            let ee = tactics::side_eta(theirs, (p.x, p.y));
             if fe.is_none() && ee.is_none() {
                 continue;
             }
@@ -1473,5 +1528,40 @@ mod tests {
         let _ = l.intel_readouts();
         assert_ne!(l.exp.intel.as_ref().unwrap().0, intel0);
         assert_eq!(l.exp.intel.as_ref().unwrap().0 .3, v1);
+    }
+
+    #[test]
+    fn endgame_forecast_strip_runs_for_cmd_and_sl_lenses() {
+        use squadprob_core::session::FlagEvent;
+        let (mut l, ctx) = testlive::live();
+        l.map_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        l.session.state.flag_events.push(FlagEvent { t: 0.0, key: "A/A".into(), state: FlagState::Theirs });
+        l.session.state.flag_events.push(FlagEvent { t: 10.0, key: "A/A".into(), state: FlagState::Active });
+        l.session.state.marks.push(Mark { vclass: Some("MBT".into()), ..Mark::new(1, MarkKind::Vehicle, 800.0, 800.0, 20.0) });
+        l.session.state.marks.push(Mark::new(2, MarkKind::Fob, 900.0, 900.0, 20.0));
+        let mut friendly = Mark::new(3, MarkKind::Friendly, 400.0, 1000.0, 20.0);
+        friendly.friendly = Some(FriendlyKind::Squad);
+        l.session.state.marks.push(friendly);
+        l.view_t = 30.0;
+
+        let mut set = Settings::default();
+        l.apply_lens(crate::store::Lens::SquadLeader, &mut set);
+        assert!(set.show_ticket_forecast);
+        l.apply_lens(crate::store::Lens::Commander, &mut set);
+        assert!(set.show_ticket_forecast);
+
+        let r = l.intel_readouts();
+        assert_eq!(r.forecast.active_flag.as_deref(), Some("A"));
+        assert!(r.forecast.flip.as_ref().is_some_and(|fl| fl.eta_from_race));
+        assert_eq!(r.forecast.enemy_stakes.heavy_vehicles, 1);
+        assert_eq!(r.forecast.enemy_stakes.radios, 1);
+
+        let input = egui::RawInput { screen_rect: Some(l.map_rect), ..Default::default() };
+        ctx.run_ui(input, |ui| {
+            l.forecast_hud(ui.ctx(), &set);
+        }).textures_delta.clear();
+
+        l.apply_lens(crate::store::Lens::Armor, &mut set);
+        assert!(!set.show_ticket_forecast);
     }
 }

@@ -222,6 +222,7 @@ impl Live {
             self.mark_bar(ctx, keymap);
         }
         self.vehicles_card(ctx, settings);
+        self.forecast_hud(ctx, settings);
         crate::tactics_ui::commander_hud_card(ctx, self.map_rect, &self.session.state.commander, self.session.my_team, self.view_t, &mut settings.pin_commander_hud);
         if !self.exp.zen_mode {
             if self.tool == Tool::Route {
@@ -712,6 +713,7 @@ impl Live {
         add(if settings.show_heli_lz { "Hide helicopter landing zones" } else { "Show helicopter landing zones (AA cover)" }.into(), String::new(), Do::ToggleExp("heli_lz"));
         add(if settings.show_commander_strikes { "Hide Commander strike zones" } else { "Show Commander strike zones" }.into(), String::new(), Do::ToggleExp("strikes"));
         add(if settings.pin_commander_hud { "Unpin Commander asset timers" } else { "Pin Commander asset timers" }.into(), String::new(), Do::ToggleExp("cmd_hud"));
+        add(if settings.show_ticket_forecast { "Hide endgame ticket forecast strip" } else { "Show endgame ticket forecast strip" }.into(), String::new(), Do::ToggleExp("ticket_forecast"));
         add(if settings.show_raas_probs { "Hide RAAS next-flag probabilities" } else { "Show RAAS next-flag probabilities" }.into(), String::new(), Do::ToggleExp("raas_probs"));
         add(if settings.show_raas_probes { "Hide best scout points" } else { "Show best scout points" }.into(), String::new(), Do::ToggleExp("raas_probes"));
         add(if settings.show_telemetry_strip { "Hide C2 telemetry strip" } else { "Show C2 telemetry strip" }.into(), String::new(), Do::ToggleExp("telemetry"));
@@ -887,6 +889,7 @@ impl Live {
                 "heli_lz" => settings.show_heli_lz = !settings.show_heli_lz,
                 "strikes" => settings.show_commander_strikes = !settings.show_commander_strikes,
                 "cmd_hud" => settings.pin_commander_hud = !settings.pin_commander_hud,
+                "ticket_forecast" => settings.show_ticket_forecast = !settings.show_ticket_forecast,
                 "raas_probs" => settings.show_raas_probs = !settings.show_raas_probs,
                 "raas_probes" => settings.show_raas_probes = !settings.show_raas_probes,
                 "telemetry" => settings.show_telemetry_strip = !settings.show_telemetry_strip,

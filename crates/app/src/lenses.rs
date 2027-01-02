@@ -33,13 +33,14 @@ pub(super) struct Bundle {
     pub explain: bool,
     pub pin_vehicles: bool,
     pub raas_probes: bool,
+    pub ticket_forecast: bool,
 }
 
 pub(super) fn bundle(l: Lens) -> Bundle {
     let none = Bundle::default();
     match l {
-        Lens::SquadLeader => Bundle { rollout: true, rally_advisor: true, flags: true, lanes: true, next_chances: true, mains: true, telemetry: true, raas_probes: true, ..none },
-        Lens::Commander => Bundle { flags: true, lanes: true, next_chances: true, mains: true, recon: true, strikes: true, cmd_hud: true, counter_battery: true, fob_advisor: true, heli_lz: true, fob_supply: true, telemetry: true, raas_probes: true, ..none },
+        Lens::SquadLeader => Bundle { rollout: true, rally_advisor: true, flags: true, lanes: true, next_chances: true, mains: true, telemetry: true, raas_probes: true, ticket_forecast: true, ..none },
+        Lens::Commander => Bundle { flags: true, lanes: true, next_chances: true, mains: true, recon: true, strikes: true, cmd_hud: true, counter_battery: true, fob_advisor: true, heli_lz: true, fob_supply: true, telemetry: true, raas_probes: true, ticket_forecast: true, ..none },
         Lens::Mortar => Bundle { flags: true, mortar_ranges: true, mortar_cone: true, counter_battery: true, mortar_open: true, telemetry: true, ..none },
         Lens::Armor => Bundle { flags: true, threats: true, emplacement_reach: true, defilade: true, heli_lz: true, pin_vehicles: true, telemetry: true, ..none },
         Lens::FobHunt => Bundle { flags: true, mains: true, recon: true, hab_proxy: true, fob_supply: true, hunts: true, model_lens: true, ..none },
@@ -74,6 +75,7 @@ impl Live {
         settings.show_counter_battery = b.counter_battery;
         settings.pin_vehicles = b.pin_vehicles;
         settings.show_raas_probes = b.raas_probes;
+        settings.show_ticket_forecast = b.ticket_forecast;
         self.show_hunts = b.hunts;
         self.mortar_open = b.mortar_open;
         if b.explain {
@@ -126,6 +128,7 @@ mod tests {
         for l in Lens::ALL {
             let want = matches!(l, Lens::SquadLeader | Lens::Commander);
             assert_eq!(bundle(l).raas_probes, want, "{l:?}");
+            assert_eq!(bundle(l).ticket_forecast, want, "{l:?}");
         }
     }
 
