@@ -15,8 +15,8 @@ fn note(ui: &mut egui::Ui, text: &str) {
 fn marks_have_threats(marks: &[squadprob_core::session::Mark], t: f32) -> bool {
     use squadprob_core::session::{DeployableKind, MarkKind};
     marks.iter().filter(|m| m.active_at(t)).any(|m| match m.kind {
-        MarkKind::Weapon => matches!(m.deployable, Some(DeployableKind::Tow | DeployableKind::Mortar)),
-        MarkKind::Vehicle => matches!(m.vclass.as_deref(), Some("MBT" | "IFV")),
+        MarkKind::Weapon => matches!(m.deployable, Some(DeployableKind::Tow | DeployableKind::Mortar | DeployableKind::AntiAir)),
+        MarkKind::Vehicle => matches!(m.vclass.as_deref(), Some("MBT" | "IFV" | "SPAA")),
         MarkKind::Hab | MarkKind::Rally | MarkKind::Fob => true,
         _ => false,
     })
@@ -120,7 +120,11 @@ impl Live {
             toggle_row(ui, &mut settings.show_recon_gaps, "Recon gaps & where to look", has_field, "Where the enemy is likely and nobody has looked, and the best 3 checks. An estimate.", "Waiting for the enemy presence model to finish");
             // a switch that is on stays usable, so it can always be turned off
             let has_threats = self.has_threat_marks() || settings.show_threat_rings;
-            toggle_row(ui, &mut settings.show_threat_rings, "Enemy threat rings (WEZ)", has_threats, "Weapon reach and rule radii round marked enemy armour, TOWs, mortars, HABs and rallies", "Mark an enemy vehicle, emplacement, HAB, FOB or rally first");
+            toggle_row(ui, &mut settings.show_threat_rings, "Enemy threat rings (WEZ)", has_threats, "Weapon reach and rule radii round marked enemy armour, TOWs, mortars, AA, HABs and rallies", "Mark an enemy vehicle, emplacement, HAB, FOB or rally first");
+            let mut avoid = self.route_avoid_threats(settings);
+            if toggle_row(ui, &mut avoid, "Avoid threats on route", true, "Route tool detours around marked enemy Tank, IFV and TOW WEZs and hot infantry pockets. An estimate.", "").changed() {
+                self.set_route_avoid_threats(avoid, settings);
+            }
             let has_habs = self.session.state.marks.iter().any(|m| m.active_at(self.view_t) && (m.kind == MarkKind::Hab || (m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Hab))));
             let has_habs = has_habs || settings.show_hab_proxy;
             toggle_row(ui, &mut settings.show_hab_proxy, "HAB overrun rings", has_habs, "HAB proxy risk with 20, 50 and 80 m overrun rings. An estimate.", "Mark a HAB of ours or the enemy's first");

@@ -826,6 +826,9 @@ pub struct Route {
     /// 0.0 = fastest route, 1.0 = strongly prefer covered / least-visible ground (#397).
     #[serde(default)]
     pub stealth: f32,
+    /// Avoid active enemy WEZ threat rings and high-density infantry pockets (#533).
+    #[serde(default)]
+    pub avoid_threats: bool,
 }
 
 impl Route {

@@ -177,7 +177,7 @@ pub fn draw_threat_rings(painter: &egui::Painter, rings: &[ThreatRing], at: impl
         let north = if r.outline.is_some() { None } else { at(r.x, r.y - r.radius) };
         if r.kind.is_weapon() {
             dashed_runs(painter, &runs, style::ENEMY, 2.5, 14.0, 6.0);
-            if r.kind == ThreatKind::DirectFire && r.outline.is_some() {
+            if matches!(r.kind, ThreatKind::DirectFire | ThreatKind::Tow) && r.outline.is_some() {
                 // the full reach, faint, so the clipped part still reads as in range on open ground
                 dashed_runs(painter, &ring_runs((r.x, r.y), r.radius, &at), with_alpha(style::ENEMY, 60), 1.0, 14.0, 6.0);
             }

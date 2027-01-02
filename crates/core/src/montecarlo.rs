@@ -744,7 +744,7 @@ impl Prepared {
                 dests
                     .iter()
                     .filter_map(|d| {
-                        let r = Route { mode: RouteMode::Drive, pts: vec![on_road(*s), on_road(*d)], stealth: 0.0 };
+                        let r = Route { mode: RouteMode::Drive, pts: vec![on_road(*s), on_road(*d)], stealth: 0.0, avoid_threats: false };
                         let way = route::plan(&world.grid, &world.roads, &r, &world.cfg);
                         (way.blocked.is_empty() && way.line.len() >= 2).then(|| Track { pts: way.line, ts: way.time })
                     })

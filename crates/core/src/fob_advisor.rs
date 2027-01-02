@@ -952,6 +952,8 @@ pub enum ThreatKind {
     Mortar,
     /// A tank or IFV's direct fire.
     DirectFire,
+    /// An anti-aircraft gun (ZU-23 / SPAA).
+    AntiAir,
     /// Where the enemy radio of a HAB must stand.
     HabRadio,
     /// Where an enemy rally burns.
@@ -963,7 +965,7 @@ pub enum ThreatKind {
 impl ThreatKind {
     /// Weapon reach, as opposed to the radius of a rule.
     pub fn is_weapon(self) -> bool {
-        matches!(self, ThreatKind::Tow | ThreatKind::Mortar | ThreatKind::DirectFire)
+        matches!(self, ThreatKind::Tow | ThreatKind::Mortar | ThreatKind::DirectFire | ThreatKind::AntiAir)
     }
 }
 
@@ -1011,12 +1013,25 @@ pub fn threat_rings(marks: &[Mark], t: f32, fob_spacing: f32, sight: Option<&Sig
         let ring = |kind: ThreatKind, radius: f32, label: String| ThreatRing { mark_id: m.id, kind, x: m.x, y: m.y, radius, label, outline: None };
         match m.kind {
             MarkKind::Weapon => match m.deployable {
-                Some(DeployableKind::Tow) => out.push(ring(ThreatKind::Tow, TOW_RANGE_M, format!("TOW {TOW_RANGE_M:.0} m"))),
+                Some(DeployableKind::Tow) => {
+                    let mut r = ring(ThreatKind::Tow, TOW_RANGE_M, format!("TOW {TOW_RANGE_M:.0} m"));
+                    r.outline = sight.map(|s| sight_outline(s, m.x, m.y, TOW_RANGE_M));
+                    out.push(r);
+                }
                 Some(DeployableKind::Mortar) => out.push(ring(ThreatKind::Mortar, MORTAR_RANGE_M, format!("Mortar {MORTAR_RANGE_M:.0} m"))),
+                Some(DeployableKind::AntiAir) => {
+                    let range = crate::reach::ZU23.max_range;
+                    out.push(ring(ThreatKind::AntiAir, range, format!("AA {range:.0} m")));
+                }
                 _ => {}
             },
             MarkKind::Vehicle => {
                 let class = m.vclass.as_deref().unwrap_or("");
+                if class == "SPAA" {
+                    let range = crate::reach::SPAA.max_range;
+                    out.push(ring(ThreatKind::AntiAir, range, format!("SPAA {range:.0} m")));
+                    continue;
+                }
                 let range = match class {
                     "MBT" => MBT_RANGE_M,
                     "IFV" => IFV_RANGE_M,
@@ -1494,5 +1509,24 @@ mod tests {
         let west = o[SIGHT_RAYS / 2];
         assert!((east.0 - 1500.0) < 205.0 && (east.0 - 1500.0) > 150.0, "{east:?}");
         assert!((1500.0 - west.0) > MBT_RANGE_M - 10.0, "{west:?}");
+    }
+
+    #[test]
+    fn tow_is_sight_clipped_and_aa_gets_air_ring() {
+        let mut tow = Mark::new(1, MarkKind::Weapon, 1500.0, 1500.0, 0.0);
+        tow.deployable = Some(DeployableKind::Tow);
+        let mut aa = Mark::new(2, MarkKind::Weapon, 500.0, 500.0, 0.0);
+        aa.deployable = Some(DeployableKind::AntiAir);
+        let mut spaa = Mark::new(3, MarkKind::Vehicle, 700.0, 700.0, 0.0);
+        spaa.vclass = Some("SPAA".into());
+        let walled = flat_sight(true);
+        let r = threat_rings(&[tow, aa, spaa], 10.0, 400.0, Some(&walled));
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].kind, ThreatKind::Tow);
+        let tow_east = r[0].outline.as_ref().unwrap()[0];
+        assert!((tow_east.0 - 1500.0) < 205.0, "TOW should be clipped by east wall: {tow_east:?}");
+        assert_eq!((r[1].kind, r[1].radius, r[1].outline.is_none()), (ThreatKind::AntiAir, 2500.0, true));
+        assert_eq!((r[2].kind, r[2].radius, r[2].outline.is_none()), (ThreatKind::AntiAir, 2500.0, true));
+        assert!(r[1].kind.is_weapon());
     }
 }

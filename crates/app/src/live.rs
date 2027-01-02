@@ -195,6 +195,7 @@ enum ROp {
     /// Remove a waypoint of the route (#121), or the whole route (None).
     Route(Option<usize>),
     RouteMode(RouteMode),
+    RouteAvoidThreats(bool),
     /// A bearing called from here (#365): the direction comes next.
     BearingFrom(f32, f32),
     /// Open the Explain inspector on a place (#442), with its title if it is a mark or a flag.
@@ -2480,7 +2481,7 @@ impl Live {
         self.update_heat(&ctx, settings);
         self.grade_minimap(&ctx, settings);
         self.update_exposure(&ctx);
-        self.update_route(&ctx);
+        self.update_route(&ctx, settings);
         self.update_cones3d(&ctx);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, style::BG);
@@ -2794,7 +2795,7 @@ impl Live {
                     match menu.click(pp) {
                         ROut::Stay => self.radial = Some(menu),
                         ROut::Close => {}
-                        ROut::Act(op) => self.apply_rop(op),
+                        ROut::Act(op) => self.apply_rop(op, settings),
                     }
                 } else if self.bearing_click(self.to_world(rect, pp), self.mark_hit(rect, pp)) {
                     // the caller, or the direction they called (#365)
@@ -2974,7 +2975,7 @@ impl Live {
                     self.radial = Some(menu);
                 }
                 ROut::Close => {}
-                ROut::Act(op) => self.apply_rop(op),
+                ROut::Act(op) => self.apply_rop(op, settings),
             }
         }
         self.hud(&painter, rect, settings);
@@ -3669,7 +3670,7 @@ impl Live {
         Some(Ring::new(title, items))
     }
 
-    fn apply_rop(&mut self, op: ROp) {
+    fn apply_rop(&mut self, op: ROp, settings: &mut Settings) {
         match op {
             ROp::Flag { slot, point, state } => {
                 let s = &self.data.layer.slots[slot];
@@ -3696,6 +3697,7 @@ impl Live {
             }),
             ROp::Route(None) => self.edit(|st, _| st.route.pts.clear()),
             ROp::RouteMode(m) => self.set_route_mode(m),
+            ROp::RouteAvoidThreats(on) => self.set_route_avoid_threats(on, settings),
             ROp::BearingFrom(x, y) => self.start_bearing((x, y)),
             ROp::LoseMark(id) => {
                 let t = self.stamp_t();
@@ -3962,12 +3964,14 @@ impl Live {
             Picker::Route => {
                 let on = self.tool == Tool::Route;
                 let is = |m| on && self.route_mode() == m;
+                let avoid = self.route_avoid_threats(settings);
                 (
                     "Route",
                     vec![
                         ("Off", Icon::None, !on, true),
                         ("Drive, along roads", Icon::None, is(RouteMode::Drive), true),
                         ("On foot", Icon::None, is(RouteMode::Foot), true),
+                        (if avoid { "Ignore threats" } else { "Avoid threats (WEZ)" }, Icon::None, avoid, true),
                         (if self.route.show_origins { "Hide seen-from areas" } else { "Show seen-from areas" }, Icon::None, false, true),
                         ("Clear route", Icon::None, false, !self.session.state.route.is_empty()),
                     ],
@@ -4223,7 +4227,11 @@ impl Live {
                         self.route_drawing = true;
                         self.poly.clear();
                     }
-                    3 => self.route.show_origins = !self.route.show_origins,
+                    3 => {
+                        let on = !self.route_avoid_threats(settings);
+                        self.set_route_avoid_threats(on, settings);
+                    }
+                    4 => self.route.show_origins = !self.route.show_origins,
                     _ => self.edit(|st, _| st.route.pts.clear()),
                 },
                 Picker::Exposure => {

@@ -243,7 +243,7 @@ impl Live {
 
     /// Build an interpolated `Field` from the cached frames around `t`. It allocates the whole grid
     /// twice, so it is only called when a result that needs it is out of date (#423).
-    fn sampled_field(&self, t: f32) -> Option<Field> {
+    pub(super) fn sampled_field(&self, t: f32) -> Option<Field> {
         let (a, b, alpha) = self.cache.sample(t)?;
         let n = a.w * a.h;
         let mut expected = vec![0.0; n];
