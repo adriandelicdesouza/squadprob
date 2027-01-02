@@ -226,7 +226,7 @@ impl Live {
         crate::tactics_ui::commander_hud_card(ctx, self.map_rect, &self.session.state.commander, self.session.my_team, self.view_t, &mut settings.pin_commander_hud);
         if !self.exp.zen_mode {
             if self.tool == Tool::Route {
-                self.route_card(ctx);
+                self.route_card(ctx, settings);
             } else {
                 self.details_card(ctx);
             }
@@ -587,13 +587,13 @@ impl Live {
     }
 
     /// Standalone Route tool controls, beside the tool column whenever Route is armed.
-    fn route_card(&mut self, ctx: &egui::Context) {
+    fn route_card(&mut self, ctx: &egui::Context, settings: &mut Settings) {
         let rect = self.map_rect;
         let top = self.legend_at(rect, 0.0).y + 54.0;
         egui::Area::new(egui::Id::unique("route-card")).order(egui::Order::Middle).pivot(Align2::RIGHT_TOP).fixed_pos(Pos2::new(rect.right() - GAP - 30.0 - GAP, top)).show(ctx, |ui| {
             card().inner_margin(10.0).show(ui, |ui| {
                 ui.set_width(DETAILS_W - 20.0);
-                self.route_controls(ui);
+                self.route_controls(ui, settings);
                 if self.session.state.route.pts.len() >= 2 {
                     let pts = self.session.state.route.pts.clone();
                     self.exp_profile_widget(ui, &pts, self.session.revision);
@@ -761,6 +761,7 @@ impl Live {
         add(if settings.show_grid { "Hide the grid" } else { "Show the grid" }.into(), keymap.text(Action::Grid), Do::Act(Action::Grid));
         add("Exposure tool".into(), keymap.text(Action::Exposure), Do::Act(Action::Exposure));
         add("Route tool".into(), keymap.text(Action::Route), Do::Act(Action::Route));
+        add(if self.route_avoid_threats(settings) { "Route: ignore threats" } else { "Route: avoid threats (WEZ & infantry)" }.into(), String::new(), Do::ToggleExp("route_threats"));
         add("Mortar calculator".into(), String::new(), Do::Mortar);
         add(if settings.pin_vehicles { "Unpin the enemy vehicle board" } else { "Pin the enemy vehicle board to the map" }.into(), String::new(), Do::PinVehicles);
         add("Fit the map to the window".into(), String::new(), Do::Fit);
@@ -915,6 +916,10 @@ impl Live {
                 "3d_fx" => settings.show3d_fx = !settings.show3d_fx,
                 "spot_heights" => settings.show_spot_heights = !settings.show_spot_heights,
                 "contour_labels" => settings.show_contour_labels = !settings.show_contour_labels,
+                "route_threats" => {
+                    let on = !self.route_avoid_threats(settings);
+                    self.set_route_avoid_threats(on, settings);
+                }
                 _ => {}
             },
             Do::RolloutMode(i) => {

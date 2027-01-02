@@ -363,6 +363,9 @@ pub struct Settings {
     /// The Model Lens (#442): the causes behind the presence model drawn on the map. Off by default.
     #[serde(default)]
     pub show_model_lens: bool,
+    /// Route tool detours around marked enemy WEZs and hot infantry pockets (#533). Off by default.
+    #[serde(default)]
+    pub route_avoid_threats: bool,
     /// The active Tactical Lens (#446). None = no lens, every toggle is manual.
     #[serde(default)]
     pub lens: Option<Lens>,
@@ -480,6 +483,7 @@ impl Default for Settings {
             show_heli_lz: false,
             show_fob_supply: false,
             show_model_lens: false,
+            route_avoid_threats: false,
             lens: None,
             drawer_right: false,
             drawer_collapsed: false,
@@ -1006,6 +1010,18 @@ mod settings_tests {
         let off = Settings { upload_crashes: false, ..s };
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&off).unwrap()).unwrap();
         assert_eq!(back, off);
+    }
+
+    #[test]
+    fn older_settings_load_without_route_avoid_threats() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("route_avoid_threats").is_some());
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert!(!s.route_avoid_threats && !s.show_grid);
+        let on = Settings { route_avoid_threats: true, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
+        assert!(back.route_avoid_threats);
+        assert_eq!(back, on);
     }
 
     /// Flips each switch and moves each number in turn, so an option added later is covered too.

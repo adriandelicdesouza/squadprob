@@ -82,7 +82,7 @@ impl Live {
         self.hover_elev = v3.hover_surface.map(|(_, _, e)| e).unwrap_or(0.0);
         self.update_exposure(&ctx);
         self.sync_reach(&ctx, settings.show_emplacement_reach);
-        self.update_route(&ctx);
+        self.update_route(&ctx, settings);
         self.update_cones3d(&ctx);
 
         let topo = self.topo_image(settings);
@@ -221,7 +221,7 @@ impl Live {
                 match menu.click(p) {
                     ROut::Stay => self.radial = Some(menu),
                     ROut::Close => {}
-                    ROut::Act(op) => self.apply_rop(op),
+                    ROut::Act(op) => self.apply_rop(op, settings),
                 }
             } else if let (Some(w), Some(p)) = (hit, pp) {
                 if self.exp_strike_click(w) {
@@ -341,7 +341,7 @@ impl Live {
                     self.radial = Some(menu);
                 }
                 ROut::Close => {}
-                ROut::Act(op) => self.apply_rop(op),
+                ROut::Act(op) => self.apply_rop(op, settings),
             }
         }
         if flying {

@@ -6,24 +6,34 @@
 use super::*;
 use crate::assets::Job;
 use squadprob_core::field::evaluate;
+use squadprob_core::fob_advisor;
 use squadprob_core::grid::Grid;
-use squadprob_core::route::{self, Plan, Risk, Sample};
+use squadprob_core::route::{self, Plan, Risk, Sample, ThreatComparison};
 
 /// Where the route can be seen from.
 const ORIGIN_RGB: [u8; 3] = [186, 104, 255];
 /// Risk is worked out again when the start time has moved this far (s).
 const TIME_STEP: f32 = 10.0;
 
-/// A route worked out: the way, and what sees it (empty until the 3D scene has loaded).
+/// A route worked out: the way, optional direct baseline comparison, and what sees it.
 struct Way {
     plan: Plan,
+    baseline: Option<Plan>,
+    comparison: Option<ThreatComparison>,
     samples: Vec<Sample>,
     /// Where it can be seen from: RGBA, size and extent on the map.
     img: Option<(Vec<u8>, usize, usize, [f32; 4])>,
 }
 
-/// Route, view range, stealth weight and surface a way was worked out for.
-type WayKey = (Route, u32, u32, Option<u64>);
+/// Route, view range, stealth weight, surface and optional threat inputs a way was worked out for.
+#[derive(Clone, PartialEq)]
+struct WayKey {
+    route: Route,
+    range_bits: u32,
+    stealth_bits: u32,
+    surf_rev: Option<u64>,
+    threat_key: Option<(u64, u64, i64, u64, bool)>,
+}
 
 /// Surface revision, view range and mode a stealth exposure field was computed for.
 type ExpKey = (Option<u64>, u32, RouteMode);
@@ -31,6 +41,8 @@ type ExpKey = (Option<u64>, u32, RouteMode);
 pub struct RouteTool {
     /// How the next route is travelled; the drawn one keeps its own.
     pub mode: RouteMode,
+    /// Whether the next route avoids threats (synced with `Settings.route_avoid_threats`).
+    pub avoid_threats: bool,
     pub show_origins: bool,
     grid: Option<Arc<Grid>>,
     grid_job: Option<Job<Arc<Grid>>>,
@@ -53,6 +65,7 @@ impl Default for RouteTool {
     fn default() -> Self {
         RouteTool {
             mode: RouteMode::Drive,
+            avoid_threats: false,
             show_origins: true,
             grid: None,
             grid_job: None,
@@ -73,6 +86,10 @@ impl Default for RouteTool {
 impl RouteTool {
     pub(super) fn way_plan(&self) -> Option<&Plan> {
         self.way.as_ref().map(|w| &w.0.plan)
+    }
+
+    pub(super) fn comparison(&self) -> Option<&ThreatComparison> {
+        self.way.as_ref().and_then(|w| w.0.comparison.as_ref())
     }
 
     pub(super) fn total_risk(&self) -> Option<f32> {
@@ -140,7 +157,8 @@ fn origins_image(samples: &[Sample]) -> Option<(Vec<u8>, usize, usize, [f32; 4])
 impl Live {
     /// Keep the way, its shading and its risk in step with the waypoints, the 3D scene, the enemy
     /// model and the viewed time. The work is done in the background.
-    pub(super) fn update_route(&mut self, ctx: &egui::Context) {
+    pub(super) fn update_route(&mut self, ctx: &egui::Context, settings: &Settings) {
+        self.route.avoid_threats = settings.route_avoid_threats;
         let armed = self.tool == Tool::Route;
         let drawn = self.session.state.route.pts.len() >= 2;
         if !drawn && self.route.way.is_some() {
@@ -212,19 +230,49 @@ impl Live {
         } else {
             self.route.exp.as_ref().filter(|(k, _)| *k == exp_key).map(|(_, f)| f.clone())
         };
-        let key: WayKey = (self.session.state.route.clone(), self.exposure.range.to_bits(), stealth.to_bits(), surf_rev);
+        let avoid_threats = self.session.state.route.avoid_threats;
+        let has_field = avoid_threats && self.cache.sample(self.view_t).is_some();
+        let threat_key = avoid_threats.then_some((self.session.revision, self.input_rev, (self.view_t / TIME_STEP) as i64, self.sight_rev, has_field));
+        let key = WayKey {
+            route: self.session.state.route.clone(),
+            range_bits: self.exposure.range.to_bits(),
+            stealth_bits: stealth.to_bits(),
+            surf_rev,
+            threat_key,
+        };
         if self.route.way_job.is_none() && self.route.way.as_ref().is_none_or(|w| w.1 != key) {
             // Wait for the exposure field when stealth > 0 and surface is available so we don't compute twice.
             if stealth > 0.0 && surface.is_some() && exp_field.is_none() {
                 return;
             }
             let (Some(g), roads, cfg, range) = (self.route.grid.clone(), self.data.roads.clone(), self.cfg, self.exposure.range) else { return };
-            let r = key.0.clone();
+            let r = key.route.clone();
+            let threat_inputs = if r.avoid_threats {
+                let marks = self.session.state.marks.clone();
+                let t = self.view_t;
+                let spacing = self.data.meta.fob_exclusion;
+                let sight = self.sight.clone();
+                let field = self.sampled_field(t);
+                Some((marks, t, spacing, sight, field))
+            } else {
+                None
+            };
             let job = Job::spawn("route", ctx, move || {
-                let plan = route::plan_with_exposure(&g, &roads, &r, &cfg, exp_field.as_deref().map(|v| v.as_slice()));
+                let exp = exp_field.as_deref().map(|v| v.as_slice());
+                let (plan, baseline, comparison) = if let Some((marks, t, spacing, sight, field)) = threat_inputs {
+                    let rings = fob_advisor::threat_rings(&marks, t, spacing, sight.as_deref());
+                    let tf = route::threat_field(&g, &rings, field.as_ref(), false);
+                    let plan = route::plan_with_threats(&g, &roads, &r, &cfg, exp, Some(&tf));
+                    let direct_route = Route { stealth: 0.0, avoid_threats: false, ..r.clone() };
+                    let direct = route::plan_with_exposure(&g, &roads, &direct_route, &cfg, None);
+                    let cmp = route::compare_flank(&plan, &direct, &rings, field.as_ref(), false);
+                    (plan, Some(direct), Some(cmp))
+                } else {
+                    (route::plan_with_exposure(&g, &roads, &r, &cfg, exp), None, None)
+                };
                 let samples = surface.map(|(s, _)| route::look(&s, &plan, r.mode, range)).unwrap_or_default();
                 let img = origins_image(&samples);
-                Ok(Arc::new(Way { plan, samples, img }))
+                Ok(Arc::new(Way { plan, baseline, comparison, samples, img }))
             });
             self.route.way_job = Some((job, key));
         }
@@ -271,6 +319,7 @@ impl Live {
             return;
         }
         let mode = self.route.mode;
+        let avoid_threats = self.route.avoid_threats;
         self.edit(|st, _| match hit {
             Some(i) if i < st.route.pts.len() => {
                 st.route.pts.remove(i);
@@ -278,6 +327,7 @@ impl Live {
             _ => {
                 if st.route.is_empty() {
                     st.route.mode = mode;
+                    st.route.avoid_threats = avoid_threats;
                 }
                 st.route.pts.push(w);
             }
@@ -294,6 +344,20 @@ impl Live {
         self.route.mode = mode;
         if !self.session.state.route.is_empty() {
             self.edit(|st, _| st.route.mode = mode);
+        }
+    }
+
+    /// Whether threat avoidance is active on the drawn route, or set for the next one.
+    pub(super) fn route_avoid_threats(&self, settings: &Settings) -> bool {
+        let r = &self.session.state.route;
+        if r.is_empty() { settings.route_avoid_threats } else { r.avoid_threats }
+    }
+
+    pub(super) fn set_route_avoid_threats(&mut self, on: bool, settings: &mut Settings) {
+        settings.route_avoid_threats = on;
+        self.route.avoid_threats = on;
+        if !self.session.state.route.is_empty() {
+            self.edit(|st, _| st.route.avoid_threats = on);
         }
     }
 
@@ -315,6 +379,11 @@ impl Live {
         };
         let mut items = vec![
             Node::leaf(other.1, style::ACCENT, ROp::RouteMode(other.0)).titled(other.2),
+            if r.avoid_threats {
+                Node::leaf("Ignore threats", style::TEXT_DIM, ROp::RouteAvoidThreats(false)).titled("Take the direct way without detouring around threats")
+            } else {
+                Node::leaf("Avoid threats", style::ACCENT, ROp::RouteAvoidThreats(true)).titled("Detour around marked Tank, IFV and TOW WEZs and hot infantry pockets")
+            },
             Node::leaf("Clear route", style::DANGER, ROp::Route(None)).titled("Remove the whole route"),
         ];
         if r.pts.len() > 1 {
@@ -363,6 +432,16 @@ impl Live {
         let point = |i: usize| moving.filter(|m| m.0 == i).map_or(pts[i], |m| m.1);
         if let Some(way) = self.route.way() {
             let plan = &way.plan;
+            if self.session.state.route.avoid_threats {
+                if let (Some(base), Some(cmp)) = (&way.baseline, &way.comparison) {
+                    let differs = cmp.wezs_cleared > 0 || cmp.wez_m_saved >= 20.0 || (plan.length() - base.length()).abs() > 20.0;
+                    if differs {
+                        for run in line(&base.line) {
+                            painter.extend(Shape::dashed_line(&run, Stroke::new(2.0, Color32::from_rgba_unmultiplied(235, 95, 85, 135)), 8.0, 6.0));
+                        }
+                    }
+                }
+            }
             stroke(&plan.line, 7.0, Color32::from_black_alpha(190));
             let risk = self.route.risk.as_ref().filter(|r| r.at.len() == way.samples.len() && r.at.len() > 1);
             match risk {
@@ -407,9 +486,9 @@ impl Live {
         }
     }
 
-    /// Standalone Route tool controls: mode, visibility optimization, exposure range,
+    /// Standalone Route tool controls: mode, visibility optimization, threat avoidance, exposure range,
     /// seen-from overlay, and live route summary.
-    pub(super) fn route_controls(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn route_controls(&mut self, ui: &mut egui::Ui, settings: &mut Settings) {
         let has_pts = !self.session.state.route.pts.is_empty();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Route").strong());
@@ -470,6 +549,16 @@ impl Live {
             self.edit(|st, _| st.route.stealth = w);
         }
 
+        // Threat-aware flank avoidance (#533)
+        let mut avoid = self.route_avoid_threats(settings);
+        if ui
+            .checkbox(&mut avoid, "Avoid threats (WEZ & infantry)")
+            .on_hover_text("Detour around marked enemy Tank, IFV and TOW WEZs and hot infantry pockets. An estimate.")
+            .changed()
+        {
+            self.set_route_avoid_threats(avoid, settings);
+        }
+
         // Sightline look range for exposure and seen-from shading
         ui.add(egui::Slider::new(&mut self.exposure.range, 200.0..=2000.0).text("Look range").suffix(" m"));
         ui.checkbox(&mut self.route.show_origins, "Show seen-from shading");
@@ -480,6 +569,18 @@ impl Live {
             let road = if p.length() > 0.0 { p.on_road / p.length() * 100.0 } else { 0.0 };
             let busy = if self.route.busy() { " · updating…" } else { "" };
             ui.label(RichText::new(format!("{km} · ~{} · {road:.0}% roads{busy}", fmt_clock(p.duration()))).size(11.5));
+            if self.session.state.route.avoid_threats {
+                if let Some(cmp) = self.route.comparison() {
+                    let col = if cmp.wezs_cleared > 0 || cmp.wez_m_saved >= 20.0 {
+                        style::CLEARED
+                    } else if cmp.flank.wez_exposed_m >= 1.0 {
+                        style::ENEMY_TEXT
+                    } else {
+                        style::TEXT_DIM
+                    };
+                    ui.label(RichText::new(route::format_flank_comparison(cmp)).size(11.0).color(col));
+                }
+            }
             if cur_stealth > 0.0 || p.avg_exposure > 0.0 {
                 ui.label(
                     RichText::new(format!("Exposure: avg {:.0}% · peak {:.0}%", p.avg_exposure * 100.0, p.peak_exposure * 100.0))
@@ -502,6 +603,7 @@ impl Live {
         let r = &self.session.state.route;
         let mode = mode_name(self.route_mode());
         let stealth = if r.stealth > 0.01 { format!(" · {:.0}% stealth", r.stealth * 100.0) } else { String::new() };
+        let thr = if r.avoid_threats { " · avoid threats" } else { "" };
         let paused = if self.route_drawing { "" } else { " · paused, Esc again closes" };
         let Some(way) = self.route.way() else {
             let hint = match r.pts.len() {
@@ -511,7 +613,7 @@ impl Live {
                 _ => "finding the way…",
             };
             let roads = if self.data.roads.lines.is_empty() { " · no road data for this map, it follows the ground" } else { "" };
-            return format!("Route {mode}{stealth} · {hint}{roads}");
+            return format!("Route {mode}{stealth}{thr} · {hint}{roads}");
         };
         let p = &way.plan;
         let km = if p.length() < 1000.0 { format!("{:.0} m", p.length()) } else { format!("{:.1} km", p.length() / 1000.0) };
@@ -521,12 +623,17 @@ impl Live {
         } else {
             String::new()
         };
+        let flank = if r.avoid_threats {
+            way.comparison.as_ref().map(|c| format!(" · {}", route::format_flank_comparison(c))).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let risk = match &self.route.risk {
             Some(k) => format!("{:.0}% chance an enemy sees it", k.total * 100.0),
             None if way.samples.is_empty() => "loading the 3D buildings and trees…".into(),
             None => "working out the risk…".into(),
         };
-        format!("Route {mode}{stealth} · {km}, about {} · {road:.0}% on roads{exp} · {risk}{paused}", fmt_clock(p.duration()))
+        format!("Route {mode}{stealth}{thr} · {km}, about {} · {road:.0}% on roads{exp}{flank} · {risk}{paused}", fmt_clock(p.duration()))
     }
 }
 
@@ -600,5 +707,39 @@ mod tests {
         l.handle_actions(&[Action::Select], &mut set);
         assert_eq!(l.plan_selected_item, None);
         assert!(l.plan_view.is_some());
+    }
+
+    #[test]
+    fn threat_avoidance_plans_flank_in_background_and_draws_in_2d_and_3d() {
+        let (mut l, ctx) = testlive::live();
+        let mut set = Settings::default();
+        l.apply_lens(crate::store::Lens::Armor, &mut set);
+        assert!(set.route_avoid_threats);
+
+        let mut ifv = Mark::new(1, MarkKind::Vehicle, 1000.0, 1500.0, 0.0);
+        ifv.vclass = Some("IFV".into());
+        l.session.state.marks.push(ifv);
+        l.session.revision += 1;
+
+        l.handle_actions(&[Action::Route], &mut set);
+        l.route_click((150.0, 900.0), None);
+        l.route_click((1850.0, 900.0), None);
+        assert!(l.session.state.route.avoid_threats);
+
+        testlive::wait("route grid and flank plan", || {
+            l.update_route(&ctx, &set);
+            l.route.way_plan().is_some()
+        });
+        let cmp = l.route.comparison().expect("comparison computed");
+        assert_eq!(cmp.wezs_cleared, 1);
+        assert!(cmp.direct.wez_exposed_m > 1400.0, "{}", cmp.direct.wez_exposed_m);
+        assert_eq!(cmp.flank.wez_hits, 0);
+        assert!(l.route_hud().contains("clears 1 Tank/IFV WEZ"), "{}", l.route_hud());
+
+        ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            l.draw_route(p, |x, y| Some(Pos2::new(x * 0.2, y * 0.2)), |pts| vec![pts.iter().map(|q| Pos2::new(q.0 * 0.2, q.1 * 0.2)).collect()]);
+            l.draw_route(p, |x, y| (x > 300.0).then(|| Pos2::new(x * 0.2, y * 0.2)), |pts| vec![pts.iter().filter(|q| q.0 > 300.0).map(|q| Pos2::new(q.0 * 0.2, q.1 * 0.2)).collect()]);
+        }).textures_delta.clear();
     }
 }
