@@ -413,6 +413,10 @@ fn scan_anchored(input: &str, marks: &[Mark], t: f32) -> Option<Anchored> {
         let bare = w.chars().all(|c| c.is_ascii_digit());
         (i == 0 || !bare).then(|| pick(w)).flatten().map(|m| (i, m))
     })?;
+    // A callout containing a grid token (outside the callsign itself, e.g. "s2") is a standard grid callout.
+    if words.iter().enumerate().any(|(i, w)| i != at && parse_grid(w).is_some()) {
+        return None;
+    }
     let (mut deg, mut range_m, mut found, mut after_bearing) = (None, None, None, false);
     for w in words.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, w)| w) {
         let was = std::mem::replace(&mut after_bearing, false);
@@ -793,6 +797,17 @@ mod tests {
         assert_eq!(p("2 ne 0.4km").range_m, Some(400.0));
         assert_eq!(p("2 ne 0.4km").bearing_deg, Some(45.0));
         assert_eq!(p("me 360").bearing_deg, Some(0.0));
+    }
+
+    #[test]
+    fn grid_callouts_are_not_hijacked_by_matching_callsigns() {
+        let marks = [ally(1, "Me", 100.0, 200.0), ally(2, "2", 500.0, 600.0), ally(3, "Tank", 900.0, 100.0)];
+        for s in ["tank C4-5 nw", "tank C4-5 2", "2 btr C4-5 nw", "C4-5 tank nw"] {
+            assert_eq!(parse_callout_with_marks(s, W, W, &marks, 10.0), parse_callout(s, W, W), "{s}");
+        }
+        // Real callsign bearings (including "s2 ..." where "s2" looks like grid S2) still work.
+        assert_eq!(parse_callout_with_marks("tank 065", W, W, &marks, 10.0).unwrap().kind, MarkKind::Bearing);
+        assert_eq!(parse_callout_with_marks("s2 110 400m btr", W, W, &marks, 10.0).unwrap().kind, MarkKind::Bearing);
     }
 
     #[test]
