@@ -795,7 +795,7 @@ impl Model {
 
         // ground nothing can be built on
         let mut zoned = false;
-        for z in live.layer.protection_zones.iter().filter(|z| z.shapes.is_empty() && (x - z.x).hypot(y - z.y) <= z.r) {
+        for z in live.layer.protection_zones.iter().filter(|z| z.is_valid() && z.shapes.is_empty() && (x - z.x).hypot(y - z.y) <= z.r) {
             zoned = true;
             add("protection_zone", "Inside a protection zone".into(), 1.0, f32::NEG_INFINITY, Source::Exclusion { x: z.x, y: z.y, r: z.r });
         }
@@ -1345,5 +1345,19 @@ mod tests {
         assert_eq!(r.source, Source::RoadOrigin { x: 2800.0, y: 1500.0, arrive: Some(10_000.0) });
         assert_eq!(road.posterior, 0.0);
         assert!(m.explain_fob_candidate(&ctx, &lv, -5.0, 10.0).is_none());
+
+        // an oversized ProtectionZone does not mark the whole map as zoned
+        let mut faulty_layer = layer();
+        faulty_layer.protection_zones.push(crate::data::ProtectionZone {
+            team: 1,
+            x: 1000.0,
+            y: 1000.0,
+            r: 4_672_435.5,
+            shapes: Vec::new(),
+            lock_distance: 0.0,
+        });
+        let faulty_ex = m.explain_fob_candidate(&ctx, &live(&faulty_layer, &marks, 600.0), 2300.0, 1500.0).unwrap();
+        assert!(!faulty_ex.factors.iter().any(|f| f.rule_id == "protection_zone"));
+        assert!(faulty_ex.posterior > 0.0);
     }
 }

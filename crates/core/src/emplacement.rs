@@ -112,7 +112,7 @@ fn in_shapes(shapes: &[Shape], x: f32, y: f32) -> bool {
 /// Whether the enemy of `my_team` can build (a radio, an emplacement) at (x, y). `blocked` is 1
 /// where nothing can be built (water, no-go), on a w x h grid of `cell` metres.
 pub fn buildable(layer: &Layer, my_team: u8, blocked: Option<(&[u8], usize, usize, f32)>, x: f32, y: f32) -> bool {
-    for z in &layer.protection_zones {
+    for z in layer.protection_zones.iter().filter(|z| z.is_valid()) {
         let ours = z.team == my_team;
         let pad = if ours { z.lock_distance.max(0.0) } else { 0.0 };
         let inside = if z.shapes.is_empty() {
@@ -548,5 +548,20 @@ mod tests {
         assert_eq!(s.kept, 1);
         assert!(value(&s, 2850.0) > 0.9);
         assert_eq!(value(&s, 3300.0), 0.0);
+    }
+
+    #[test]
+    fn oversized_protection_zone_is_ignored_by_buildable() {
+        let mut l = layer();
+        l.protection_zones.push(crate::data::ProtectionZone {
+            team: 1,
+            x: 2000.0,
+            y: 500.0,
+            r: 4_672_435.5,
+            shapes: Vec::new(),
+            lock_distance: 150.0,
+        });
+        assert!(buildable(&l, 1, None, 2850.0, 500.0));
+        assert!(!buildable(&l, 1, None, 100.0, 500.0));
     }
 }

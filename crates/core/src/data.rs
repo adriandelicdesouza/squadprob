@@ -333,6 +333,16 @@ pub struct ProtectionZone {
     pub lock_distance: f32,
 }
 
+/// Wider protection zones (m) than any real one are not believed. Three Goose Bay layers carry a faulty ~4,672 km zone.
+pub const WIDEST_ZONE: f32 = 5000.0;
+
+impl ProtectionZone {
+    /// Whether this protection zone has a plausible radius (`r < 5000.0` m).
+    pub fn is_valid(&self) -> bool {
+        self.r.is_finite() && self.r < WIDEST_ZONE
+    }
+}
+
 /// A no-deploy zone (radios, FOBs, emplacements can't go here, in some layers only until a phase).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NoDeployZone {

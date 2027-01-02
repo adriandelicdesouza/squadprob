@@ -689,7 +689,9 @@ pub struct Advice {
 /// point where the layer has no zones. 0 inside.
 pub fn main_distance(layer: &Layer, x: f32, y: f32) -> f32 {
     let mut best = f32::INFINITY;
-    for z in &layer.protection_zones {
+    let mut any_valid_zone = false;
+    for z in layer.protection_zones.iter().filter(|z| z.is_valid()) {
+        any_valid_zone = true;
         let d = if z.shapes.is_empty() {
             ((x - z.x).hypot(y - z.y) - z.r).max(0.0)
         } else {
@@ -697,7 +699,7 @@ pub fn main_distance(layer: &Layer, x: f32, y: f32) -> f32 {
         };
         best = best.min(d);
     }
-    if layer.protection_zones.is_empty() {
+    if !any_valid_zone {
         for s in layer.slots.iter().filter(|s| s.team.is_some()) {
             best = best.min((x - s.x).hypot(y - s.y));
         }
@@ -1268,6 +1270,12 @@ mod tests {
         let mut bare = layer();
         bare.protection_zones.clear();
         assert_eq!(main_distance(&bare, 300.0, 2000.0), 100.0);
+        // an oversized Goose Bay zone falls back to main slots when no valid zones remain
+        let mut faulty = layer();
+        for z in &mut faulty.protection_zones {
+            z.r = 4_672_435.5;
+        }
+        assert_eq!(main_distance(&faulty, 300.0, 2000.0), 100.0);
     }
 
     #[test]
