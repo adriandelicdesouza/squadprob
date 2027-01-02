@@ -78,6 +78,31 @@ impl KitRole {
         }
     }
 
+    pub fn short_label(&self) -> &str {
+        match self {
+            KitRole::Rifleman => "Rifleman",
+            KitRole::SquadLeader => "SL",
+            KitRole::Medic => "Medic",
+            KitRole::AutomaticRifleman => "AR",
+            KitRole::MachineGunner => "MG",
+            KitRole::Grenadier => "Grenadier",
+            KitRole::LightAntiTank => "LAT",
+            KitRole::HeavyAntiTank => "HAT",
+            KitRole::Marksman => "Marksman",
+            KitRole::Sniper => "Sniper",
+            KitRole::CombatEngineer => "Engineer",
+            KitRole::Sapper => "Sapper",
+            KitRole::Crewman => "Crewman",
+            KitRole::Driver => "Driver",
+            KitRole::Gunner => "Gunner",
+            KitRole::Pilot => "Pilot",
+            KitRole::Commander => "CMD",
+            KitRole::Raider => "Raider",
+            KitRole::Unarmed => "Unarmed",
+            KitRole::Other(s) => s.as_str(),
+        }
+    }
+
     /// Normalize common spreadsheet/OCR kit names into a canonical `KitRole`.
     pub fn from_str_fuzzy(raw: &str) -> KitRole {
         let s = raw.trim().to_ascii_lowercase();
@@ -1521,6 +1546,220 @@ pub fn export_file_stamp(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}-{:02}{:02}", mins / 60, mins % 60)
 }
 
+/// Minimum logged matches in a narrower scope before falling back to enemy-only or map-only stats.
+pub const ADVISOR_MIN_SCOPE_MATCHES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdvisorScope {
+    /// Logged matches on this map against this enemy faction.
+    MapAndEnemy,
+    /// Fallback: logged matches against this enemy faction across all maps.
+    EnemyOnly,
+    /// Fallback: logged matches on this map across all enemy factions.
+    MapOnly,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KitSuggestion {
+    pub kit: KitRole,
+    pub matches: u32,
+    pub wins: u32,
+    pub losses: u32,
+    /// Wins over decided matches; `None` when none has a result.
+    pub win_rate: Option<f32>,
+    /// Average estimated net tickets swung per match (see `estimate_ticket_impact`).
+    pub avg_ticket_impact: f32,
+    pub avg_kd: f32,
+    /// Composite ranking score used to order suggestions (higher is stronger).
+    pub score: f32,
+    /// True when the enemy unit fields heavy armor earlier and this kit counters armor
+    /// (`HeavyAntiTank` or `CombatEngineer`).
+    pub anti_armor_fit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KitAdvice {
+    /// Scope used for `kits`, or `None` when no matches fit the map or enemy faction.
+    pub scope: Option<AdvisorScope>,
+    pub scope_matches: usize,
+    pub map_label: String,
+    pub enemy_label: String,
+    /// Ranked kits, highest-impact first.
+    pub kits: Vec<KitSuggestion>,
+    /// Earliest window `(from_min, to_min)` where the enemy unit fields heavy armor before ours.
+    pub early_enemy_armor: Option<(f32, f32)>,
+}
+
+impl KitAdvice {
+    /// Compact 1-line summary in plain English for the pre-match matchup strip.
+    pub fn summary_line(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.kits.is_empty() {
+            let prefix = match self.scope {
+                Some(AdvisorScope::MapAndEnemy) => format!("On {} vs {}", self.map_label, self.enemy_label),
+                Some(AdvisorScope::EnemyOnly) => format!("Vs {} (all maps)", self.enemy_label),
+                Some(AdvisorScope::MapOnly) => format!("On {} (all factions)", self.map_label),
+                None => String::new(),
+            };
+            let top: Vec<String> = self
+                .kits
+                .iter()
+                .take(2)
+                .enumerate()
+                .map(|(i, k)| {
+                    let name = k.kit.short_label();
+                    let impact = k.avg_ticket_impact.round() as i32;
+                    match k.win_rate {
+                        Some(wr) => {
+                            let pct = (wr * 100.0).round() as i32;
+                            if i == 0 && impact != 0 {
+                                format!("{name} {pct}% W ({impact:+} ticket impact)")
+                            } else {
+                                format!("{name} {pct}% W")
+                            }
+                        }
+                        None if impact != 0 => format!("{name} ({impact:+} ticket impact)"),
+                        None => format!("{name} {:.1} K/D", k.avg_kd),
+                    }
+                })
+                .collect();
+            let kits_text = top.join(", ");
+            if prefix.is_empty() {
+                parts.push(kits_text);
+            } else {
+                parts.push(format!("{prefix}: {kits_text}"));
+            }
+        }
+        if let Some((from, to)) = self.early_enemy_armor {
+            parts.push(format!("Early enemy armor ({from:.0}-{to:.0} min): HAT or Combat Engineer"));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Rank logged `KitRole` performance for `map_or_layer` against `enemy_faction`, falling back
+/// to enemy-only or map-only stats when the specific sample has fewer than
+/// `ADVISOR_MIN_SCOPE_MATCHES` matches, and flag anti-armor kits when `gap` shows the enemy
+/// fielding heavy armor (MBT/IFV/MGS) first.
+///
+/// Returns `None` when no Stat Tracker matches are logged or no meaningful cue exists.
+pub fn advise_kits(
+    entries: &[StatEntry],
+    map_or_layer: &str,
+    enemy_faction: &str,
+    gap: Option<&crate::vehicles::SpawnGap>,
+) -> Option<KitAdvice> {
+    if entries.is_empty() {
+        return None;
+    }
+    let early_enemy_armor = gap
+        .and_then(|g| g.windows.iter().find(|w| w.leader == 1))
+        .map(|w| (w.from, w.to));
+    let map_raw = map_or_layer.trim();
+    let target_map = if map_raw.is_empty() { String::new() } else { map_name(map_raw) };
+    let target_enemy = enemy_faction.trim();
+
+    let mut both_hits = Vec::new();
+    let mut enemy_hits = Vec::new();
+    let mut map_hits = Vec::new();
+
+    for e in entries {
+        let is_map = !target_map.is_empty()
+            && !e.layer.trim().is_empty()
+            && map_name(&e.layer).eq_ignore_ascii_case(&target_map);
+        let side = enemy_side(e);
+        let is_enemy = !target_enemy.is_empty()
+            && (!side.eq_ignore_ascii_case("Unknown") || target_enemy.eq_ignore_ascii_case("Unknown"))
+            && side.eq_ignore_ascii_case(target_enemy);
+        if is_map && is_enemy {
+            both_hits.push(e);
+        }
+        if is_enemy {
+            enemy_hits.push(e);
+        }
+        if is_map {
+            map_hits.push(e);
+        }
+    }
+
+    let (scope, chosen) = if both_hits.len() >= ADVISOR_MIN_SCOPE_MATCHES {
+        (Some(AdvisorScope::MapAndEnemy), both_hits)
+    } else if enemy_hits.len() >= ADVISOR_MIN_SCOPE_MATCHES {
+        (Some(AdvisorScope::EnemyOnly), enemy_hits)
+    } else if map_hits.len() >= ADVISOR_MIN_SCOPE_MATCHES {
+        (Some(AdvisorScope::MapOnly), map_hits)
+    } else if !both_hits.is_empty() {
+        (Some(AdvisorScope::MapAndEnemy), both_hits)
+    } else if !enemy_hits.is_empty() {
+        (Some(AdvisorScope::EnemyOnly), enemy_hits)
+    } else if !map_hits.is_empty() {
+        (Some(AdvisorScope::MapOnly), map_hits)
+    } else {
+        (None, Vec::new())
+    };
+
+    if scope.is_none() && early_enemy_armor.is_none() {
+        return None;
+    }
+
+    let scope_matches = chosen.len();
+    let mut by_kit: BTreeMap<String, (KitRole, Vec<&StatEntry>)> = BTreeMap::new();
+    for e in chosen {
+        let key = e.kit.label().to_string();
+        by_kit.entry(key).or_insert_with(|| (e.kit.clone(), Vec::new())).1.push(e);
+    }
+
+    let mut kits: Vec<KitSuggestion> = by_kit
+        .into_values()
+        .map(|(kit, list)| {
+            let matches = list.len() as u32;
+            let wins = list.iter().filter(|e| e.win == Some(true)).count() as u32;
+            let losses = list.iter().filter(|e| e.win == Some(false)).count() as u32;
+            let decided = wins + losses;
+            let win_rate = (decided > 0).then(|| wins as f32 / decided as f32);
+            let impact_sum: f32 = list.iter().map(|e| estimate_ticket_impact(e)).sum();
+            let avg_ticket_impact = impact_sum / matches.max(1) as f32;
+            let kills: u32 = list.iter().map(|e| e.kills).sum();
+            let deaths: u32 = list.iter().map(|e| e.deaths).sum();
+            let avg_kd = ratio(kills, deaths);
+            // Smooth both win rate toward 0.5 and ticket impact toward 0 so 1-match flukes
+            // don't outrank larger samples, without inverting negative impact scores.
+            let smoothed_wr = (wins as f32 + 1.0) / (decided as f32 + 2.0);
+            let smoothed_impact = impact_sum / (matches as f32 + 1.0);
+            let score = (smoothed_wr - 0.5) * 20.0 + smoothed_impact;
+            let anti_armor_fit = early_enemy_armor.is_some()
+                && matches!(kit, KitRole::HeavyAntiTank | KitRole::CombatEngineer);
+            KitSuggestion {
+                kit,
+                matches,
+                wins,
+                losses,
+                win_rate,
+                avg_ticket_impact,
+                avg_kd,
+                score,
+                anti_armor_fit,
+            }
+        })
+        .collect();
+
+    kits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.matches.cmp(&a.matches))
+            .then_with(|| a.kit.label().cmp(b.kit.label()))
+    });
+
+    Some(KitAdvice {
+        scope,
+        scope_matches,
+        map_label: target_map,
+        enemy_label: target_enemy.to_string(),
+        kits,
+        early_enemy_armor,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2150,5 +2389,116 @@ Date,Kit,K,Tickets,,,Enemy Faction
         assert_eq!(export_file_stamp(0), "1970-01-01-0000");
         // 2000-02-29: 10957 days to 2000-01-01, plus 59.
         assert_eq!(export_file_stamp(11_016 * 86_400_000), "2000-02-29-0000");
+    }
+
+    #[test]
+    fn advisor_hides_when_empty_or_no_matching_cue() {
+        assert_eq!(advise_kits(&[], "Gorodok", "RGF", None), None);
+
+        let log = [fx("2026-12-01", "#1", "Narva_AAS_v1", ("USA", "MEA"), KitRole::Rifleman, (5, 2, 0), 800, Some(true), (0, 0, 0))];
+        assert_eq!(advise_kits(&log, "Gorodok", "RGF", None), None);
+    }
+
+    #[test]
+    fn advisor_ranks_kits_for_map_and_enemy_and_formats_cue() {
+        // 3 HAT games on Gorodok vs RGF: 2W 1L (67% W), avg impact = (16 + 15 + 11) / 3 = +14.0
+        // 12 SL games on Gorodok vs RGF: 7W 5L (58.3% W), avg impact = +4.0
+        // 3 Rifleman games on Gorodok vs RGF: 1W 2L (33% W), avg impact = 0.0
+        let mut log = vec![
+            fx("2026-12-01", "#1", "Gorodok_RAAS_v1", ("USA", "RGF"), KitRole::HeavyAntiTank, (4, 3, 0), 1000, Some(true), (1, 0, 0)),
+            fx("2026-12-02", "#2", "Gorodok_RAAS_v1", ("USA", "RGF"), KitRole::HeavyAntiTank, (7, 2, 0), 1100, Some(true), (0, 1, 0)),
+            fx("2026-12-03", "#3", "Gorodok_AAS_v1", ("USA", "RGF"), KitRole::HeavyAntiTank, (4, 3, 0), 900, Some(false), (0, 1, 0)),
+        ];
+        for i in 0..12 {
+            log.push(fx(
+                "2026-12-04",
+                &format!("#s{i}"),
+                "Gorodok_RAAS_v1",
+                ("USA", "RGF"),
+                KitRole::SquadLeader,
+                (5, 3, 2),
+                900,
+                Some(i < 7),
+                (0, 0, 0),
+            ));
+        }
+        for i in 0..3 {
+            log.push(fx(
+                "2026-12-05",
+                &format!("#r{i}"),
+                "Gorodok_RAAS_v1",
+                ("USA", "RGF"),
+                KitRole::Rifleman,
+                (4, 4, 0),
+                600,
+                Some(i == 0),
+                (0, 0, 0),
+            ));
+        }
+
+        let advice = advise_kits(&log, "Gorodok", "rgf", None).unwrap();
+        assert_eq!(advice.scope, Some(AdvisorScope::MapAndEnemy));
+        assert_eq!(advice.scope_matches, 18);
+        assert_eq!(advice.kits.len(), 3);
+        assert_eq!(advice.kits[0].kit, KitRole::HeavyAntiTank);
+        assert_eq!(advice.kits[1].kit, KitRole::SquadLeader);
+        assert_eq!(advice.kits[2].kit, KitRole::Rifleman);
+        assert!(close(advice.kits[0].avg_ticket_impact, 14.0));
+        assert!(close(advice.kits[0].win_rate.unwrap(), 2.0 / 3.0));
+        assert!(close(advice.kits[1].win_rate.unwrap(), 7.0 / 12.0));
+        assert_eq!(
+            advice.summary_line(),
+            "On Gorodok vs rgf: HAT 67% W (+14 ticket impact), SL 58% W"
+        );
+    }
+
+    #[test]
+    fn advisor_falls_back_to_enemy_then_map_when_sample_is_small() {
+        // Only 1 match on Gorodok vs RGF, but 3 matches vs RGF overall -> falls back to EnemyOnly.
+        let mut log = vec![
+            fx("2026-12-01", "#1", "Gorodok_RAAS_v1", ("USA", "RGF"), KitRole::Rifleman, (3, 3, 0), 600, Some(false), (0, 0, 0)),
+            fx("2026-12-02", "#2", "Narva_RAAS_v1", ("USA", "RGF"), KitRole::HeavyAntiTank, (8, 2, 0), 1200, Some(true), (1, 0, 0)),
+            fx("2026-12-03", "#3", "Mutaha_AAS_v1", ("CAF", "RGF"), KitRole::HeavyAntiTank, (6, 2, 0), 1100, Some(true), (0, 1, 0)),
+        ];
+        let enemy_fallback = advise_kits(&log, "Gorodok", "RGF", None).unwrap();
+        assert_eq!(enemy_fallback.scope, Some(AdvisorScope::EnemyOnly));
+        assert_eq!(enemy_fallback.scope_matches, 3);
+        assert_eq!(enemy_fallback.kits[0].kit, KitRole::HeavyAntiTank);
+        assert!(enemy_fallback.summary_line().starts_with("Vs RGF (all maps): HAT 100% W"));
+
+        // Now test MapOnly fallback: 1 match on Gorodok vs MEA, 0 other MEA matches, 3 total on Gorodok.
+        log.push(fx("2026-12-04", "#4", "Gorodok_RAAS_v1", ("USA", "CAF"), KitRole::Medic, (3, 2, 10), 1000, Some(true), (0, 0, 0)));
+        log.push(fx("2026-12-05", "#5", "Gorodok_AAS_v1", ("USA", "INS"), KitRole::Medic, (4, 1, 8), 1100, Some(true), (0, 0, 0)));
+        let map_fallback = advise_kits(&log, "Gorodok_RAAS_v2", "MEA", None).unwrap();
+        assert_eq!(map_fallback.scope, Some(AdvisorScope::MapOnly));
+        assert_eq!(map_fallback.scope_matches, 3);
+        assert_eq!(map_fallback.kits[0].kit, KitRole::Medic);
+        assert!(map_fallback.summary_line().starts_with("On Gorodok (all factions): Medic 100% W"));
+    }
+
+    #[test]
+    fn advisor_flags_early_enemy_armor_from_spawn_gap() {
+        let log = vec![
+            fx("2026-12-01", "#1", "Gorodok_RAAS_v1", ("USA", "RGF"), KitRole::HeavyAntiTank, (5, 2, 0), 900, Some(true), (1, 0, 0)),
+            fx("2026-12-02", "#2", "Gorodok_RAAS_v1", ("USA", "RGF"), KitRole::CombatEngineer, (4, 2, 0), 850, Some(true), (0, 0, 1)),
+            fx("2026-12-03", "#3", "Gorodok_RAAS_v1", ("USA", "RGF"), KitRole::Rifleman, (5, 3, 0), 700, Some(true), (0, 0, 0)),
+        ];
+        let veh = |class: &str, delay: f32| -> crate::data::Vehicle {
+            serde_json::from_value(serde_json::json!({"type": class, "rawType": format!("BP_{class}"), "vehType": class, "count": 1, "delay": delay})).unwrap()
+        };
+        // Enemy gets MBT at 0 min, we get IFV at 7 min -> enemy leads 0-7 min.
+        let gap = crate::vehicles::spawn_gap(&[veh("IFV", 7.0)], &[veh("MBT", 0.0)]);
+        let advice = advise_kits(&log, "Gorodok", "RGF", Some(&gap)).unwrap();
+        assert_eq!(advice.early_enemy_armor, Some((0.0, 7.0)));
+        assert!(advice.kits.iter().find(|k| k.kit == KitRole::HeavyAntiTank).unwrap().anti_armor_fit);
+        assert!(advice.kits.iter().find(|k| k.kit == KitRole::CombatEngineer).unwrap().anti_armor_fit);
+        assert!(!advice.kits.iter().find(|k| k.kit == KitRole::Rifleman).unwrap().anti_armor_fit);
+        assert!(advice.summary_line().contains("Early enemy armor (0-7 min): HAT or Combat Engineer"));
+
+        // Even with no matching map/enemy stats (but non-empty log), early armor still surfaces a cue.
+        let unlogged = advise_kits(&log, "Manicouagan", "PLA", Some(&gap)).unwrap();
+        assert_eq!(unlogged.scope, None);
+        assert!(unlogged.kits.is_empty());
+        assert_eq!(unlogged.summary_line(), "Early enemy armor (0-7 min): HAT or Combat Engineer");
     }
 }
