@@ -353,6 +353,130 @@ pub fn spot_heights(scene: &Scene, prominence: f32, radius: f32, spacing: f32, m
     out
 }
 
+/// The major saddles and mountain passes of the playable ground (#535): points where the ground
+/// rises by at least `prominence` metres in two opposite directions and falls by at least
+/// `prominence` metres in the orthogonal pair within `radius` metres, not in water, at least
+/// `spacing` metres apart (highest prominence wins), at most `max` of them.
+pub fn saddle_heights(scene: &Scene, prominence: f32, radius: f32, spacing: f32, max: usize) -> Vec<Spot> {
+    let Some((h, w, ht)) = scene.heights else { return Vec::new() };
+    if w < 6 || ht < 6 || h.len() < w * ht || max == 0 || prominence <= 0.0 || radius <= 0.0 {
+        return Vec::new();
+    }
+    let (ds, w, ht) = downsample_heights(h, w, ht, 256);
+    let g = calm(&ds, w, ht, 1, 2);
+    let (dx, dy) = (scene.width / (w - 1) as f32, scene.height / (ht - 1) as f32);
+    let cell = dx.max(dy);
+    let bounds = PlayableBorder::new(scene.border, 25.0);
+    let wet = |x: f32, y: f32| {
+        scene.water.is_some_and(|(m, n)| {
+            let (i, j) = (((x / scene.width * n as f32) as usize).min(n - 1), ((y / scene.height * n as f32) as usize).min(n - 1));
+            m.get(j * n + i).copied().unwrap_or(false)
+        })
+    };
+    let sample = |x: f32, y: f32| -> Option<f32> {
+        if x < 0.0 || y < 0.0 || x > scene.width || y > scene.height {
+            return None;
+        }
+        let fx = (x / dx).clamp(0.0, (w - 1) as f32);
+        let fy = (y / dy).clamp(0.0, (ht - 1) as f32);
+        let x0 = (fx as usize).min(w - 2);
+        let y0 = (fy as usize).min(ht - 2);
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let a = g[y0 * w + x0];
+        let b = g[y0 * w + x0 + 1];
+        let c = g[(y0 + 1) * w + x0];
+        let d = g[(y0 + 1) * w + x0 + 1];
+        Some((a + (b - a) * tx) * (1.0 - ty) + (c + (d - c) * tx) * ty)
+    };
+    let step = cell.max(1.0);
+    let steps = ((radius / step).ceil() as usize).max(2);
+    let tol = (prominence * 0.03).clamp(0.15, 0.35);
+    let dirs: [(f32, f32); 8] = std::array::from_fn(|k| {
+        let a = k as f32 * std::f32::consts::FRAC_PI_8;
+        (a.cos(), a.sin())
+    });
+    let ray_rise = |x: f32, y: f32, v: f32, ux: f32, uy: f32| -> f32 {
+        let mut best = 0.0f32;
+        for k in 1..=steps {
+            let d = (k as f32 * step).min(radius);
+            let Some(z) = sample(x + ux * d, y + uy * d) else { break };
+            if z < v - tol {
+                break;
+            }
+            best = best.max(z - v);
+        }
+        best
+    };
+    let ray_fall = |x: f32, y: f32, v: f32, vx: f32, vy: f32| -> f32 {
+        let mut best = 0.0f32;
+        for k in 1..=steps {
+            let d = (k as f32 * step).min(radius);
+            let Some(z) = sample(x + vx * d, y + vy * d) else { break };
+            if z > v + tol {
+                break;
+            }
+            best = best.max(v - z);
+        }
+        best
+    };
+
+    let mut found: Vec<(f32, Spot)> = Vec::new();
+    for j in 2..ht - 2 {
+        let y = j as f32 * dy;
+        for i in 2..w - 2 {
+            let x = i as f32 * dx;
+            if let Some([x0, y0, x1, y1]) = scene.playable {
+                if x < x0 || x > x1 || y < y0 || y > y1 {
+                    continue;
+                }
+            }
+            if !bounds.contains(x, y) || wet(x, y) {
+                continue;
+            }
+            let v = g[j * w + i];
+            let gx = (g[j * w + i + 1] - g[j * w + i - 1]) / (2.0 * dx);
+            let gy = (g[(j + 1) * w + i] - g[(j - 1) * w + i]) / (2.0 * dy);
+            let grad = gx.hypot(gy);
+            if !grad.is_finite() || grad >= 2.0 {
+                continue;
+            }
+            let mut best_prom = 0.0f32;
+            for &(ux, uy) in &dirs {
+                let (vx, vy) = (-uy, ux);
+                // Quick 1-step check before marching full rays.
+                let ok_near = sample(x + ux * step, y + uy * step).is_some_and(|z| z >= v - tol)
+                    && sample(x - ux * step, y - uy * step).is_some_and(|z| z >= v - tol)
+                    && sample(x + vx * step, y + vy * step).is_some_and(|z| z <= v + tol)
+                    && sample(x - vx * step, y - vy * step).is_some_and(|z| z <= v + tol);
+                if !ok_near {
+                    continue;
+                }
+                let rise = ray_rise(x, y, v, ux, uy).min(ray_rise(x, y, v, -ux, -uy));
+                if rise < prominence {
+                    continue;
+                }
+                let fall = ray_fall(x, y, v, vx, vy).min(ray_fall(x, y, v, -vx, -vy));
+                best_prom = best_prom.max(rise.min(fall));
+            }
+            if best_prom >= prominence {
+                let score = best_prom - 2.0 * grad * cell;
+                found.push((score, Spot { x, y, h: v }));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut out: Vec<Spot> = Vec::new();
+    for (_, s) in found {
+        if out.len() >= max {
+            break;
+        }
+        if out.iter().all(|o| (o.x - s.x).hypot(o.y - s.y) >= spacing) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// Metres between contour lines: the round step that gives a map some twenty of them. Every fifth is
 /// drawn heavier.
 pub fn contour_step(range: f32) -> f32 {
@@ -375,6 +499,8 @@ pub struct Contours {
     pub major: Vec<[f32; 4]>,
     /// Summit spot heights, labelled on the map when asked for.
     pub peaks: Vec<Spot>,
+    /// Saddle and mountain pass spot heights, labelled alongside summits (#535).
+    pub saddles: Vec<Spot>,
     /// Where to write the height on the heavier (index) lines, spaced well apart.
     pub index_labels: Vec<ContourLabel>,
     /// Short ticks on closed contours round hollows, pointing downhill into them: x0, y0, x1, y1.
@@ -412,7 +538,7 @@ const MAX_TICKS: usize = 8000;
 
 /// Join segments into lines by the grid edges they share, then set the index labels and the
 /// depression ticks. `step` is the contour step, `cell` the grid cell in metres.
-fn decorate_contours(segs: &[RawSeg], step: f32, cell: f32, peaks: &[Spot], out: &mut Contours) {
+fn decorate_contours(segs: &[RawSeg], step: f32, cell: f32, spots: &[Spot], out: &mut Contours) {
     use std::collections::HashMap;
     let mut at: HashMap<(i64, u64), Vec<usize>> = HashMap::with_capacity(segs.len() * 2);
     for (i, s) in segs.iter().enumerate() {
@@ -497,7 +623,7 @@ fn decorate_contours(segs: &[RawSeg], step: f32, cell: f32, peaks: &[Spot], out:
                 }
                 let (x, y) = pts[k];
                 let elev = level as f32 * step;
-                let clear = out.index_labels.iter().all(|o| (o.x - x).hypot(o.y - y) >= LABEL_APART) && peaks.iter().all(|p| (p.x - x).hypot(p.y - y) >= 40.0);
+                let clear = out.index_labels.iter().all(|o| (o.x - x).hypot(o.y - y) >= LABEL_APART) && spots.iter().all(|p| (p.x - x).hypot(p.y - y) >= 40.0);
                 if !clear {
                     continue;
                 }
@@ -593,7 +719,12 @@ pub fn contour_lines(scene: &Scene) -> Contours {
             m.get(j * n + i).copied().unwrap_or(false)
         })
     };
-    let mut out = Contours { peaks: spot_heights(scene, (step * 2.0).max(8.0), 120.0, 400.0, 12), ..Default::default() };
+    let peaks = spot_heights(scene, (step * 2.0).max(8.0), 120.0, 400.0, 12);
+    let saddles = saddle_heights(scene, (step * 1.5).max(8.0), 180.0, 400.0, 10)
+        .into_iter()
+        .filter(|s| peaks.iter().all(|p| (p.x - s.x).hypot(p.y - s.y) >= 100.0))
+        .collect();
+    let mut out = Contours { peaks, saddles, ..Default::default() };
     let mut raw: Vec<RawSeg> = Vec::new();
     for j in 0..ht - 1 {
         let y0 = j as f32 * dy;
@@ -675,8 +806,8 @@ pub fn contour_lines(scene: &Scene) -> Contours {
             }
         }
     }
-    let peaks = out.peaks.clone();
-    decorate_contours(&raw, step, dx.max(dy), &peaks, &mut out);
+    let spots: Vec<Spot> = out.peaks.iter().chain(&out.saddles).copied().collect();
+    decorate_contours(&raw, step, dx.max(dy), &spots, &mut out);
     out
 }
 
@@ -1856,6 +1987,49 @@ mod tests {
         // a flat map has none
         let flat = vec![50.0; n * n];
         assert!(spot_heights(&Scene { heights: Some((&flat, n, n)), ..s }, 10.0, 120.0, 300.0, 5).is_empty());
+    }
+
+    #[test]
+    fn saddle_heights_find_passes_and_reject_slopes_peaks_and_water() {
+        let n = 101;
+        let hill = |i: usize, cx: f32, cy: f32, a: f32, sigma: f32| {
+            let (x, y) = ((i % n) as f32 * 10.0, (i / n) as f32 * 10.0);
+            a * (-((x - cx).powi(2) + (y - cy).powi(2)) / (2.0 * sigma * sigma)).exp()
+        };
+        // Two 60 m peaks at (250, 500) and (750, 500) (> 400 m apart) forming a pass at (500, 500).
+        let h: Vec<f32> = (0..n * n).map(|i| 100.0 + hill(i, 250.0, 500.0, 60.0, 140.0) + hill(i, 750.0, 500.0, 60.0, 140.0)).collect();
+        let s = Scene { width: 1000.0, height: 1000.0, heights: Some((&h, n, n)), ..Default::default() };
+        let saddles = saddle_heights(&s, 10.0, 180.0, 300.0, 5);
+        assert_eq!(saddles.len(), 1, "{saddles:?}");
+        assert!((saddles[0].x - 500.0).abs() <= 20.0 && (saddles[0].y - 500.0).abs() <= 20.0, "{:?}", saddles[0]);
+        assert!((saddles[0].h - 124.4).abs() < 4.0, "expected ~124 m at pass, got {}", saddles[0].h);
+        let c = contour_lines(&s);
+        assert_eq!(c.peaks.len(), 2, "expected 2 peaks: {:?}", c.peaks);
+        assert_eq!(c.saddles.len(), 1, "expected 1 saddle: {:?}", c.saddles);
+
+        // Rotated 45-degree pass between (360, 360) and (640, 640).
+        let diag: Vec<f32> = (0..n * n).map(|i| 100.0 + hill(i, 360.0, 360.0, 60.0, 100.0) + hill(i, 640.0, 640.0, 60.0, 100.0)).collect();
+        let sd = Scene { heights: Some((&diag, n, n)), ..s };
+        let ds = saddle_heights(&sd, 10.0, 200.0, 300.0, 5);
+        assert_eq!(ds.len(), 1, "{ds:?}");
+        assert!((ds[0].x - 500.0).abs() <= 20.0 && (ds[0].y - 500.0).abs() <= 20.0, "{:?}", ds[0]);
+
+        // Drowned pass in water is skipped.
+        let mut wet = vec![false; 100];
+        for j in 4..6 {
+            for i in 4..6 {
+                wet[j * 10 + i] = true;
+            }
+        }
+        assert!(saddle_heights(&Scene { water: Some((&wet, 10)), ..s }, 10.0, 180.0, 300.0, 5).is_empty());
+
+        // Single peak, bowl, and monotonic slope have no saddles.
+        let single: Vec<f32> = (0..n * n).map(|i| 100.0 + hill(i, 500.0, 500.0, 60.0, 120.0)).collect();
+        assert!(saddle_heights(&Scene { heights: Some((&single, n, n)), ..s }, 10.0, 180.0, 300.0, 5).is_empty());
+        let bowl: Vec<f32> = (0..n * n).map(|i| 160.0 - hill(i, 500.0, 500.0, 60.0, 120.0)).collect();
+        assert!(saddle_heights(&Scene { heights: Some((&bowl, n, n)), ..s }, 10.0, 180.0, 300.0, 5).is_empty());
+        let slope: Vec<f32> = (0..n * n).map(|i| (i % n) as f32).collect();
+        assert!(saddle_heights(&Scene { heights: Some((&slope, n, n)), ..s }, 10.0, 180.0, 300.0, 5).is_empty());
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub const PX_M: f32 = 2.0;
 pub const MAX_SIDE: usize = 2048;
 const DIRS: usize = 16;
 /// Bump when a change here should rebuild every map's roads.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// A map id without its punctuation and capitals.
 pub fn plain_id(map_id: &str) -> String {
@@ -166,22 +166,27 @@ pub fn detect(
             straighten_bridges(l, wm, w, h, sx, sy);
         }
     }
-    snap_junctions(&mut lines, 14.0);
     for l in &mut lines {
         *l = smooth_line(l);
     }
     lines.extend(hand.iter().cloned());
     widths.resize(lines.len(), 5.5);
     let mut lines: Vec<Vec<(f32, f32)>> = lines.into_iter().map(|l| simplify(&l, 1.0)).collect();
+
+    // Detect railroad tracks separately and keep those that don't duplicate existing roads.
+    let rails: Vec<Vec<(f32, f32)>> = detect_railroads(rgb, w, h, sx, sy, &borders, &without, water_px.as_deref(), &lines)
+        .into_iter()
+        .map(|r| simplify(&r, 1.0))
+        .collect();
+    let water_grid = water_px.as_deref().map(|wm| (wm, w, h, sx, sy));
+    snap_junctions(&mut lines, 15.0, water_grid, &rails);
+
     let mut kinds = classify_lines(&lines, rgb, w, h, width, height, colours, &widths);
     for (k, w_out) in kinds.iter().zip(widths.iter_mut()) {
         *w_out = default_kind_width(*k, *w_out);
     }
-
-    // Detect railroad tracks separately and keep those that don't duplicate existing roads.
-    let rails = detect_railroads(rgb, w, h, sx, sy, &borders, &without, water_px.as_deref(), &lines);
     for r in rails {
-        lines.push(simplify(&r, 1.0));
+        lines.push(r);
         kinds.push(RoadKind::Railroad);
         widths.push(3.0);
     }
@@ -777,22 +782,111 @@ fn straighten_bridges(l: &mut Vec<(f32, f32)>, wm: &[bool], w: usize, h: usize, 
     *l = out;
 }
 
-/// Snaps road endpoints that terminate just short of another road segment onto that segment.
-fn snap_junctions(lines: &mut [Vec<(f32, f32)>], max_snap: f32) {
-    let snapshot: Vec<Vec<(f32, f32)>> = lines.to_vec();
+fn segments_intersect(a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) -> bool {
+    let cross = |o: (f32, f32), p: (f32, f32), q: (f32, f32)| (p.0 - o.0) * (q.1 - o.1) - (p.1 - o.1) * (q.0 - o.0);
+    let on_seg = |o: (f32, f32), p: (f32, f32), q: (f32, f32)| {
+        q.0 >= o.0.min(p.0) - 1e-4 && q.0 <= o.0.max(p.0) + 1e-4 && q.1 >= o.1.min(p.1) - 1e-4 && q.1 <= o.1.max(p.1) + 1e-4
+    };
+    let (d1, d2, d3, d4) = (cross(c, d, a), cross(c, d, b), cross(a, b, c), cross(a, b, d));
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
+        return true;
+    }
+    (d1.abs() < 1e-4 && on_seg(c, d, a))
+        || (d2.abs() < 1e-4 && on_seg(c, d, b))
+        || (d3.abs() < 1e-4 && on_seg(a, b, c))
+        || (d4.abs() < 1e-4 && on_seg(a, b, d))
+}
+
+fn ray_hit_line(p: (f32, f32), dir: (f32, f32), max_dist: f32, l: &[(f32, f32)]) -> Option<(f32, (f32, f32))> {
+    let mut best: Option<(f32, (f32, f32))> = None;
+    for s in l.windows(2) {
+        let (ax, ay) = s[0];
+        let (sx, sy) = (s[1].0 - ax, s[1].1 - ay);
+        let denom = dir.0 * sy - dir.1 * sx;
+        if denom.abs() < 1e-5 {
+            continue;
+        }
+        let (dx, dy) = (ax - p.0, ay - p.1);
+        let t = (dx * sy - dy * sx) / denom;
+        let u = (dx * dir.1 - dy * dir.0) / denom;
+        if t > 0.05 && t <= max_dist && (-0.01..=1.01).contains(&u) {
+            let uc = u.clamp(0.0, 1.0);
+            let q = (ax + uc * sx, ay + uc * sy);
+            let d = (q.0 - p.0).hypot(q.1 - p.1);
+            if d <= max_dist && best.is_none_or(|b| d < b.0) {
+                best = Some((d, q));
+            }
+        }
+    }
+    best
+}
+
+fn crosses_water_seg(a: (f32, f32), b: (f32, f32), water: (&[bool], usize, usize, f32, f32)) -> bool {
+    let (wm, w, h, sx, sy) = water;
+    let is_wet = |p: (f32, f32)| {
+        let xi = ((p.0 / sx).floor() as isize).clamp(0, w as isize - 1) as usize;
+        let yi = ((p.1 / sy).floor() as isize).clamp(0, h as isize - 1) as usize;
+        wm[yi * w + xi]
+    };
+    let len = (b.0 - a.0).hypot(b.1 - a.1);
+    let step = (sx.min(sy) * 0.5).max(0.5);
+    let n = (len / step).ceil().max(2.0) as usize;
+    (0..=n).any(|k| {
+        let t = k as f32 / n as f32;
+        is_wet((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+    })
+}
+
+fn crosses_rail_seg(a: (f32, f32), b: (f32, f32), rails: &[Vec<(f32, f32)>]) -> bool {
+    rails.iter().any(|r| r.windows(2).any(|s| segments_intersect(a, b, s[0], s[1])))
+}
+
+/// Snaps dangling road endpoints within `max_snap` metres onto another road segment or endpoint,
+/// preferring the forward tangent intersection and refusing to cross water or rail boundaries (#535).
+fn snap_junctions(lines: &mut [Vec<(f32, f32)>], max_snap: f32, water: Option<(&[bool], usize, usize, f32, f32)>, rails: &[Vec<(f32, f32)>]) {
+    const CONNECTED_EPS: f32 = 0.5;
     for i in 0..lines.len() {
         if lines[i].len() < 2 {
             continue;
         }
         for is_start in [true, false] {
             let p = if is_start { lines[i][0] } else { *lines[i].last().unwrap() };
+            let already_connected = (0..lines.len())
+                .any(|j| j != i && lines[j].len() >= 2 && nearest_on_line(p, &lines[j]).0 <= CONNECTED_EPS);
+            if already_connected {
+                continue;
+            }
+            let tangent = end_tangent(&lines[i], is_start);
             let mut best: Option<(f32, (f32, f32))> = None;
-            for (j, other) in snapshot.iter().enumerate() {
-                if i == j || other.len() < 2 {
+            for j in 0..lines.len() {
+                if i == j || lines[j].len() < 2 {
                     continue;
                 }
-                let (d, q, _) = nearest_on_line(p, other);
-                if d > 0.5 && d <= max_snap && best.is_none_or(|b| d < b.0) {
+                let candidate = tangent
+                    .and_then(|t| ray_hit_line(p, t, max_snap, &lines[j]))
+                    .or_else(|| {
+                        let (d, q, _) = nearest_on_line(p, &lines[j]);
+                        if d <= max_snap {
+                            let ok_dir = tangent.is_none_or(|t| (q.0 - p.0) * t.0 + (q.1 - p.1) * t.1 >= -0.3 * d);
+                            ok_dir.then_some((d, q))
+                        } else {
+                            None
+                        }
+                    });
+                let Some((_d, mut q)) = candidate else { continue };
+                for ep in [lines[j][0], *lines[j].last().unwrap()] {
+                    if (ep.0 - q.0).hypot(ep.1 - q.1) <= 2.0 && (ep.0 - p.0).hypot(ep.1 - p.1) <= max_snap {
+                        q = ep;
+                    }
+                }
+                let d = (q.0 - p.0).hypot(q.1 - p.1);
+                if d <= CONNECTED_EPS || d > max_snap {
+                    continue;
+                }
+                if water.is_some_and(|wm| crosses_water_seg(p, q, wm)) || crosses_rail_seg(p, q, rails) {
+                    continue;
+                }
+                if best.is_none_or(|b| d < b.0) {
                     best = Some((d, q));
                 }
             }
@@ -1292,5 +1386,59 @@ mod tests {
         let nick = vec![(36.0, 10.0), (40.0, 50.0), (36.0, 90.0)];
         assert!(!crosses_water(&nick, &wm, w, h, 1.0, 1.0, 3), "a brief edge hit is no bridge");
         assert!(!is_riverbank_line(&[(5.0, 5.0), (5.0, 90.0)], &wm, w, h, 1.0, 1.0));
+    }
+
+    #[test]
+    fn snaps_dangling_spurs_and_respects_water_and_rail_boundaries() {
+        // Diagonal spur stopping 10 m short of an east-west highway: snaps along its tangent onto (100, 100).
+        let mut lines = vec![
+            vec![(0.0, 100.0), (300.0, 100.0)],
+            vec![(50.0, 50.0), (92.0, 92.0)],
+        ];
+        snap_junctions(&mut lines, 15.0, None, &[]);
+        let snapped = *lines[1].last().unwrap();
+        assert!((snapped.0 - 100.0).abs() < 0.1 && (snapped.1 - 100.0).abs() < 0.1, "got {snapped:?}");
+
+        // Two meeting endpoints within 12 m connect once without duplicating a return segment.
+        let mut corner = vec![
+            vec![(0.0, 100.0), (94.0, 100.0)],
+            vec![(102.0, 106.0), (102.0, 200.0)],
+        ];
+        snap_junctions(&mut corner, 15.0, None, &[]);
+        assert_eq!(*corner[0].last().unwrap(), (102.0, 106.0));
+        assert_eq!(corner[1].len(), 2, "second road must not snap back: {:?}", corner[1]);
+
+        // Endpoint already touching one road does not snap across 10 m to a second nearby road.
+        let mut connected = vec![
+            vec![(0.0, 100.0), (200.0, 100.0)],
+            vec![(100.0, 40.0), (100.0, 100.0)],
+            vec![(0.0, 110.0), (200.0, 110.0)],
+        ];
+        snap_junctions(&mut connected, 15.0, None, &[]);
+        assert_eq!(connected[1].len(), 2);
+
+        // Water strip at y = 94..98 (1 m/px) blocks snapping across the river.
+        let (w, h) = (200usize, 200usize);
+        let mut wm = vec![false; w * h];
+        for y in 94..98 {
+            for x in 0..w {
+                wm[y * w + x] = true;
+            }
+        }
+        let mut across_water = vec![
+            vec![(0.0, 102.0), (200.0, 102.0)],
+            vec![(100.0, 40.0), (100.0, 91.0)],
+        ];
+        snap_junctions(&mut across_water, 15.0, Some((&wm, w, h, 1.0, 1.0)), &[]);
+        assert_eq!(across_water[1].len(), 2, "must not snap across water");
+
+        // Rail line at y = 96 blocks snapping across the tracks.
+        let rails = vec![vec![(0.0, 96.0), (200.0, 96.0)]];
+        let mut across_rail = vec![
+            vec![(0.0, 102.0), (200.0, 102.0)],
+            vec![(100.0, 40.0), (100.0, 91.0)],
+        ];
+        snap_junctions(&mut across_rail, 15.0, None, &rails);
+        assert_eq!(across_rail[1].len(), 2, "must not snap across railroad");
     }
 }
