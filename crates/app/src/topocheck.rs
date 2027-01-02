@@ -111,6 +111,11 @@ fn draw_every_map() {
         let picture = (full.as_raw().as_slice(), full.width() as usize, full.height() as usize);
         let wet = water::find(&m.map_id, picture, hs, corners);
         let roads = topo::roads(&lines(&m.id), Some(picture), w, h);
+        let road_lines: Vec<Vec<(f32, f32)>> = roads.iter().map(|r| r.points.clone()).collect();
+        let qa = water::hydrology::check_map_qa(&road_lines, wet.as_deref().map(|m| (m, water::RES)), hs, w, h);
+        if qa.disconnected_road_islands > 0 || qa.unmapped_basins > 0 || qa.anomalous_bridge_jumps > 0 {
+            println!("{},qa:islands={},unmapped_basins={},bridge_jumps={}", m.map_id, qa.disconnected_road_islands, qa.unmapped_basins, qa.anomalous_bridge_jumps);
+        }
         let scene = topo::Scene {
             width: w,
             height: h,

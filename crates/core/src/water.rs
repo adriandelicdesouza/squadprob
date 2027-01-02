@@ -3,6 +3,7 @@
 //! and lines marked by hand (`water/places.rs`); from there the water spreads over ground of the same
 //! colour that isn't higher, which gives its true outline.
 
+pub mod hydrology;
 mod places;
 
 use crate::topo::{box_blur, height_at, picture_at, Rgb};
@@ -40,7 +41,11 @@ pub fn find(map_id: &str, picture: (&[u8], usize, usize), heights: Option<(&[f32
         "pacific" => "pacificprovinggrounds".to_string(),
         s => s.to_string(),
     };
-    let p = &places::MAPS.iter().find(|m| m.0 == id)?.1;
+    let Some(entry) = places::MAPS.iter().find(|m| m.0 == id) else {
+        // Fallback only (#492): when a map has no manual entry in water/places.rs, derive water from heightmap hydrology.
+        return heights.and_then(|hs| hydrology::fallback_water(hs, corners, RES));
+    };
+    let p = &entry.1;
     let n = RES;
     let (w, h) = (corners[2] - corners[0], corners[3] - corners[1]);
     let to_grid = |&(x, y): &(i32, i32)| (((x as f32 - corners[0]) / w * n as f32) as isize, ((y as f32 - corners[1]) / h * n as f32) as isize);
@@ -284,5 +289,23 @@ mod tests {
         assert!(!p.lines.is_empty(), "blackcoast must define river polyline");
         // Derevnya is near (132, -966); river passes just south of it around y = -915
         assert!(p.lines[0].iter().any(|&(x, y)| (x - 130).abs() <= 50 && (y - -915).abs() <= 50));
+    }
+
+    #[test]
+    fn find_falls_back_to_heightmap_hydrology_only_when_map_missing_from_places() {
+        let pic = vec![0u8; 16 * 16 * 4];
+        let n = 32;
+        let mut h = vec![0.0f32; n * n];
+        for j in 0..n {
+            let y = j as f32 / (n - 1) as f32 * 1000.0;
+            for i in 0..n {
+                let x = i as f32 / (n - 1) as f32 * 1000.0;
+                h[j * n + i] = 20.0 + (x - 500.0).abs() * 0.08 + (1000.0 - y) * 0.02;
+            }
+        }
+        assert!(find("unknown_fallback_map", (&pic, 16, 16), None, [0.0, 0.0, 1000.0, 1000.0]).is_none());
+        let wet = find("unknown_fallback_map", (&pic, 16, 16), Some((&h, n, n)), [0.0, 0.0, 1000.0, 1000.0]).unwrap();
+        assert_eq!(wet.len(), RES * RES);
+        assert!(wet.iter().any(|&v| v));
     }
 }
