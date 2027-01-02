@@ -398,27 +398,52 @@ pub fn situation(
             tw.insert(i, objective_w);
         }
     } else {
+        let inv = invasion_attacker(layer);
         for &l in &ok {
             let wl = lanes.iter().find(|(x, _)| *x == l).map_or(0.0, |(_, w)| *w);
             let seq = &seqs[l];
-            // walk from the enemy main: first slot they don't hold is the next attack; the last one
-            // they hold is what they defend
-            let mut last_theirs: Option<usize> = None;
-            for &si in seq {
-                let s = &layer.slots[si];
-                let theirs = s.team == Some(enemy_team) || slots[si].state == FlagState::Theirs;
-                if theirs {
-                    last_theirs = Some(si);
-                    continue;
+            match inv {
+                Some(att) if att != enemy_team => {
+                    // Enemy defending Invasion: all non-Ours capture slots remain defender-held;
+                    // the last non-Ours capture slot along seq (from defender main) is the frontline.
+                    if let Some(&d) = seq.iter().rfind(|&&si| layer.slots[si].team.is_none() && slots[si].state != FlagState::Ours) {
+                        *tw.entry(d).or_default() += defend_w * wl;
+                    }
                 }
-                if s.team.is_none() {
-                    *tw.entry(si).or_default() += 0.6 * objective_w * wl;
+                Some(_) => {
+                    // Enemy attacking Invasion: furthest Theirs capture slot along seq (from attacker main)
+                    // is their frontline (prior slots are fallen); the next capture slot after it is their target.
+                    let last_idx = seq.iter().rposition(|&si| layer.slots[si].team.is_none() && slots[si].state == FlagState::Theirs);
+                    if let Some(idx) = last_idx {
+                        *tw.entry(seq[idx]).or_default() += defend_w * wl;
+                        if let Some(&next) = seq[idx + 1..].iter().find(|&&si| layer.slots[si].team.is_none()) {
+                            *tw.entry(next).or_default() += 0.6 * objective_w * wl;
+                        }
+                    } else if let Some(&first) = seq.iter().find(|&&si| layer.slots[si].team.is_none()) {
+                        *tw.entry(first).or_default() += 0.6 * objective_w * wl;
+                    }
                 }
-                break;
-            }
-            if let Some(d) = last_theirs {
-                if layer.slots[d].team.is_none() {
-                    *tw.entry(d).or_default() += defend_w * wl;
+                None => {
+                    // walk from the enemy main: first slot they don't hold is the next attack; the last one
+                    // they hold is what they defend
+                    let mut last_theirs: Option<usize> = None;
+                    for &si in seq {
+                        let s = &layer.slots[si];
+                        let theirs = s.team == Some(enemy_team) || slots[si].state == FlagState::Theirs;
+                        if theirs {
+                            last_theirs = Some(si);
+                            continue;
+                        }
+                        if s.team.is_none() {
+                            *tw.entry(si).or_default() += 0.6 * objective_w * wl;
+                        }
+                        break;
+                    }
+                    if let Some(d) = last_theirs {
+                        if layer.slots[d].team.is_none() {
+                            *tw.entry(d).or_default() += defend_w * wl;
+                        }
+                    }
                 }
             }
         }
@@ -1273,6 +1298,51 @@ mod tests {
         let sn = snap(&l, &f, 1);
         assert_eq!(sn.implied.get(&1), Some(&FlagState::Ours));
         assert_eq!(sn.implied.get(&5), Some(&FlagState::Theirs));
+    }
+
+    #[test]
+    fn invasion_situation_respects_attacker_and_no_retake_rule() {
+        // Linear Invasion layer: M1 (team 1 attackers) -> F1 -> F2 -> F3 -> M2 (team 2 defenders).
+        let mut l = layer();
+        l.gamemode = "Invasion".into();
+        l.lanes = vec![];
+        l.slots = vec![
+            slot("M1", Some(1), 0.0, &[("Main1", 0.0)]),
+            slot("F1", None, 1000.0, &[("F1", 1000.0)]),
+            slot("F2", None, 2000.0, &[("F2", 2000.0)]),
+            slot("F3", None, 3000.0, &[("F3", 3000.0)]),
+            slot("M2", Some(2), 4000.0, &[("Main2", 4000.0)]),
+        ];
+        let e = |a: &str, b: &str| (a.to_string(), b.to_string());
+        l.edges = vec![e("M1", "F1"), e("F1", "F2"), e("F2", "F3"), e("F3", "M2")];
+        let weight_at = |s: &Situation, x: f32| s.targets.iter().find(|t| (t.x - x).abs() < 1e-3).map_or(0.0, |t| t.w);
+
+        // We attack (my_team = 1, enemy_team = 2): unmarked defender flags hold F1 as frontline, not F3.
+        let s = situation(&l, &BTreeMap::new(), 1, 1.0, 0.4);
+        assert!((weight_at(&s, 1000.0) - 0.4).abs() < 1e-6, "{:?}", s.targets);
+        assert_eq!(weight_at(&s, 3000.0), 0.0);
+
+        // F1 fell (Ours) and F2/F3 marked Theirs: enemy defends F2 and cannot retake fallen F1.
+        let mut f = BTreeMap::new();
+        f.insert(point_key("F1", "F1"), FlagState::Ours);
+        f.insert(point_key("F2", "F2"), FlagState::Theirs);
+        f.insert(point_key("F3", "F3"), FlagState::Theirs);
+        let s = situation(&l, &f, 1, 1.0, 0.4);
+        assert!((weight_at(&s, 2000.0) - 0.4).abs() < 1e-6, "{:?}", s.targets);
+        assert_eq!(weight_at(&s, 1000.0), 0.0);
+
+        // We defend (my_team = 2, enemy_team = 1): with no Theirs marks, attackers target F1.
+        let s = situation(&l, &BTreeMap::new(), 2, 1.0, 0.4);
+        assert!((weight_at(&s, 1000.0) - 0.6).abs() < 1e-6, "{:?}", s.targets);
+        assert_eq!(weight_at(&s, 2000.0), 0.0);
+
+        // F1 unmarked (fallen) and F2 marked Theirs: attackers defend F2 and attack F3 (not F1).
+        let mut f = BTreeMap::new();
+        f.insert(point_key("F2", "F2"), FlagState::Theirs);
+        let s = situation(&l, &f, 2, 1.0, 0.4);
+        assert!((weight_at(&s, 2000.0) - 0.4).abs() < 1e-6, "{:?}", s.targets);
+        assert!((weight_at(&s, 3000.0) - 0.6).abs() < 1e-6, "{:?}", s.targets);
+        assert_eq!(weight_at(&s, 1000.0), 0.0);
     }
 
     /// Jensen's Range (Training) has no flags at all: nothing may index into an empty lane.
