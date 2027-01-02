@@ -204,6 +204,7 @@ impl Live {
             toggle_row(ui, &mut settings.show_coord_tip, "Cursor tooltip", true, "Grid, height, heat, zone and mortar data at the cursor", "");
             toggle_row(ui, &mut settings.show_telemetry_strip, "C2 telemetry strip", true, "Grid, height, slope and estimated presence in the bottom-right corner", "");
             toggle_row(ui, &mut settings.pin_commander_hud, "Pin Commander asset timers", true, "Keep the friendly and enemy Commander cooldowns over the map", "");
+            toggle_row(ui, &mut settings.show_ticket_forecast, "Endgame ticket forecast strip", true, "Two-line estimate of 5–15 min ticket projections and active field stakes (shown in SL and CMD lenses)", "");
             toggle_row(ui, &mut self.exp.zen_mode, "Zen mode", true, "Hide the side panels and the mark bar to see more of the map", "");
             ui.add(egui::Slider::new(&mut settings.future_span, 120.0..=1200.0).step_by(60.0).text("Forecast (s)"));
             note(ui, &format!("Grid {}×{} cells of {:.0} m{}", self.data.grid.w, self.data.grid.h, self.data.grid.cell, if self.data.has_heights { "" } else { " · no heightmap for this map" }));

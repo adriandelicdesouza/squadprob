@@ -287,6 +287,9 @@ pub struct Settings {
     /// Keep the Commander asset countdown HUD pinned over the map.
     #[serde(default)]
     pub pin_commander_hud: bool,
+    /// Two-line 5–15 min ticket-bleed & flag-flip forecast strip over the map (#532).
+    #[serde(default)]
+    pub show_ticket_forecast: bool,
     /// Show RAAS per-point probability percentages on unconfirmed capture flags.
     #[serde(default = "yes")]
     pub show_raas_probs: bool,
@@ -449,6 +452,7 @@ impl Default for Settings {
             show_rally_advisor: false,
             show_commander_strikes: true,
             pin_commander_hud: false,
+            show_ticket_forecast: false,
             show_raas_probs: true,
             show_raas_probes: true,
             show_telemetry_strip: true,
@@ -893,6 +897,18 @@ mod settings_tests {
         assert!(!s.show_recon_gaps && !s.show_threat_rings && !s.show_fob_advisor && !s.show_rally_advisor && !s.pin_commander_hud);
         assert!(s.show_hab_proxy && s.show_commander_strikes && s.show_raas_probs && s.show_raas_probes && s.show_telemetry_strip);
         assert!(!s.show_grid);
+    }
+
+    /// Settings files from before the endgame ticket forecast strip (#532) still load with it off.
+    #[test]
+    fn older_settings_load_without_ticket_forecast() {
+        let mut old = serde_json::to_value(Settings { show_grid: false, ..Settings::default() }).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("show_ticket_forecast").is_some());
+        let s: Settings = serde_json::from_value(old).unwrap();
+        assert!(!s.show_ticket_forecast && !s.show_grid);
+        let on = Settings { show_ticket_forecast: true, ..s };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&on).unwrap()).unwrap();
+        assert!(back.show_ticket_forecast);
     }
 
     /// Settings files from before the FOB supply state (#490) still load, with it off.

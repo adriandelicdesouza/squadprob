@@ -9,8 +9,12 @@
 //! Where the wiki gives no figure, the comment says the value is a guess.
 
 use crate::data::{Layer, Vehicle};
-use crate::flags::places;
-use crate::session::{point_key, FlagEvent, FlagState, OutcomeKind, Session, Side, DEFAULT_LOSS_TICKETS};
+use crate::emplacement::FOB_RADIUS;
+use crate::flags::{self, places};
+use crate::fobhunt;
+use crate::rules::Config;
+use crate::session::{point_key, FlagEvent, FlagState, FriendlyKind, Mark, MarkKind, OutcomeKind, Session, Side, VehicleLoss, DEFAULT_LOSS_TICKETS};
+use crate::vehicles;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -36,6 +40,16 @@ pub const SQUAD_LOSS_SPREAD: f32 = 4.0;
 // and half of whatever it adds up to is counted as uncertainty.
 pub const BLEED_PER_MIN: f32 = 1.0;
 pub const BLEED_SPREAD: f32 = 0.5;
+// Squad Wiki, "Advance and Secure" (https://squad.fandom.com/wiki/Advance_and_Secure): when one team
+// is reduced to zero capture flags (or its final flag on larger layers) while the enemy holds the rest,
+// mercy bleed drains tickets rapidly so the round ends. The wiki gives no single rate, so 60 tickets
+// a minute (1/s) is a guess.
+pub const MERCY_BLEED_PER_MIN: f32 = 60.0;
+// Squad Wiki, "Invasion" (https://squad.fandom.com/wiki/Invasion): attackers (Team 1) gain 100 tickets
+// for capturing an objective; defenders cannot retake flags and neither side bleeds from flag count.
+pub const INVASION_CAP_TICKETS: f32 = 100.0;
+/// Horizons (minutes from now) projected by the endgame forecaster.
+pub const FORECAST_HORIZONS_MIN: [f32; 3] = [5.0, 10.0, 15.0];
 /// How far off a class default ticket cost may be, as a share of it (a guess).
 const CLASS_COST_SPREAD: f32 = 0.5;
 
@@ -251,15 +265,15 @@ fn canonical_keys(layer: Option<&Layer>) -> HashMap<String, String> {
 }
 
 /// Walks the flag timeline up to `t`. Returns the flag tickets gained or lost (friendly, enemy), the
-/// tickets bled (friendly, enemy, as positive numbers) and the bleed rates at `t` (tickets a minute).
-/// States set at or before match time 0 are the starting picture, not captures.
-fn flag_tickets(layer: Option<&Layer>, events: &[FlagEvent], bleeds: bool, t: f32) -> ((f32, f32), (f32, f32), (f32, f32)) {
+/// tickets bled (friendly, enemy, as positive numbers), the bleed rates at `t` (tickets a minute),
+/// and each canonical zone's ownership. States set at or before match time 0 are the starting picture.
+fn walk_flags(layer: Option<&Layer>, events: &[FlagEvent], bleeds: bool, t: f32) -> ((f32, f32), (f32, f32), (f32, f32), HashMap<String, ZoneOwner>) {
     let canon = canonical_keys(layer);
     let mut evs: Vec<&FlagEvent> = events.iter().filter(|e| e.t <= t).collect();
     evs.sort_by(|a, b| a.t.total_cmp(&b.t));
-    let mut zones: HashMap<&str, ZoneOwner> = HashMap::new();
+    let mut zones: HashMap<String, ZoneOwner> = HashMap::new();
     let (mut fl, mut bled) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
-    let rates = |zones: &HashMap<&str, ZoneOwner>| {
+    let rates = |zones: &HashMap<String, ZoneOwner>| {
         if !bleeds {
             return (0.0, 0.0);
         }
@@ -279,7 +293,7 @@ fn flag_tickets(layer: Option<&Layer>, events: &[FlagEvent], bleeds: bool, t: f3
         bled.0 += r.0 * (at - prev_t) / 60.0;
         bled.1 += r.1 * (at - prev_t) / 60.0;
         prev_t = at;
-        let key = canon.get(&e.key).map_or(e.key.as_str(), |k| k.as_str());
+        let key = canon.get(&e.key).cloned().unwrap_or_else(|| e.key.clone());
         let z = zones.entry(key).or_default();
         if e.t <= 0.0 {
             *z = ZoneOwner { now: new, last: if new == Owner::Neutral { z.last } else { new } };
@@ -303,7 +317,523 @@ fn flag_tickets(layer: Option<&Layer>, events: &[FlagEvent], bleeds: bool, t: f3
     let end = t.max(prev_t);
     bled.0 += r.0 * (end - prev_t) / 60.0;
     bled.1 += r.1 * (end - prev_t) / 60.0;
+    (fl, bled, r, zones)
+}
+
+fn flag_tickets(layer: Option<&Layer>, events: &[FlagEvent], bleeds: bool, t: f32) -> ((f32, f32), (f32, f32), (f32, f32)) {
+    let (fl, bled, r, _) = walk_flags(layer, events, bleeds, t);
     (fl, bled, r)
+}
+
+/// Who holds `key` at match time `t` according to `events` (canonicalized across RAAS lanes).
+pub fn zone_owner_at(layer: Option<&Layer>, events: &[FlagEvent], key: &str, t: f32) -> Owner {
+    let canon = canonical_keys(layer);
+    let target = canon.get(key).map_or(key, String::as_str);
+    let (_, _, _, zones) = walk_flags(layer, events, false, t);
+    zones.get(target).map_or(Owner::Neutral, |z| z.now)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Endgame & flag-flip forecaster
+// ---------------------------------------------------------------------------------------------
+
+/// Active or contested objective passed into the endgame forecaster.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveFlagInput {
+    pub name: String,
+    /// Current owner of the objective (`Neutral` if uncapped).
+    pub owner: Owner,
+    /// Capture race for this objective, when squad travel ETAs are known.
+    pub race: Option<CaptureRace>,
+}
+
+/// Inputs for the 5-15 minute endgame and flag-flip forecaster.
+pub struct ForecastInputs<'a> {
+    pub tickets: TicketInputs<'a>,
+    /// Active or contested flag, if known. When `None`, the forecaster inspects `flag_events`
+    /// for an `Active` or `ConfirmedNeutral` zone, or synthesizes a frontline flip when flags are held.
+    pub active_flag: Option<ActiveFlagInput>,
+    pub cfg: &'a Config,
+}
+
+/// Projected tickets at one horizon (minutes from now).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TicketHorizon {
+    pub minutes: f32,
+    pub friendly_left: f32,
+    pub enemy_left: f32,
+}
+
+/// Ticket trajectory under one flag scenario ("Hold active flag" or "Active flag flips").
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScenarioForecast {
+    pub label: String,
+    /// Minutes from now until the flag flips (`None` for the Hold scenario).
+    pub flip_at_min: Option<f32>,
+    /// True when `flip_at_min` comes from a `CaptureRace` ETA rather than base cap time alone.
+    pub eta_from_race: bool,
+    /// Owner of the flag after the flip (`None` when holding or not applicable).
+    pub outcome_owner: Option<Owner>,
+    /// Instant ticket swing applied at the flip: (friendly, enemy).
+    pub swing: (f32, f32),
+    /// Bleed rates (tickets/min) after any flip: (friendly, enemy).
+    pub bleed_per_min: (f32, f32),
+    /// True when mercy bleed is triggered in this scenario.
+    pub mercy_bleed: bool,
+    /// Projected tickets at 5, 10 and 15 minutes from now (`FORECAST_HORIZONS_MIN`).
+    pub horizons: [TicketHorizon; 3],
+    /// Minutes from now until friendly hits 0 tickets under this scenario, if bleeding out.
+    pub friendly_zero_min: Option<f32>,
+    /// Minutes from now until enemy hits 0 tickets under this scenario, if bleeding out.
+    pub enemy_zero_min: Option<f32>,
+}
+
+/// Active heavy vehicles and standing FOB radios on the field for one side, and their ticket value.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SideStakes {
+    /// Heavy vehicles (`MBT`, `IFV`, `MGS`) able to be on the field right now.
+    pub heavy_vehicles: u32,
+    /// Heavy vehicles currently spotted/marked on the map.
+    pub heavy_seen: u32,
+    /// Total ticket value of active heavy vehicles.
+    pub heavy_tickets: f32,
+    /// Highest-value single heavy vehicle on the field (name, ticket cost).
+    pub top_vehicle: Option<(String, f32)>,
+    /// Marked standing FOB radios.
+    pub radios: u32,
+    /// Additional hidden radios inferred from active HABs without a marked radio in build range.
+    pub inferred_radios: u32,
+    /// Total ticket value of standing radios.
+    pub radio_tickets: f32,
+}
+
+impl SideStakes {
+    pub fn total_radios(&self) -> u32 {
+        self.radios + self.inferred_radios
+    }
+
+    pub fn total_tickets(&self) -> f32 {
+        self.heavy_tickets + self.radio_tickets
+    }
+
+    /// Ticket swing of killing one top heavy vehicle plus one standing FOB radio (when present).
+    pub fn one_heavy_plus_fob_tickets(&self) -> f32 {
+        let veh = self.top_vehicle.as_ref().map_or(0.0, |(_, tk)| *tk);
+        let fob = if self.total_radios() > 0 { FOB_RADIO_TICKETS } else { 0.0 };
+        veh + fob
+    }
+}
+
+/// Whether losing a set of field stakes ends or shifts the match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StakeImpact {
+    /// Drops that side to 0 or fewer tickets immediately.
+    EndsMatchNow,
+    /// Drops that side to 0 within 15 minutes (Hold scenario) or reverses the ticket lead.
+    ShiftsOutcome,
+    /// Significant ticket swing, though not decisive by itself yet.
+    Minor,
+}
+
+/// Full 5-15 minute endgame forecast and field stakes summary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EndgameForecast {
+    pub current: TicketEstimate,
+    pub ours_flags: usize,
+    pub enemy_flags: usize,
+    pub total_flags: Option<usize>,
+    pub active_flag: Option<String>,
+    pub hold: ScenarioForecast,
+    pub flip: Option<ScenarioForecast>,
+    pub friendly_stakes: SideStakes,
+    pub enemy_stakes: SideStakes,
+}
+
+impl EndgameForecast {
+    /// How strongly losing `swing` tickets affects `target_is_enemy`'s side.
+    pub fn stake_impact(&self, target_is_enemy: bool, swing: f32) -> StakeImpact {
+        if swing <= 0.0 {
+            return StakeImpact::Minor;
+        }
+        let (target_now, other_now, target_15m) = if target_is_enemy {
+            (self.current.enemy.left(), self.current.friendly.left(), self.hold.horizons[2].enemy_left)
+        } else {
+            (self.current.friendly.left(), self.current.enemy.left(), self.hold.horizons[2].friendly_left)
+        };
+        if target_now > 0.0 && target_now <= swing {
+            StakeImpact::EndsMatchNow
+        } else if (target_15m > 0.0 && target_15m <= swing) || (target_now >= other_now && target_now - swing < other_now) {
+            StakeImpact::ShiftsOutcome
+        } else {
+            StakeImpact::Minor
+        }
+    }
+}
+
+/// Bleed rates (friendly, enemy, mercy_bleed) for a flag count in AAS/RAAS.
+/// Mercy bleed triggers when a team holds 0 flags (with enemy holding >= 2) or is pushed
+/// back to at most 1 flag on a 4+ flag layer while the enemy holds the rest.
+pub fn forecast_bleed_rates(ours: usize, theirs: usize, total_flags: Option<usize>, bleeds: bool) -> (f32, f32, bool) {
+    if !bleeds || ours == theirs {
+        return (0.0, 0.0, false);
+    }
+    let (win, lose, lose_mine) = if ours > theirs { (ours, theirs, false) } else { (theirs, ours, true) };
+    let mercy = (lose == 0 && win >= 2) || total_flags.is_some_and(|tot| tot >= 4 && lose <= 1 && win + lose >= tot);
+    let rate = if mercy { MERCY_BLEED_PER_MIN } else { BLEED_PER_MIN };
+    if lose_mine { (rate, 0.0, mercy) } else { (0.0, rate, mercy) }
+}
+
+fn project_side(start: f32, pre_bleed: f32, flip_at_min: Option<f32>, swing: f32, post_bleed: f32, horizon_min: f32) -> f32 {
+    let s0 = start.max(0.0);
+    match flip_at_min {
+        Some(ft) if horizon_min >= ft => {
+            let at_flip = (s0 - pre_bleed * ft).max(0.0);
+            if at_flip <= 0.0 {
+                return 0.0;
+            }
+            let after_swing = (at_flip + swing).max(0.0);
+            if after_swing <= 0.0 {
+                return 0.0;
+            }
+            (after_swing - post_bleed * (horizon_min - ft)).max(0.0)
+        }
+        _ => (s0 - pre_bleed * horizon_min).max(0.0),
+    }
+}
+
+fn project_zero_min(start: f32, pre_bleed: f32, flip_at_min: Option<f32>, swing: f32, post_bleed: f32) -> Option<f32> {
+    if start <= 0.0 {
+        return Some(0.0);
+    }
+    match flip_at_min {
+        Some(ft) => {
+            if pre_bleed > 0.0 {
+                let t_pre = start / pre_bleed;
+                if t_pre <= ft {
+                    return Some(t_pre);
+                }
+            }
+            let at_flip = (start - pre_bleed * ft).max(0.0);
+            let after_swing = at_flip + swing;
+            if after_swing <= 0.0 {
+                return Some(ft);
+            }
+            (post_bleed > 0.0).then(|| ft + after_swing / post_bleed)
+        }
+        None => (pre_bleed > 0.0).then(|| start / pre_bleed),
+    }
+}
+
+fn build_scenario(
+    label: String,
+    start: (f32, f32),
+    pre_bleed: (f32, f32),
+    flip_at_min: Option<f32>,
+    eta_from_race: bool,
+    outcome_owner: Option<Owner>,
+    swing: (f32, f32),
+    post_bleed: (f32, f32),
+    mercy_bleed: bool,
+) -> ScenarioForecast {
+    let horizons = FORECAST_HORIZONS_MIN.map(|m| TicketHorizon {
+        minutes: m,
+        friendly_left: project_side(start.0, pre_bleed.0, flip_at_min, swing.0, post_bleed.0, m),
+        enemy_left: project_side(start.1, pre_bleed.1, flip_at_min, swing.1, post_bleed.1, m),
+    });
+    ScenarioForecast {
+        label,
+        flip_at_min,
+        eta_from_race,
+        outcome_owner,
+        swing,
+        bleed_per_min: post_bleed,
+        mercy_bleed,
+        horizons,
+        friendly_zero_min: project_zero_min(start.0, pre_bleed.0, flip_at_min, swing.0, post_bleed.0),
+        enemy_zero_min: project_zero_min(start.1, pre_bleed.1, flip_at_min, swing.1, post_bleed.1),
+    }
+}
+
+fn zone_display_name(layer: Option<&Layer>, canon_key: &str) -> String {
+    if let Some(layer) = layer {
+        for s in &layer.slots {
+            for p in &s.points {
+                if point_key(&s.id, &p.name) == canon_key {
+                    return p.name.clone();
+                }
+            }
+        }
+    }
+    canon_key.split('/').nth(1).unwrap_or(canon_key).to_string()
+}
+
+fn infer_active_flag(
+    layer: Option<&Layer>,
+    events: &[FlagEvent],
+    zones: &HashMap<String, ZoneOwner>,
+    ours: usize,
+    theirs: usize,
+    attacker_is_mine: Option<bool>,
+    t: f32,
+) -> Option<ActiveFlagInput> {
+    let canon = canonical_keys(layer);
+    let mut latest: HashMap<String, (f32, FlagState)> = HashMap::new();
+    for e in events.iter().filter(|e| e.t <= t) {
+        let key = canon.get(&e.key).cloned().unwrap_or_else(|| e.key.clone());
+        if latest.get(&key).is_none_or(|(pt, _)| e.t >= *pt) {
+            latest.insert(key, (e.t, e.state));
+        }
+    }
+    if let Some((key, _)) = latest.iter().filter(|(_, (_, st))| *st == FlagState::Active).max_by(|a, b| a.1.0.total_cmp(&b.1.0)) {
+        let owner = zones.get(key).map_or(Owner::Neutral, |z| z.now);
+        return Some(ActiveFlagInput { name: zone_display_name(layer, key), owner, race: None });
+    }
+    if let Some((key, _)) = latest.iter().filter(|(_, (_, st))| *st == FlagState::ConfirmedNeutral).max_by(|a, b| a.1.0.total_cmp(&b.1.0)) {
+        return Some(ActiveFlagInput { name: zone_display_name(layer, key), owner: Owner::Neutral, race: None });
+    }
+    if ours == 0 && theirs == 0 {
+        return None;
+    }
+    if let Some(att_mine) = attacker_is_mine {
+        let defender = if att_mine { Owner::Enemy } else { Owner::Friendly };
+        let has_defender_flag = if att_mine { theirs > 0 } else { ours > 0 };
+        return has_defender_flag.then(|| ActiveFlagInput { name: "Active objective".into(), owner: defender, race: None });
+    }
+    let owner = if ours > theirs { Owner::Friendly } else { Owner::Enemy };
+    Some(ActiveFlagInput { name: "Frontline flag".into(), owner, race: None })
+}
+
+fn pick_flip_target(af: &ActiveFlagInput, attacker_is_mine: Option<bool>) -> Option<Owner> {
+    if let Some(att_mine) = attacker_is_mine {
+        let target = if att_mine { Owner::Friendly } else { Owner::Enemy };
+        return (af.owner != target).then_some(target);
+    }
+    Some(match af.owner {
+        Owner::Friendly => Owner::Enemy,
+        Owner::Enemy => Owner::Friendly,
+        Owner::Neutral => match af.race {
+            Some(r) => match r.evaluate().verdict {
+                RaceVerdict::Takes { side, .. } => side,
+                RaceVerdict::Contested { lean, .. } if lean != Owner::Neutral => lean,
+                _ => match (r.friendly_eta, r.enemy_eta) {
+                    (Some(f), Some(e)) if e < f => Owner::Enemy,
+                    (None, Some(_)) => Owner::Enemy,
+                    _ => Owner::Friendly,
+                },
+            },
+            None => Owner::Friendly,
+        },
+    })
+}
+
+fn flip_timing(af: &ActiveFlagInput, target: Owner) -> (f32, bool) {
+    let base_s = time_to_own(af.owner, target);
+    let Some(r) = af.race else {
+        return (base_s / 60.0, false);
+    };
+    if let RaceVerdict::Takes { side, at } = r.evaluate().verdict {
+        if side == target {
+            return (at.max(0.0) / 60.0, true);
+        }
+    }
+    let arrival = if target == Owner::Friendly { r.friendly_eta } else { r.enemy_eta };
+    match arrival {
+        Some(a) => ((a + base_s).max(0.0) / 60.0, true),
+        None => (base_s / 60.0, false),
+    }
+}
+
+fn count_inferred_enemy_radios(marks: &[Mark], t: f32) -> u32 {
+    let orphans = fobhunt::orphans(marks, t);
+    let mut anchors: Vec<(f32, f32)> = Vec::new();
+    let max_span = 2.0 * FOB_RADIUS;
+    for hab in orphans {
+        if !anchors.iter().any(|&(ax, ay)| (hab.x - ax).hypot(hab.y - ay) <= max_span) {
+            anchors.push((hab.x, hab.y));
+        }
+    }
+    anchors.len() as u32
+}
+
+/// Active heavy vehicles (`MBT`, `IFV`, `MGS`) and standing FOB radios for one side at match time `t`.
+pub fn side_stakes(
+    team: u8,
+    is_mine: bool,
+    roster: &[Vehicle],
+    marks: &[Mark],
+    losses: &[VehicleLoss],
+    t: f32,
+    cfg: &Config,
+) -> SideStakes {
+    let mut st = SideStakes::default();
+    let mut record_top = |name: &str, cost: f32| {
+        if st.top_vehicle.as_ref().is_none_or(|(_, best)| cost > *best) {
+            st.top_vehicle = Some((name.to_string(), cost));
+        }
+    };
+    if !roster.is_empty() {
+        let rows = vehicles::board(roster, team, losses, if is_mine { &[] } else { marks }, t, cfg);
+        for r in rows.iter().filter(|r| r.heavy && r.out > 0) {
+            let (cost, _) = vehicle_cost(roster, Some(&r.name), Some(&r.class));
+            st.heavy_vehicles += r.out;
+            st.heavy_tickets += r.out as f32 * cost;
+            if !is_mine {
+                st.heavy_seen += r.seen;
+            }
+            record_top(&r.name, cost);
+        }
+        if is_mine {
+            let friendly_seen: u32 = marks
+                .iter()
+                .filter(|m| m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Vehicle) && m.active_at(t))
+                .filter(|m| {
+                    m.vclass.as_deref().is_some_and(vehicles::is_heavy)
+                        || m.vehicle.as_deref().is_some_and(|raw| roster.iter().any(|v| (v.raw_type == raw || v.name == raw) && vehicles::is_heavy(&v.veh_type)))
+                })
+                .map(|m| m.alive(t).max(1))
+                .sum();
+            st.heavy_seen = friendly_seen.min(st.heavy_vehicles);
+        }
+    } else {
+        for m in marks.iter().filter(|m| m.active_at(t)) {
+            let ours_veh = is_mine && m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Vehicle);
+            let theirs_veh = !is_mine && m.kind == MarkKind::Vehicle;
+            if !(ours_veh || theirs_veh) {
+                continue;
+            }
+            let Some(cls) = m.vclass.as_deref().filter(|c| vehicles::is_heavy(c)) else { continue };
+            let count = m.alive(t).max(1);
+            let cost = class_tickets(cls);
+            let name = if m.label.is_empty() { cls } else { m.label.as_str() };
+            st.heavy_vehicles += count;
+            st.heavy_seen += count;
+            st.heavy_tickets += count as f32 * cost;
+            record_top(name, cost);
+        }
+    }
+    st.radios = marks
+        .iter()
+        .filter(|m| {
+            m.active_at(t)
+                && if is_mine {
+                    m.kind == MarkKind::Friendly && m.friendly == Some(FriendlyKind::Fob)
+                } else {
+                    m.kind == MarkKind::Fob
+                }
+        })
+        .count() as u32;
+    if !is_mine {
+        st.inferred_radios = count_inferred_enemy_radios(marks, t);
+    }
+    st.radio_tickets = st.total_radios() as f32 * FOB_RADIO_TICKETS;
+    st
+}
+
+impl EndgameForecast {
+    /// Computes the 5-15 minute "Hold active flag" vs "Active flag flips" forecast and
+    /// active field stakes (heavy vehicles + standing radios) at match time `t`.
+    pub fn compute(inp: &ForecastInputs, t: f32) -> EndgameForecast {
+        let current = TicketEstimate::compute(&inp.tickets, t);
+        let s = inp.tickets.session;
+        let (_, _, _, zones) = walk_flags(inp.tickets.layer, &s.state.flag_events, inp.tickets.bleeds, t);
+        let ours_flags = zones.values().filter(|z| z.now == Owner::Friendly).count();
+        let enemy_flags = zones.values().filter(|z| z.now == Owner::Enemy).count();
+
+        let total_flags = inp.tickets.layer.and_then(|layer| {
+            let flags_map = flags::flags_at(layer, &s.state, t);
+            let sn = flags::snap(layer, &flags_map, s.my_team);
+            let mut steps: Vec<usize> = sn.numbers.iter().flatten().copied().collect();
+            steps.sort_unstable();
+            steps.dedup();
+            if !steps.is_empty() {
+                Some(steps.len())
+            } else {
+                let n = places(layer).len();
+                (n > 0).then_some(n)
+            }
+        });
+
+        let attacker_is_mine = inp.tickets.layer.and_then(flags::invasion_attacker).map(|att| att == s.my_team);
+        let hold_rates = forecast_bleed_rates(ours_flags, enemy_flags, total_flags, inp.tickets.bleeds);
+        let start = (current.friendly.left(), current.enemy.left());
+
+        let hold = build_scenario(
+            "Hold active flag".into(),
+            start,
+            (hold_rates.0, hold_rates.1),
+            None,
+            false,
+            None,
+            (0.0, 0.0),
+            (hold_rates.0, hold_rates.1),
+            hold_rates.2,
+        );
+
+        let active = inp.active_flag.clone().or_else(|| {
+            infer_active_flag(inp.tickets.layer, &s.state.flag_events, &zones, ours_flags, enemy_flags, attacker_is_mine, t)
+        });
+        let active_name = active.as_ref().map(|a| a.name.clone());
+
+        let flip = active.and_then(|af| {
+            let target = pick_flip_target(&af, attacker_is_mine)?;
+            let (flip_at_min, eta_from_race) = flip_timing(&af, target);
+            let swing = if attacker_is_mine.is_some() {
+                if target == Owner::Friendly { (INVASION_CAP_TICKETS, 0.0) } else { (0.0, INVASION_CAP_TICKETS) }
+            } else {
+                let loss = if af.owner == Owner::Neutral { 0.0 } else { -FLAG_LOST_TICKETS };
+                let gain = if af.owner == Owner::Neutral { NEUTRAL_CAP_TICKETS } else { ENEMY_CAP_TICKETS };
+                match (af.owner, target) {
+                    (Owner::Friendly, Owner::Enemy) => (loss, gain),
+                    (Owner::Enemy, Owner::Friendly) => (gain, loss),
+                    (Owner::Neutral, Owner::Friendly) => (gain, 0.0),
+                    (Owner::Neutral, Owner::Enemy) => (0.0, gain),
+                    _ => (0.0, 0.0),
+                }
+            };
+            let mut next_ours = ours_flags;
+            let mut next_theirs = enemy_flags;
+            match af.owner {
+                Owner::Friendly => next_ours = next_ours.saturating_sub(1),
+                Owner::Enemy => next_theirs = next_theirs.saturating_sub(1),
+                Owner::Neutral => {}
+            }
+            match target {
+                Owner::Friendly => next_ours += 1,
+                Owner::Enemy => next_theirs += 1,
+                Owner::Neutral => {}
+            }
+            let post = forecast_bleed_rates(next_ours, next_theirs, total_flags, inp.tickets.bleeds);
+            Some(build_scenario(
+                "Active flag flips".into(),
+                start,
+                (hold_rates.0, hold_rates.1),
+                Some(flip_at_min),
+                eta_from_race,
+                Some(target),
+                swing,
+                (post.0, post.1),
+                post.2,
+            ))
+        });
+
+        let my_team = s.my_team;
+        let enemy_team = s.enemy_team();
+        let roster = |team: u8| inp.tickets.rosters[if team == 1 { 0 } else { 1 }];
+        let friendly_stakes = side_stakes(my_team, true, roster(my_team), &s.state.marks, &s.state.losses, t, inp.cfg);
+        let enemy_stakes = side_stakes(enemy_team, false, roster(enemy_team), &s.state.marks, &s.state.losses, t, inp.cfg);
+
+        EndgameForecast {
+            current,
+            ours_flags,
+            enemy_flags,
+            total_flags,
+            active_flag: active_name,
+            hold,
+            flip,
+            friendly_stakes,
+            enemy_stakes,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1022,5 +1552,251 @@ mod tests {
         let empty: CommanderTracker = serde_json::from_str("{}").unwrap();
         assert!(empty.strikes.is_empty());
         assert!(c.remove(1) && !c.remove(1));
+    }
+
+    fn veh_full(name: &str, class: &str, count: u32, delay: f32, respawn: f32, tickets: Option<f32>) -> Vehicle {
+        let mut j = serde_json::json!({"type": name, "rawType": format!("BP_{name}"), "vehType": class, "count": count, "delay": delay, "respawn": respawn});
+        if let Some(tk) = tickets {
+            j["tickets"] = tk.into();
+        }
+        serde_json::from_value(j).unwrap()
+    }
+
+    fn aas_layer(slots: &[&str]) -> Layer {
+        let mut s: Vec<serde_json::Value> = vec![serde_json::json!({"id": "M1", "name": "M1", "x": 0.0, "y": 0.0, "team": 1, "points": [{"name": "M1", "x": 0.0, "y": 0.0}]})];
+        for (i, &name) in slots.iter().enumerate() {
+            let x = (i as f32 + 1.0) * 500.0;
+            s.push(serde_json::json!({"id": name, "name": name, "x": x, "y": 0.0, "points": [{"name": name, "x": x, "y": 0.0}]}));
+        }
+        let mx = (slots.len() as f32 + 1.0) * 500.0;
+        s.push(serde_json::json!({"id": "M2", "name": "M2", "x": mx, "y": 0.0, "team": 2, "points": [{"name": "M2", "x": mx, "y": 0.0}]}));
+        let mut lane_slots = vec!["M1".to_string()];
+        lane_slots.extend(slots.iter().map(|x| x.to_string()));
+        lane_slots.push("M2".to_string());
+        serde_json::from_value(serde_json::json!({
+            "rawName": "Test_AAS_v1", "name": "Test AAS", "gamemode": "AAS", "variant": "v1",
+            "slots": s,
+            "lanes": [{"name": "Main", "slots": lane_slots}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn hold_vs_flip_projects_5_to_15_min_with_race_eta() {
+        let l = aas_layer(&["A", "B", "C"]);
+        let mut s = session();
+        // 1-2 flags from t=0: at t=600 s (10 min), friendly has bled 10 tickets -> 240 vs 250.
+        s.state.flag_events = vec![
+            flag(0.0, "A/A", FlagState::Ours),
+            flag(0.0, "B/B", FlagState::Theirs),
+            flag(0.0, "C/C", FlagState::Theirs),
+            flag(500.0, "B/B", FlagState::Active),
+        ];
+        // Friendly squad arrives at B in 60 s; enemy not coming -> takes enemy flag at 60 + 120 = 180 s (3.0 min).
+        let race = CaptureRace { owner: Owner::Enemy, friendly_eta: Some(60.0), enemy_eta: None, friendly_players: 6, enemy_players: 0 };
+        let cfg = Config::default();
+        let fc = EndgameForecast::compute(
+            &ForecastInputs {
+                tickets: TicketInputs { session: &s, layer: Some(&l), rosters: [&[], &[]], start: [250.0, 250.0], bleeds: true },
+                active_flag: Some(ActiveFlagInput { name: "B".into(), owner: Owner::Enemy, race: Some(race) }),
+                cfg: &cfg,
+            },
+            600.0,
+        );
+        assert!(near(fc.current.friendly.left(), 240.0) && near(fc.current.enemy.left(), 250.0));
+        // Hold: friendly keeps bleeding 1/min -> 235 at 5m, 230 at 10m, 225 at 15m
+        assert_eq!(fc.hold.bleed_per_min, (1.0, 0.0));
+        assert!(!fc.hold.mercy_bleed);
+        assert!(near(fc.hold.horizons[0].friendly_left, 235.0) && near(fc.hold.horizons[0].enemy_left, 250.0));
+        assert!(near(fc.hold.horizons[1].friendly_left, 230.0));
+        assert!(near(fc.hold.horizons[2].friendly_left, 225.0) && near(fc.hold.horizons[2].enemy_left, 250.0));
+        assert!(near(fc.hold.friendly_zero_min.unwrap(), 240.0));
+        assert_eq!(fc.hold.enemy_zero_min, None);
+
+        // Flip at 3.0 min: pre-bleed (3 min) leaves 237/250, swing (+50, -10) -> 287/240, then enemy bleeds 1/min.
+        let fl = fc.flip.as_ref().unwrap();
+        assert!(fl.eta_from_race && near(fl.flip_at_min.unwrap(), 3.0));
+        assert_eq!(fl.outcome_owner, Some(Owner::Friendly));
+        assert_eq!(fl.bleed_per_min, (0.0, 1.0));
+        assert!(!fl.mercy_bleed);
+        assert!(near(fl.horizons[0].friendly_left, 287.0) && near(fl.horizons[0].enemy_left, 238.0));
+        assert!(near(fl.horizons[1].friendly_left, 287.0) && near(fl.horizons[1].enemy_left, 233.0));
+        assert!(near(fl.horizons[2].friendly_left, 287.0) && near(fl.horizons[2].enemy_left, 228.0));
+        assert_eq!(fl.friendly_zero_min, None);
+        assert!(near(fl.enemy_zero_min.unwrap(), 243.0));
+    }
+
+    #[test]
+    fn flag_flip_triggers_mercy_bleed_and_ends_match_early() {
+        let l = aas_layer(&["A", "B", "C"]);
+        let mut s = session();
+        // 2 vs 1 from t=0 -> enemy at 180 left at t=600 (190 - 10 bleed).
+        s.state.flag_events = vec![
+            flag(0.0, "A/A", FlagState::Ours),
+            flag(0.0, "B/B", FlagState::Ours),
+            flag(0.0, "C/C", FlagState::Theirs),
+            flag(550.0, "C/C", FlagState::Active),
+        ];
+        let race = CaptureRace { owner: Owner::Enemy, friendly_eta: Some(60.0), enemy_eta: None, friendly_players: 8, enemy_players: 0 };
+        let cfg = Config::default();
+        let fc = EndgameForecast::compute(
+            &ForecastInputs {
+                tickets: TicketInputs { session: &s, layer: Some(&l), rosters: [&[], &[]], start: [200.0, 190.0], bleeds: true },
+                active_flag: Some(ActiveFlagInput { name: "C".into(), owner: Owner::Enemy, race: Some(race) }),
+                cfg: &cfg,
+            },
+            600.0,
+        );
+        assert!(near(fc.current.enemy.left(), 180.0));
+        assert!(!fc.hold.mercy_bleed && near(fc.hold.enemy_zero_min.unwrap(), 180.0));
+        // Flip at 3.0 min: enemy goes 180 - 3 - 10 = 167, flags 3 vs 0 -> mercy bleed (60/min)
+        let fl = fc.flip.as_ref().unwrap();
+        assert!(fl.mercy_bleed && near(fl.bleed_per_min.1, MERCY_BLEED_PER_MIN));
+        // At 5.0 min (2 min post-flip): 167 - 120 = 47; at 10.0 min: 0.
+        assert!(near(fl.horizons[0].enemy_left, 47.0));
+        assert!(near(fl.horizons[1].enemy_left, 0.0));
+        assert!(near(fl.enemy_zero_min.unwrap(), 3.0 + 167.0 / 60.0));
+
+        // On a 5-flag layer, 4 vs 1 (pushed back to last flag) also triggers mercy bleed, while 3 vs 2 does not.
+        assert_eq!(forecast_bleed_rates(3, 2, Some(5), true), (0.0, BLEED_PER_MIN, false));
+        assert_eq!(forecast_bleed_rates(4, 1, Some(5), true), (0.0, MERCY_BLEED_PER_MIN, true));
+    }
+
+    #[test]
+    fn invasion_and_neutral_race_follow_mode_rules() {
+        let mut l = aas_layer(&["A", "B", "C"]);
+        l.gamemode = "Invasion".into();
+        let mut s = session();
+        s.my_team = 1; // Team 1 attacks in Invasion
+        s.state.flag_events = vec![
+            flag(0.0, "A/A", FlagState::Ours),
+            flag(0.0, "B/B", FlagState::Theirs),
+            flag(0.0, "C/C", FlagState::Theirs),
+            flag(100.0, "B/B", FlagState::Active),
+        ];
+        let cfg = Config::default();
+        let fc = EndgameForecast::compute(
+            &ForecastInputs {
+                tickets: TicketInputs { session: &s, layer: Some(&l), rosters: [&[], &[]], start: [150.0, 600.0], bleeds: bleeds_in(&l.gamemode) },
+                active_flag: None, // inferred from FlagState::Active in flag_events
+                cfg: &cfg,
+            },
+            200.0,
+        );
+        assert_eq!(fc.active_flag.as_deref(), Some("B"));
+        assert_eq!(fc.hold.bleed_per_min, (0.0, 0.0));
+        let fl = fc.flip.as_ref().unwrap();
+        assert!(!fl.eta_from_race && near(fl.flip_at_min.unwrap(), 2.0));
+        // Attackers gain 100 tickets, defenders lose 0, no bleed
+        assert_eq!(fl.swing, (INVASION_CAP_TICKETS, 0.0));
+        assert!(near(fl.horizons[0].friendly_left, 250.0) && near(fl.horizons[0].enemy_left, 600.0));
+
+        // If the active flag is already held by the attacker, defenders cannot retake -> no flip scenario
+        let fc_held = EndgameForecast::compute(
+            &ForecastInputs {
+                tickets: TicketInputs { session: &s, layer: Some(&l), rosters: [&[], &[]], start: [150.0, 600.0], bleeds: false },
+                active_flag: Some(ActiveFlagInput { name: "A".into(), owner: Owner::Friendly, race: None }),
+                cfg: &cfg,
+            },
+            200.0,
+        );
+        assert!(fc_held.flip.is_none());
+
+        // Neutral flag with enemy winning the race -> flips to Enemy at 2.0 min (+20 for enemy), drops friendly at 8 -> 0 at flip if friendly held it.
+        let mut s2 = session();
+        s2.state.flag_events = vec![flag(0.0, "A/A", FlagState::ConfirmedNeutral)];
+        let race_enemy = CaptureRace { owner: Owner::Neutral, friendly_eta: Some(150.0), enemy_eta: Some(60.0), friendly_players: 4, enemy_players: 6 };
+        let fc_neut = EndgameForecast::compute(
+            &ForecastInputs {
+                tickets: TicketInputs { session: &s2, layer: None, rosters: [&[], &[]], start: [200.0, 200.0], bleeds: true },
+                active_flag: Some(ActiveFlagInput { name: "Mid".into(), owner: Owner::Neutral, race: Some(race_enemy) }),
+                cfg: &cfg,
+            },
+            300.0,
+        );
+        let fl_n = fc_neut.flip.as_ref().unwrap();
+        assert_eq!(fl_n.outcome_owner, Some(Owner::Enemy));
+        assert_eq!(fl_n.swing, (0.0, NEUTRAL_CAP_TICKETS));
+        assert!(near(fl_n.flip_at_min.unwrap(), 2.0));
+        assert!(near(fl_n.horizons[0].enemy_left, 220.0));
+    }
+
+    #[test]
+    fn losing_flag_at_low_tickets_ends_match_on_flip() {
+        let mut s = session();
+        s.state.flag_events = vec![flag(0.0, "A/A", FlagState::Ours), flag(0.0, "B/B", FlagState::Theirs)];
+        let cfg = Config::default();
+        // Friendly has 8 tickets left and holds active flag A; losing A (-10) in 2.0 min drops friendly to 0 right at the flip.
+        let fc = EndgameForecast::compute(
+            &ForecastInputs {
+                tickets: TicketInputs { session: &s, layer: None, rosters: [&[], &[]], start: [8.0, 100.0], bleeds: true },
+                active_flag: Some(ActiveFlagInput { name: "A".into(), owner: Owner::Friendly, race: None }),
+                cfg: &cfg,
+            },
+            100.0,
+        );
+        let fl = fc.flip.as_ref().unwrap();
+        assert!(near(fl.friendly_zero_min.unwrap(), 2.0));
+        assert!(near(fl.horizons[0].friendly_left, 0.0));
+    }
+
+    #[test]
+    fn field_stakes_count_heavy_vehicles_and_standing_radios_without_double_counting() {
+        let mut s = session();
+        // Enemy roster: 1 T-72 (15 tix, out at 0 min), 1 BMP-2 (10 tix, delayed to 20 min -> not out at 10 min)
+        let enemy_roster = [veh_full("T-72B3", "MBT", 1, 0.0, 20.0, Some(15.0)), veh_full("BMP-2", "IFV", 1, 20.0, 10.0, Some(10.0))];
+        let mut friendly_mbt = Mark::new(1, MarkKind::Friendly, 200.0, 200.0, 10.0);
+        friendly_mbt.friendly = Some(FriendlyKind::Vehicle);
+        friendly_mbt.vclass = Some("MBT".into());
+        friendly_mbt.label = "Tank".into();
+        let mut friendly_fob = Mark::new(2, MarkKind::Friendly, 100.0, 100.0, 10.0);
+        friendly_fob.friendly = Some(FriendlyKind::Fob);
+
+        let enemy_fob = Mark::new(3, MarkKind::Fob, 1000.0, 1000.0, 50.0);
+        // HAB within 100 m of enemy_fob -> shares that radio (NOT double counted)
+        let enemy_hab_near = Mark::new(4, MarkKind::Hab, 1080.0, 1000.0, 60.0);
+        // Orphan HAB far away (> 300 m) -> proves 1 hidden enemy radio (+20 tix)
+        let enemy_hab_orphan = Mark::new(5, MarkKind::Hab, 1600.0, 1600.0, 70.0);
+        let enemy_mbt_mark = Mark { vclass: Some("MBT".into()), ..Mark::new(6, MarkKind::Vehicle, 1200.0, 1200.0, 80.0) };
+
+        s.state.marks = vec![friendly_mbt, friendly_fob, enemy_fob, enemy_hab_near, enemy_hab_orphan, enemy_mbt_mark];
+        s.state.flag_events = vec![flag(0.0, "A/A", FlagState::Ours), flag(0.0, "B/B", FlagState::Ours), flag(0.0, "C/C", FlagState::Theirs)];
+
+        let cfg = Config::default();
+        // Start enemy at 42 -> at t=600 s (10 min of 1/min bleed), enemy has 32 tickets left.
+        let fc = EndgameForecast::compute(
+            &ForecastInputs {
+                tickets: TicketInputs { session: &s, layer: None, rosters: [&[], &enemy_roster], start: [60.0, 42.0], bleeds: true },
+                active_flag: None,
+                cfg: &cfg,
+            },
+            600.0,
+        );
+        assert_eq!(fc.enemy_stakes.heavy_vehicles, 1);
+        assert_eq!(fc.enemy_stakes.heavy_seen, 1);
+        assert!(near(fc.enemy_stakes.heavy_tickets, 15.0));
+        assert_eq!((fc.enemy_stakes.radios, fc.enemy_stakes.inferred_radios), (1, 1));
+        assert!(near(fc.enemy_stakes.radio_tickets, 40.0));
+        assert!(near(fc.enemy_stakes.total_tickets(), 55.0));
+        assert!(near(fc.enemy_stakes.one_heavy_plus_fob_tickets(), 35.0));
+
+        // Enemy has 32 left: killing 1 MBT + 1 FOB (35 tix) ends the match immediately!
+        assert_eq!(fc.stake_impact(true, fc.enemy_stakes.one_heavy_plus_fob_tickets()), StakeImpact::EndsMatchNow);
+        // Friendly has 60 left and 1 MBT (15) + 1 FOB (20) = 35 at stake -> losing it flips lead (60 - 35 = 25 < 32)!
+        assert_eq!(fc.friendly_stakes.heavy_vehicles, 1);
+        assert_eq!(fc.friendly_stakes.radios, 1);
+        assert!(near(fc.friendly_stakes.total_tickets(), 35.0));
+        assert_eq!(fc.stake_impact(false, fc.friendly_stakes.total_tickets()), StakeImpact::ShiftsOutcome);
+
+        // If enemy has 48 left (start 58 -> 48 at 600 s, 33 at 15m), 35 tix ends within 15m horizon -> ShiftsOutcome.
+        let fc2 = EndgameForecast::compute(
+            &ForecastInputs {
+                tickets: TicketInputs { session: &s, layer: None, rosters: [&[], &enemy_roster], start: [60.0, 58.0], bleeds: true },
+                active_flag: None,
+                cfg: &cfg,
+            },
+            600.0,
+        );
+        assert_eq!(fc2.stake_impact(true, 35.0), StakeImpact::ShiftsOutcome);
     }
 }

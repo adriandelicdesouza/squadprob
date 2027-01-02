@@ -8,7 +8,10 @@
 use crate::style;
 use egui::{Align2, Color32, Pos2, Rect, RichText, Shape, Stroke};
 use squadprob_core::session::fmt_clock;
-use squadprob_core::tactics::{AssetPhase, AssetStatus, CommanderAsset, CommanderTracker, DangerZone, DoubleNeutral, Lock, Owner, RaceResult, RaceVerdict, SideTickets, TicketEstimate};
+use squadprob_core::tactics::{
+    AssetPhase, AssetStatus, CommanderAsset, CommanderTracker, DangerZone, DoubleNeutral, EndgameForecast, Lock, Owner, RaceResult, RaceVerdict,
+    ScenarioForecast, SideStakes, SideTickets, StakeImpact, TicketEstimate,
+};
 
 const CARD_W: f32 = 260.0;
 
@@ -125,6 +128,144 @@ pub fn tactics_intel_section(ui: &mut egui::Ui, est: &TicketEstimate, races: &[(
     }
 }
 
+fn span_text(s: &ScenarioForecast, friendly: bool) -> String {
+    let (v5, v15, zero) = if friendly {
+        (s.horizons[0].friendly_left, s.horizons[2].friendly_left, s.friendly_zero_min)
+    } else {
+        (s.horizons[0].enemy_left, s.horizons[2].enemy_left, s.enemy_zero_min)
+    };
+    if let Some(z) = zero.filter(|&z| z <= 15.0) {
+        return format!("out ~{}", fmt_clock((z * 60.0).ceil()));
+    }
+    let (a, b) = (v5.round(), v15.round());
+    if (a - b).abs() < 0.5 { format!("{a}") } else { format!("{a}->{b}") }
+}
+
+/// Line 1 of the compact forecast strip: 5-15 min Hold vs Flip ticket estimate.
+pub fn forecast_projection_line(f: &EndgameForecast) -> String {
+    let hold_mercy = if f.hold.mercy_bleed { ", mercy bleed" } else { "" };
+    let hold = format!("Hold: us {}, enemy {}{hold_mercy}", span_text(&f.hold, true), span_text(&f.hold, false));
+    match &f.flip {
+        Some(fl) => {
+            let eta = fl.flip_at_min.map(|m| format!(" in ~{}", fmt_clock((m * 60.0).ceil()))).unwrap_or_default();
+            let mercy = if fl.mercy_bleed { ", mercy bleed" } else { "" };
+            format!("5-15m estimate · {hold} · Flip{eta}: us {}, enemy {}{mercy}", span_text(fl, true), span_text(fl, false))
+        }
+        None => format!("5-15m estimate · {hold}"),
+    }
+}
+
+fn side_stake_text(s: &SideStakes) -> String {
+    let mut parts = Vec::new();
+    if s.heavy_vehicles > 0 {
+        parts.push(format!("{} heavy", s.heavy_vehicles));
+    }
+    let r = s.total_radios();
+    if r > 0 {
+        parts.push(if r == 1 { "1 FOB".to_string() } else { format!("{r} FOBs") });
+    }
+    if parts.is_empty() {
+        "0 tix".to_string()
+    } else {
+        format!("{} (~{:.0} tix)", parts.join(" + "), s.total_tickets())
+    }
+}
+
+/// Line 2 of the compact forecast strip: active heavy vehicles + standing radios at stake on the field.
+pub fn forecast_stakes_line(f: &EndgameForecast) -> String {
+    let enemy_combo = f.enemy_stakes.one_heavy_plus_fob_tickets();
+    let friendly_combo = f.friendly_stakes.one_heavy_plus_fob_tickets();
+    let note = if enemy_combo > 0.0 && f.stake_impact(true, enemy_combo) == StakeImpact::EndsMatchNow {
+        format!(" · 1 heavy+FOB (~{enemy_combo:.0}) ends match")
+    } else if f.enemy_stakes.total_tickets() > 0.0 && f.stake_impact(true, f.enemy_stakes.total_tickets()) == StakeImpact::EndsMatchNow {
+        " · clearing enemy stakes ends match".to_string()
+    } else if enemy_combo > 0.0 && f.stake_impact(true, enemy_combo) == StakeImpact::ShiftsOutcome {
+        format!(" · 1 heavy+FOB (~{enemy_combo:.0}) shifts outcome")
+    } else if friendly_combo > 0.0 && f.stake_impact(false, friendly_combo) == StakeImpact::EndsMatchNow {
+        format!(" · losing 1 heavy+FOB (~{friendly_combo:.0}) ends match")
+    } else if friendly_combo > 0.0 && f.stake_impact(false, friendly_combo) == StakeImpact::ShiftsOutcome {
+        format!(" · losing 1 heavy+FOB (~{friendly_combo:.0}) shifts outcome")
+    } else {
+        String::new()
+    };
+    format!("Field stakes (estimate): enemy {} · ours {}{note}", side_stake_text(&f.enemy_stakes), side_stake_text(&f.friendly_stakes))
+}
+
+fn scenario_hover(s: &ScenarioForecast) -> String {
+    let hs: Vec<String> = s
+        .horizons
+        .iter()
+        .map(|h| format!("{:.0}m: us {:.0}, enemy {:.0}", h.minutes, h.friendly_left, h.enemy_left))
+        .collect();
+    let mut extras = Vec::new();
+    if let Some(m) = s.flip_at_min {
+        let src = if s.eta_from_race { "capture race ETA" } else { "base cap rate" };
+        extras.push(format!("flip in ~{} ({src})", fmt_clock((m * 60.0).ceil())));
+    }
+    if s.mercy_bleed {
+        extras.push("mercy bleed active (estimate)".into());
+    }
+    if extras.is_empty() {
+        format!("{}: {}", s.label, hs.join(" · "))
+    } else {
+        format!("{} ({}): {}", s.label, extras.join(", "), hs.join(" · "))
+    }
+}
+
+fn stake_hover(label: &str, s: &SideStakes) -> String {
+    let veh = match &s.top_vehicle {
+        Some((name, tk)) => format!("{} heavy ({} spotted; top {name} ~{tk:.0} tix)", s.heavy_vehicles, s.heavy_seen),
+        None => "0 heavy vehicles".to_string(),
+    };
+    let fob = if s.inferred_radios > 0 {
+        format!("{} marked + {} inferred FOBs (~{:.0} tix)", s.radios, s.inferred_radios, s.radio_tickets)
+    } else {
+        format!("{} FOBs (~{:.0} tix)", s.radios, s.radio_tickets)
+    };
+    format!("{label}: {veh}, {fob}")
+}
+
+/// Hover tooltip detailing the 5, 10 and 15 minute estimates and field stakes.
+pub fn forecast_hover_text(f: &EndgameForecast) -> String {
+    let mut lines = Vec::new();
+    let flag_hdr = match &f.active_flag {
+        Some(name) => format!("Active flag: {name} · Flags: ours {} vs enemy {} (estimate)", f.ours_flags, f.enemy_flags),
+        None => format!("Flags: ours {} vs enemy {} (estimate)", f.ours_flags, f.enemy_flags),
+    };
+    lines.push(flag_hdr);
+    lines.push(scenario_hover(&f.hold));
+    if let Some(fl) = &f.flip {
+        lines.push(scenario_hover(fl));
+    }
+    lines.push(stake_hover("Enemy stakes", &f.enemy_stakes));
+    lines.push(stake_hover("Friendly stakes", &f.friendly_stakes));
+    lines.push("All figures are estimates from logged flags, vehicles and FOBs; single respawns aren't logged.".into());
+    lines.join("\n")
+}
+
+/// Compact 2-line endgame forecast strip over the map (shown in CMD and SL Tactical Lenses).
+pub fn forecast_hud_strip(ctx: &egui::Context, at: Pos2, bounds: Rect, f: &EndgameForecast) {
+    let line1 = forecast_projection_line(f);
+    let line2 = forecast_stakes_line(f);
+    let tip = forecast_hover_text(f);
+    egui::Area::new(egui::Id::unique("forecast-strip")).order(egui::Order::Middle).fixed_pos(at).constrain_to(bounds).show(ctx, |ui| {
+        style::card().inner_margin(egui::Margin { left: 8, right: 8, top: 5, bottom: 5 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add(egui::Label::new(RichText::new(line1).size(11.5).color(style::TEXT)).selectable(false)).on_hover_text(&tip);
+            ui.add(egui::Label::new(RichText::new(line2).size(11.0).color(style::TEXT_DIM)).selectable(false)).on_hover_text(&tip);
+        });
+    });
+}
+
+/// Detailed 5-15 minute endgame forecast and field stakes for the Intel drawer.
+pub fn forecast_intel_section(ui: &mut egui::Ui, f: &EndgameForecast) {
+    ui.add_space(4.0);
+    let tip = forecast_hover_text(f);
+    ui.label(RichText::new("Endgame forecast (estimate)").strong()).on_hover_text(&tip);
+    ui.add(egui::Label::new(RichText::new(forecast_projection_line(f)).size(11.5)).selectable(false)).on_hover_text(&tip);
+    ui.add(egui::Label::new(RichText::new(forecast_stakes_line(f)).size(11.5).color(style::TEXT_DIM)).selectable(false)).on_hover_text(&tip);
+}
+
 /// Both Commanders' assets as a card over the map; drag it anywhere. `x` unpins it.
 pub fn commander_hud_card(ctx: &egui::Context, bounds: Rect, tracker: &CommanderTracker, my_team: u8, t: f32, pinned: &mut bool) {
     if !*pinned {
@@ -210,5 +351,41 @@ mod tests {
         let s = SideTickets { start: 240.0, spread: 7.5, bleed_per_min: 1.0, ..Default::default() };
         assert_eq!(ticket_line(&s), "About 240 left (233 to 248), bleeding 1/min, out in 4:00:00 at this rate");
         assert_eq!(ticket_line(&SideTickets { start: 200.0, ..Default::default() }), "About 200 left");
+    }
+
+    #[test]
+    fn forecast_strip_lines_label_estimates_plainly() {
+        use squadprob_core::rules::Config;
+        use squadprob_core::session::{FlagEvent, FlagState, Mark, MarkKind, Session};
+        use squadprob_core::tactics::{ActiveFlagInput, CaptureRace, ForecastInputs, TicketInputs};
+
+        let mut s = Session::new("t".into(), "L", "v", 1, [None, None], 0);
+        s.state.flag_events = vec![
+            FlagEvent { t: 0.0, key: "A/A".into(), state: FlagState::Ours },
+            FlagEvent { t: 0.0, key: "B/B".into(), state: FlagState::Ours },
+            FlagEvent { t: 0.0, key: "C/C".into(), state: FlagState::Theirs },
+        ];
+        s.state.marks = vec![
+            Mark { vclass: Some("MBT".into()), ..Mark::new(1, MarkKind::Vehicle, 500.0, 500.0, 10.0) },
+            Mark::new(2, MarkKind::Fob, 600.0, 600.0, 20.0),
+        ];
+        let cfg = Config::default();
+        // Enemy starts at 40 -> 30 left after 10 min bleed; 1 MBT (15) + 1 FOB (20) = 35 ends match now.
+        let fc = EndgameForecast::compute(
+            &ForecastInputs {
+                tickets: TicketInputs { session: &s, layer: None, rosters: [&[], &[]], start: [200.0, 40.0], bleeds: true },
+                active_flag: Some(ActiveFlagInput {
+                    name: "C".into(),
+                    owner: Owner::Enemy,
+                    race: Some(CaptureRace { owner: Owner::Enemy, friendly_eta: Some(60.0), enemy_eta: None, friendly_players: 6, enemy_players: 0 }),
+                }),
+                cfg: &cfg,
+            },
+            600.0,
+        );
+        let l1 = forecast_projection_line(&fc);
+        let l2 = forecast_stakes_line(&fc);
+        assert!(l1.contains("5-15m estimate") && l1.contains("Hold:") && l1.contains("Flip in ~3:00:") && l1.contains("mercy bleed"), "{l1}");
+        assert!(l2.contains("Field stakes (estimate)") && l2.contains("1 heavy + 1 FOB (~35 tix)") && l2.contains("ends match"), "{l2}");
     }
 }
