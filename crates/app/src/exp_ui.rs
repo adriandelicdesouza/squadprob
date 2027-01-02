@@ -74,16 +74,16 @@ impl<K: Copy + PartialEq, T: Send + 'static> Bg<K, T> {
     }
 }
 
-/// Input revision, 5 s bucket, UAV or on foot, sight revision.
-type SearchKey = (u64, i64, bool, u64);
-/// Input revision, 5 s bucket, sight revision.
-type RingKey = (u64, i64, u64);
-/// Input revision, match revision (flags/marks), 5 s bucket, sight revision (#433).
-type FobKey = (u64, u64, i64, u64);
+/// Input revision, 5 s bucket, UAV or on foot, sight revision, frame cache version.
+type SearchKey = (u64, i64, bool, u64, u64);
+/// Input revision, 5 s bucket, sight revision, frame cache version.
+type RingKey = (u64, i64, u64, u64);
+/// Input revision, match revision (flags/marks), 5 s bucket, sight revision, frame cache version (#433).
+type FobKey = (u64, u64, i64, u64, u64);
 /// Match revision (flags/marks), 5 s bucket, sight surface revision (#461).
 type LzKey = (u64, i64, u64);
-/// Input revision, match revision, 5 s bucket.
-type IntelKey = (u64, u64, i64);
+/// Input revision, match revision, 5 s bucket, frame cache version.
+type IntelKey = (u64, u64, i64, u64);
 
 /// The Intel panel's readouts, worked out once per `IntelKey` (#423).
 pub(super) struct IntelReadouts {
@@ -306,13 +306,15 @@ impl Live {
             self.exp.fob_advice = Some(a);
         }
 
-        let want_search = (settings.show_recon_gaps || intel_open).then_some((self.input_rev, bucket, self.exp.search_uav, self.sight_rev));
+        let cache_ver = self.cache.version();
+        let want_search = (settings.show_recon_gaps || intel_open).then_some((self.input_rev, bucket, self.exp.search_uav, self.sight_rev, cache_ver));
         let rally_armed = self.tool == Tool::Place(MarkKind::Rally) || (self.tool == Tool::Place(MarkKind::Friendly) && self.friendly_kind == FriendlyKind::Rally);
         let rally_open = settings.show_rally_advisor || intel_open || view_open || rally_armed;
-        let want_rally = rally_open.then_some((self.input_rev, self.session.revision, bucket, self.sight_rev));
+        let fob_key = (self.input_rev, self.session.revision, bucket, self.sight_rev, cache_ver);
+        let want_rally = rally_open.then_some(fob_key);
         let rally_due = want_rally.filter(|k| self.exp.rally.due(*k));
-        let want_rings = (settings.show_hab_proxy || settings.show_threat_rings || rally_open || intel_open).then_some((self.input_rev, bucket, self.sight_rev));
-        let want_fob = (settings.show_fob_advisor || intel_open).then_some((self.input_rev, self.session.revision, bucket, self.sight_rev));
+        let want_rings = (settings.show_hab_proxy || settings.show_threat_rings || rally_open || intel_open).then_some((self.input_rev, bucket, self.sight_rev, cache_ver));
+        let want_fob = (settings.show_fob_advisor || intel_open).then_some(fob_key);
         let search_due = want_search.filter(|k| self.exp.search.due(*k));
         let rings_due = want_rings.filter(|k| self.exp.threats.due(*k));
         let fob_due = want_fob.filter(|k| self.exp.fob.due(*k));
@@ -766,7 +768,7 @@ impl Live {
     /// The Intel panel's sitrep, tickets and capture races, worked out only when the model's input,
     /// the match or the 5 s bucket moved (#423), so an open Intel tab costs nothing per frame.
     fn intel_readouts(&mut self) -> &IntelReadouts {
-        let key = (self.input_rev, self.session.revision, (self.view_t / 5.0).floor() as i64);
+        let key = (self.input_rev, self.session.revision, (self.view_t / 5.0).floor() as i64, self.cache.version());
         if self.exp.intel.as_ref().is_none_or(|(k, _)| *k != key) {
             let flags = self.flags_at(self.view_t);
             let field = self.sampled_field(self.view_t);
@@ -1430,5 +1432,46 @@ mod tests {
         assert_eq!(l.circle_legend_items(&set), vec![CircleLegendItem::Wez]);
         set.show_threat_rings = false;
         assert!(l.circle_legend_items(&set).is_empty());
+    }
+
+    #[test]
+    fn presence_overlay_keys_invalidate_when_frame_cache_advances() {
+        let (mut l, ctx) = testlive::live();
+        let mut set = Settings::default();
+        set.show_recon_gaps = true;
+        set.show_hab_proxy = true;
+        set.show_fob_advisor = true;
+        set.show_rally_advisor = true;
+
+        l.update_exp_state(&ctx, &set);
+        let v0 = l.cache.version();
+        testlive::wait("initial overlay jobs", || {
+            let _ = l.exp.threats.landed();
+            let _ = l.exp.fob.landed();
+            let _ = l.exp.rally.landed();
+            !l.exp.threats.busy() && !l.exp.fob.busy() && !l.exp.rally.busy()
+        });
+        let _ = l.intel_readouts();
+        let intel0 = l.exp.intel.as_ref().unwrap().0;
+        assert_eq!(intel0.3, v0);
+        let bucket = (l.view_t / 5.0).floor() as i64;
+        assert!(!l.exp.threats.due((l.input_rev, bucket, l.sight_rev, v0)));
+        assert!(!l.exp.fob.due((l.input_rev, l.session.revision, bucket, l.sight_rev, v0)));
+        assert!(!l.exp.rally.due((l.input_rev, l.session.revision, bucket, l.sight_rev, v0)));
+
+        // Wait for FrameCache to produce frames from its input, bumping cache.version() without input_rev changing.
+        l.cache.set_input(Arc::new(l.model_input()), None);
+        l.cache.set_focus(0.0, 0.0, 60.0);
+        assert!(l.cache.wait_for(0.0, std::time::Duration::from_secs(10)));
+        let v1 = l.cache.version();
+        assert_ne!(v1, v0);
+
+        assert!(l.exp.search.due((l.input_rev, bucket, l.exp.search_uav, l.sight_rev, v1)));
+        assert!(l.exp.threats.due((l.input_rev, bucket, l.sight_rev, v1)));
+        assert!(l.exp.fob.due((l.input_rev, l.session.revision, bucket, l.sight_rev, v1)));
+        assert!(l.exp.rally.due((l.input_rev, l.session.revision, bucket, l.sight_rev, v1)));
+        let _ = l.intel_readouts();
+        assert_ne!(l.exp.intel.as_ref().unwrap().0, intel0);
+        assert_eq!(l.exp.intel.as_ref().unwrap().0 .3, v1);
     }
 }
